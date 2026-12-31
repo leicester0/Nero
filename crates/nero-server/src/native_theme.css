@@ -317,3 +317,22 @@ nav .disabled-nav{display:flex;align-items:center;gap:8px;padding:5px 8px;min-he
 .skill-description p{margin:4px 0}
 
 .description-active > summary,.description-active .workspace-tabbar{display:none}
+
+/* Separate, explicitly enabled owner UTC pilot. The chat and right-hand panels
+   remain independent; this link leaves the conversation view by design. */
+.native-utc-entry{display:flex;align-items:center;flex-wrap:wrap;gap:6px 10px;margin:2px 0 10px}
+.native-utc-link{display:inline-flex;align-items:center;gap:6px;color:var(--text);border:1px solid var(--line);border-radius:9px;padding:5px 8px;font-size:12px;background:var(--panel)}
+.native-utc-link:hover{background:var(--selection)}
+.native-utc-entry small{color:var(--muted);font-size:11px}
+.utc-pilot-page{width:min(100%,44rem);padding-inline:clamp(16px,4vw,32px);padding-top:clamp(18px,5vw,40px)}
+.utc-pilot-header{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:clamp(22px,5vw,44px)}
+.utc-pilot-brand{display:flex;align-items:center;gap:9px}
+.utc-return{font-size:13px;color:var(--text)}
+.utc-pilot-card{margin-top:22px;display:grid;gap:10px}
+.utc-pilot-card h2,.utc-pilot-card p,.utc-pilot-card blockquote{margin:0}
+.utc-pilot-card blockquote{border-left:2px solid var(--line);padding:8px 12px;background:var(--field);border-radius:5px;overflow-wrap:anywhere}
+.utc-pilot-card form{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+.utc-pilot-card button{margin:2px 0}
+.utc-pilot-card .utc-primary{background:var(--primary);color:var(--primary-text);border-color:var(--primary)}
+.utc-clock-value{display:block;font:1rem ui-monospace,SFMono-Regular,Consolas,monospace;padding:12px;background:var(--field);border-radius:8px;overflow-wrap:anywhere}
+.utc-pilot-note{font-size:12px;margin-top:16px}

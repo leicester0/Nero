@@ -45,8 +45,22 @@ it must agree. A changed configuration or credential requires explicit reload
 (or restart of the listener); never put a real credential in source control.
 The provider's optional `streaming.enabled: true` supports bounded server-sent
 text events, but only a complete verified response is committed atomically.
-This is not live incremental token rendering. The retained JS/TS UI and SDK
-references are separate from the native Rust runtime.
+This is not live incremental token rendering.
+
+A separate experimental web UTC utility is default-off. An owner must
+explicitly set `native_utc_pilot: true` in the selected private configuration
+and restart the actual local listener. It is only eligible for a literal
+unauthenticated `http://127.0.0.1:<port>/v1` nonstream provider; it does not
+accept arbitrary model prompts or tool names. The link appears in an eligible
+conversation, and opening it does not make a provider request. Requesting a
+proposal sends a fixed UTC question with no conversation history, followed by
+an explicit one-use owner approval to read the UTC clock. The captured clock
+value is displayed locally, not forwarded or persisted as a conversation.
+Deny or cancel explicitly; pending reviews expire. This is not general native
+agent tools, a live provider acceptance result, or a desktop-enabled pilot.
+
+The retained JS/TS UI and SDK references are separate from the native Rust
+runtime.
 
 ## License and provenance
 

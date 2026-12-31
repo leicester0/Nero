@@ -43,15 +43,74 @@ fn forbidden_markup(lower:&str,allow_refs:bool)->bool{
 /// target. No loose paths, traversal, query/fragment, case alias or missing
 /// attachment. Every supplied attachment must be explicitly cited.
 fn referenced_files(body:&str,refs:&[(String,String)])->bool{
+    // Conservative single-line, single-backtick spans only. Do not attempt to
+    // interpret escapes, multi-backtick spans, or malformed cross-line markup.
+    // Raw HTML and indented code can hide text that superficially resembles
+    // Markdown citations. This portable subset intentionally rejects them.
+    if body.contains('<'){return false;}
     let lower=body.to_ascii_lowercase();
     let mut seen=std::collections::HashSet::new();
-    for (start,_) in lower.match_indices("references/"){
-        let Some(before)=body[..start].chars().next_back() else{return false;};
-        let end=match before{'`'=>'`','('=>')',_=>return false};
-        let Some(offset)=body[start..].find(end) else{return false;};
-        let path=&body[start..start+offset];
-        if !refs.iter().any(|(p,_)|p==path){return false;}
-        seen.insert(path);
+    for (line,lower_line) in body.split('\n').zip(lower.split('\n')){
+        // Byte positions are valid UTF-8 boundaries because delimiters and
+        // search terms are ASCII and ASCII folding preserves length.
+        // Four spaces or any tab in a leading ASCII whitespace prefix can
+        // introduce indented code (including mixed space/tab prefixes).
+        if lower_line.contains("references/"){
+            let mut indent=line.bytes().take_while(|b|matches!(b,b' '|b'\t'));
+            if line.starts_with("    ") || indent.any(|b|b==b'\t'){return false;}
+        }
+        let mut spans=Vec::new();
+        let mut open=None;
+        for (position,_) in line.match_indices('`'){
+            if line.as_bytes().get(position.wrapping_sub(1))==Some(&b'\\') ||
+                line.as_bytes().get(position+1)==Some(&b'`') {return false;}
+            if let Some(start)=open.take(){spans.push((start,position));}
+            else{open=Some(position);}
+        }
+        if open.is_some(){return false;}
+        // Reject nested/unbalanced/escaped brackets on citation lines.
+        // Track simple label pairs outside single-code spans in one pass.
+        let mut labels=Vec::new();
+        let mut label_open=None;
+        let mut span_index=0;
+        if lower_line.contains("references/"){
+            for (position,b) in line.bytes().enumerate(){
+                while spans.get(span_index).is_some_and(|(_,end)|*end<position){span_index+=1;}
+                if spans.get(span_index).is_some_and(|(begin,end)|*begin<=position&&position<=*end){continue;}
+                if matches!(b,b'['|b']'){
+                    if line.as_bytes().get(position.wrapping_sub(1))==Some(&b'\\'){return false;}
+                    if b==b'['{
+                        if label_open.replace(position).is_some(){return false;}
+                    }else{
+                        let Some(begin)=label_open.take() else{return false;};
+                        labels.push((begin,position));
+                    }
+                }
+            }
+            if label_open.is_some(){return false;}
+        }
+        for (start,_) in lower_line.match_indices("references/"){
+            let Some(before)=line[..start].chars().next_back() else{return false;};
+            let end=match before{'`'=>'`','('=>')',_=>return false};
+            let Some(offset)=line[start..].find(end) else{return false;};
+            let finish=start+offset;
+            let path=&line[start..finish];
+            if !refs.iter().any(|(p,_)|p==path){return false;}
+            if before=='`'{
+                if spans.binary_search(&(start-1,finish)).is_err(){return false;}
+            }else{
+                // A parenthesized path is not itself a Markdown link. Require
+                // the actual unescaped [label](target) shape, outside code.
+                let Some(prefix)=line[..start-1].strip_suffix(']') else{return false;};
+                let Ok(label_index)=labels.binary_search_by_key(&prefix.len(),|(_,end)|*end) else{return false;};
+                let label_start=labels[label_index].0;
+                let label=&prefix[label_start+1..];
+                if label.trim().is_empty() || label.contains(['[',']','\\','`']) ||
+                    prefix.as_bytes().get(label_start.wrapping_sub(1)).is_some_and(|b|matches!(b,b'\\'|b'!')) ||
+                    spans.get(spans.partition_point(|(_,end)|*end<label_start)).is_some_and(|(begin,_)|*begin<=finish){return false;}
+            }
+            seen.insert(path);
+        }
     }
     seen.len()==refs.len()
 }
@@ -109,6 +168,43 @@ mod tests{
             let got=bundle_candidate("sample",&raw,&[(path.into(),"# Synthetic reference".into())]).is_some();
             assert_eq!(got,expected,"{row}");
             if got{assert_eq!(row["upstream_accept"],true);}
+        }
+    }
+    #[test]
+    fn text_bundle_rejects_ambiguous_attachment_markup(){
+        let refs=[("references/one.md".into(),"# Synthetic reference".into())];
+        let doc=|body:&str|format!("---\nname: sample\ndescription: Local guide.\n---\n# Guide\n{body}");
+        for body in [
+            "See (references/one.md).",
+            "See [label] (references/one.md).",
+            r"See \[label](references/one.md).",
+            r"See \`references/one.md`.",
+            "See ``references/one.md``.",
+            "See `unclosed\nreferences/one.md`.",
+            "See `label`references/one.md`.",
+            "See `[label](references/one.md)`.",
+            "See [](references/one.md).",
+            "See [[label](references/one.md).",
+            "See [outer [label](references/one.md)].",
+            "See [label with ] bracket](references/one.md).",
+            "See ![label](references/one.md).",
+            "    `references/one.md`",
+            " \t`references/one.md`",
+            "  \t`references/one.md`",
+            "\t `references/one.md`",
+            "<!-- `references/one.md` -->",
+        ]{
+            assert!(bundle_candidate("sample",&doc(body),&refs).is_none(),"{body}");
+        }
+        for body in [
+            "See [readme](references/one.md).",
+            "   [readme](references/one.md).",
+            "See\t[readme](references/one.md).",
+            "See `references/one.md`.",
+            "See [Tēnā koe](references/one.md) and `references/one.md`.",
+            "See `ordinary code`, then `references/one.md`.",
+        ]{
+            assert!(bundle_candidate("sample",&doc(body),&refs).is_some(),"{body}");
         }
     }
     #[test]

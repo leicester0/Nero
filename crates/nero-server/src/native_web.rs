@@ -44,6 +44,7 @@ pub fn router() -> Router<HttpServerState> {
         .route("/native/chat/{session_id}/settings/skills/load",post(chat_skill_load))
         .route("/native/chat/{session_id}/settings/skills/select",post(chat_skill_select))
         .route("/native/chat/{session_id}/settings/skills/description",post(chat_skill_description))
+        .merge(crate::native_utc_web::router())
         .layer(DefaultBodyLimit::max(32 * 1024))
         .layer(middleware::from_fn(local_guard))
 }
@@ -163,6 +164,7 @@ fn summary(state: &HttpServerState) -> ProfileSummary {
             .as_ref()
             .is_some_and(|s| !s.trim().is_empty()),
         scheduler_connected: state.cron_scheduler.is_some(),
+        utc_pilot_available: false,
         effective: None,
         rename: None,
         skill_compat: None,
@@ -183,12 +185,14 @@ fn clear_panels(state:&HttpServerState) {
     if let Ok(mut flow)=state.native_rename.lock(){flow.clear();}
 }
 async fn overview(State(state): State<HttpServerState>) -> Result<Html<String>, StatusCode> {
+    crate::native_utc_web::leave_view(&state);
     clear_panels(&state);
     let sessions = sessions(&db(&state)?, None)?;
     Ok(Html(view::render_overview(&sessions, &summary(&state))))
 }
 
 async fn settings(State(state): State<HttpServerState>) -> Result<Html<String>, StatusCode> {
+    crate::native_utc_web::leave_view(&state);
     clear_panels(&state);
     render_settings_page(&state,None)
 }
@@ -210,6 +214,7 @@ async fn search(
     State(state): State<HttpServerState>,
     Query(query): Query<SearchQuery>,
 ) -> Result<Html<String>, StatusCode> {
+    crate::native_utc_web::leave_view(&state);
     clear_panels(&state);
     let requested=!query.q.is_empty();
     if requested && !native_search::valid_query(&query.q) {
@@ -224,6 +229,7 @@ async fn search(
 }
 
 async fn new_chat(State(state): State<HttpServerState>) -> Result<Html<String>, StatusCode> {
+    crate::native_utc_web::leave_view(&state);
     clear_panels(&state);
     let sessions = sessions(&db(&state)?, None)?;
     Ok(Html(view::render_new(&sessions)))
@@ -238,6 +244,7 @@ async fn create_chat(
     State(state): State<HttpServerState>,
     Form(form): Form<NewChat>,
 ) -> Result<Redirect, StatusCode> {
+    crate::native_utc_web::leave_view(&state);
     clear_panels(&state);
     let title = form.title.trim();
     if title.is_empty() || title.chars().count() > 100 || title.chars().any(char::is_control) {
@@ -301,12 +308,12 @@ fn render_chat_page(
     if !view::valid_session_id(&session_id) {
         return Err(StatusCode::BAD_REQUEST);
     }
-
     let snapshot = snapshot_http_session(&state.nero_home, &session_id).map_err(scope_status)?;
     let (conn, identity) = open_existing_http_db(&state.nero_home, false).map_err(scope_status)?;
     if identity != snapshot.identity {
         return Err(StatusCode::CONFLICT);
     }
+    crate::native_utc_web::leave_view(state);
     let mut sessions = sessions(&conn, None)?;
     let selected = Session {
         id: session_id.clone(),
@@ -328,6 +335,9 @@ fn render_chat_page(
     let files = match files { Some(view)=>view, None=>state.native_files.lock().map_err(|_|StatusCode::SERVICE_UNAVAILABLE)?.begin(native_files::Scope::from_selected(state,session_id.clone(),requested.clone(),active).map_err(|_|StatusCode::CONFLICT)?), };
     let tasks=match tasks { Some(view)=>view,None=>state.native_tasks.lock().map_err(|_|StatusCode::SERVICE_UNAVAILABLE)?.begin(&state.nero_home,&session_id,requested.clone(),active).map_err(|_|StatusCode::CONFLICT)? };
     let mut data=summary(state);
+    // Only a strict, currently admitted listener context exposes the separate
+    // owner pilot link. GET rendering neither issues an intent nor calls a model.
+    data.utc_pilot_available=!show_settings && crate::native_utc_web::available(state);
     if review.is_none(){data.rename=Some(state.native_rename.lock().map_err(|_|StatusCode::SERVICE_UNAVAILABLE)?.begin(&state.nero_home,&session_id,&snapshot).map_err(scope_status)?);}else if let Ok(mut flow)=state.native_rename.lock(){flow.clear();}
     if show_settings {
         data.effective=Some(NativeSettings::load_web(&state.nero_home,&state.config));

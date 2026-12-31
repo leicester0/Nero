@@ -831,6 +831,11 @@ mod reviewed_supporting_text_tests {
             assert!(mgr.review_skill_bundle_import("bundle",&changed_raw,&invalid).await.is_err(),"{path}");
             assert!(!bundle.exists());
         }
+        for citation in ["(references/one.md)","[[first](references/one.md)","\\[first](references/one.md)","``references/one.md``"]{
+            let invalid_raw=raw.replace("[first](references/one.md)",citation);
+            assert!(mgr.review_skill_bundle_import("bundle",&invalid_raw,&refs).await.is_err(),"{citation}");
+            assert!(!bundle.exists());
+        }
         let mut invalid=refs.clone();invalid[0].1="password: synthetic".into();
         assert!(mgr.review_skill_bundle_import("bundle",raw,&invalid).await.is_err());
         invalid[0].1="x".repeat(64*1024+1);

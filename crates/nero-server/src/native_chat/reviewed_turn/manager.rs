@@ -94,6 +94,24 @@ impl UtcPilotManager {
         local_provider(&self.context)?;
         Ok(())
     }
+    pub(crate) fn available(&self, context: &NativeTextContext) -> bool {
+        self.check_context(context).is_ok()
+            && self.state.lock().is_ok_and(|state| !state.closed)
+    }
+    /// Safe exact in-flight start ID for the selected local owner pane.
+    /// Exposes no model response or tool call and does not create a claim.
+    pub(crate) fn in_flight(&self, context: &NativeTextContext, session: &str) -> Option<String> {
+        if self.context.home != context.home || !Arc::ptr_eq(&self.context.config, &context.config) {
+            return None;
+        }
+        let state = self.state.lock().ok()?;
+        if state.closed { return None; }
+        match &state.phase {
+            Phase::Starting(active) | Phase::Finishing(active) if active.session == session => Some(active.id.clone()),
+            _ => None,
+        }
+    }
+
     /// Trusted local owner GET may request an exact start intent, not a send.
     /// No provider call/claim created here, no snapshot content retained.
     pub(crate) fn issue(
@@ -240,27 +258,40 @@ impl UtcPilotManager {
         if self.context.home != context.home || !Arc::ptr_eq(&self.context.config, &context.config) {
             return false;
         }
-        self.cancel_if(|active| active.session == session && active.id == start_id, false)
+        // Close an unconsumed start page as well as an active request.
+        if let Ok(mut state) = self.state.lock() {
+            if state.intent.as_ref().is_some_and(|intent| intent.session == session && intent.id == start_id) {
+                state.intent = None;
+                return true;
+            }
+        }
+        self.cancel_if(|active| active.session == session && active.id == start_id, false, false)
     }
     /// Trusted host view switch, never model input. Preserve same-session pane.
     pub(crate) fn cancel_other_view(&self, session: &str) {
-        self.cancel_if(|active| active.session != session, false);
+        self.cancel_if(|active| active.session != session, false, false);
         if let Ok(mut state) = self.state.lock() {
             if state.intent.as_ref().is_some_and(|intent| intent.session != session) { state.intent = None; }
         }
     }
-    pub(crate) fn shutdown(&self) {
-        self.cancel_if(|_| true, true);
+    /// Trusted host navigation leaves the dedicated pilot even when the
+    /// destination is the ordinary chat for the same session.
+    pub(crate) fn leave_view(&self) {
+        self.cancel_if(|_| true, false, true);
     }
-    fn cancel_if(&self, matches_active: impl Fn(&Active) -> bool, close: bool) -> bool {
+    pub(crate) fn shutdown(&self) {
+        self.cancel_if(|_| true, true, true);
+    }
+    fn cancel_if(&self, matches_active: impl Fn(&Active) -> bool, close: bool, clear_intent: bool) -> bool {
         let Ok(mut state) = self.state.lock() else { return false; };
-        if close { state.closed = true; state.intent = None; }
+        if close { state.closed = true; }
+        if clear_intent { state.intent = None; }
         let active = match &state.phase {
             Phase::Idle => return false,
             Phase::Starting(active) | Phase::Pending(active, _) | Phase::Finishing(active) => active,
         };
         if !matches_active(active) { return false; }
-        active.cancel.store(true, Ordering::Release);
+        let first_cancel = !active.cancel.swap(true, Ordering::AcqRel);
         // An in-flight future retains its own claim until it ends; never
         // clear its phase early and permit overlapping operations.
         let dropped = if matches!(&state.phase, Phase::Pending(_, _)) {
@@ -268,7 +299,7 @@ impl UtcPilotManager {
         } else { None };
         drop(state);
         drop(dropped);
-        true
+        first_cancel
     }
 }
 impl Drop for UtcPilotManager {

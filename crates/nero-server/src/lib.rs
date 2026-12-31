@@ -11,6 +11,7 @@ pub mod dashboard;
 pub mod native_workspace;
 pub mod native_chat;
 mod native_web;
+mod native_utc_web;
 mod native_files;
 pub mod native_tasks;
 pub mod native_settings;
@@ -70,6 +71,7 @@ pub struct HttpServerState {
     pub(crate) native_skill_compat: Arc<std::sync::Mutex<native_skill_compat::Flow>>,
     pub(crate) native_approvals: Arc<nero_agent::approval_broker::ApprovalBroker>,
     pub(crate) native_text: Result<native_chat::NativeTextContext, native_chat::ChatFailure>,
+    pub(crate) native_utc: Option<Arc<native_chat::reviewed_turn::manager::UtcPilotManager>>,
 }
 
 impl HttpServerState {
@@ -89,6 +91,8 @@ impl HttpServerState {
         state.native_text = native_chat::NativeTextContext::for_listener(
             state.nero_home.clone(), &state.config,
         );
+        state.native_utc = state.native_text.as_ref().ok()
+            .and_then(|context| native_chat::reviewed_turn::manager::UtcPilotManager::new(context).ok());
         Ok(state)
     }
 
@@ -150,6 +154,7 @@ impl HttpServerState {
             native_skill_compat: Arc::new(std::sync::Mutex::new(native_skill_compat::Flow::default())),
             native_approvals: Arc::new(nero_agent::approval_broker::ApprovalBroker::default()),
             native_text,
+            native_utc: None,
         })
     }
 
@@ -201,7 +206,14 @@ impl HttpServerState {
             native_skill_compat: Arc::new(std::sync::Mutex::new(native_skill_compat::Flow::default())),
             native_approvals: Arc::new(nero_agent::approval_broker::ApprovalBroker::default()),
             native_text,
+            native_utc: None,
         })
+    }
+
+    /// Host shutdown hook: cancel the selected local UTC operation before
+    /// draining requests. No route or model can invoke this directly.
+    pub fn shutdown_native_utc(&self) {
+        if let Some(manager) = &self.native_utc { manager.shutdown(); }
     }
 
     pub fn with_runtime_gateway_running(
@@ -485,22 +497,39 @@ pub async fn run_server_with_state(
     state: HttpServerState,
 ) -> Result<(), AgentError> {
     let (security, cors) = prepare_http_listener(addr)?;
+    let utc = state.native_utc.clone();
     let app = router_with_security(state, security, cors);
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .map_err(|e| AgentError::Io(e.to_string()))?;
     tracing::info!("nero-server listening on {}", addr);
-    let shutdown = async {
+    let shutdown_utc = utc.clone();
+    let shutdown = async move {
+        #[cfg(unix)]
+        {
+            if let Ok(mut terminate) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {},
+                    _ = terminate.recv() => {},
+                }
+            } else {
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+        #[cfg(not(unix))]
         let _ = tokio::signal::ctrl_c().await;
+        if let Some(manager) = shutdown_utc { manager.shutdown(); }
         tracing::info!("nero-server graceful shutdown");
     };
-    axum::serve(
+    let result = axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
     .with_graceful_shutdown(shutdown)
     .await
-    .map_err(|e| AgentError::Io(e.to_string()))
+    .map_err(|e| AgentError::Io(e.to_string()));
+    if let Some(manager) = utc { manager.shutdown(); }
+    result
 }
 
 async fn health() -> impl IntoResponse {
