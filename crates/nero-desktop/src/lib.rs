@@ -7,6 +7,9 @@ pub use store::Store;
 use eframe::egui::{
     self, Align, Color32, Context, Frame, Layout, Rect, RichText, ScrollArea, Ui, Vec2,
 };
+use nero_agent::approval_broker::{ApprovalBroker, ReviewDecision};
+use nero_agent::project_files::{FilesReview, ProjectFilesPanel};
+use nero_config::project_registry::{ProjectEntry, ProjectEntryKind, ProjectStatus, ProjectStore, ProjectSummary};
 use nero_server::native_chat::{self, NativeTextContext, SendForm, MAX_PROMPT_BYTES};
 use nero_server::native_workspace::{title, ChatComposer, PreviewTabs, Session, VisibleMessage};
 use std::collections::HashMap;
@@ -35,6 +38,10 @@ pub struct LayoutProof {
     pub composer_enabled: bool,
     pub send_button: Option<Rect>,
     pub sending: bool,
+    pub review_visible: bool,
+    pub review_pending: bool,
+    pub files_review_pending: bool,
+    pub files_entries_count: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -114,6 +121,14 @@ pub struct Desktop {
     profile_generation: u64,
     view_generation: u64,
     pending: Option<PendingTurn>,
+    approvals: Arc<ApprovalBroker>,
+    review_open: bool,
+    files_panel: Option<ProjectFilesPanel>,
+    files_choices: Vec<ProjectSummary>,
+    files_review: Option<FilesReview>,
+    files_entries: Vec<ProjectEntry>,
+    files_until: Option<std::time::Instant>,
+    files_notice: Option<String>,
     pub last_layout: LayoutProof,
 }
 
@@ -147,6 +162,14 @@ impl Desktop {
             profile_generation: 0,
             view_generation: 0,
             pending: None,
+            approvals: Arc::new(ApprovalBroker::default()),
+            review_open: false,
+            files_panel: None,
+            files_choices: vec![],
+            files_review: None,
+            files_entries: vec![],
+            files_until: None,
+            files_notice: None,
             last_layout: LayoutProof::default(),
         }
     }
@@ -154,6 +177,9 @@ impl Desktop {
     /// cancelled before its next persistence check; its result cannot replace
     /// this profile's visible conversation or draft.
     pub fn set_store(&mut self, store: Store) {
+        self.approvals.cancel_all();
+        self.clear_files();
+        self.review_open = false;
         if let Some(turn) = &self.pending {
             turn.cancel.store(true, Ordering::Release);
         }
@@ -183,6 +209,9 @@ impl Desktop {
         }
     }
     fn leave_view(&mut self) {
+        self.approvals.cancel_all();
+        self.clear_files();
+        self.review_open = false;
         self.view_generation = self.view_generation.wrapping_add(1);
         self.composer = None;
         if let Some(id) = self.selected.as_ref().map(|s| s.id.clone()) {
@@ -274,7 +303,13 @@ impl Desktop {
     }
 
     fn can_send(&self) -> bool {
-        self.pending.is_none()
+        let review = self
+            .store
+            .as_ref()
+            .zip(self.selected.as_ref())
+            .and_then(|(store, session)| self.approvals.review(store.home(), &session.id));
+        review.is_none()
+            && self.pending.is_none()
             && self.composer.is_some()
             && self.selected.is_some()
             && !self.show_settings
@@ -518,11 +553,21 @@ impl Desktop {
             ("usage", "Usage"),
             ("learning", "Learning"),
             ("schedule", "Schedules"),
-            ("review", "Review inbox"),
             ("monitor", "Monitoring"),
             ("document", "Logs"),
         ] {
             outline_button(ui, name, Some(label), false, p).on_hover_text("Not connected yet");
+        }
+        if outline_button(
+            ui,
+            "review",
+            Some("Review inbox"),
+            self.selected.is_some() && !self.show_settings,
+            p,
+        )
+        .clicked()
+        {
+            self.review_open = !self.review_open;
         }
         ui.add_space(10.);
         ui.label(RichText::new("Configuration").size(11.).color(p.muted));
@@ -731,6 +776,7 @@ impl Desktop {
                     .clicked()
                 {
                     self.overlay_open = !self.overlay_open;
+                    if !self.overlay_open { self.clear_files(); }
                 }
             });
         });
@@ -756,6 +802,37 @@ impl Desktop {
                 ui.label("Open a saved local conversation, or create a new chat.");
             });
             return;
+        }
+        let review = self
+            .store
+            .as_ref()
+            .zip(self.selected.as_ref())
+            .and_then(|(store, session)| self.approvals.review(store.home(), &session.id));
+        if self.review_open || review.is_some() {
+            self.last_layout.review_visible = true;
+            self.last_layout.review_pending = review.is_some();
+            Frame::new().fill(p.panel).stroke(egui::Stroke::new(1_f32,p.line))
+                .corner_radius(egui::CornerRadius::same(12)).inner_margin(egui::Margin::same(12)).show(ui, |ui| {
+                ui.label(RichText::new("Review inbox").strong());
+                if let Some(review) = &review {
+                    ui.label(review.tool);
+                    ui.label(review.scope);
+                    ui.label(RichText::new(format!("Reference: {} · Expires within 60 seconds", review.id)).small().color(p.muted));
+                    let mut decision = None;
+                    ui.horizontal(|ui| {
+                        if ui.add_enabled(review.may_approve, egui::Button::new("Approve once")).clicked() { decision = Some(ReviewDecision::Approve); }
+                        if ui.button("Deny").clicked() { decision = Some(ReviewDecision::Deny); }
+                    });
+                    if let Some(decision) = decision {
+                        let accepted = self.store.as_ref().zip(self.selected.as_ref()).is_some_and(|(store, session)|
+                            self.approvals.decide(store.home(), &session.id, &review.id, decision));
+                        self.notice = Some(if accepted { "Review decision recorded. Native text chat does not execute tools." } else { "Review expired, changed, or was not accepted." }.into());
+                    }
+                } else {
+                    ui.label(RichText::new("No pending review. Native text-only chat does not request tool approval.").color(p.muted));
+                }
+            });
+            ui.ctx().request_repaint_after(Duration::from_millis(250));
         }
         let available = ui.available_height();
         let mut preview = None;
@@ -870,6 +947,96 @@ impl Desktop {
         }
     }
 
+    fn clear_files(&mut self) {
+        if let Some(panel) = &mut self.files_panel { panel.clear(); }
+        self.files_panel = None;
+        self.files_choices.clear();
+        self.files_review = None;
+        self.files_entries.clear();
+        self.files_until = None;
+        self.files_notice = None;
+    }
+    fn choose_files(&mut self) {
+        self.clear_files();
+        let Some((store, _session)) = self.store.as_ref().zip(self.selected.as_ref()) else { return; };
+        match ProjectStore::open(store.home()).and_then(|s| s.list()) {
+            Ok(items) => {
+                self.files_choices = items.into_iter().filter(|p| p.status == ProjectStatus::Ready).collect();
+                if self.files_choices.is_empty() { self.files_notice = Some("No ready registered project folders. Register a project in the owner CLI first.".into()); }
+            }
+            Err(_) => self.files_notice = Some("Project registry unavailable.".into()),
+        }
+    }
+    fn prepare_files(&mut self, id: &str) {
+        if !self.files_choices.iter().any(|p| p.id == id) { self.clear_files(); return; }
+        self.clear_files();
+        let Some((store, session)) = self.store.as_ref().zip(self.selected.as_ref()) else { return; };
+        let mut panel = ProjectFilesPanel::new(store.home().to_path_buf());
+        panel.select(session.id.clone(),id.to_owned());
+        match panel.prepare_review() {
+            Ok(review) => { self.files_review = Some(review); self.files_panel = Some(panel); self.files_until = Some(std::time::Instant::now()+Duration::from_secs(120)); }
+            Err(_) => self.files_notice = Some("Project review unavailable; select again.".into()),
+        }
+    }
+    fn confirm_files(&mut self) {
+        if self.files_review.as_ref().zip(self.selected.as_ref()).is_none_or(|(r,s)|r.session_id()!=s.id) { self.clear_files();return; }
+        self.files_entries.clear();
+        let result = self.files_panel.as_mut().zip(self.files_review.take()).and_then(|(panel,review)| {
+            panel.show_reviewed(review).ok()?;
+            panel.current_entries().ok()
+        });
+        match result {
+            Some(entries) => { self.files_entries = entries; self.files_until = Some(std::time::Instant::now()+Duration::from_secs(60)); }
+            None => { self.clear_files(); self.files_notice = Some("Review expired or changed. No inventory displayed.".into()); }
+        }
+    }
+    fn revalidate_files(&mut self) {
+        match self.files_panel.as_mut().and_then(|p|p.current_entries().ok()) {
+            Some(entries) => self.files_entries = entries,
+            None => { self.clear_files(); self.files_notice = Some("Inventory expired or changed. Review again.".into()); }
+        }
+    }
+    fn files_ui(&mut self, ui: &mut Ui, p: Palette) {
+        ui.heading("Project files");
+        if self.files_until.is_some_and(|end| end <= std::time::Instant::now()) {
+            self.clear_files();
+            self.files_notice = Some("Review expired. Review again.".into());
+        }
+        if let Some(end) = self.files_until { ui.ctx().request_repaint_after(end.saturating_duration_since(std::time::Instant::now())); }
+        self.last_layout.files_review_pending = self.files_review.is_some();
+        self.last_layout.files_entries_count = self.files_entries.len();
+        if let Some(review) = &self.files_review {
+            ui.label("Review this exact folder for this conversation:");
+            ui.label(format!("Conversation: {}",review.session_id()));
+            ui.label(format!("Project: {}",review.project_id()));
+            ui.label(review.folder().to_string_lossy());
+            ui.label(RichText::new("Only immediate safe names and types; no file contents or execution.").color(p.muted));
+            if ui.button("Confirm metadata review").clicked() { self.confirm_files(); }
+            if ui.button("Cancel").clicked() { self.clear_files(); }
+        } else if self.files_panel.is_some() && self.files_until.is_some() {
+            ui.label(RichText::new("Reviewed names only · expires in 60 seconds").color(p.muted));
+            if self.files_entries.is_empty() { ui.label("No safe entries found."); }
+            for entry in &self.files_entries {
+                ui.horizontal(|ui| {
+                    let icon = match entry.kind {ProjectEntryKind::File=>"document",ProjectEntryKind::Directory=>"folder"};
+                    let (rect,_) = ui.allocate_exact_size(egui::vec2(16.,16.),egui::Sense::hover()); draw_icon(ui,rect,icon,p.muted);
+                    ui.label(&entry.name);
+                });
+            }
+            if ui.button("Revalidate displayed metadata").clicked() { self.revalidate_files(); }
+            if ui.button("Clear").clicked() { self.clear_files(); }
+        } else {
+            ui.label("No reviewed project folder loaded.");
+            if self.selected.is_some() && ui.button("Choose registered project").clicked() { self.choose_files(); }
+            let mut chosen = None;
+            for project in &self.files_choices {
+                if ui.button(format!("{} ({})", project.name,project.id)).clicked() { chosen = Some(project.id.clone()); }
+            }
+            if let Some(id) = chosen { self.prepare_files(&id); }
+        }
+        if let Some(notice) = &self.files_notice {ui.label(RichText::new(notice).color(p.muted));}
+    }
+
     fn overlay(&mut self, ctx: &Context, chat: Rect, p: Palette) {
         if !self.overlay_open {
             return;
@@ -883,14 +1050,14 @@ impl Desktop {
                 ui.vertical_centered(|ui|{Self::paint_avatar(ui,52.,p);ui.label(RichText::new("Nero").size(20.).strong());ui.label(RichText::new("Selected agent workspace").color(p.muted).size(12.));});
                 ui.horizontal(|ui|{
                     for (tab,label) in [(OverlayTab::Activity,"Activity"),(OverlayTab::Files,"Files"),(OverlayTab::Customize,"Customize")]{
-                        if ui.selectable_label(self.overlay_tab==tab,label).clicked(){self.overlay_tab=tab;}
+                        if ui.selectable_label(self.overlay_tab==tab,label).clicked(){if self.overlay_tab!=tab {self.clear_files();} self.overlay_tab=tab;}
                     }
                 });
                 ui.separator();
                 ScrollArea::vertical().id_salt("overlay-body").max_height((height-130.).max(50.)).show(ui,|ui|{
                     match self.overlay_tab{
                         OverlayTab::Activity=>{ui.label(RichText::new("In progress").strong().color(p.muted));ui.label("Task board integration is not yet restored.");ui.add_space(12.);ui.label(RichText::new("Completed").strong().color(p.muted));ui.label("No task history loaded.");}
-                        OverlayTab::Files=>{ui.heading("Project files");ui.label("No reviewed project folder loaded. File access requires a separately reviewed scope.");}
+                        OverlayTab::Files=>{self.files_ui(ui,p);}
                         OverlayTab::Customize=>{ui.heading("Agent settings");ui.label("Read-only loaded profile");ui.label(format!("Recent conversations: {}",self.sessions.len()));if ui.button("Open settings").clicked(){self.open_settings();}}
                     }
                 });
@@ -1009,6 +1176,7 @@ impl Desktop {
 }
 impl Drop for Desktop {
     fn drop(&mut self) {
+        self.approvals.cancel_all();
         if let Some(turn) = &self.pending {
             turn.cancel.store(true, Ordering::Release);
         }
@@ -1266,6 +1434,77 @@ mod tests {
         let id = store.create_empty().unwrap();
         assert!(store.load(&id).unwrap().1.is_empty());
     }
+    #[test]
+    fn actual_review_paint_empty_and_navigation_closes_review() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Store::new(home.path().to_path_buf());
+        let id = store.create_empty().unwrap();
+        let mut app = Desktop::from_store(store);
+        app.select(&id);
+        app.review_open = true;
+        let ctx = Context::default();
+        let frame = |app: &mut Desktop| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1440., 900.),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| app.paint(ctx),
+            )
+        };
+        assert!(!frame(&mut app).shapes.is_empty());
+        assert!(app.last_layout.review_visible);
+        assert!(!app.last_layout.review_pending);
+        app.go_overview();
+        frame(&mut app);
+        assert!(!app.last_layout.review_visible);
+    }
+    #[test]
+    fn actual_reviewed_files_paint_and_clear_on_navigation() {
+        let home=tempfile::tempdir().unwrap();
+        let project=tempfile::tempdir().unwrap();
+        let path=project.path().canonicalize().unwrap();
+        std::fs::write(path.join("readme.txt"),b"FILE_CONTENT_NEVER_READ").unwrap();
+        std::fs::write(path.join(".env"),b"HIDDEN").unwrap();
+        let store=Store::new(home.path().to_path_buf());
+        let id=store.create_empty().unwrap();
+        let other=store.create_empty().unwrap();
+        let registry=ProjectStore::open(store.home()).unwrap();
+        registry.register_reviewed(registry.review("project-k","Project K",&path).unwrap()).unwrap();
+        let mut app=Desktop::from_store(store);
+        app.select(&id);
+        app.overlay_open=true;
+        app.overlay_tab=OverlayTab::Files;
+        let ctx=Context::default();
+        let frame=|app:&mut Desktop|ctx.run(egui::RawInput{
+            screen_rect:Some(Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(1440.,900.))),
+            ..Default::default()
+        },|ctx|app.paint(ctx));
+        assert!(!frame(&mut app).shapes.is_empty());
+        assert_eq!(app.last_layout.files_entries_count,0);
+        app.choose_files();
+        assert_eq!(app.files_choices.len(),1);
+        app.prepare_files("project-k");
+        frame(&mut app);
+        assert!(app.last_layout.files_review_pending);
+        assert_eq!(app.last_layout.files_entries_count,0);
+        app.confirm_files();
+        frame(&mut app);
+        assert_eq!(app.last_layout.files_entries_count,1);
+        assert_eq!(app.files_entries[0].name,"readme.txt");
+        app.files_until=Some(std::time::Instant::now()-Duration::from_secs(1));
+        frame(&mut app);
+        assert_eq!(app.last_layout.files_entries_count,0);
+        app.choose_files();
+        app.prepare_files("project-k");
+        app.select(&other);
+        app.confirm_files();
+        assert!(app.files_entries.is_empty() && app.files_review.is_none());
+    }
+
     #[test]
     fn actual_egui_paint_keeps_overlay_and_dock_independent() {
         let mut desktop = Desktop::empty();

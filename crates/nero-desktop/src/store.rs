@@ -26,6 +26,9 @@ impl Store {
     pub fn new(home: PathBuf) -> Self {
         Self { home }
     }
+    pub(crate) fn home(&self) -> &std::path::Path {
+        &self.home
+    }
     pub fn text_context(&self) -> Option<NativeTextContext> {
         NativeTextContext::from_explicit_profile(self.home.clone()).ok()
     }

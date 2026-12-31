@@ -1,0 +1,271 @@
+use super::*;
+
+const MAX_SCANNED: usize = 4096;
+const MAX_VISIBLE: usize = 256;
+const REVIEW_TTL: std::time::Duration = std::time::Duration::from_secs(120);
+const RESULT_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+
+fn stamp(dir: &File) -> Result<DirectoryStamp, ProjectError> {
+    let m = dir.metadata().map_err(|_| ProjectError::Unavailable)?;
+    Ok(DirectoryStamp {
+        identity: identity(&m),
+        modified: (m.mtime(), m.mtime_nsec()),
+        changed: (m.ctime(), m.ctime_nsec()),
+    })
+}
+fn inspect(
+    dir: &File,
+    name: &str,
+    root: Identity,
+) -> Result<Option<(ProjectEntry, EntryIdentity)>, ProjectError> {
+    if !safe_inventory_name(name) {
+        return Ok(None);
+    }
+    let meta =
+        fs::statat(dir, name, fs::AtFlags::SYMLINK_NOFOLLOW).map_err(|_| ProjectError::Conflict)?;
+    #[allow(clippy::unnecessary_cast)]
+    let ident = EntryIdentity {
+        device: meta.st_dev as u64,
+        inode: meta.st_ino as u64,
+        owner: meta.st_uid,
+        mode: meta.st_mode as u32,
+        links: meta.st_nlink as u64,
+    };
+    if ident.device != root.device || ident.owner != root.owner || ident.mode & 0o022 != 0 {
+        return Ok(None);
+    }
+    let kind = match fs::FileType::from_raw_mode(meta.st_mode) {
+        fs::FileType::RegularFile if ident.links == 1 => ProjectEntryKind::File,
+        fs::FileType::Directory => ProjectEntryKind::Directory,
+        _ => return Ok(None),
+    };
+    Ok(Some((
+        ProjectEntry {
+            name: name.to_owned(),
+            kind,
+        },
+        ident,
+    )))
+}
+impl ProjectStore {
+    fn inventory_record(&self, id: &str) -> Result<Record, ProjectError> {
+        if !valid_id(id) {
+            return Err(ProjectError::Invalid);
+        }
+        self.read(&self.directory()?)?
+            .projects
+            .into_iter()
+            .find(|p| p.id == id)
+            .ok_or(ProjectError::NotFound)
+    }
+    fn inventory_directory(&self, record: &Record) -> Result<File, ProjectError> {
+        if &self.inventory_record(&record.id)? != record {
+            return Err(ProjectError::Conflict);
+        }
+        let dir = open_dir(&record.path)?;
+        let meta = dir.metadata().map_err(|_| ProjectError::Unavailable)?;
+        if identity(&meta) != record.identity || meta.mode() & 0o022 != 0 {
+            return Err(ProjectError::Conflict);
+        }
+        Ok(dir)
+    }
+    /// Prepare metadata-only review from an already-registered project. No enumeration.
+    /// The owner boundary must show the folder and explicitly approve before consumption.
+    pub fn review_inventory(&self, id: &str) -> Result<ProjectInventoryReview, ProjectError> {
+        let project = self.inventory_record(id)?;
+        self.inventory_directory(&project)?;
+        Ok(ProjectInventoryReview {
+            profile: self.profile,
+            profile_path: self.home.clone(),
+            project,
+            reviewed_at: std::time::Instant::now(),
+        })
+    }
+    /// One-use host-only review consumption. No recursive traversal or file opens.
+    pub fn inventory_reviewed(
+        &self,
+        review: ProjectInventoryReview,
+    ) -> Result<ProjectInventory, ProjectError> {
+        if review.profile != self.profile
+            || review.profile_path != self.home
+            || review.reviewed_at.elapsed() > REVIEW_TTL
+        {
+            return Err(ProjectError::Conflict);
+        }
+        let dir = self.inventory_directory(&review.project)?;
+        let before = stamp(&dir)?;
+        let mut iterator = io(fs::Dir::read_from(&dir))?;
+        let mut entries = Vec::new();
+        let mut scanned = 0;
+        while let Some(entry) = iterator.read() {
+            scanned += 1;
+            if scanned > MAX_SCANNED {
+                return Err(ProjectError::Unavailable);
+            }
+            let entry = io(entry)?;
+            let Ok(name) = entry.file_name().to_str() else {
+                continue;
+            };
+            if let Some(value) = inspect(&dir, name, review.project.identity)? {
+                if entries.len() >= MAX_VISIBLE {
+                    return Err(ProjectError::Unavailable);
+                }
+                entries.push(value);
+            }
+        }
+        entries.sort_unstable_by(|a, b| a.0.name.cmp(&b.0.name));
+        let (entries, identities) = entries.into_iter().unzip();
+        // Check both open descriptor and registered path, including change stamp.
+        if before != stamp(&dir)? || before != stamp(&self.inventory_directory(&review.project)?)? {
+            return Err(ProjectError::Conflict);
+        }
+        let result = ProjectInventory {
+            profile: self.profile,
+            profile_path: self.home.clone(),
+            project: review.project,
+            captured_at: std::time::Instant::now(),
+            stamp: before,
+            entries,
+            identities,
+        };
+        self.inventory_entries(&result)?;
+        Ok(result)
+    }
+    /// Explicit view validation only: compare root and listed entry metadata, never
+    /// re-enumerate or fetch contents. Caller must discard the snapshot on failure.
+    pub fn inventory_entries<'a>(
+        &self,
+        result: &'a ProjectInventory,
+    ) -> Result<&'a [ProjectEntry], ProjectError> {
+        if result.profile != self.profile
+            || result.profile_path != self.home
+            || result.captured_at.elapsed() > RESULT_TTL
+        {
+            return Err(ProjectError::Conflict);
+        }
+        let dir = self.inventory_directory(&result.project)?;
+        if stamp(&dir)? != result.stamp {
+            return Err(ProjectError::Conflict);
+        }
+        for (entry, expected) in result.entries.iter().zip(&result.identities) {
+            if !inspect(&dir, &entry.name, result.project.identity)?
+                .is_some_and(|(actual, ident)| actual == *entry && ident == *expected)
+            {
+                return Err(ProjectError::Conflict);
+            }
+        }
+        if stamp(&dir)? != result.stamp
+            || stamp(&self.inventory_directory(&result.project)?)? != result.stamp
+        {
+            return Err(ProjectError::Conflict);
+        }
+        Ok(&result.entries)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    fn fixture() -> (tempfile::TempDir, ProjectStore, PathBuf) {
+        let t = tempfile::tempdir().unwrap();
+        let base = t.path().canonicalize().unwrap();
+        let home = base.join("profile");
+        let project = base.join("project");
+        std::fs::create_dir(&home).unwrap();
+        std::fs::create_dir(&project).unwrap();
+        std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let store = ProjectStore::open(&home).unwrap();
+        store
+            .register_reviewed(store.review("project-k", "Project K", &project).unwrap())
+            .unwrap();
+        (t, store, project)
+    }
+    #[test]
+    fn reviewed_inventory_only_immediate_safe_names() {
+        use std::fs as local;
+        let (t, store, project) = fixture();
+        local::write(project.join("README.md"), b"SECRET FIXTURE CONTENT").unwrap();
+        local::create_dir(project.join("src")).unwrap();
+        local::write(project.join("src/private"), b"PRIVATE INNER").unwrap();
+        local::write(project.join(".env"), b"HIDDEN").unwrap();
+        local::write(project.join("bad\nname"), b"CONTROL").unwrap();
+        local::write(project.join("x\u{202e}y"), b"BIDI").unwrap();
+        local::write(project.join("bad\\name"), b"BACKSLASH").unwrap();
+        let sentinel = t.path().join("sentinel");
+        local::write(&sentinel, b"OUTSIDE").unwrap();
+        local::hard_link(&sentinel, project.join("hardlinked")).unwrap();
+        symlink(&sentinel, project.join("symlink")).unwrap();
+        fs::mkfifoat(open_dir(&project).unwrap(), "fifo", Mode::RUSR | Mode::WUSR).unwrap();
+        local::write(project.join("unsafe"), b"mode").unwrap();
+        local::set_permissions(project.join("unsafe"), local::Permissions::from_mode(0o666))
+            .unwrap();
+        let review = store.review_inventory("project-k").unwrap();
+        let result = store.inventory_reviewed(review).unwrap();
+        let entries = store.inventory_entries(&result).unwrap();
+        assert_eq!(
+            entries,
+            &[
+                ProjectEntry {
+                    name: "README.md".into(),
+                    kind: ProjectEntryKind::File
+                },
+                ProjectEntry {
+                    name: "src".into(),
+                    kind: ProjectEntryKind::Directory
+                },
+            ]
+        );
+        let output = serde_json::to_string(entries).unwrap();
+        assert!(
+            !output.contains("SECRET")
+                && !output.contains("PRIVATE")
+                && !output.contains("OUTSIDE")
+        );
+    }
+    #[test]
+    fn reviewed_inventory_rejects_foreign_profile_expiry_and_replacement() {
+        let (t, store, project) = fixture();
+        let other = t.path().join("other");
+        std::fs::create_dir(&other).unwrap();
+        let other_store = ProjectStore::open(&other.canonicalize().unwrap()).unwrap();
+        assert!(other_store
+            .inventory_reviewed(store.review_inventory("project-k").unwrap())
+            .is_err());
+        let mut expired = store.review_inventory("project-k").unwrap();
+        expired.reviewed_at = std::time::Instant::now() - std::time::Duration::from_secs(121);
+        assert!(store.inventory_reviewed(expired).is_err());
+        let review = store.review_inventory("project-k").unwrap();
+        let moved = project.with_extension("old");
+        std::fs::rename(&project, &moved).unwrap();
+        symlink(moved, &project).unwrap();
+        assert!(store.inventory_reviewed(review).is_err());
+    }
+    #[test]
+    fn reviewed_inventory_detects_stale_metadata_and_size_limit() {
+        let (t, store, project) = fixture();
+        std::fs::write(project.join("first"), b"fixture").unwrap();
+        let result = store
+            .inventory_reviewed(store.review_inventory("project-k").unwrap())
+            .unwrap();
+        std::fs::hard_link(project.join("first"), t.path().join("outside")).unwrap();
+        assert!(store.inventory_entries(&result).is_err());
+        std::fs::remove_file(t.path().join("outside")).unwrap();
+        let mut result = store
+            .inventory_reviewed(store.review_inventory("project-k").unwrap())
+            .unwrap();
+        result.captured_at = std::time::Instant::now() - std::time::Duration::from_secs(61);
+        assert!(store.inventory_entries(&result).is_err());
+        let result = store
+            .inventory_reviewed(store.review_inventory("project-k").unwrap())
+            .unwrap();
+        std::fs::write(project.join("second"), b"fixture").unwrap();
+        assert!(store.inventory_entries(&result).is_err());
+        for i in 0..MAX_VISIBLE {
+            std::fs::write(project.join(format!("file-{i:03}")), b"").unwrap();
+        }
+        assert!(store
+            .inventory_reviewed(store.review_inventory("project-k").unwrap())
+            .is_err());
+    }
+}

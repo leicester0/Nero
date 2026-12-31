@@ -45,6 +45,23 @@ pub enum ProjectAction {
     List,
     /// Show the status of a single registered folder.
     Status { id: String },
+    /// Read-only verification of an existing detached linked worker worktree.
+    WorkerVerify { id: String, directory: std::path::PathBuf, commit: String },
+    /// List project planning tasks; no worker execution status is implied.
+    TaskList { project_id: String },
+    /// Propose a scoped plan for an existing verified detached worker worktree.
+    TaskPropose {
+        project_id: String, id: String, role: String, title: String, description: String,
+        directory: std::path::PathBuf, commit: String,
+        #[arg(long = "dependency")]
+        dependencies: Vec<String>,
+    },
+    /// Review a plan once its dependencies have owner-recorded evidence.
+    TaskReview { project_id: String, id: String, revision: u64 },
+    /// Record owner-attested evidence digest; this does not verify execution.
+    TaskComplete { project_id: String, id: String, revision: u64, sha256: String },
+    /// Cancel a pending planning task after explicit review.
+    TaskCancel { project_id: String, id: String, revision: u64 },
     /// Review and register an existing directory interactively.
     Register { id: String, name: String, path: std::path::PathBuf },
 }

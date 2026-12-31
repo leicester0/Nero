@@ -652,3 +652,142 @@ mod native_send {
         assert_eq!(f.model.count(), 1);
     }
 }
+
+#[tokio::test]
+async fn native_approval_form_cannot_manufacture_grant_or_cross_scope() {
+    let (_home, app, _state, _, _, _) = fixture().await;
+    let (status, html) = body(&app, get("/native/chat/native-one")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(html.contains("No pending review"));
+    assert!(!html.contains("value=\"approve\""));
+    let make = |id: &str, origin: &str, extra: &str| {
+        Request::builder()
+            .method("POST")
+            .uri(format!("/native/chat/{id}/approval"))
+            .header(header::HOST, "127.0.0.1:8080")
+            .header(header::ORIGIN, origin)
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .extension(ConnectInfo(
+                "127.0.0.1:54321".parse::<SocketAddr>().unwrap(),
+            ))
+            .body(Body::from(format!(
+                "review_id=00000000-0000-4000-8000-000000000000&decision=approve{extra}"
+            )))
+            .unwrap()
+    };
+    for (id, origin, extra, expected) in [
+        (
+            "native-one",
+            "http://127.0.0.1:8080",
+            "",
+            StatusCode::CONFLICT,
+        ),
+        (
+            "native-one",
+            "https://other.invalid",
+            "",
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "foreign-cli",
+            "http://127.0.0.1:8080",
+            "",
+            StatusCode::NOT_FOUND,
+        ),
+    ] {
+        assert_eq!(body(&app, make(id, origin, extra)).await.0, expected);
+    }
+    let status = body(
+        &app,
+        make("native-one", "http://127.0.0.1:8080", "&grant=forged"),
+    )
+    .await
+    .0;
+    assert!(status.is_client_error());
+}
+
+#[tokio::test]
+async fn reviewed_project_files_http_one_use_scope_and_owner_review() {
+    use nero_config::project_registry::ProjectStore;
+    let (_home, app, state, first, _, _) = fixture().await;
+    let project = tempfile::tempdir().unwrap();
+    let path = project.path().canonicalize().unwrap();
+    std::fs::write(path.join("metadata-only<name>.txt"),b"FILE_CONTENT_NEVER_RENDERED").unwrap();
+    std::fs::write(path.join(".env"),b"PRIVATE_HIDDEN").unwrap();
+    std::fs::create_dir(path.join("src")).unwrap();
+    std::fs::write(path.join("src/inner-private.txt"),b"NOT_READ").unwrap();
+    let store=ProjectStore::open(&state.nero_home).unwrap();
+    store.register_reviewed(store.review("test-project","Project K",&path).unwrap()).unwrap();
+    fn token(html:&str,step:&str)->String {
+        let marker=format!("/files/{step}\"><input type=\"hidden\" name=\"token\" value=\"");
+        let start=html.find(&marker).expect("files token")+marker.len();
+        html[start..].split('"').next().unwrap().to_owned()
+    }
+    fn post_files(session:&str,step:&str,token:&str,origin:&str,extra:&str)->Request<Body> {
+        Request::builder().method("POST").uri(format!("/native/chat/{session}/files/{step}"))
+            .header(header::HOST,"127.0.0.1:8080").header(header::ORIGIN,origin)
+            .header(header::CONTENT_TYPE,"application/x-www-form-urlencoded")
+            .extension(ConnectInfo("127.0.0.1:54321".parse::<SocketAddr>().unwrap()))
+            .body(Body::from(format!("token={token}{extra}"))).unwrap()
+    }
+    const ORIGIN:&str="http://127.0.0.1:8080";
+    let uri=format!("/native/chat/native-one?tabs={first}&active={first}");
+    let (status,html)=body(&app,get(&uri)).await;
+    assert_eq!(status,StatusCode::OK);
+    assert!(!html.contains("metadata-only") && !html.contains("Project K"));
+    let choose=token(&html,"choose");
+    assert_eq!(body(&app,post_files("native-one","choose",&choose,"https://evil.invalid","")).await.0,StatusCode::FORBIDDEN);
+    assert!(body(&app,post_files("native-one","choose",&choose,ORIGIN,"&path=/tmp")).await.0.is_client_error());
+    let (status,html)=body(&app,post_files("native-one","choose",&choose,ORIGIN,"")).await;
+    assert_eq!(status,StatusCode::OK);
+    assert!(html.contains("Project K") && !html.contains("metadata-only"));
+    let review=token(&html,"review");
+    let (status,html)=body(&app,post_files("native-one","review",&review,ORIGIN,"")).await;
+    assert_eq!(status,StatusCode::OK);
+    assert!(html.contains("Confirm metadata review") && html.contains("test-project") && !html.contains("metadata-only"));
+    let confirm=token(&html,"confirm");
+    let (status,html)=body(&app,post_files("native-one","confirm",&confirm,ORIGIN,"")).await;
+    assert_eq!(status,StatusCode::OK);
+    assert!(html.contains("metadata-only&lt;name&gt;.txt") && html.contains("files-result"));
+    assert!(html.contains("artifact-dock"));
+    for denied in ["FILE_CONTENT_NEVER_RENDERED","PRIVATE_HIDDEN","inner-private.txt","<name>.txt"] {assert!(!html.contains(denied),"{denied}");}
+    assert_eq!(body(&app,post_files("native-one","confirm",&confirm,ORIGIN,"")).await.0,StatusCode::CONFLICT);
+    let (_,html)=body(&app,get(&uri)).await;
+    assert!(!html.contains("metadata-only"));
+    let choose=token(&html,"choose");
+    assert_eq!(body(&app,post_files("native-two","choose",&choose,ORIGIN,"")).await.0,StatusCode::CONFLICT);
+    let (_,html)=body(&app,get(&uri)).await;
+    let choose=token(&html,"choose");
+    let (_,html)=body(&app,post_files("native-one","choose",&choose,ORIGIN,"")).await;
+    let review=token(&html,"review");
+    let (_,html)=body(&app,post_files("native-one","review",&review,ORIGIN,"")).await;
+    let confirm=token(&html,"confirm");
+    let _=body(&app,get("/native/chat/native-two")).await;
+    assert_eq!(body(&app,post_files("native-one","confirm",&confirm,ORIGIN,"")).await.0,StatusCode::CONFLICT);
+    // A reviewed folder replaced before confirmation cannot be enumerated.
+    let (_,html)=body(&app,get(&uri)).await;
+    let choose=token(&html,"choose");
+    let (_,html)=body(&app,post_files("native-one","choose",&choose,ORIGIN,"")).await;
+    let review=token(&html,"review");
+    let (_,html)=body(&app,post_files("native-one","review",&review,ORIGIN,"")).await;
+    let confirm=token(&html,"confirm");
+    std::fs::rename(path.join("metadata-only<name>.txt"),path.join("new.txt")).unwrap();
+    // Same project root with changed entries is expected: approval is for its metadata.
+    // Replace the root entirely to test identity invalidation, not just its contents.
+    let moved=path.with_extension("moved");
+    std::fs::rename(&path,&moved).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    std::fs::write(path.join("replacement-private"),b"not authorized").unwrap();
+    let (status,html)=body(&app,post_files("native-one","confirm",&confirm,ORIGIN,"")).await;
+    assert_eq!(status,StatusCode::CONFLICT);
+    assert!(!html.contains("replacement-private"));
+    std::fs::remove_dir_all(&path).unwrap();
+    std::fs::rename(moved,&path).unwrap();
+    // Session delete/reinsertion invalidates earlier opaque chooser tokens.
+    let (_,html)=body(&app,get(&uri)).await;
+    let choose=token(&html,"choose");
+    nero_agent::session_scope::delete_http_session(&state.nero_home,"native-one").unwrap();
+    nero_agent::session_scope::create_http_session(&state.nero_home,"native-one","Replacement",None).unwrap();
+    assert_eq!(body(&app,post_files("native-one","choose",&choose,ORIGIN,"")).await.0,StatusCode::CONFLICT);
+
+}

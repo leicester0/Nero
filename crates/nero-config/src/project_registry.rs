@@ -4,6 +4,15 @@
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
+#[cfg(unix)]
+mod worker_verify;
+#[cfg(unix)]
+pub use worker_verify::WorkerReadiness;
+#[cfg(unix)]
+mod task_board;
+#[cfg(unix)]
+pub use task_board::{TaskChange, TaskPlan, TaskProposal, TaskRole, TaskState, TaskSummary};
+
 const FILE: &str = "projects.registry.json";
 const MAX_BYTES: u64 = 1024 * 1024;
 const MAX_PROJECTS: usize = 256;
@@ -87,6 +96,74 @@ impl RegistrationReview {
     }
 }
 
+/// Owner-visible metadata only; never a file path, contents, handle or capability.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub enum ProjectEntryKind {
+    File,
+    Directory,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ProjectEntry {
+    pub name: String,
+    pub kind: ProjectEntryKind,
+}
+
+// The proposal and result intentionally cannot be serialized or cloned.
+pub struct ProjectInventoryReview {
+    profile: Identity,
+    profile_path: PathBuf,
+    project: Record,
+    reviewed_at: std::time::Instant,
+}
+impl ProjectInventoryReview {
+    pub fn project_id(&self) -> &str {
+        &self.project.id
+    }
+    pub fn path(&self) -> &Path {
+        &self.project.path
+    }
+}
+#[derive(Debug, PartialEq, Eq)]
+struct EntryIdentity {
+    device: u64,
+    inode: u64,
+    owner: u32,
+    mode: u32,
+    links: u64,
+}
+#[derive(Debug, PartialEq, Eq)]
+struct DirectoryStamp {
+    identity: Identity,
+    modified: (i64, i64),
+    changed: (i64, i64),
+}
+pub struct ProjectInventory {
+    profile: Identity,
+    profile_path: PathBuf,
+    project: Record,
+    captured_at: std::time::Instant,
+    stamp: DirectoryStamp,
+    entries: Vec<ProjectEntry>,
+    identities: Vec<EntryIdentity>,
+}
+
+/// Metadata names are intentionally conservative: hidden, control, bidi/format
+/// and separator-containing names cannot enter a UI or model context.
+fn safe_inventory_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 255
+        && !name.starts_with('.')
+        && name.trim() == name
+        && !name.chars().any(|c| {
+            c.is_control()
+                || c == '/'
+                || c == '\\'
+                || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{200b}'..='\u{200f}'
+                | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}')
+        })
+}
+
 /// Bind a registry instance to the explicitly selected profile. No profile
 /// override can be supplied by subsequent reads or registration operations.
 pub struct ProjectStore {
@@ -145,7 +222,7 @@ mod unix {
         }
     }
     // Walk every component via openat; never traverse a symlink.
-    fn open_dir(path: &Path) -> Result<File, ProjectError> {
+    pub(super) fn open_dir(path: &Path) -> Result<File, ProjectError> {
         if !valid_path(path) {
             return Err(ProjectError::Invalid);
         }
@@ -158,12 +235,12 @@ mod unix {
         }
         Ok(File::from(dir))
     }
-    fn directory_identity(dir: &File) -> Result<Identity, ProjectError> {
+    pub(super) fn directory_identity(dir: &File) -> Result<Identity, ProjectError> {
         dir.metadata()
             .map(|m| identity(&m))
             .map_err(|_| ProjectError::Unavailable)
     }
-    fn open_regular(
+    pub(super) fn open_regular(
         dir: &File,
         filename: &str,
         flags: OFlags,
@@ -205,7 +282,7 @@ mod unix {
                 profile: identity(&meta),
             })
         }
-        fn directory(&self) -> Result<File, ProjectError> {
+        pub(super) fn directory(&self) -> Result<File, ProjectError> {
             let dir = open_dir(&self.home)?;
             let meta = dir.metadata().map_err(|_| ProjectError::Unavailable)?;
             if identity(&meta) != self.profile || meta.mode() & 0o022 != 0 {
@@ -369,6 +446,31 @@ mod unix {
             result?;
             Ok(summary)
         }
+        pub(super) fn task_project_scope(&self, id: &str) -> Result<(PathBuf, Identity), ProjectError> {
+            if !valid_id(id) { return Err(ProjectError::Invalid); }
+            let data = self.read(&self.directory()?)?;
+            let record = data.projects.iter().find(|p| p.id == id).ok_or(ProjectError::NotFound)?;
+            if self.validate_project(&record.path)? != record.identity { return Err(ProjectError::Conflict); }
+            Ok((record.path.clone(), record.identity))
+        }
+        pub(super) fn worker_project_scope(
+            &self, id: &str, worker: &Path,
+        ) -> Result<(PathBuf, Identity, Identity), ProjectError> {
+            if !valid_id(id) || !valid_path(worker) || overlaps(worker, host_root(&self.home)) {
+                return Err(ProjectError::Invalid);
+            }
+            let data = self.read(&self.directory()?)?;
+            let record = data.projects.iter().find(|p| p.id == id).ok_or(ProjectError::NotFound)?;
+            if self.validate_project(&record.path)? != record.identity {
+                return Err(ProjectError::Conflict);
+            }
+            let worker_identity = self.validate_project(worker)?;
+            if data.projects.iter().any(|p| overlaps(&p.path, worker) || p.identity == worker_identity) {
+                return Err(ProjectError::Conflict);
+            }
+            Ok((record.path.clone(), record.identity, worker_identity))
+        }
+
         fn summary(&self, record: &Record) -> ProjectSummary {
             let status = if self.validate_project(&record.path).ok() == Some(record.identity) {
                 ProjectStatus::Ready
@@ -402,6 +504,8 @@ mod unix {
                 .ok_or(ProjectError::NotFound)
         }
     }
+    // Separate child module keeps registry persistence and worker verification unchanged.
+    mod inventory;
     fn conflict(a: &Record, b: &Record) -> bool {
         a.id == b.id
             || overlaps(&a.path, &b.path)
@@ -424,6 +528,21 @@ impl ProjectStore {
         Err(ProjectError::Unavailable)
     }
     pub fn status(&self, _: &str) -> Result<ProjectSummary, ProjectError> {
+        Err(ProjectError::Unavailable)
+    }
+    pub fn review_inventory(&self, _: &str) -> Result<ProjectInventoryReview, ProjectError> {
+        Err(ProjectError::Unavailable)
+    }
+    pub fn inventory_reviewed(
+        &self,
+        _: ProjectInventoryReview,
+    ) -> Result<ProjectInventory, ProjectError> {
+        Err(ProjectError::Unavailable)
+    }
+    pub fn inventory_entries<'a>(
+        &self,
+        _: &'a ProjectInventory,
+    ) -> Result<&'a [ProjectEntry], ProjectError> {
         Err(ProjectError::Unavailable)
     }
 }

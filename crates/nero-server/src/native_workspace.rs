@@ -1,6 +1,8 @@
 //! Shared native conversation workspace renderer. No remote assets, scripts,
 //! raw HTML payloads, credentials, or filesystem reads. Only server-selected
 //! conversation records can enter a preview; caller-supplied IDs are not data.
+use nero_agent::approval_broker::ApprovalReview;
+use nero_config::project_registry::{ProjectEntry,ProjectEntryKind};
 use std::fmt::Write;
 
 pub const THEME: &str = include_str!("native_theme.css");
@@ -252,7 +254,11 @@ fn sidebar(sessions: &[Session], selected: Option<&str>) -> String {
         ("Monitoring", "monitoring"),
         ("Logs", "document"),
     ] {
-        disabled(&mut out, label, name);
+        if name == "review" && selected.is_some() {
+            link(&mut out, "#native-review", label, name, false);
+        } else {
+            disabled(&mut out, label, name);
+        }
     }
     out.push_str(r#"<div class="nav-group">Configuration</div>"#);
     disabled(&mut out, "Skills", "skills");
@@ -319,24 +325,69 @@ fn summary(summary: &ProfileSummary) -> String {
     )
 }
 
-fn overlay(summary_data: &ProfileSummary) -> String {
+/// Already-scoped server-owned display data only; never raw file authority.
+pub struct FilesChoice { pub token: String, pub id: String, pub name: String }
+pub enum FilesView {
+    Start { token: String },
+    Choose { choices: Vec<FilesChoice> },
+    Review { token: String, session: String, project: String, folder: String },
+    Entries { entries: Vec<ProjectEntry> },
+}
+
+fn files_card(session: &str,tabs:&PreviewTabs,view: Option<&FilesView>) -> String {
+    let mut out=String::from("<h3>Project files</h3>");
+    let action = |step:&str| format!("/native/chat/{}/files/{}",escape(session),step);
+    let clear = escape(&tabs.href(session));
+    match view {
+        None => out.push_str("<p class=\"muted\">No reviewed project folder loaded.</p>"),
+        Some(FilesView::Start {token}) => {
+            let _ = write!(out,r#"<p class="muted">No reviewed project folder loaded.</p><form method="post" action="{}"><input type="hidden" name="token" value="{}"><button type="submit">Choose registered project</button></form>"#,action("choose"),escape(token));
+        }
+        Some(FilesView::Choose {choices}) => {
+            out.push_str("<p>Choose a registered project for this conversation.</p>");
+            if choices.is_empty() {out.push_str("<p>No ready registered project folders. Register a project in the owner CLI first.</p>");}
+            for choice in choices {
+                let _ = write!(out,r#"<form method="post" action="{}"><input type="hidden" name="token" value="{}"><button type="submit">{} ({})</button></form>"#,action("review"),escape(&choice.token),escape(&choice.name),escape(&choice.id));
+            }
+            let _=write!(out,r#"<p><a href="{clear}">Clear / close Files</a></p>"#);
+        }
+        Some(FilesView::Review {token,session:review_session,project,folder}) => {
+            let _=write!(out,r#"<p>Review this exact folder for this conversation:</p><p>Conversation: <strong>{}</strong></p><p>Project: <strong>{}</strong></p><p class="files-folder">{}</p><p class="muted">Immediate safe names and types only. No file contents or execution.</p><form method="post" action="{}"><input type="hidden" name="token" value="{}"><button type="submit">Confirm metadata review</button></form><p><a href="{clear}">Cancel / clear</a></p>"#,escape(review_session),escape(project),escape(folder),action("confirm"),escape(token));
+        }
+        Some(FilesView::Entries {entries}) => {
+            out.push_str(r#"<p class="muted">Reviewed names only · display expires in 60 seconds.</p><div class="files-result">"#);
+            if entries.is_empty(){out.push_str("<p>No safe entries found.</p>");}
+            for entry in entries {
+                let name=match entry.kind {ProjectEntryKind::File=>"document",ProjectEntryKind::Directory=>"projects"};
+                let _=write!(out,r#"<div class="files-entry">{}<span>{}</span></div>"#,icon(name),escape(&entry.name));
+            }
+            let _=write!(out,r#"</div><p><a href="{clear}">Clear / choose again</a></p>"#);
+        }
+    }
+    out
+}
+
+fn overlay(summary_data: &ProfileSummary,selected: &str,tabs:&PreviewTabs,files:Option<&FilesView>) -> String {
+    let files_active=files.is_some_and(|f|!matches!(f,FilesView::Start{..}));
     let mut out = format!(
-        r#"<details class="workspace-drawer agent-popover"><summary aria-label="Toggle agent Activity, Files and Customize" title="Agent workspace">{}</summary><aside class="agent-flyout" aria-label="Agent workspace"><div class="workspace-body workspace-tabs"><div class="agent-identity"><span class="agent-avatar" aria-hidden="true">N</span><strong>Nero</strong><p class="muted">Selected agent workspace</p></div><div class="workspace-tabbar" role="group" aria-label="Workspace sections">"#,
-        icon("activity")
+        r#"<details class="workspace-drawer agent-popover{}"{}><summary aria-label="Toggle agent Activity, Files and Customize" title="Agent workspace">{}</summary><aside class="agent-flyout" aria-label="Agent workspace"><div class="workspace-body workspace-tabs"><div class="agent-identity"><span class="agent-avatar" aria-hidden="true">N</span><strong>Nero</strong><p class="muted">Selected agent workspace</p></div><div class="workspace-tabbar" role="group" aria-label="Workspace sections">"#,
+        if files_active {" files-active"} else {""}, if files_active {" open"} else {""}, icon("activity")
     );
     for (value, label, name) in [
         ("activity", "Activity", "activity"),
         ("files", "Files", "projects"),
         ("customize", "Customize", "settings"),
     ] {
-        let checked = if value == "activity" { " checked" } else { "" };
+        let checked = if (files_active && value=="files") || (!files_active && value=="activity") { " checked" } else { "" };
         let _ = write!(
             out,
             r#"<label><input type="radio" name="workspace-view" value="{value}"{checked}>{}<span>{label}</span></label>"#,
             icon(name)
         );
     }
-    out.push_str(r#"</div><section class="workspace-tab activity-tab"><h3>In progress</h3><p class="muted">Task board integration is not yet restored.</p><h3>Completed</h3><p class="muted">No task history loaded.</p></section><section class="workspace-tab files-tab"><h3>Project files</h3><p class="muted">No reviewed project folder loaded. File access requires a separately reviewed scope.</p></section><section class="workspace-tab customize-tab"><div class="workspace-body"><div class="workspace-title"><h2>Agent settings</h2><a href="/native/settings">Open</a></div>"#);
+    out.push_str(r#"</div><section class="workspace-tab activity-tab"><h3>In progress</h3><p class="muted">Task board integration is not yet restored.</p><h3>Completed</h3><p class="muted">No task history loaded.</p></section><section class="workspace-tab files-tab">"#);
+    out.push_str(&files_card(selected,tabs,files));
+    out.push_str(r#"</section><section class="workspace-tab customize-tab"><div class="workspace-body"><div class="workspace-title"><h2>Agent settings</h2><a href="/native/settings">Open</a></div>"#);
     out.push_str(&summary(summary_data));
     out.push_str("</div></section></div></aside></details>");
     out
@@ -431,12 +482,33 @@ pub fn render_chat_with_composer(
     data: &ProfileSummary,
     composer: Option<&ChatComposer>,
 ) -> String {
+    render_chat_with_review(
+        sessions, selected, messages, requested, active, data, composer, None,
+    )
+}
+
+pub fn render_chat_with_review(
+    sessions: &[Session],
+    selected: &Session,
+    messages: &[VisibleMessage],
+    requested: &[i64],
+    active: Option<i64>,
+    data: &ProfileSummary,
+    composer: Option<&ChatComposer>,
+    review: Option<&ApprovalReview>,
+) -> String {
+    render_chat_with_files(sessions,selected,messages,requested,active,data,composer,review,None)
+}
+pub fn render_chat_with_files(
+    sessions:&[Session],selected:&Session,messages:&[VisibleMessage],requested:&[i64],active:Option<i64>,
+    data:&ProfileSummary,composer:Option<&ChatComposer>,review:Option<&ApprovalReview>,files:Option<&FilesView>,
+) -> String {
     assert!(valid_session_id(&selected.id));
     let tabs = PreviewTabs::resolve(messages, requested, active);
     let mut content = String::from(
         r#"<main id="main-content" class="chat-view"><div class="topline chat-identity"><div class="chat-identity-center"><span class="chat-avatar" aria-hidden="true">N</span><strong>Nero</strong></div><span class="local-badge">Local profile</span></div>"#,
     );
-    content.push_str(&overlay(data));
+    content.push_str(&overlay(data,&selected.id,&tabs,files));
     let _ = write!(
         content,
         r#"<h1>{}</h1><p class="muted">Latest 50 visible messages</p><div class="chat-stream">"#,
@@ -463,8 +535,9 @@ pub fn render_chat_with_composer(
     if messages.is_empty() {
         content.push_str(r#"<div class="chat-landing"><h1>What can I help with?</h1><p class="muted">This native conversation has no saved messages yet.</p></div>"#)
     }
+    content.push_str(&review_card(&selected.id, &tabs, review));
     content.push_str(r#"</div><div class="composer-wrap">"#);
-    if let Some(composer) = composer {
+    if let Some(composer) = composer.filter(|_| review.is_none()) {
         let _ = write!(
             content,
             r#"<form class="chat-composer" method="post" action="/native/chat/{}/send"><input type="hidden" name="ticket" value="{}">"#,
@@ -497,6 +570,8 @@ pub fn render_chat_with_composer(
             r#"<span>Send</span></button></form><p class="composer-note">Text-only mode · <strong>{}</strong>. Sending shares this message and up to 50 recent visible text messages (48 KiB prior context) with this configured model. Tools, files, browser, memory and system prompts are not connected to this mode.</p>"#,
             escape(&composer.destination)
         );
+    } else if review.is_some() {
+        content.push_str(r#"<p class="composer-note">Resolve the pending review before sending another text message.</p>"#);
     } else {
         content.push_str(r#"<div class="chat-composer"><label for="unavailable-composer">Message Nero</label><textarea id="unavailable-composer" disabled placeholder="Configure a supported text-only model"></textarea><button disabled aria-label="Send (not connected)">"#);
         content.push_str(&icon("send"));
@@ -509,6 +584,56 @@ pub fn render_chat_with_composer(
         Some(tab_dock(&selected.id, messages, &tabs))
     };
     shell(sessions, Some(&selected.id), &content, dock.as_deref())
+}
+
+fn review_card(id: &str, tabs: &PreviewTabs, review: Option<&ApprovalReview>) -> String {
+    let mut out = String::from(if review.is_some() {
+        r#"<details open id="native-review" class="card native-review" aria-label="Review inbox"><summary>Review inbox · Pending</summary>"#
+    } else {
+        r#"<details id="native-review" class="card native-review" aria-label="Review inbox"><summary>Review inbox</summary>"#
+    });
+    if let Some(review) = review {
+        let _ = write!(
+            out,
+            r#"<p>One pending host-owned request for this conversation.</p><p><strong>{}</strong></p><p>{}</p><p class="muted">Reference: {}. Only this exact call can be reviewed. Expires within 60 seconds.</p><form method="post" action="/native/chat/{}/approval"><input type="hidden" name="review_id" value="{}">"#,
+            escape(review.tool),
+            escape(review.scope),
+            escape(&review.id),
+            escape(id),
+            escape(&review.id)
+        );
+        if !tabs.open.is_empty() {
+            let ids = tabs
+                .open
+                .iter()
+                .map(i64::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
+            let _ = write!(
+                out,
+                r#"<input type="hidden" name="tabs" value="{}">"#,
+                escape(&ids)
+            );
+            if let Some(active) = tabs.active {
+                let _ = write!(
+                    out,
+                    r#"<input type="hidden" name="active" value="{active}">"#
+                );
+            }
+        }
+        if review.may_approve {
+            out.push_str(
+                r#"<button type="submit" name="decision" value="approve">Approve once</button>"#,
+            );
+        } else {
+            out.push_str(r#"<button disabled>Approval unavailable</button>"#);
+        }
+        out.push_str(r#"<button type="submit" name="decision" value="deny">Deny</button></form><p class="muted">This records a host decision only. Native text chat does not run tools.</p>"#);
+    } else {
+        out.push_str(r#"<p class="muted">No pending review. Native text-only chat does not request tool approval.</p>"#);
+    }
+    out.push_str("</details>");
+    out
 }
 
 pub fn render_overview(sessions: &[Session], data: &ProfileSummary) -> String {
@@ -659,5 +784,51 @@ mod tests {
         assert!(!html.contains("<configured model>"));
         assert!(html.contains("Tools, files, browser, memory and system prompts are not connected"));
         assert!(!html.contains("Read-only restoration mode"));
+    }
+    #[test]
+    fn review_controls_render_only_safe_projection_and_preserve_dock() {
+        let session = Session {
+            id: "session-1".into(),
+            title: "Fixture".into(),
+        };
+        let messages = fixture();
+        let mut review = ApprovalReview {
+            id: "synthetic-review".into(),
+            tool: "Skills",
+            scope: "List available skills (no arguments).",
+            may_approve: true,
+        };
+        let composer = ChatComposer {
+            ticket: "synthetic-ticket".into(),
+            destination: "Local fixture".into(),
+        };
+        let render = |review: Option<&ApprovalReview>| {
+            render_chat_with_review(
+                &[session.clone()],
+                &session,
+                &messages,
+                &[2],
+                Some(2),
+                &ProfileSummary::default(),
+                Some(&composer),
+                review,
+            )
+        };
+        let empty = render(None);
+        assert!(empty.contains("No pending review"));
+        assert!(!empty.contains("value=\"approve\""));
+        assert!(empty.contains("/native/chat/session-1/send"));
+        let pending = render(Some(&review));
+        assert!(pending.contains("/native/chat/session-1/approval"));
+        assert!(pending.contains("value=\"approve\""));
+        assert!(pending.contains("value=\"deny\""));
+        assert!(pending.contains("name=\"tabs\" value=\"2\""));
+        assert!(!pending.contains("/native/chat/session-1/send"));
+        assert!(!pending.contains("synthetic-ticket"));
+        review.may_approve = false;
+        let blocked = render(Some(&review));
+        assert!(!blocked.contains("value=\"approve\""));
+        assert!(blocked.contains("Approval unavailable"));
+        assert!(blocked.contains("value=\"deny\""));
     }
 }

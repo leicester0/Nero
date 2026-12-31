@@ -11,6 +11,7 @@ pub mod dashboard;
 pub mod native_workspace;
 pub mod native_chat;
 mod native_web;
+mod native_files;
 mod security;
 
 pub use security::parse_allowed_ips;
@@ -58,6 +59,8 @@ pub struct HttpServerState {
     pub skill_store: Option<Arc<dyn nero_skills::SkillStore>>,
     pub runtime_gateway_running: Option<Arc<AtomicBool>>,
     agent_service: Arc<dyn nero_core::traits::AgentService>,
+    pub(crate) native_files: Arc<std::sync::Mutex<native_files::Flow>>,
+    pub(crate) native_approvals: Arc<nero_agent::approval_broker::ApprovalBroker>,
 }
 
 impl HttpServerState {
@@ -118,6 +121,8 @@ impl HttpServerState {
             skill_store: Some(skill_store),
             runtime_gateway_running: None,
             agent_service,
+            native_files: Arc::new(std::sync::Mutex::new(native_files::Flow::default())),
+            native_approvals: Arc::new(nero_agent::approval_broker::ApprovalBroker::default()),
         })
     }
 
@@ -161,6 +166,8 @@ impl HttpServerState {
             skill_store: Some(skill_store),
             runtime_gateway_running: None,
             agent_service,
+            native_files: Arc::new(std::sync::Mutex::new(native_files::Flow::default())),
+            native_approvals: Arc::new(nero_agent::approval_broker::ApprovalBroker::default()),
         })
     }
 

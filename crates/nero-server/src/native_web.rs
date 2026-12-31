@@ -4,6 +4,7 @@
 use std::net::SocketAddr;
 
 use crate::native_chat::{self, NativeTextContext};
+use crate::native_files;
 use axum::body::Body;
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Form, Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, Request, StatusCode};
@@ -11,15 +12,14 @@ use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use axum::Router;
+use nero_agent::approval_broker::ReviewDecision;
 use nero_agent::session_scope::{
     create_http_session, open_existing_http_db, snapshot_http_session, ScopeError,
 };
 use rusqlite::{params, Connection};
 use serde::Deserialize;
 
-use crate::native_workspace::{
-    self as view, ProfileSummary, Session, VisibleMessage, MAX_OPEN_TABS,
-};
+use crate::native_workspace::{self as view, ProfileSummary, Session, MAX_OPEN_TABS};
 use crate::{HttpServerState, HTTP_PLATFORM};
 
 pub fn router() -> Router<HttpServerState> {
@@ -28,6 +28,10 @@ pub fn router() -> Router<HttpServerState> {
         .route("/native/chat/new", get(new_chat).post(create_chat))
         .route("/native/chat/{session_id}", get(chat))
         .route("/native/chat/{session_id}/send", post(send_chat))
+        .route("/native/chat/{session_id}/approval", post(decide_approval))
+        .route("/native/chat/{session_id}/files/choose", post(choose_files))
+        .route("/native/chat/{session_id}/files/review", post(review_files))
+        .route("/native/chat/{session_id}/files/confirm", post(confirm_files))
         .route("/native/search", get(search))
         .route("/native/settings", get(settings))
         .layer(DefaultBodyLimit::max(32 * 1024))
@@ -152,12 +156,17 @@ fn summary(state: &HttpServerState) -> ProfileSummary {
     }
 }
 
+fn clear_files(state:&HttpServerState) {
+    if let Ok(mut flow)=state.native_files.lock(){flow.clear();}
+}
 async fn overview(State(state): State<HttpServerState>) -> Result<Html<String>, StatusCode> {
+    clear_files(&state);
     let sessions = sessions(&db(&state)?, None)?;
     Ok(Html(view::render_overview(&sessions, &summary(&state))))
 }
 
 async fn settings(State(state): State<HttpServerState>) -> Result<Html<String>, StatusCode> {
+    clear_files(&state);
     let sessions = sessions(&db(&state)?, None)?;
     Ok(Html(view::render_settings(&sessions, &summary(&state))))
 }
@@ -172,6 +181,7 @@ async fn search(
     State(state): State<HttpServerState>,
     Query(query): Query<SearchQuery>,
 ) -> Result<Html<String>, StatusCode> {
+    clear_files(&state);
     if query.q.chars().count() > 100 {
         return Err(StatusCode::BAD_REQUEST);
     }
@@ -182,6 +192,7 @@ async fn search(
 }
 
 async fn new_chat(State(state): State<HttpServerState>) -> Result<Html<String>, StatusCode> {
+    clear_files(&state);
     let sessions = sessions(&db(&state)?, None)?;
     Ok(Html(view::render_new(&sessions)))
 }
@@ -195,6 +206,7 @@ async fn create_chat(
     State(state): State<HttpServerState>,
     Form(form): Form<NewChat>,
 ) -> Result<Redirect, StatusCode> {
+    clear_files(&state);
     let title = form.title.trim();
     if title.is_empty() || title.chars().count() > 100 || title.chars().any(char::is_control) {
         return Err(StatusCode::BAD_REQUEST);
@@ -240,10 +252,18 @@ async fn chat(
     Path(session_id): Path<String>,
     Query(query): Query<ChatQuery>,
 ) -> Result<Html<String>, StatusCode> {
+    clear_files(&state);
+    let requested=requested_tabs(&query)?;
+    render_chat_page(&state,session_id,requested,query.active,None)
+}
+
+fn render_chat_page(
+    state:&HttpServerState,session_id:String,requested:Vec<i64>,active:Option<i64>,files:Option<view::FilesView>,
+) -> Result<Html<String>, StatusCode> {
     if !view::valid_session_id(&session_id) {
         return Err(StatusCode::BAD_REQUEST);
     }
-    let requested = requested_tabs(&query)?;
+
     let snapshot = snapshot_http_session(&state.nero_home, &session_id).map_err(scope_status)?;
     let (conn, identity) = open_existing_http_db(&state.nero_home, false).map_err(scope_status)?;
     if identity != snapshot.identity {
@@ -264,15 +284,108 @@ async fn chat(
     let context =
         NativeTextContext::from_loaded_server(state.nero_home.clone(), state.config.clone());
     let composer = native_chat::composer(&context, &session_id, &snapshot);
-    Ok(Html(view::render_chat_with_composer(
+    let review = state.native_approvals.review(&state.nero_home, &session_id);
+    let files = match files { Some(view)=>view, None=>state.native_files.lock().map_err(|_|StatusCode::SERVICE_UNAVAILABLE)?.begin(native_files::Scope::from_selected(state,session_id.clone(),requested.clone(),active).map_err(|_|StatusCode::CONFLICT)?), };
+    Ok(Html(view::render_chat_with_files(
         &sessions,
         &selected,
         &messages,
         &requested,
-        query.active,
+        active,
         &summary(&state),
         composer.as_ref(),
+        review.as_ref(),
+        Some(&files),
     )))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FilesForm { token: String }
+
+enum FilesAction { Choose, Review, Confirm }
+
+fn files_step(state:&HttpServerState,session:&str,form:FilesForm,action:FilesAction) -> Response {
+    if !view::valid_session_id(session) || uuid::Uuid::parse_str(&form.token).is_err() {
+        clear_files(state);
+        return (StatusCode::BAD_REQUEST,"Review request not accepted.").into_response();
+    }
+    let Ok(mut flow) = state.native_files.lock() else {
+        return (StatusCode::SERVICE_UNAVAILABLE,"File review unavailable.").into_response();
+    };
+    let result=match action {
+        FilesAction::Choose => flow.choose(state,session,&form.token),
+        FilesAction::Review => flow.review(state,session,&form.token),
+        FilesAction::Confirm => flow.confirm(state,session,&form.token),
+    };
+
+    match result {
+        Ok((scope,files)) => match render_chat_page(state,scope.session,scope.tabs,scope.active,Some(files)) {
+            Ok(html)=>html.into_response(),
+            Err(status)=>{flow.clear();(status,"Selected conversation unavailable.").into_response()}
+        },
+        Err(_) => (StatusCode::CONFLICT,"Review expired, changed or unavailable. No file access granted. Return to the conversation.").into_response(),
+    }
+}
+async fn choose_files(State(state):State<HttpServerState>,Path(session):Path<String>,Form(form):Form<FilesForm>)->Response {
+    files_step(&state,&session,form,FilesAction::Choose)
+}
+async fn review_files(State(state):State<HttpServerState>,Path(session):Path<String>,Form(form):Form<FilesForm>)->Response {
+    files_step(&state,&session,form,FilesAction::Review)
+}
+async fn confirm_files(State(state):State<HttpServerState>,Path(session):Path<String>,Form(form):Form<FilesForm>)->Response {
+    files_step(&state,&session,form,FilesAction::Confirm)
+}
+
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ApprovalForm {
+    review_id: String,
+    decision: String,
+    tabs: Option<String>,
+    active: Option<i64>,
+}
+async fn decide_approval(
+    State(state): State<HttpServerState>,
+    Path(session_id): Path<String>,
+    Form(form): Form<ApprovalForm>,
+) -> Response {
+    clear_files(&state);
+    if !view::valid_session_id(&session_id) {
+        return (StatusCode::BAD_REQUEST, "Review scope was not accepted.").into_response();
+    }
+    let snapshot = match snapshot_http_session(&state.nero_home, &session_id) {
+        Ok(snapshot) => snapshot,
+        Err(err) => return (scope_status(err), "Review scope is unavailable.").into_response(),
+    };
+    let query = ChatQuery {
+        tabs: form.tabs,
+        active: form.active,
+    };
+    let requested = match requested_tabs(&query) {
+        Ok(ids) => ids,
+        Err(status) => return (status, "Preview state was not accepted.").into_response(),
+    };
+    let decision = match form.decision.as_str() {
+        "approve" => ReviewDecision::Approve,
+        "deny" => ReviewDecision::Deny,
+        _ => return (StatusCode::BAD_REQUEST, "Review decision was not accepted.").into_response(),
+    };
+    if !state
+        .native_approvals
+        .decide(&state.nero_home, &session_id, &form.review_id, decision)
+    {
+        return (
+            StatusCode::CONFLICT,
+            "Review expired, changed, or was not accepted. No approval was granted.",
+        )
+            .into_response();
+    }
+    let href =
+        view::PreviewTabs::resolve(&native_chat::visible(&snapshot), &requested, query.active)
+            .href(&session_id);
+    Redirect::to(&format!("{href}#native-review")).into_response()
 }
 
 async fn send_chat(
@@ -280,10 +393,22 @@ async fn send_chat(
     Path(session_id): Path<String>,
     Form(form): Form<native_chat::SendForm>,
 ) -> Response {
+    clear_files(&state);
     if !view::valid_session_id(&session_id) {
         return (
             StatusCode::BAD_REQUEST,
             "Native conversation was not accepted.",
+        )
+            .into_response();
+    }
+    if state
+        .native_approvals
+        .review(&state.nero_home, &session_id)
+        .is_some()
+    {
+        return (
+            StatusCode::CONFLICT,
+            "Resolve the pending review before sending text.",
         )
             .into_response();
     }

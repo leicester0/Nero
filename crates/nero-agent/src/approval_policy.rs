@@ -19,6 +19,12 @@ pub struct ApprovalRequest {
 }
 
 impl ApprovalRequest {
+    /// Host-private identity for replay prevention. Never serialize or expose
+    /// this nonce to model arguments or review forms.
+    pub(crate) fn nonce(&self) -> uuid::Uuid {
+        self.nonce
+    }
+
     pub(crate) fn new(
         session_id: String,
         call_id: String,

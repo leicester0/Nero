@@ -441,6 +441,20 @@ fn run_project(cli: &Cli, action: nero_cli::cli::ProjectAction) -> Result<(), Ag
     let summary = match action {
         ProjectAction::List => serde_json::to_string_pretty(&store.list().map_err(convert)?),
         ProjectAction::Status { id } => serde_json::to_string_pretty(&store.status(&id).map_err(convert)?),
+        ProjectAction::WorkerVerify { id, directory, commit } => {
+            #[cfg(unix)]
+            { serde_json::to_string_pretty(&store.verify_worker(&id, &directory, &commit).map_err(convert)?) }
+            #[cfg(not(unix))]
+            { let _ = (id, directory, commit); return Err(AgentError::Io("Worker verification unavailable on this platform".into())); }
+        }
+        action @ (ProjectAction::TaskList { .. } | ProjectAction::TaskPropose { .. }
+            | ProjectAction::TaskReview { .. } | ProjectAction::TaskComplete { .. }
+            | ProjectAction::TaskCancel { .. }) => {
+            #[cfg(unix)]
+            { return run_project_task(&store, action); }
+            #[cfg(not(unix))]
+            { let _ = action; return Err(AgentError::Io("Task board unavailable on this platform".into())); }
+        }
         ProjectAction::Register { id, name, path } => {
             if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
                 return Err(AgentError::Io("Project registration requires an interactive owner review".into()));
@@ -462,6 +476,56 @@ fn run_project(cli: &Cli, action: nero_cli::cli::ProjectAction) -> Result<(), Ag
         }
     }.map_err(|e| AgentError::Io(e.to_string()))?;
     println!("{summary}");
+    Ok(())
+}
+
+/// Owner-local task planning boundary. No noninteractive mutation or launch.
+#[cfg(unix)]
+fn run_project_task(
+    store: &nero_config::project_registry::ProjectStore,
+    action: nero_cli::cli::ProjectAction,
+) -> Result<(), AgentError> {
+    use nero_cli::cli::ProjectAction;
+    use nero_config::project_registry::{TaskChange, TaskPlan, TaskRole};
+    use std::io::{IsTerminal, Write};
+    let convert = |e: nero_config::project_registry::ProjectError| AgentError::Io(e.to_string());
+    let encode = |value: &nero_config::project_registry::TaskSummary| {
+        serde_json::to_string_pretty(value).map_err(|e| AgentError::Io(e.to_string()))
+    };
+    if let ProjectAction::TaskList { project_id } = &action {
+        println!("{}", serde_json::to_string_pretty(&store.list_project_tasks(project_id).map_err(convert)?)
+            .map_err(|e| AgentError::Io(e.to_string()))?);
+        return Ok(());
+    }
+    if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+        return Err(AgentError::Io("Task mutation requires interactive owner review".into()));
+    }
+    let proposal = match action {
+        ProjectAction::TaskPropose { project_id, id, role, title, description, directory, commit, dependencies } =>
+            store.review_task_proposal(TaskPlan { project_id, id, role: TaskRole::parse(&role).map_err(convert)?,
+                title, description, worker_directory: directory, commit, dependencies }),
+        ProjectAction::TaskReview { project_id, id, revision } =>
+            store.review_task_change(&project_id, &id, revision, TaskChange::ReviewPlan),
+        ProjectAction::TaskComplete { project_id, id, revision, sha256 } =>
+            store.review_task_change(&project_id, &id, revision, TaskChange::RecordOwnerEvidence { sha256 }),
+        ProjectAction::TaskCancel { project_id, id, revision } =>
+            store.review_task_change(&project_id, &id, revision, TaskChange::Cancel),
+        _ => return Err(AgentError::Io("Invalid planning request".into())),
+    }.map_err(convert)?;
+    let preview = proposal.preview();
+    println!("Review exact task planning change (not worker authorization):");
+    println!("{}", encode(&preview)?);
+    println!("Completion records an owner-supplied evidence digest; it is not proof of runtime execution.");
+    let expected = format!("review {} {}", preview.plan.id, preview.revision);
+    print!("Type '{}' to confirm: ", expected);
+    std::io::stdout().flush().map_err(|e| AgentError::Io(e.to_string()))?;
+    let mut answer = String::new();
+    std::io::stdin().read_line(&mut answer).map_err(|e| AgentError::Io(e.to_string()))?;
+    if answer.trim() != expected {
+        println!("No planning change recorded.");
+        return Ok(());
+    }
+    println!("{}", encode(&store.apply_reviewed_task(proposal).map_err(convert)?)?);
     Ok(())
 }
 

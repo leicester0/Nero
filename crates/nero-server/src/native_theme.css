@@ -262,3 +262,17 @@ nav .disabled-nav{display:flex;align-items:center;gap:8px;padding:5px 8px;min-he
 .session-list li{border-bottom:1px solid var(--line);padding:12px 3px}
 .session-list strong{display:block}
 @media(max-width:760px){.chat-view .chat-identity .local-badge{display:none}.artifact-dock{padding-inline:12px}.artifact-picker{right:8px}.chat-view .agent-popover .agent-flyout{width:min(300px,calc(100vw - 24px))}}
+
+.native-review { margin: 18px auto; width: min(100%, 44rem); }
+.native-review h2 { font-size: 15px; margin: 0 0 8px; }
+.native-review form { display: flex; flex-wrap: wrap; gap: 8px; }
+.native-review button { border: 1px solid currentColor; border-radius: 8px; padding: 6px 12px; background: transparent; color: inherit; }
+/* Owner-reviewed project metadata, never interactive file links. */
+.files-active > summary,.files-active .workspace-tabbar{display:none}
+.files-active .files-tab{display:block}
+.files-tab form{margin:8px 0}.files-tab button{max-width:100%;white-space:normal;overflow-wrap:anywhere}
+.files-folder,.files-entry span{overflow-wrap:anywhere;word-break:break-word}
+.files-entry{display:flex;gap:8px;align-items:center;padding:6px 4px;min-width:0}
+.files-entry svg{width:16px;height:16px;flex:none}
+.files-result{animation:nero-files-expiry 60s steps(1,end) forwards}
+@keyframes nero-files-expiry{to{visibility:hidden}}

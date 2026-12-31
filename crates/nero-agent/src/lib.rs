@@ -18,6 +18,7 @@
 pub mod agent_builder;
 pub mod agent_loop;
 pub mod approval_policy;
+pub mod approval_broker;
 pub mod api_bridge;
 pub mod auxiliary_builder;
 pub mod budget;
@@ -35,6 +36,7 @@ pub mod memory_manager;
 pub mod memory_plugins;
 pub mod oauth;
 pub mod plugins;
+pub mod project_files;
 pub mod provider;
 pub mod providers_extra;
 pub mod python_alignment;
