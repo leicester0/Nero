@@ -24,6 +24,17 @@ pub fn register_builtin_tools(
     terminal_backend: Arc<dyn TerminalBackend>,
     skill_provider: Arc<dyn SkillProvider>,
 ) {
+    register_builtin_tools_in_profile(registry, terminal_backend, skill_provider, &nero_config::nero_home());
+}
+
+/// Register memory against the host-selected profile, not a process-wide HOME.
+/// Other built-in backend scope is unchanged by this focused memory slice.
+pub fn register_builtin_tools_in_profile(
+    registry: &ToolRegistry,
+    terminal_backend: Arc<dyn TerminalBackend>,
+    skill_provider: Arc<dyn SkillProvider>,
+    profile: &std::path::Path,
+) {
     fn reg(
         registry: &ToolRegistry,
         toolset: &str,
@@ -257,7 +268,7 @@ pub fn register_builtin_tools(
         registry,
         "memory",
         Arc::new(crate::tools::memory::MemoryHandler::new(Arc::new(
-            crate::backends::memory::FileMemoryBackend::new(),
+            crate::backends::memory::FileMemoryBackend::with_profile(profile.to_path_buf()),
         ))),
         "🧠",
         vec![],

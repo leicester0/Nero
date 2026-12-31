@@ -46,6 +46,10 @@ impl MemoryHandler {
 #[async_trait]
 impl ToolHandler for MemoryHandler {
     async fn execute(&self, params: Value) -> Result<String, ToolError> {
+        let fields=params.as_object().ok_or_else(||ToolError::InvalidParams("Memory arguments must be an object".into()))?;
+        if fields.keys().any(|k|!matches!(k.as_str(),"action"|"target"|"content"|"old_text")) {
+            return Err(ToolError::InvalidParams("Unsupported memory argument".into()));
+        }
         let action = params
             .get("action")
             .and_then(|v| v.as_str())
@@ -132,7 +136,7 @@ impl ToolHandler for MemoryHandler {
             "old_text".into(),
             json!({
                 "type": "string",
-                "description": "Short unique substring identifying entry to replace or remove."
+                "description": "Exact whole entry preferred; otherwise unique substring identifying entry to replace or remove."
             }),
         );
 

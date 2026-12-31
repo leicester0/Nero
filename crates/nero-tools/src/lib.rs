@@ -107,7 +107,7 @@ pub use backends::web::{
 };
 
 // Re-export builtin registration helper
-pub use register_builtins::register_builtin_tools;
+pub use register_builtins::{register_builtin_tools, register_builtin_tools_in_profile};
 
 // Re-export core types needed by consumers
 pub use nero_core::{BudgetConfig, ToolCall, ToolError, ToolHandler, ToolResult, ToolSchema};

@@ -791,3 +791,73 @@ async fn reviewed_project_files_http_one_use_scope_and_owner_review() {
     assert_eq!(body(&app,post_files("native-one","choose",&choose,ORIGIN,"")).await.0,StatusCode::CONFLICT);
 
 }
+
+#[cfg(unix)]
+#[path = "support/native_task_fixture.rs"]
+mod native_task_fixture;
+
+#[cfg(unix)]
+#[tokio::test]
+async fn owner_project_planning_activity_read_only_isolated_and_one_use() {
+    let (_home,app,state,first,_,_)=fixture().await;
+    let project=native_task_fixture::create_board(&state.nero_home);
+    let board=state.nero_home.join("project.tasks.json");
+    let before=std::fs::read(&board).unwrap();
+    let scope=state.nero_home.clone();
+    let path=format!("/native/chat/native-one?tabs={first}&active={first}");
+    let form=|session:&str,step:&str,token:&str,origin:&str,extra:&str| Request::builder().method("POST")
+        .uri(format!("/native/chat/{session}/tasks/{step}")).header(header::HOST,"127.0.0.1:8080")
+        .header(header::ORIGIN,origin).header(header::CONTENT_TYPE,"application/x-www-form-urlencoded")
+        .extension(ConnectInfo("127.0.0.1:54321".parse::<SocketAddr>().unwrap()))
+        .body(Body::from(format!("token={token}{extra}"))).unwrap();
+    fn token(html:&str,step:&str)->String {
+        let marker=format!("/tasks/{step}\"><input type=\"hidden\" name=\"token\" value=\"");
+        let start=html.find(&marker).unwrap()+marker.len();
+        html[start..].split('"').next().unwrap().into()
+    }
+    fn project_k_token(html:&str)->String {
+        let label=html.find(">Project K (project-k)</button>").unwrap();
+        let marker="/tasks/select\"><input type=\"hidden\" name=\"token\" value=\"";
+        let start=html[..label].rfind(marker).unwrap()+marker.len();
+        html[start..label].split('"').next().unwrap().into()
+    }
+    const ORIGIN:&str="http://127.0.0.1:8080";
+    let (_,html)=body(&app,get(&path)).await;
+    assert!(!html.contains("Project K")&&!html.contains("Planned &lt;fixture&gt;"));
+    let choose=token(&html,"choose");
+    assert_eq!(body(&app,form("native-one","choose",&choose,"https://evil.invalid","")).await.0,StatusCode::FORBIDDEN);
+    assert!(body(&app,form("native-one","choose",&choose,ORIGIN,"&project_id=project-k")).await.0.is_client_error());
+    let (status,html)=body(&app,form("native-one","choose",&choose,ORIGIN,"")).await;
+    assert_eq!(status,StatusCode::OK);
+    assert!(html.contains("Project K")&&html.contains("Other project")&&!html.contains("Planned &lt;fixture&gt;"));
+    let select=project_k_token(&html);
+    let (status,html)=body(&app,form("native-one","select",&select,ORIGIN,"")).await;
+    assert_eq!(status,StatusCode::OK);
+    for label in ["Planned &lt;fixture&gt;","Approved for planning","Owner-recorded evidence","Cancelled fixture","No worker execution or live run status","artifact-dock"]{assert!(html.contains(label),"{label}");}
+    for hidden in ["FOREIGN_TASK_PRIVATE","PRIVATE_DESCRIPTION_NOT_DISPLAYED","PROJECT_FILE_CONTENT_PRIVATE","worker-planned","project-private.txt","<fixture>"]{assert!(!html.contains(hidden),"{hidden}");}
+    assert!(!html.contains(project.path().to_string_lossy().as_ref()));
+    assert!(!html.contains(&"a".repeat(64)));
+    assert_eq!(std::fs::read(&board).unwrap(),before);
+    assert_eq!(body(&app,form("native-one","select",&select,ORIGIN,"")).await.0,StatusCode::CONFLICT);
+    let (_,html)=body(&app,get(&path)).await;let choose=token(&html,"choose");
+    assert_eq!(body(&app,form("native-two","choose",&choose,ORIGIN,"")).await.0,StatusCode::CONFLICT);
+    let (_,html)=body(&app,get(&path)).await;let choose=token(&html,"choose");
+    let (_,html)=body(&app,form("native-one","choose",&choose,ORIGIN,"")).await;let select=project_k_token(&html);
+    let _=body(&app,get("/native/chat/native-two")).await;
+    assert_eq!(body(&app,form("native-one","select",&select,ORIGIN,"")).await.0,StatusCode::CONFLICT);
+    let (_,html)=body(&app,get(&path)).await;let choose=token(&html,"choose");
+    let (_,html)=body(&app,form("native-one","choose",&choose,ORIGIN,"")).await;let select=project_k_token(&html);
+    nero_agent::session_scope::rename_http_session(&scope,"native-one","Changed").unwrap();
+    assert_eq!(body(&app,form("native-one","select",&select,ORIGIN,"")).await.0,StatusCode::CONFLICT);
+    assert_eq!(std::fs::read(&board).unwrap(),before);
+    // Neither landing GET nor explicit registry chooser opens the task board.
+    // A malformed board fails only upon selecting a project, without writes.
+    std::fs::write(&board,b"MALFORMED_BOARD_PRIVATE").unwrap();
+    let (status,html)=body(&app,get(&path)).await;
+    assert_eq!(status,StatusCode::OK);let choose=token(&html,"choose");
+    let (status,html)=body(&app,form("native-one","choose",&choose,ORIGIN,"")).await;
+    assert_eq!(status,StatusCode::OK);let select=project_k_token(&html);
+    let (status,html)=body(&app,form("native-one","select",&select,ORIGIN,"")).await;
+    assert_eq!(status,StatusCode::CONFLICT);assert!(!html.contains("MALFORMED_BOARD_PRIVATE"));
+    assert_eq!(std::fs::read(&board).unwrap(),b"MALFORMED_BOARD_PRIVATE");
+}

@@ -14,6 +14,9 @@ pub mod merge;
 pub mod paths;
 pub mod project_registry;
 pub mod private_file;
+#[cfg(unix)]
+mod profile_lock;
+pub mod curated_memory;
 pub mod retired_provider;
 pub mod platform;
 mod python_platform_env;

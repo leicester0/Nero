@@ -4,7 +4,7 @@
 use super::{
     overlaps, unix::open_regular, valid_id, valid_path, Identity, ProjectError, ProjectStore,
 };
-use rustix::fs::{self, FlockOperation, OFlags};
+use rustix::fs::{self, OFlags};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeSet,
@@ -374,7 +374,10 @@ impl ProjectStore {
             self.profile.owner,
         )?
         .ok_or(ProjectError::Unavailable)?;
-        fs::flock(&lock, FlockOperation::NonBlockingLockExclusive).map_err(unavailable)?;
+        let _guard = crate::profile_lock::ProfileLock::acquire(lock).map_err(unavailable)?;
+        if proposal.reviewed_at.elapsed() > Duration::from_secs(300) {
+            return Err(ProjectError::Conflict);
+        }
         let mut board = self.read_board(&dir)?;
         if board.revision != proposal.board_revision {
             return Err(ProjectError::Conflict);
@@ -726,6 +729,32 @@ mod tests {
         assert!(store
             .review_task_proposal(f.plan(TaskRole::Tester, &["dev"]))
             .is_err());
+    }
+    #[test]
+    fn task_board_waits_for_short_lock_contention_and_applies_exact_review() {
+        use rustix::fs::{FlockOperation, Mode};
+        let f = Fixture::new();
+        let store = f.store();
+        let review = store
+            .review_task_proposal(f.plan(TaskRole::Developer, &[]))
+            .unwrap();
+        let lock = fs::open(
+            f.home.join(LOCK),
+            OFlags::RDWR | OFlags::CREATE | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+            Mode::RUSR | Mode::WUSR,
+        )
+        .unwrap();
+        fs::flock(&lock, FlockOperation::LockExclusive).unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            fs::flock(&lock, FlockOperation::Unlock).unwrap();
+        });
+        let recorded = store.apply_reviewed_task(review).unwrap();
+        release.join().unwrap();
+        assert_eq!(recorded.state, TaskState::Proposed);
+        let tasks = store.list_project_tasks("project").unwrap();
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].plan.id, recorded.plan.id);
     }
     #[test]
     fn task_board_rejects_symlink_corruption_lock_and_project_replacement() {

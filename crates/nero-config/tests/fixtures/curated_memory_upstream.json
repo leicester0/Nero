@@ -1,0 +1,5713 @@
+{
+  "upstream_commit": "fc21b1988dfb20325014cc473c25430d595da5c1",
+  "upstream_sha256": "3c1ab5be7bdecb46a9305a7b1f3d2a95c6866aa575119278258d7cc9c8a1a38e",
+  "functions": [
+    "_disk_text",
+    "_final_entries",
+    "_find_unique_match",
+    "_normalize_for_match",
+    "_separator_error",
+    "_substring_matches"
+  ],
+  "cases": [
+    {
+      "kind": "fold",
+      "text": "test",
+      "expected": "test"
+    },
+    {
+      "kind": "disk",
+      "text": "test",
+      "expected": "test"
+    },
+    {
+      "kind": "fold",
+      "text": "tests pass",
+      "expected": "tests pass"
+    },
+    {
+      "kind": "disk",
+      "text": "tests pass",
+      "expected": "tests pass"
+    },
+    {
+      "kind": "fold",
+      "text": "Use “quotes” — daily",
+      "expected": "Use 'quotes' - daily"
+    },
+    {
+      "kind": "disk",
+      "text": "Use “quotes” — daily",
+      "expected": "Use “quotes” — daily"
+    },
+    {
+      "kind": "fold",
+      "text": "Use \"quotes\" - daily",
+      "expected": "Use 'quotes' - daily"
+    },
+    {
+      "kind": "disk",
+      "text": "Use \"quotes\" - daily",
+      "expected": "Use \"quotes\" - daily"
+    },
+    {
+      "kind": "fold",
+      "text": "x\ny",
+      "expected": "x y"
+    },
+    {
+      "kind": "disk",
+      "text": "x\ny",
+      "expected": "x\ny"
+    },
+    {
+      "kind": "fold",
+      "text": "x\\ny",
+      "expected": "x y"
+    },
+    {
+      "kind": "disk",
+      "text": "x\\ny",
+      "expected": "x\\ny"
+    },
+    {
+      "kind": "fold",
+      "text": "x\r\ny",
+      "expected": "x y"
+    },
+    {
+      "kind": "disk",
+      "text": "x\r\ny",
+      "expected": "x\ny"
+    },
+    {
+      "kind": "fold",
+      "text": "x\ry",
+      "expected": "x y"
+    },
+    {
+      "kind": "disk",
+      "text": "x\ry",
+      "expected": "x\ny"
+    },
+    {
+      "kind": "fold",
+      "text": "  x  y ",
+      "expected": "x y"
+    },
+    {
+      "kind": "disk",
+      "text": "  x  y ",
+      "expected": "  x  y "
+    },
+    {
+      "kind": "fold",
+      "text": "x y",
+      "expected": "x y"
+    },
+    {
+      "kind": "disk",
+      "text": "x y",
+      "expected": "x y"
+    },
+    {
+      "kind": "fold",
+      "text": "x\t y",
+      "expected": "x y"
+    },
+    {
+      "kind": "disk",
+      "text": "x\t y",
+      "expected": "x\t y"
+    },
+    {
+      "kind": "fold",
+      "text": "x\u001cy",
+      "expected": "x y"
+    },
+    {
+      "kind": "disk",
+      "text": "x\u001cy",
+      "expected": "x\u001cy"
+    },
+    {
+      "kind": "fold",
+      "text": "§",
+      "expected": "§"
+    },
+    {
+      "kind": "disk",
+      "text": "§",
+      "expected": "§"
+    },
+    {
+      "kind": "fold",
+      "text": "a\n§\nb",
+      "expected": "a § b"
+    },
+    {
+      "kind": "disk",
+      "text": "a\n§\nb",
+      "expected": "a\n§\nb"
+    },
+    {
+      "kind": "fold",
+      "text": "a\r\n§\r\nb",
+      "expected": "a § b"
+    },
+    {
+      "kind": "disk",
+      "text": "a\r\n§\r\nb",
+      "expected": "a\n§\nb"
+    },
+    {
+      "kind": "fold",
+      "text": "\n§",
+      "expected": "§"
+    },
+    {
+      "kind": "disk",
+      "text": "\n§",
+      "expected": "\n§"
+    },
+    {
+      "kind": "fold",
+      "text": "§\n",
+      "expected": "§"
+    },
+    {
+      "kind": "disk",
+      "text": "§\n",
+      "expected": "§\n"
+    },
+    {
+      "kind": "fold",
+      "text": " x § inline ",
+      "expected": "x § inline"
+    },
+    {
+      "kind": "disk",
+      "text": " x § inline ",
+      "expected": " x § inline "
+    },
+    {
+      "kind": "fold",
+      "text": "中 文",
+      "expected": "中 文"
+    },
+    {
+      "kind": "disk",
+      "text": "中 文",
+      "expected": "中 文"
+    },
+    {
+      "kind": "fold",
+      "text": "日本語—試験",
+      "expected": "日本語-試験"
+    },
+    {
+      "kind": "disk",
+      "text": "日本語—試験",
+      "expected": "日本語—試験"
+    },
+    {
+      "kind": "fold",
+      "text": "café",
+      "expected": "café"
+    },
+    {
+      "kind": "disk",
+      "text": "café",
+      "expected": "café"
+    },
+    {
+      "kind": "fold",
+      "text": "Straße",
+      "expected": "Straße"
+    },
+    {
+      "kind": "disk",
+      "text": "Straße",
+      "expected": "Straße"
+    },
+    {
+      "kind": "fold",
+      "text": "😀",
+      "expected": "😀"
+    },
+    {
+      "kind": "disk",
+      "text": "😀",
+      "expected": "😀"
+    },
+    {
+      "kind": "fold",
+      "text": "a—b",
+      "expected": "a-b"
+    },
+    {
+      "kind": "disk",
+      "text": "a—b",
+      "expected": "a—b"
+    },
+    {
+      "kind": "fold",
+      "text": "a−b",
+      "expected": "a-b"
+    },
+    {
+      "kind": "disk",
+      "text": "a−b",
+      "expected": "a−b"
+    },
+    {
+      "kind": "fold",
+      "text": "a-b",
+      "expected": "a-b"
+    },
+    {
+      "kind": "disk",
+      "text": "a-b",
+      "expected": "a-b"
+    },
+    {
+      "kind": "fold",
+      "text": "`abc`",
+      "expected": "'abc'"
+    },
+    {
+      "kind": "disk",
+      "text": "`abc`",
+      "expected": "`abc`"
+    },
+    {
+      "kind": "fold",
+      "text": "‘abc’",
+      "expected": "'abc'"
+    },
+    {
+      "kind": "disk",
+      "text": "‘abc’",
+      "expected": "‘abc’"
+    },
+    {
+      "kind": "fold",
+      "text": "\"abc\"",
+      "expected": "'abc'"
+    },
+    {
+      "kind": "disk",
+      "text": "\"abc\"",
+      "expected": "\"abc\""
+    },
+    {
+      "kind": "fold",
+      "text": "...",
+      "expected": "..."
+    },
+    {
+      "kind": "disk",
+      "text": "...",
+      "expected": "..."
+    },
+    {
+      "kind": "fold",
+      "text": "––",
+      "expected": "--"
+    },
+    {
+      "kind": "disk",
+      "text": "––",
+      "expected": "––"
+    },
+    {
+      "kind": "fold",
+      "text": "",
+      "expected": ""
+    },
+    {
+      "kind": "disk",
+      "text": "",
+      "expected": ""
+    },
+    {
+      "kind": "final",
+      "entries": [],
+      "expected": []
+    },
+    {
+      "kind": "match",
+      "entries": [],
+      "text": "test",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [],
+      "text": "tests pass",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [],
+      "text": "Use “quotes” — daily",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [],
+      "text": "Use \"quotes\" - daily",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [],
+      "text": "x\ny",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [],
+      "text": "x\\ny",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [],
+      "text": "x\r\ny",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [],
+      "text": "x\ry",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [],
+      "text": "  x  y ",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [],
+      "text": "x y",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [],
+      "text": "x\t y",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [],
+      "text": "x\u001cy",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [],
+      "text": "§",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [],
+      "text": "a\n§\nb",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [],
+      "text": "a\r\n§\r\nb",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [],
+      "text": "\n§",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [],
+      "text": "§\n",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [],
+      "text": " x § inline ",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [],
+      "text": "中 文",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [],
+      "text": "日本語—試験",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [],
+      "text": "café",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [],
+      "text": "Straße",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [],
+      "text": "😀",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [],
+      "text": "a—b",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [],
+      "text": "a−b",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [],
+      "text": "a-b",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [],
+      "text": "`abc`",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [],
+      "text": "‘abc’",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [],
+      "text": "\"abc\"",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [],
+      "text": "...",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [],
+      "text": "––",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [],
+      "text": "",
+      "expected": "missing"
+    },
+    {
+      "kind": "final",
+      "entries": [
+        "test",
+        "tests pass"
+      ],
+      "expected": [
+        "test",
+        "tests pass"
+      ]
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "test",
+        "tests pass"
+      ],
+      "text": "test",
+      "expected": 0
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "test",
+        "tests pass"
+      ],
+      "text": "tests pass",
+      "expected": 1
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "test",
+        "tests pass"
+      ],
+      "text": "Use “quotes” — daily",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "test",
+        "tests pass"
+      ],
+      "text": "Use \"quotes\" - daily",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "test",
+        "tests pass"
+      ],
+      "text": "x\ny",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "test",
+        "tests pass"
+      ],
+      "text": "x\\ny",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "test",
+        "tests pass"
+      ],
+      "text": "x\r\ny",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "test",
+        "tests pass"
+      ],
+      "text": "x\ry",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "test",
+        "tests pass"
+      ],
+      "text": "  x  y ",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "test",
+        "tests pass"
+      ],
+      "text": "x y",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "test",
+        "tests pass"
+      ],
+      "text": "x\t y",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "test",
+        "tests pass"
+      ],
+      "text": "x\u001cy",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "test",
+        "tests pass"
+      ],
+      "text": "§",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "test",
+        "tests pass"
+      ],
+      "text": "a\n§\nb",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "test",
+        "tests pass"
+      ],
+      "text": "a\r\n§\r\nb",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "test",
+        "tests pass"
+      ],
+      "text": "\n§",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "test",
+        "tests pass"
+      ],
+      "text": "§\n",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "test",
+        "tests pass"
+      ],
+      "text": " x § inline ",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "test",
+        "tests pass"
+      ],
+      "text": "中 文",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "test",
+        "tests pass"
+      ],
+      "text": "日本語—試験",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "test",
+        "tests pass"
+      ],
+      "text": "café",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "test",
+        "tests pass"
+      ],
+      "text": "Straße",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "test",
+        "tests pass"
+      ],
+      "text": "😀",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "test",
+        "tests pass"
+      ],
+      "text": "a—b",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "test",
+        "tests pass"
+      ],
+      "text": "a−b",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "test",
+        "tests pass"
+      ],
+      "text": "a-b",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "test",
+        "tests pass"
+      ],
+      "text": "`abc`",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "test",
+        "tests pass"
+      ],
+      "text": "‘abc’",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "test",
+        "tests pass"
+      ],
+      "text": "\"abc\"",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "test",
+        "tests pass"
+      ],
+      "text": "...",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "test",
+        "tests pass"
+      ],
+      "text": "––",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "test",
+        "tests pass"
+      ],
+      "text": "",
+      "expected": "ambiguous"
+    },
+    {
+      "kind": "final",
+      "entries": [
+        "test",
+        "test",
+        "tests pass"
+      ],
+      "expected": [
+        "test",
+        "tests pass"
+      ]
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "test",
+        "test",
+        "tests pass"
+      ],
+      "text": "test",
+      "expected": 0
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "test",
+        "test",
+        "tests pass"
+      ],
+      "text": "tests pass",
+      "expected": 2
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "test",
+        "test",
+        "tests pass"
+      ],
+      "text": "Use “quotes” — daily",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "test",
+        "test",
+        "tests pass"
+      ],
+      "text": "Use \"quotes\" - daily",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "test",
+        "test",
+        "tests pass"
+      ],
+      "text": "x\ny",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "test",
+        "test",
+        "tests pass"
+      ],
+      "text": "x\\ny",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "test",
+        "test",
+        "tests pass"
+      ],
+      "text": "x\r\ny",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "test",
+        "test",
+        "tests pass"
+      ],
+      "text": "x\ry",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "test",
+        "test",
+        "tests pass"
+      ],
+      "text": "  x  y ",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "test",
+        "test",
+        "tests pass"
+      ],
+      "text": "x y",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "test",
+        "test",
+        "tests pass"
+      ],
+      "text": "x\t y",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "test",
+        "test",
+        "tests pass"
+      ],
+      "text": "x\u001cy",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "test",
+        "test",
+        "tests pass"
+      ],
+      "text": "§",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "test",
+        "test",
+        "tests pass"
+      ],
+      "text": "a\n§\nb",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "test",
+        "test",
+        "tests pass"
+      ],
+      "text": "a\r\n§\r\nb",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "test",
+        "test",
+        "tests pass"
+      ],
+      "text": "\n§",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "test",
+        "test",
+        "tests pass"
+      ],
+      "text": "§\n",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "test",
+        "test",
+        "tests pass"
+      ],
+      "text": " x § inline ",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "test",
+        "test",
+        "tests pass"
+      ],
+      "text": "中 文",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "test",
+        "test",
+        "tests pass"
+      ],
+      "text": "日本語—試験",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "test",
+        "test",
+        "tests pass"
+      ],
+      "text": "café",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "test",
+        "test",
+        "tests pass"
+      ],
+      "text": "Straße",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "test",
+        "test",
+        "tests pass"
+      ],
+      "text": "😀",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "test",
+        "test",
+        "tests pass"
+      ],
+      "text": "a—b",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "test",
+        "test",
+        "tests pass"
+      ],
+      "text": "a−b",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "test",
+        "test",
+        "tests pass"
+      ],
+      "text": "a-b",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "test",
+        "test",
+        "tests pass"
+      ],
+      "text": "`abc`",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "test",
+        "test",
+        "tests pass"
+      ],
+      "text": "‘abc’",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "test",
+        "test",
+        "tests pass"
+      ],
+      "text": "\"abc\"",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "test",
+        "test",
+        "tests pass"
+      ],
+      "text": "...",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "test",
+        "test",
+        "tests pass"
+      ],
+      "text": "––",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "test",
+        "test",
+        "tests pass"
+      ],
+      "text": "",
+      "expected": "ambiguous"
+    },
+    {
+      "kind": "final",
+      "entries": [
+        "Use “quotes” — daily",
+        "Use \"quotes\" - daily"
+      ],
+      "expected": [
+        "Use “quotes” — daily",
+        "Use \"quotes\" - daily"
+      ]
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "Use “quotes” — daily",
+        "Use \"quotes\" - daily"
+      ],
+      "text": "test",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "Use “quotes” — daily",
+        "Use \"quotes\" - daily"
+      ],
+      "text": "tests pass",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "Use “quotes” — daily",
+        "Use \"quotes\" - daily"
+      ],
+      "text": "Use “quotes” — daily",
+      "expected": 0
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "Use “quotes” — daily",
+        "Use \"quotes\" - daily"
+      ],
+      "text": "Use \"quotes\" - daily",
+      "expected": 1
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "Use “quotes” — daily",
+        "Use \"quotes\" - daily"
+      ],
+      "text": "x\ny",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "Use “quotes” — daily",
+        "Use \"quotes\" - daily"
+      ],
+      "text": "x\\ny",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "Use “quotes” — daily",
+        "Use \"quotes\" - daily"
+      ],
+      "text": "x\r\ny",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "Use “quotes” — daily",
+        "Use \"quotes\" - daily"
+      ],
+      "text": "x\ry",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "Use “quotes” — daily",
+        "Use \"quotes\" - daily"
+      ],
+      "text": "  x  y ",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "Use “quotes” — daily",
+        "Use \"quotes\" - daily"
+      ],
+      "text": "x y",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "Use “quotes” — daily",
+        "Use \"quotes\" - daily"
+      ],
+      "text": "x\t y",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "Use “quotes” — daily",
+        "Use \"quotes\" - daily"
+      ],
+      "text": "x\u001cy",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "Use “quotes” — daily",
+        "Use \"quotes\" - daily"
+      ],
+      "text": "§",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "Use “quotes” — daily",
+        "Use \"quotes\" - daily"
+      ],
+      "text": "a\n§\nb",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "Use “quotes” — daily",
+        "Use \"quotes\" - daily"
+      ],
+      "text": "a\r\n§\r\nb",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "Use “quotes” — daily",
+        "Use \"quotes\" - daily"
+      ],
+      "text": "\n§",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "Use “quotes” — daily",
+        "Use \"quotes\" - daily"
+      ],
+      "text": "§\n",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "Use “quotes” — daily",
+        "Use \"quotes\" - daily"
+      ],
+      "text": " x § inline ",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "Use “quotes” — daily",
+        "Use \"quotes\" - daily"
+      ],
+      "text": "中 文",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "Use “quotes” — daily",
+        "Use \"quotes\" - daily"
+      ],
+      "text": "日本語—試験",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "Use “quotes” — daily",
+        "Use \"quotes\" - daily"
+      ],
+      "text": "café",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "Use “quotes” — daily",
+        "Use \"quotes\" - daily"
+      ],
+      "text": "Straße",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "Use “quotes” — daily",
+        "Use \"quotes\" - daily"
+      ],
+      "text": "😀",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "Use “quotes” — daily",
+        "Use \"quotes\" - daily"
+      ],
+      "text": "a—b",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "Use “quotes” — daily",
+        "Use \"quotes\" - daily"
+      ],
+      "text": "a−b",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "Use “quotes” — daily",
+        "Use \"quotes\" - daily"
+      ],
+      "text": "a-b",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "Use “quotes” — daily",
+        "Use \"quotes\" - daily"
+      ],
+      "text": "`abc`",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "Use “quotes” — daily",
+        "Use \"quotes\" - daily"
+      ],
+      "text": "‘abc’",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "Use “quotes” — daily",
+        "Use \"quotes\" - daily"
+      ],
+      "text": "\"abc\"",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "Use “quotes” — daily",
+        "Use \"quotes\" - daily"
+      ],
+      "text": "...",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "Use “quotes” — daily",
+        "Use \"quotes\" - daily"
+      ],
+      "text": "––",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "Use “quotes” — daily",
+        "Use \"quotes\" - daily"
+      ],
+      "text": "",
+      "expected": "ambiguous"
+    },
+    {
+      "kind": "final",
+      "entries": [
+        "x\ny",
+        "x\t y",
+        "other"
+      ],
+      "expected": [
+        "x\ny",
+        "x\t y",
+        "other"
+      ]
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "x\ny",
+        "x\t y",
+        "other"
+      ],
+      "text": "test",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "x\ny",
+        "x\t y",
+        "other"
+      ],
+      "text": "tests pass",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "x\ny",
+        "x\t y",
+        "other"
+      ],
+      "text": "Use “quotes” — daily",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "x\ny",
+        "x\t y",
+        "other"
+      ],
+      "text": "Use \"quotes\" - daily",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "x\ny",
+        "x\t y",
+        "other"
+      ],
+      "text": "x\ny",
+      "expected": 0
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "x\ny",
+        "x\t y",
+        "other"
+      ],
+      "text": "x\\ny",
+      "expected": "ambiguous"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "x\ny",
+        "x\t y",
+        "other"
+      ],
+      "text": "x\r\ny",
+      "expected": "ambiguous"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "x\ny",
+        "x\t y",
+        "other"
+      ],
+      "text": "x\ry",
+      "expected": "ambiguous"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "x\ny",
+        "x\t y",
+        "other"
+      ],
+      "text": "  x  y ",
+      "expected": "ambiguous"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "x\ny",
+        "x\t y",
+        "other"
+      ],
+      "text": "x y",
+      "expected": "ambiguous"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "x\ny",
+        "x\t y",
+        "other"
+      ],
+      "text": "x\t y",
+      "expected": 1
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "x\ny",
+        "x\t y",
+        "other"
+      ],
+      "text": "x\u001cy",
+      "expected": "ambiguous"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "x\ny",
+        "x\t y",
+        "other"
+      ],
+      "text": "§",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "x\ny",
+        "x\t y",
+        "other"
+      ],
+      "text": "a\n§\nb",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "x\ny",
+        "x\t y",
+        "other"
+      ],
+      "text": "a\r\n§\r\nb",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "x\ny",
+        "x\t y",
+        "other"
+      ],
+      "text": "\n§",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "x\ny",
+        "x\t y",
+        "other"
+      ],
+      "text": "§\n",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "x\ny",
+        "x\t y",
+        "other"
+      ],
+      "text": " x § inline ",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "x\ny",
+        "x\t y",
+        "other"
+      ],
+      "text": "中 文",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "x\ny",
+        "x\t y",
+        "other"
+      ],
+      "text": "日本語—試験",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "x\ny",
+        "x\t y",
+        "other"
+      ],
+      "text": "café",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "x\ny",
+        "x\t y",
+        "other"
+      ],
+      "text": "Straße",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "x\ny",
+        "x\t y",
+        "other"
+      ],
+      "text": "😀",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "x\ny",
+        "x\t y",
+        "other"
+      ],
+      "text": "a—b",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "x\ny",
+        "x\t y",
+        "other"
+      ],
+      "text": "a−b",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "x\ny",
+        "x\t y",
+        "other"
+      ],
+      "text": "a-b",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "x\ny",
+        "x\t y",
+        "other"
+      ],
+      "text": "`abc`",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "x\ny",
+        "x\t y",
+        "other"
+      ],
+      "text": "‘abc’",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "x\ny",
+        "x\t y",
+        "other"
+      ],
+      "text": "\"abc\"",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "x\ny",
+        "x\t y",
+        "other"
+      ],
+      "text": "...",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "x\ny",
+        "x\t y",
+        "other"
+      ],
+      "text": "––",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "x\ny",
+        "x\t y",
+        "other"
+      ],
+      "text": "",
+      "expected": "ambiguous"
+    },
+    {
+      "kind": "final",
+      "entries": [
+        "日本語—試験",
+        "café",
+        "😀"
+      ],
+      "expected": [
+        "日本語—試験",
+        "café",
+        "😀"
+      ]
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "日本語—試験",
+        "café",
+        "😀"
+      ],
+      "text": "test",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "日本語—試験",
+        "café",
+        "😀"
+      ],
+      "text": "tests pass",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "日本語—試験",
+        "café",
+        "😀"
+      ],
+      "text": "Use “quotes” — daily",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "日本語—試験",
+        "café",
+        "😀"
+      ],
+      "text": "Use \"quotes\" - daily",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "日本語—試験",
+        "café",
+        "😀"
+      ],
+      "text": "x\ny",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "日本語—試験",
+        "café",
+        "😀"
+      ],
+      "text": "x\\ny",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "日本語—試験",
+        "café",
+        "😀"
+      ],
+      "text": "x\r\ny",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "日本語—試験",
+        "café",
+        "😀"
+      ],
+      "text": "x\ry",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "日本語—試験",
+        "café",
+        "😀"
+      ],
+      "text": "  x  y ",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "日本語—試験",
+        "café",
+        "😀"
+      ],
+      "text": "x y",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "日本語—試験",
+        "café",
+        "😀"
+      ],
+      "text": "x\t y",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "日本語—試験",
+        "café",
+        "😀"
+      ],
+      "text": "x\u001cy",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "日本語—試験",
+        "café",
+        "😀"
+      ],
+      "text": "§",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "日本語—試験",
+        "café",
+        "😀"
+      ],
+      "text": "a\n§\nb",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "日本語—試験",
+        "café",
+        "😀"
+      ],
+      "text": "a\r\n§\r\nb",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "日本語—試験",
+        "café",
+        "😀"
+      ],
+      "text": "\n§",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "日本語—試験",
+        "café",
+        "😀"
+      ],
+      "text": "§\n",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "日本語—試験",
+        "café",
+        "😀"
+      ],
+      "text": " x § inline ",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "日本語—試験",
+        "café",
+        "😀"
+      ],
+      "text": "中 文",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "日本語—試験",
+        "café",
+        "😀"
+      ],
+      "text": "日本語—試験",
+      "expected": 0
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "日本語—試験",
+        "café",
+        "😀"
+      ],
+      "text": "café",
+      "expected": 1
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "日本語—試験",
+        "café",
+        "😀"
+      ],
+      "text": "Straße",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "日本語—試験",
+        "café",
+        "😀"
+      ],
+      "text": "😀",
+      "expected": 2
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "日本語—試験",
+        "café",
+        "😀"
+      ],
+      "text": "a—b",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "日本語—試験",
+        "café",
+        "😀"
+      ],
+      "text": "a−b",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "日本語—試験",
+        "café",
+        "😀"
+      ],
+      "text": "a-b",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "日本語—試験",
+        "café",
+        "😀"
+      ],
+      "text": "`abc`",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "日本語—試験",
+        "café",
+        "😀"
+      ],
+      "text": "‘abc’",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "日本語—試験",
+        "café",
+        "😀"
+      ],
+      "text": "\"abc\"",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "日本語—試験",
+        "café",
+        "😀"
+      ],
+      "text": "...",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "日本語—試験",
+        "café",
+        "😀"
+      ],
+      "text": "––",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "日本語—試験",
+        "café",
+        "😀"
+      ],
+      "text": "",
+      "expected": "ambiguous"
+    },
+    {
+      "kind": "final",
+      "entries": [
+        "a—b",
+        "a−b",
+        "a-b"
+      ],
+      "expected": [
+        "a—b",
+        "a−b",
+        "a-b"
+      ]
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "a—b",
+        "a−b",
+        "a-b"
+      ],
+      "text": "test",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "a—b",
+        "a−b",
+        "a-b"
+      ],
+      "text": "tests pass",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "a—b",
+        "a−b",
+        "a-b"
+      ],
+      "text": "Use “quotes” — daily",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "a—b",
+        "a−b",
+        "a-b"
+      ],
+      "text": "Use \"quotes\" - daily",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "a—b",
+        "a−b",
+        "a-b"
+      ],
+      "text": "x\ny",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "a—b",
+        "a−b",
+        "a-b"
+      ],
+      "text": "x\\ny",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "a—b",
+        "a−b",
+        "a-b"
+      ],
+      "text": "x\r\ny",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "a—b",
+        "a−b",
+        "a-b"
+      ],
+      "text": "x\ry",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "a—b",
+        "a−b",
+        "a-b"
+      ],
+      "text": "  x  y ",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "a—b",
+        "a−b",
+        "a-b"
+      ],
+      "text": "x y",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "a—b",
+        "a−b",
+        "a-b"
+      ],
+      "text": "x\t y",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "a—b",
+        "a−b",
+        "a-b"
+      ],
+      "text": "x\u001cy",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "a—b",
+        "a−b",
+        "a-b"
+      ],
+      "text": "§",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "a—b",
+        "a−b",
+        "a-b"
+      ],
+      "text": "a\n§\nb",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "a—b",
+        "a−b",
+        "a-b"
+      ],
+      "text": "a\r\n§\r\nb",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "a—b",
+        "a−b",
+        "a-b"
+      ],
+      "text": "\n§",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "a—b",
+        "a−b",
+        "a-b"
+      ],
+      "text": "§\n",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "a—b",
+        "a−b",
+        "a-b"
+      ],
+      "text": " x § inline ",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "a—b",
+        "a−b",
+        "a-b"
+      ],
+      "text": "中 文",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "a—b",
+        "a−b",
+        "a-b"
+      ],
+      "text": "日本語—試験",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "a—b",
+        "a−b",
+        "a-b"
+      ],
+      "text": "café",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "a—b",
+        "a−b",
+        "a-b"
+      ],
+      "text": "Straße",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "a—b",
+        "a−b",
+        "a-b"
+      ],
+      "text": "😀",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "a—b",
+        "a−b",
+        "a-b"
+      ],
+      "text": "a—b",
+      "expected": 0
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "a—b",
+        "a−b",
+        "a-b"
+      ],
+      "text": "a−b",
+      "expected": 1
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "a—b",
+        "a−b",
+        "a-b"
+      ],
+      "text": "a-b",
+      "expected": 2
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "a—b",
+        "a−b",
+        "a-b"
+      ],
+      "text": "`abc`",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "a—b",
+        "a−b",
+        "a-b"
+      ],
+      "text": "‘abc’",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "a—b",
+        "a−b",
+        "a-b"
+      ],
+      "text": "\"abc\"",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "a—b",
+        "a−b",
+        "a-b"
+      ],
+      "text": "...",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "a—b",
+        "a−b",
+        "a-b"
+      ],
+      "text": "––",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "a—b",
+        "a−b",
+        "a-b"
+      ],
+      "text": "",
+      "expected": "ambiguous"
+    },
+    {
+      "kind": "final",
+      "entries": [
+        "...",
+        "––"
+      ],
+      "expected": [
+        "...",
+        "––"
+      ]
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "...",
+        "––"
+      ],
+      "text": "test",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "...",
+        "––"
+      ],
+      "text": "tests pass",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "...",
+        "––"
+      ],
+      "text": "Use “quotes” — daily",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "...",
+        "––"
+      ],
+      "text": "Use \"quotes\" - daily",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "...",
+        "––"
+      ],
+      "text": "x\ny",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "...",
+        "––"
+      ],
+      "text": "x\\ny",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "...",
+        "––"
+      ],
+      "text": "x\r\ny",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "...",
+        "––"
+      ],
+      "text": "x\ry",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "...",
+        "––"
+      ],
+      "text": "  x  y ",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "...",
+        "––"
+      ],
+      "text": "x y",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "...",
+        "––"
+      ],
+      "text": "x\t y",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "...",
+        "––"
+      ],
+      "text": "x\u001cy",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "...",
+        "––"
+      ],
+      "text": "§",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "...",
+        "––"
+      ],
+      "text": "a\n§\nb",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "...",
+        "––"
+      ],
+      "text": "a\r\n§\r\nb",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "...",
+        "––"
+      ],
+      "text": "\n§",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "...",
+        "––"
+      ],
+      "text": "§\n",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "...",
+        "––"
+      ],
+      "text": " x § inline ",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "...",
+        "––"
+      ],
+      "text": "中 文",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "...",
+        "––"
+      ],
+      "text": "日本語—試験",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "...",
+        "––"
+      ],
+      "text": "café",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "...",
+        "––"
+      ],
+      "text": "Straße",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "...",
+        "––"
+      ],
+      "text": "😀",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "...",
+        "––"
+      ],
+      "text": "a—b",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "...",
+        "––"
+      ],
+      "text": "a−b",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "...",
+        "––"
+      ],
+      "text": "a-b",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "...",
+        "––"
+      ],
+      "text": "`abc`",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "...",
+        "––"
+      ],
+      "text": "‘abc’",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "...",
+        "––"
+      ],
+      "text": "\"abc\"",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "...",
+        "––"
+      ],
+      "text": "...",
+      "expected": 0
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "...",
+        "––"
+      ],
+      "text": "––",
+      "expected": 1
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "...",
+        "––"
+      ],
+      "text": "",
+      "expected": "ambiguous"
+    },
+    {
+      "kind": "final",
+      "entries": [
+        "prefix test suffix",
+        "another test"
+      ],
+      "expected": [
+        "prefix test suffix",
+        "another test"
+      ]
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "prefix test suffix",
+        "another test"
+      ],
+      "text": "test",
+      "expected": "ambiguous"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "prefix test suffix",
+        "another test"
+      ],
+      "text": "tests pass",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "prefix test suffix",
+        "another test"
+      ],
+      "text": "Use “quotes” — daily",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "prefix test suffix",
+        "another test"
+      ],
+      "text": "Use \"quotes\" - daily",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "prefix test suffix",
+        "another test"
+      ],
+      "text": "x\ny",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "prefix test suffix",
+        "another test"
+      ],
+      "text": "x\\ny",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "prefix test suffix",
+        "another test"
+      ],
+      "text": "x\r\ny",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "prefix test suffix",
+        "another test"
+      ],
+      "text": "x\ry",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "prefix test suffix",
+        "another test"
+      ],
+      "text": "  x  y ",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "prefix test suffix",
+        "another test"
+      ],
+      "text": "x y",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "prefix test suffix",
+        "another test"
+      ],
+      "text": "x\t y",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "prefix test suffix",
+        "another test"
+      ],
+      "text": "x\u001cy",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "prefix test suffix",
+        "another test"
+      ],
+      "text": "§",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "prefix test suffix",
+        "another test"
+      ],
+      "text": "a\n§\nb",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "prefix test suffix",
+        "another test"
+      ],
+      "text": "a\r\n§\r\nb",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "prefix test suffix",
+        "another test"
+      ],
+      "text": "\n§",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "prefix test suffix",
+        "another test"
+      ],
+      "text": "§\n",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "prefix test suffix",
+        "another test"
+      ],
+      "text": " x § inline ",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "prefix test suffix",
+        "another test"
+      ],
+      "text": "中 文",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "prefix test suffix",
+        "another test"
+      ],
+      "text": "日本語—試験",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "prefix test suffix",
+        "another test"
+      ],
+      "text": "café",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "prefix test suffix",
+        "another test"
+      ],
+      "text": "Straße",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "prefix test suffix",
+        "another test"
+      ],
+      "text": "😀",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "prefix test suffix",
+        "another test"
+      ],
+      "text": "a—b",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "prefix test suffix",
+        "another test"
+      ],
+      "text": "a−b",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "prefix test suffix",
+        "another test"
+      ],
+      "text": "a-b",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "prefix test suffix",
+        "another test"
+      ],
+      "text": "`abc`",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "prefix test suffix",
+        "another test"
+      ],
+      "text": "‘abc’",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "prefix test suffix",
+        "another test"
+      ],
+      "text": "\"abc\"",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "prefix test suffix",
+        "another test"
+      ],
+      "text": "...",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "prefix test suffix",
+        "another test"
+      ],
+      "text": "––",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "prefix test suffix",
+        "another test"
+      ],
+      "text": "",
+      "expected": "ambiguous"
+    },
+    {
+      "kind": "final",
+      "entries": [
+        "before",
+        "§",
+        "after"
+      ],
+      "expected": [
+        "before",
+        "§",
+        "after"
+      ]
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "before",
+        "§",
+        "after"
+      ],
+      "text": "test",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "before",
+        "§",
+        "after"
+      ],
+      "text": "tests pass",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "before",
+        "§",
+        "after"
+      ],
+      "text": "Use “quotes” — daily",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "before",
+        "§",
+        "after"
+      ],
+      "text": "Use \"quotes\" - daily",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "before",
+        "§",
+        "after"
+      ],
+      "text": "x\ny",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "before",
+        "§",
+        "after"
+      ],
+      "text": "x\\ny",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "before",
+        "§",
+        "after"
+      ],
+      "text": "x\r\ny",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "before",
+        "§",
+        "after"
+      ],
+      "text": "x\ry",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "before",
+        "§",
+        "after"
+      ],
+      "text": "  x  y ",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "before",
+        "§",
+        "after"
+      ],
+      "text": "x y",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "before",
+        "§",
+        "after"
+      ],
+      "text": "x\t y",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "before",
+        "§",
+        "after"
+      ],
+      "text": "x\u001cy",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "before",
+        "§",
+        "after"
+      ],
+      "text": "§",
+      "expected": 1
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "before",
+        "§",
+        "after"
+      ],
+      "text": "a\n§\nb",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "before",
+        "§",
+        "after"
+      ],
+      "text": "a\r\n§\r\nb",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "before",
+        "§",
+        "after"
+      ],
+      "text": "\n§",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "before",
+        "§",
+        "after"
+      ],
+      "text": "§\n",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "before",
+        "§",
+        "after"
+      ],
+      "text": " x § inline ",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "before",
+        "§",
+        "after"
+      ],
+      "text": "中 文",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "before",
+        "§",
+        "after"
+      ],
+      "text": "日本語—試験",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "before",
+        "§",
+        "after"
+      ],
+      "text": "café",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "before",
+        "§",
+        "after"
+      ],
+      "text": "Straße",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "before",
+        "§",
+        "after"
+      ],
+      "text": "😀",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "before",
+        "§",
+        "after"
+      ],
+      "text": "a—b",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "before",
+        "§",
+        "after"
+      ],
+      "text": "a−b",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "before",
+        "§",
+        "after"
+      ],
+      "text": "a-b",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "before",
+        "§",
+        "after"
+      ],
+      "text": "`abc`",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "before",
+        "§",
+        "after"
+      ],
+      "text": "‘abc’",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "before",
+        "§",
+        "after"
+      ],
+      "text": "\"abc\"",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "before",
+        "§",
+        "after"
+      ],
+      "text": "...",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "before",
+        "§",
+        "after"
+      ],
+      "text": "––",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "before",
+        "§",
+        "after"
+      ],
+      "text": "",
+      "expected": "ambiguous"
+    },
+    {
+      "kind": "final",
+      "entries": [
+        "a\r\nb",
+        "a\nb"
+      ],
+      "expected": [
+        "a\nb"
+      ]
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "a\r\nb",
+        "a\nb"
+      ],
+      "text": "test",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "a\r\nb",
+        "a\nb"
+      ],
+      "text": "tests pass",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "a\r\nb",
+        "a\nb"
+      ],
+      "text": "Use “quotes” — daily",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "a\r\nb",
+        "a\nb"
+      ],
+      "text": "Use \"quotes\" - daily",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "a\r\nb",
+        "a\nb"
+      ],
+      "text": "x\ny",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "a\r\nb",
+        "a\nb"
+      ],
+      "text": "x\\ny",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "a\r\nb",
+        "a\nb"
+      ],
+      "text": "x\r\ny",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "a\r\nb",
+        "a\nb"
+      ],
+      "text": "x\ry",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "a\r\nb",
+        "a\nb"
+      ],
+      "text": "  x  y ",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "a\r\nb",
+        "a\nb"
+      ],
+      "text": "x y",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "a\r\nb",
+        "a\nb"
+      ],
+      "text": "x\t y",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "a\r\nb",
+        "a\nb"
+      ],
+      "text": "x\u001cy",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "a\r\nb",
+        "a\nb"
+      ],
+      "text": "§",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "a\r\nb",
+        "a\nb"
+      ],
+      "text": "a\n§\nb",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "a\r\nb",
+        "a\nb"
+      ],
+      "text": "a\r\n§\r\nb",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "a\r\nb",
+        "a\nb"
+      ],
+      "text": "\n§",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "a\r\nb",
+        "a\nb"
+      ],
+      "text": "§\n",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "a\r\nb",
+        "a\nb"
+      ],
+      "text": " x § inline ",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "a\r\nb",
+        "a\nb"
+      ],
+      "text": "中 文",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "a\r\nb",
+        "a\nb"
+      ],
+      "text": "日本語—試験",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "a\r\nb",
+        "a\nb"
+      ],
+      "text": "café",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "a\r\nb",
+        "a\nb"
+      ],
+      "text": "Straße",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "a\r\nb",
+        "a\nb"
+      ],
+      "text": "😀",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "a\r\nb",
+        "a\nb"
+      ],
+      "text": "a—b",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "a\r\nb",
+        "a\nb"
+      ],
+      "text": "a−b",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "a\r\nb",
+        "a\nb"
+      ],
+      "text": "a-b",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "a\r\nb",
+        "a\nb"
+      ],
+      "text": "`abc`",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "a\r\nb",
+        "a\nb"
+      ],
+      "text": "‘abc’",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "a\r\nb",
+        "a\nb"
+      ],
+      "text": "\"abc\"",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "a\r\nb",
+        "a\nb"
+      ],
+      "text": "...",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "a\r\nb",
+        "a\nb"
+      ],
+      "text": "––",
+      "expected": "missing"
+    },
+    {
+      "kind": "match",
+      "entries": [
+        "a\r\nb",
+        "a\nb"
+      ],
+      "text": "",
+      "expected": "ambiguous"
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "x\ny",
+        "x\ny"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "x\ny",
+        "x\\ny"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "x\ny",
+        "x\r\ny"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "x\ny",
+        "x\ry"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "x\ny",
+        "  x  y "
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "x\ny",
+        "x y"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "x\ny",
+        "x\t y"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "x\ny",
+        "x\u001cy"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "x\ny",
+        "§"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "x\ny",
+        "a\n§\nb"
+      ],
+      "expected": false
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "x\ny",
+        "a\r\n§\r\nb"
+      ],
+      "expected": false
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "x\ny",
+        "\n§"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "x\ny",
+        "§\n"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "x\ny",
+        " x § inline "
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "x\ny",
+        "中 文"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "x\\ny",
+        "x\ny"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "x\\ny",
+        "x\\ny"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "x\\ny",
+        "x\r\ny"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "x\\ny",
+        "x\ry"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "x\\ny",
+        "  x  y "
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "x\\ny",
+        "x y"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "x\\ny",
+        "x\t y"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "x\\ny",
+        "x\u001cy"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "x\\ny",
+        "§"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "x\\ny",
+        "a\n§\nb"
+      ],
+      "expected": false
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "x\\ny",
+        "a\r\n§\r\nb"
+      ],
+      "expected": false
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "x\\ny",
+        "\n§"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "x\\ny",
+        "§\n"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "x\\ny",
+        " x § inline "
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "x\\ny",
+        "中 文"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "x\r\ny",
+        "x\ny"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "x\r\ny",
+        "x\\ny"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "x\r\ny",
+        "x\r\ny"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "x\r\ny",
+        "x\ry"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "x\r\ny",
+        "  x  y "
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "x\r\ny",
+        "x y"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "x\r\ny",
+        "x\t y"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "x\r\ny",
+        "x\u001cy"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "x\r\ny",
+        "§"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "x\r\ny",
+        "a\n§\nb"
+      ],
+      "expected": false
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "x\r\ny",
+        "a\r\n§\r\nb"
+      ],
+      "expected": false
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "x\r\ny",
+        "\n§"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "x\r\ny",
+        "§\n"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "x\r\ny",
+        " x § inline "
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "x\r\ny",
+        "中 文"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "x\ry",
+        "x\ny"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "x\ry",
+        "x\\ny"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "x\ry",
+        "x\r\ny"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "x\ry",
+        "x\ry"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "x\ry",
+        "  x  y "
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "x\ry",
+        "x y"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "x\ry",
+        "x\t y"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "x\ry",
+        "x\u001cy"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "x\ry",
+        "§"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "x\ry",
+        "a\n§\nb"
+      ],
+      "expected": false
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "x\ry",
+        "a\r\n§\r\nb"
+      ],
+      "expected": false
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "x\ry",
+        "\n§"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "x\ry",
+        "§\n"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "x\ry",
+        " x § inline "
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "x\ry",
+        "中 文"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "  x  y ",
+        "x\ny"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "  x  y ",
+        "x\\ny"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "  x  y ",
+        "x\r\ny"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "  x  y ",
+        "x\ry"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "  x  y ",
+        "  x  y "
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "  x  y ",
+        "x y"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "  x  y ",
+        "x\t y"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "  x  y ",
+        "x\u001cy"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "  x  y ",
+        "§"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "  x  y ",
+        "a\n§\nb"
+      ],
+      "expected": false
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "  x  y ",
+        "a\r\n§\r\nb"
+      ],
+      "expected": false
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "  x  y ",
+        "\n§"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "  x  y ",
+        "§\n"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "  x  y ",
+        " x § inline "
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "  x  y ",
+        "中 文"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "x y",
+        "x\ny"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "x y",
+        "x\\ny"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "x y",
+        "x\r\ny"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "x y",
+        "x\ry"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "x y",
+        "  x  y "
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "x y",
+        "x y"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "x y",
+        "x\t y"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "x y",
+        "x\u001cy"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "x y",
+        "§"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "x y",
+        "a\n§\nb"
+      ],
+      "expected": false
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "x y",
+        "a\r\n§\r\nb"
+      ],
+      "expected": false
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "x y",
+        "\n§"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "x y",
+        "§\n"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "x y",
+        " x § inline "
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "x y",
+        "中 文"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "x\t y",
+        "x\ny"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "x\t y",
+        "x\\ny"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "x\t y",
+        "x\r\ny"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "x\t y",
+        "x\ry"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "x\t y",
+        "  x  y "
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "x\t y",
+        "x y"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "x\t y",
+        "x\t y"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "x\t y",
+        "x\u001cy"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "x\t y",
+        "§"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "x\t y",
+        "a\n§\nb"
+      ],
+      "expected": false
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "x\t y",
+        "a\r\n§\r\nb"
+      ],
+      "expected": false
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "x\t y",
+        "\n§"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "x\t y",
+        "§\n"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "x\t y",
+        " x § inline "
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "x\t y",
+        "中 文"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "x\u001cy",
+        "x\ny"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "x\u001cy",
+        "x\\ny"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "x\u001cy",
+        "x\r\ny"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "x\u001cy",
+        "x\ry"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "x\u001cy",
+        "  x  y "
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "x\u001cy",
+        "x y"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "x\u001cy",
+        "x\t y"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "x\u001cy",
+        "x\u001cy"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "x\u001cy",
+        "§"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "x\u001cy",
+        "a\n§\nb"
+      ],
+      "expected": false
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "x\u001cy",
+        "a\r\n§\r\nb"
+      ],
+      "expected": false
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "x\u001cy",
+        "\n§"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "x\u001cy",
+        "§\n"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "x\u001cy",
+        " x § inline "
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "x\u001cy",
+        "中 文"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "§",
+        "x\ny"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "§",
+        "x\\ny"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "§",
+        "x\r\ny"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "§",
+        "x\ry"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "§",
+        "  x  y "
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "§",
+        "x y"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "§",
+        "x\t y"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "§",
+        "x\u001cy"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "§",
+        "§"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "§",
+        "a\n§\nb"
+      ],
+      "expected": false
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "§",
+        "a\r\n§\r\nb"
+      ],
+      "expected": false
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "§",
+        "\n§"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "§",
+        "§\n"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "§",
+        " x § inline "
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "§",
+        "中 文"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "a\n§\nb",
+        "x\ny"
+      ],
+      "expected": false
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "a\n§\nb",
+        "x\\ny"
+      ],
+      "expected": false
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "a\n§\nb",
+        "x\r\ny"
+      ],
+      "expected": false
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "a\n§\nb",
+        "x\ry"
+      ],
+      "expected": false
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "a\n§\nb",
+        "  x  y "
+      ],
+      "expected": false
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "a\n§\nb",
+        "x y"
+      ],
+      "expected": false
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "a\n§\nb",
+        "x\t y"
+      ],
+      "expected": false
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "a\n§\nb",
+        "x\u001cy"
+      ],
+      "expected": false
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "a\n§\nb",
+        "§"
+      ],
+      "expected": false
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "a\n§\nb",
+        "a\n§\nb"
+      ],
+      "expected": false
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "a\n§\nb",
+        "a\r\n§\r\nb"
+      ],
+      "expected": false
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "a\n§\nb",
+        "\n§"
+      ],
+      "expected": false
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "a\n§\nb",
+        "§\n"
+      ],
+      "expected": false
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "a\n§\nb",
+        " x § inline "
+      ],
+      "expected": false
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "a\n§\nb",
+        "中 文"
+      ],
+      "expected": false
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "a\r\n§\r\nb",
+        "x\ny"
+      ],
+      "expected": false
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "a\r\n§\r\nb",
+        "x\\ny"
+      ],
+      "expected": false
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "a\r\n§\r\nb",
+        "x\r\ny"
+      ],
+      "expected": false
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "a\r\n§\r\nb",
+        "x\ry"
+      ],
+      "expected": false
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "a\r\n§\r\nb",
+        "  x  y "
+      ],
+      "expected": false
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "a\r\n§\r\nb",
+        "x y"
+      ],
+      "expected": false
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "a\r\n§\r\nb",
+        "x\t y"
+      ],
+      "expected": false
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "a\r\n§\r\nb",
+        "x\u001cy"
+      ],
+      "expected": false
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "a\r\n§\r\nb",
+        "§"
+      ],
+      "expected": false
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "a\r\n§\r\nb",
+        "a\n§\nb"
+      ],
+      "expected": false
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "a\r\n§\r\nb",
+        "a\r\n§\r\nb"
+      ],
+      "expected": false
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "a\r\n§\r\nb",
+        "\n§"
+      ],
+      "expected": false
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "a\r\n§\r\nb",
+        "§\n"
+      ],
+      "expected": false
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "a\r\n§\r\nb",
+        " x § inline "
+      ],
+      "expected": false
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "a\r\n§\r\nb",
+        "中 文"
+      ],
+      "expected": false
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "\n§",
+        "x\ny"
+      ],
+      "expected": false
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "\n§",
+        "x\\ny"
+      ],
+      "expected": false
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "\n§",
+        "x\r\ny"
+      ],
+      "expected": false
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "\n§",
+        "x\ry"
+      ],
+      "expected": false
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "\n§",
+        "  x  y "
+      ],
+      "expected": false
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "\n§",
+        "x y"
+      ],
+      "expected": false
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "\n§",
+        "x\t y"
+      ],
+      "expected": false
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "\n§",
+        "x\u001cy"
+      ],
+      "expected": false
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "\n§",
+        "§"
+      ],
+      "expected": false
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "\n§",
+        "a\n§\nb"
+      ],
+      "expected": false
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "\n§",
+        "a\r\n§\r\nb"
+      ],
+      "expected": false
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "\n§",
+        "\n§"
+      ],
+      "expected": false
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "\n§",
+        "§\n"
+      ],
+      "expected": false
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "\n§",
+        " x § inline "
+      ],
+      "expected": false
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "\n§",
+        "中 文"
+      ],
+      "expected": false
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "§\n",
+        "x\ny"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "§\n",
+        "x\\ny"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "§\n",
+        "x\r\ny"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "§\n",
+        "x\ry"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "§\n",
+        "  x  y "
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "§\n",
+        "x y"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "§\n",
+        "x\t y"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "§\n",
+        "x\u001cy"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "§\n",
+        "§"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "§\n",
+        "a\n§\nb"
+      ],
+      "expected": false
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "§\n",
+        "a\r\n§\r\nb"
+      ],
+      "expected": false
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "§\n",
+        "\n§"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "§\n",
+        "§\n"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "§\n",
+        " x § inline "
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "§\n",
+        "中 文"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        " x § inline ",
+        "x\ny"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        " x § inline ",
+        "x\\ny"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        " x § inline ",
+        "x\r\ny"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        " x § inline ",
+        "x\ry"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        " x § inline ",
+        "  x  y "
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        " x § inline ",
+        "x y"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        " x § inline ",
+        "x\t y"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        " x § inline ",
+        "x\u001cy"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        " x § inline ",
+        "§"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        " x § inline ",
+        "a\n§\nb"
+      ],
+      "expected": false
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        " x § inline ",
+        "a\r\n§\r\nb"
+      ],
+      "expected": false
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        " x § inline ",
+        "\n§"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        " x § inline ",
+        "§\n"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        " x § inline ",
+        " x § inline "
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        " x § inline ",
+        "中 文"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "中 文",
+        "x\ny"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "中 文",
+        "x\\ny"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "中 文",
+        "x\r\ny"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "中 文",
+        "x\ry"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "中 文",
+        "  x  y "
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "中 文",
+        "x y"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "中 文",
+        "x\t y"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "中 文",
+        "x\u001cy"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "中 文",
+        "§"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "中 文",
+        "a\n§\nb"
+      ],
+      "expected": false
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "中 文",
+        "a\r\n§\r\nb"
+      ],
+      "expected": false
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "中 文",
+        "\n§"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "中 文",
+        "§\n"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "中 文",
+        " x § inline "
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "中 文",
+        "中 文"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "test"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "tests pass"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "Use “quotes” — daily"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "Use \"quotes\" - daily"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "x\ny"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "x\\ny"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "x\r\ny"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "x\ry"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "  x  y "
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "x y"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "x\t y"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "x\u001cy"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "§"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "a\n§\nb"
+      ],
+      "expected": false
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "a\r\n§\r\nb"
+      ],
+      "expected": false
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "\n§"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "§\n"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        " x § inline "
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "中 文"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "日本語—試験"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "café"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "Straße"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "😀"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "a—b"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "a−b"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "a-b"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "`abc`"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "‘abc’"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "\"abc\""
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "..."
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        "––"
+      ],
+      "expected": true
+    },
+    {
+      "kind": "separator",
+      "entries": [
+        ""
+      ],
+      "expected": true
+    }
+  ]
+}

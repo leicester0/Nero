@@ -204,7 +204,7 @@ fn overlaps(a: &Path, b: &Path) -> bool {
 mod unix {
     use super::*;
     use rustix::fd::OwnedFd;
-    use rustix::fs::{self, FlockOperation, Mode, OFlags};
+    use rustix::fs::{self, Mode, OFlags};
     use std::fs::File;
     use std::io::{Read, Write};
     use std::os::unix::fs::MetadataExt;
@@ -393,7 +393,8 @@ mod unix {
                 self.profile.owner,
             )?
             .ok_or(ProjectError::Unavailable)?;
-            io(fs::flock(&lock, FlockOperation::NonBlockingLockExclusive))?;
+            let _guard = crate::profile_lock::ProfileLock::acquire(lock).map_err(|_| ProjectError::Unavailable)?;
+            if proposal.reviewed_at.elapsed() > std::time::Duration::from_secs(300) { return Err(ProjectError::Conflict); }
             let record = proposal.record;
             if self.validate_project(&record.path)? != record.identity
                 || directory_identity(&self.directory()?)? != self.profile
@@ -707,6 +708,7 @@ mod tests {
         let review = store.review("project-l", "Project L", &f.other).unwrap();
         assert!(store.register_reviewed(review).is_err());
         assert_eq!(fs::read(f.home.join(FILE)).unwrap(), baseline);
+        rfs::flock(&lock, FlockOperation::Unlock).unwrap();
         drop(lock);
         let mut review = store.review("project-l", "Project L", &f.other).unwrap();
         review.reviewed_at = std::time::Instant::now() - std::time::Duration::from_secs(301);

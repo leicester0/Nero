@@ -4722,7 +4722,11 @@ impl AgentLoop {
                         parent_budget_remaining_usd,
                     };
                     let output = orch.execute(req).await;
-                    orchestrated.push(ToolResult::ok(&tc.id, output));
+                    let completed = serde_json::from_str::<Value>(&output).ok()
+                        .and_then(|v| v.get("status").and_then(Value::as_str).map(|s| s == "completed"))
+                        .unwrap_or(false);
+                    orchestrated.push(if completed { ToolResult::ok(&tc.id, output) }
+                        else { ToolResult::err(&tc.id, output) });
                     continue;
                 }
             }

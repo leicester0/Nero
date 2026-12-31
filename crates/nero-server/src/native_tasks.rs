@@ -1,0 +1,291 @@
+//! Read-only owner's planning board projection. No task mutation, worker
+//! readiness probe, Git command, project content read, or background scan.
+//! The owner chooses the registered project explicitly in a conversation.
+//! The board remains planning metadata; nothing authorizes execution.
+use nero_agent::session_scope::{snapshot_http_session, SessionDbIdentity};
+use nero_config::project_registry::{ProjectStatus, ProjectStore, ProjectSummary};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+const CHOICE_TTL: Duration = Duration::from_secs(120);
+pub const SNAPSHOT_TTL: Duration = Duration::from_secs(60);
+
+#[derive(Clone)]
+pub struct TaskChoice {
+    pub id: String,
+    pub name: String,
+}
+#[derive(Clone)]
+pub struct TaskRow {
+    pub id: String,
+    pub title: String,
+    pub role: &'static str,
+    pub state: &'static str,
+    pub dependency_count: usize,
+}
+#[derive(Clone)]
+pub struct TaskSnapshot {
+    pub project_id: String,
+    pub project_name: String,
+    pub rows: Vec<TaskRow>,
+}
+#[derive(Clone)]
+struct Scope {
+    home: PathBuf,
+    session: String,
+    db: SessionDbIdentity,
+    revision: [u8; 32],
+}
+impl Scope {
+    fn capture(home: &Path, session: &str) -> Result<Self, &'static str> {
+        let snapshot = snapshot_http_session(home, session)
+            .map_err(|_| "Selected conversation unavailable.")?;
+        Ok(Self {
+            home: home.to_path_buf(),
+            session: session.into(),
+            db: snapshot.identity,
+            revision: snapshot.revision,
+        })
+    }
+    fn validate(&self, home: &Path, session: &str) -> Result<(), &'static str> {
+        if self.home != home || self.session != session {
+            return Err("Selected conversation changed.");
+        }
+        let snapshot = snapshot_http_session(home, session)
+            .map_err(|_| "Selected conversation unavailable.")?;
+        if self.db != snapshot.identity || self.revision != snapshot.revision {
+            return Err("Selected conversation changed.");
+        }
+        Ok(())
+    }
+}
+/// An explicit project chooser; no raw paths in its projection. One-use choice
+/// snapshot is bound to exact owner-local conversation and project registry.
+pub struct TaskSelection {
+    scope: Scope,
+    projects: Vec<ProjectSummary>,
+    expires: Instant,
+}
+impl TaskSelection {
+    pub fn choose(home: &Path, session: &str) -> Result<Self, &'static str> {
+        let scope = Scope::capture(home, session)?;
+        let projects = ProjectStore::open(home)
+            .and_then(|s| s.list())
+            .map_err(|_| "Project registry unavailable.")?
+            .into_iter()
+            .filter(|p| p.status == ProjectStatus::Ready)
+            .collect();
+        scope.validate(home, session)?;
+        Ok(Self {
+            scope,
+            projects,
+            expires: Instant::now() + CHOICE_TTL,
+        })
+    }
+    pub fn choices(&self) -> Vec<TaskChoice> {
+        self.projects
+            .iter()
+            .map(|p| TaskChoice {
+                id: p.id.clone(),
+                name: p.name.clone(),
+            })
+            .collect()
+    }
+    pub fn expires(&self) -> Instant {
+        self.expires
+    }
+    #[cfg(unix)]
+    pub fn load(
+        self,
+        home: &Path,
+        session: &str,
+        project: &str,
+    ) -> Result<TaskSnapshot, &'static str> {
+        if self.expires <= Instant::now() {
+            return Err("Project selection expired.");
+        }
+        self.scope.validate(home, session)?;
+        let chosen = self
+            .projects
+            .iter()
+            .find(|p| p.id == project)
+            .ok_or("Project selection not accepted.")?;
+        let store = ProjectStore::open(home).map_err(|_| "Project registry unavailable.")?;
+        let current = store
+            .status(project)
+            .map_err(|_| "Project selection unavailable.")?;
+        if &current != chosen {
+            return Err("Project registration changed.");
+        }
+        let tasks = store
+            .list_project_tasks(project)
+            .map_err(|_| "Owner task board unavailable.")?;
+        // Only owner-approved planning metadata, never worker paths, raw
+        // description, commit IDs, evidence digests, or execution flags.
+        use nero_config::project_registry::{TaskRole, TaskState};
+        let rows = tasks
+            .into_iter()
+            .map(|task| TaskRow {
+                id: task.plan.id,
+                title: task.plan.title,
+                role: match task.plan.role {
+                    TaskRole::Developer => "Developer",
+                    TaskRole::Tester => "Tester",
+                    TaskRole::Reviewer => "Reviewer",
+                },
+                state: match task.state {
+                    TaskState::Proposed => "Planned",
+                    TaskState::PlanReviewed => "Approved for planning",
+                    TaskState::OwnerRecordedComplete => "Owner-recorded evidence",
+                    TaskState::Cancelled => "Cancelled",
+                },
+                dependency_count: task.plan.dependencies.len(),
+            })
+            .collect();
+        if store
+            .status(project)
+            .map_err(|_| "Project selection unavailable.")?
+            != current
+        {
+            return Err("Project registration changed.");
+        }
+        self.scope.validate(home, session)?;
+        if self.expires <= Instant::now() {
+            return Err("Project selection expired.");
+        }
+        Ok(TaskSnapshot {
+            project_id: current.id,
+            project_name: current.name,
+            rows,
+        })
+    }
+    #[cfg(not(unix))]
+    pub fn load(
+        self,
+        _home: &Path,
+        _session: &str,
+        _project: &str,
+    ) -> Result<TaskSnapshot, &'static str> {
+        Err("Owner task board unavailable on this platform.")
+    }
+}
+
+/// Web one-use in-memory flow; no paths, session/profile or project ID supplied
+/// by a form. The host token is consumed even if forged or stale.
+pub(crate) struct TaskWebChoice {
+    pub token: String,
+    pub choice: TaskChoice,
+}
+pub(crate) enum TaskView {
+    Start { token: String },
+    Choose { choices: Vec<TaskWebChoice> },
+    Snapshot(TaskSnapshot),
+}
+enum Phase {
+    Start {
+        token: String,
+    },
+    Choose {
+        selection: TaskSelection,
+        ids: Vec<(String, String)>,
+    },
+}
+struct Pending {
+    scope: Scope,
+    tabs: Vec<i64>,
+    active: Option<i64>,
+    expires: Instant,
+    phase: Phase,
+}
+#[derive(Default)]
+pub(crate) struct Flow {
+    pending: Option<Pending>,
+}
+impl Flow {
+    pub fn clear(&mut self) {
+        self.pending = None;
+    }
+    pub fn begin(
+        &mut self,
+        home: &Path,
+        session: &str,
+        tabs: Vec<i64>,
+        active: Option<i64>,
+    ) -> Result<TaskView, &'static str> {
+        let scope = Scope::capture(home, session)?;
+        let token = uuid::Uuid::new_v4().to_string();
+        self.pending = Some(Pending {
+            scope,
+            tabs,
+            active,
+            expires: Instant::now() + CHOICE_TTL,
+            phase: Phase::Start {
+                token: token.clone(),
+            },
+        });
+        Ok(TaskView::Start { token })
+    }
+    fn take(&mut self, home: &Path, session: &str) -> Result<Pending, &'static str> {
+        let p = self.pending.take().ok_or("No project selection pending.")?;
+        if p.expires <= Instant::now() {
+            return Err("Project selection expired.");
+        }
+        p.scope.validate(home, session)?;
+        Ok(p)
+    }
+    pub fn choose(
+        &mut self,
+        home: &Path,
+        session: &str,
+        token: &str,
+    ) -> Result<(Vec<i64>, Option<i64>, TaskView), &'static str> {
+        let pending = self.take(home, session)?;
+        let Phase::Start { token: expected } = pending.phase else {
+            return Err("Project selection not accepted.");
+        };
+        if expected != token {
+            return Err("Project selection not accepted.");
+        }
+        let selection = TaskSelection::choose(home, session)?;
+        pending.scope.validate(home, session)?;
+        let mut ids = Vec::new();
+        let choices = selection
+            .choices()
+            .into_iter()
+            .map(|choice| {
+                let token = uuid::Uuid::new_v4().to_string();
+                ids.push((token.clone(), choice.id.clone()));
+                TaskWebChoice { token, choice }
+            })
+            .collect();
+        let tabs = pending.tabs.clone();
+        let active = pending.active;
+        self.pending = Some(Pending {
+            scope: pending.scope,
+            tabs: pending.tabs,
+            active,
+            expires: Instant::now() + CHOICE_TTL,
+            phase: Phase::Choose { selection, ids },
+        });
+        Ok((tabs, active, TaskView::Choose { choices }))
+    }
+    pub fn select(
+        &mut self,
+        home: &Path,
+        session: &str,
+        token: &str,
+    ) -> Result<(Vec<i64>, Option<i64>, TaskView), &'static str> {
+        let pending = self.take(home, session)?;
+        let Phase::Choose { selection, ids } = pending.phase else {
+            return Err("Project selection not accepted.");
+        };
+        let id = ids
+            .into_iter()
+            .find(|(candidate, _)| candidate == token)
+            .ok_or("Project selection not accepted.")?
+            .1;
+        let data = selection.load(home, session, &id)?;
+        pending.scope.validate(home, session)?;
+        Ok((pending.tabs, pending.active, TaskView::Snapshot(data)))
+    }
+}

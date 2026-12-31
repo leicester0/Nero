@@ -12,6 +12,7 @@ pub mod native_workspace;
 pub mod native_chat;
 mod native_web;
 mod native_files;
+pub mod native_tasks;
 mod security;
 
 pub use security::parse_allowed_ips;
@@ -60,6 +61,7 @@ pub struct HttpServerState {
     pub runtime_gateway_running: Option<Arc<AtomicBool>>,
     agent_service: Arc<dyn nero_core::traits::AgentService>,
     pub(crate) native_files: Arc<std::sync::Mutex<native_files::Flow>>,
+    pub(crate) native_tasks: Arc<std::sync::Mutex<native_tasks::Flow>>,
     pub(crate) native_approvals: Arc<nero_agent::approval_broker::ApprovalBroker>,
 }
 
@@ -86,7 +88,7 @@ impl HttpServerState {
         let skill_store = Arc::new(nero_skills::FileSkillStore::new(nero_home.join("skills")));
         let skill_provider: Arc<dyn nero_core::SkillProvider> =
             Arc::new(nero_skills::SkillManager::new(skill_store).with_policy(config.skills.clone(), Some("local")));
-        nero_tools::register_builtin_tools(&tool_registry, terminal_backend, skill_provider);
+        nero_tools::register_builtin_tools_in_profile(&tool_registry, terminal_backend, skill_provider, &nero_home);
 
         let session_persistence = Arc::new(
             nero_agent::session_persistence::SessionPersistence::new(&nero_home),
@@ -122,6 +124,7 @@ impl HttpServerState {
             runtime_gateway_running: None,
             agent_service,
             native_files: Arc::new(std::sync::Mutex::new(native_files::Flow::default())),
+            native_tasks: Arc::new(std::sync::Mutex::new(native_tasks::Flow::default())),
             native_approvals: Arc::new(nero_agent::approval_broker::ApprovalBroker::default()),
         })
     }
@@ -139,7 +142,7 @@ impl HttpServerState {
         let skill_store = Arc::new(nero_skills::FileSkillStore::new(nero_home.join("skills")));
         let skill_provider: Arc<dyn nero_core::SkillProvider> =
             Arc::new(nero_skills::SkillManager::new(skill_store).with_policy(config.skills.clone(), Some("local")));
-        nero_tools::register_builtin_tools(&tool_registry, terminal_backend, skill_provider);
+        nero_tools::register_builtin_tools_in_profile(&tool_registry, terminal_backend, skill_provider, &nero_home);
 
         let session_persistence = Arc::new(
             nero_agent::session_persistence::SessionPersistence::new(&nero_home),
@@ -167,6 +170,7 @@ impl HttpServerState {
             runtime_gateway_running: None,
             agent_service,
             native_files: Arc::new(std::sync::Mutex::new(native_files::Flow::default())),
+            native_tasks: Arc::new(std::sync::Mutex::new(native_tasks::Flow::default())),
             native_approvals: Arc::new(nero_agent::approval_broker::ApprovalBroker::default()),
         })
     }

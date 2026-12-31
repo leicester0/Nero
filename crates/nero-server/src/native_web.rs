@@ -4,7 +4,7 @@
 use std::net::SocketAddr;
 
 use crate::native_chat::{self, NativeTextContext};
-use crate::native_files;
+use crate::{native_files, native_tasks};
 use axum::body::Body;
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Form, Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, Request, StatusCode};
@@ -32,6 +32,8 @@ pub fn router() -> Router<HttpServerState> {
         .route("/native/chat/{session_id}/files/choose", post(choose_files))
         .route("/native/chat/{session_id}/files/review", post(review_files))
         .route("/native/chat/{session_id}/files/confirm", post(confirm_files))
+        .route("/native/chat/{session_id}/tasks/choose", post(choose_tasks))
+        .route("/native/chat/{session_id}/tasks/select", post(select_tasks))
         .route("/native/search", get(search))
         .route("/native/settings", get(settings))
         .layer(DefaultBodyLimit::max(32 * 1024))
@@ -159,14 +161,21 @@ fn summary(state: &HttpServerState) -> ProfileSummary {
 fn clear_files(state:&HttpServerState) {
     if let Ok(mut flow)=state.native_files.lock(){flow.clear();}
 }
+fn clear_tasks(state:&HttpServerState) {
+    if let Ok(mut flow)=state.native_tasks.lock(){flow.clear();}
+}
+fn clear_panels(state:&HttpServerState) {
+    clear_files(state);
+    clear_tasks(state);
+}
 async fn overview(State(state): State<HttpServerState>) -> Result<Html<String>, StatusCode> {
-    clear_files(&state);
+    clear_panels(&state);
     let sessions = sessions(&db(&state)?, None)?;
     Ok(Html(view::render_overview(&sessions, &summary(&state))))
 }
 
 async fn settings(State(state): State<HttpServerState>) -> Result<Html<String>, StatusCode> {
-    clear_files(&state);
+    clear_panels(&state);
     let sessions = sessions(&db(&state)?, None)?;
     Ok(Html(view::render_settings(&sessions, &summary(&state))))
 }
@@ -181,7 +190,7 @@ async fn search(
     State(state): State<HttpServerState>,
     Query(query): Query<SearchQuery>,
 ) -> Result<Html<String>, StatusCode> {
-    clear_files(&state);
+    clear_panels(&state);
     if query.q.chars().count() > 100 {
         return Err(StatusCode::BAD_REQUEST);
     }
@@ -192,7 +201,7 @@ async fn search(
 }
 
 async fn new_chat(State(state): State<HttpServerState>) -> Result<Html<String>, StatusCode> {
-    clear_files(&state);
+    clear_panels(&state);
     let sessions = sessions(&db(&state)?, None)?;
     Ok(Html(view::render_new(&sessions)))
 }
@@ -206,7 +215,7 @@ async fn create_chat(
     State(state): State<HttpServerState>,
     Form(form): Form<NewChat>,
 ) -> Result<Redirect, StatusCode> {
-    clear_files(&state);
+    clear_panels(&state);
     let title = form.title.trim();
     if title.is_empty() || title.chars().count() > 100 || title.chars().any(char::is_control) {
         return Err(StatusCode::BAD_REQUEST);
@@ -252,13 +261,13 @@ async fn chat(
     Path(session_id): Path<String>,
     Query(query): Query<ChatQuery>,
 ) -> Result<Html<String>, StatusCode> {
-    clear_files(&state);
+    clear_panels(&state);
     let requested=requested_tabs(&query)?;
-    render_chat_page(&state,session_id,requested,query.active,None)
+    render_chat_page(&state,session_id,requested,query.active,None,None)
 }
 
 fn render_chat_page(
-    state:&HttpServerState,session_id:String,requested:Vec<i64>,active:Option<i64>,files:Option<view::FilesView>,
+    state:&HttpServerState,session_id:String,requested:Vec<i64>,active:Option<i64>,files:Option<view::FilesView>,tasks:Option<native_tasks::TaskView>,
 ) -> Result<Html<String>, StatusCode> {
     if !view::valid_session_id(&session_id) {
         return Err(StatusCode::BAD_REQUEST);
@@ -286,7 +295,8 @@ fn render_chat_page(
     let composer = native_chat::composer(&context, &session_id, &snapshot);
     let review = state.native_approvals.review(&state.nero_home, &session_id);
     let files = match files { Some(view)=>view, None=>state.native_files.lock().map_err(|_|StatusCode::SERVICE_UNAVAILABLE)?.begin(native_files::Scope::from_selected(state,session_id.clone(),requested.clone(),active).map_err(|_|StatusCode::CONFLICT)?), };
-    Ok(Html(view::render_chat_with_files(
+    let tasks=match tasks { Some(view)=>view,None=>state.native_tasks.lock().map_err(|_|StatusCode::SERVICE_UNAVAILABLE)?.begin(&state.nero_home,&session_id,requested.clone(),active).map_err(|_|StatusCode::CONFLICT)? };
+    Ok(Html(view::render_chat_with_panels(
         &sessions,
         &selected,
         &messages,
@@ -296,6 +306,7 @@ fn render_chat_page(
         composer.as_ref(),
         review.as_ref(),
         Some(&files),
+        Some(&tasks),
     )))
 }
 
@@ -306,8 +317,9 @@ struct FilesForm { token: String }
 enum FilesAction { Choose, Review, Confirm }
 
 fn files_step(state:&HttpServerState,session:&str,form:FilesForm,action:FilesAction) -> Response {
+    clear_tasks(state);
     if !view::valid_session_id(session) || uuid::Uuid::parse_str(&form.token).is_err() {
-        clear_files(state);
+        clear_panels(state);
         return (StatusCode::BAD_REQUEST,"Review request not accepted.").into_response();
     }
     let Ok(mut flow) = state.native_files.lock() else {
@@ -319,10 +331,11 @@ fn files_step(state:&HttpServerState,session:&str,form:FilesForm,action:FilesAct
         FilesAction::Confirm => flow.confirm(state,session,&form.token),
     };
 
+    drop(flow);
     match result {
-        Ok((scope,files)) => match render_chat_page(state,scope.session,scope.tabs,scope.active,Some(files)) {
+        Ok((scope,files)) => match render_chat_page(state,scope.session,scope.tabs,scope.active,Some(files),None) {
             Ok(html)=>html.into_response(),
-            Err(status)=>{flow.clear();(status,"Selected conversation unavailable.").into_response()}
+            Err(status)=>{clear_panels(state);(status,"Selected conversation unavailable.").into_response()}
         },
         Err(_) => (StatusCode::CONFLICT,"Review expired, changed or unavailable. No file access granted. Return to the conversation.").into_response(),
     }
@@ -335,6 +348,30 @@ async fn review_files(State(state):State<HttpServerState>,Path(session):Path<Str
 }
 async fn confirm_files(State(state):State<HttpServerState>,Path(session):Path<String>,Form(form):Form<FilesForm>)->Response {
     files_step(&state,&session,form,FilesAction::Confirm)
+}
+
+fn tasks_step(state:&HttpServerState, session:&str, form:FilesForm, choose:bool)->Response {
+    clear_files(state);
+    if !view::valid_session_id(session) || uuid::Uuid::parse_str(&form.token).is_err() {
+        clear_panels(state);
+        return (StatusCode::BAD_REQUEST,"Project selection not accepted.").into_response();
+    }
+    let Ok(mut flow)=state.native_tasks.lock() else {return (StatusCode::SERVICE_UNAVAILABLE,"Project tasks unavailable.").into_response();};
+    let result=if choose {flow.choose(&state.nero_home,session,&form.token)} else {flow.select(&state.nero_home,session,&form.token)};
+    drop(flow);
+    match result {
+        Ok((tabs,active,tasks))=>match render_chat_page(state,session.into(),tabs,active,None,Some(tasks)) {
+            Ok(html)=>html.into_response(),
+            Err(status)=>{clear_panels(state);(status,"Selected conversation unavailable.").into_response()}
+        },
+        Err(_)=>(StatusCode::CONFLICT,"Project selection expired, changed or unavailable. Return to the conversation.").into_response(),
+    }
+}
+async fn choose_tasks(State(state):State<HttpServerState>,Path(session):Path<String>,Form(form):Form<FilesForm>)->Response {
+    tasks_step(&state,&session,form,true)
+}
+async fn select_tasks(State(state):State<HttpServerState>,Path(session):Path<String>,Form(form):Form<FilesForm>)->Response {
+    tasks_step(&state,&session,form,false)
 }
 
 
@@ -351,7 +388,7 @@ async fn decide_approval(
     Path(session_id): Path<String>,
     Form(form): Form<ApprovalForm>,
 ) -> Response {
-    clear_files(&state);
+    clear_panels(&state);
     if !view::valid_session_id(&session_id) {
         return (StatusCode::BAD_REQUEST, "Review scope was not accepted.").into_response();
     }
@@ -393,7 +430,7 @@ async fn send_chat(
     Path(session_id): Path<String>,
     Form(form): Form<native_chat::SendForm>,
 ) -> Response {
-    clear_files(&state);
+    clear_panels(&state);
     if !view::valid_session_id(&session_id) {
         return (
             StatusCode::BAD_REQUEST,

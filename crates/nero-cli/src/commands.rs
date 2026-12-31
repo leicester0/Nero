@@ -629,7 +629,7 @@ pub async fn handle_cli_chat(
         }
         None => None,
     };
-    nero_tools::register_builtin_tools(&tool_registry, terminal_backend, skill_provider);
+    nero_tools::register_builtin_tools_in_profile(&tool_registry, terminal_backend, skill_provider, &skill_home);
     let live_count =
         crate::live_messaging::enable_live_messaging_tool(&config, &tool_registry).await;
     if live_count > 0 {
@@ -2469,7 +2469,7 @@ pub async fn handle_cli_mcp(
             let skill_store = Arc::new(FileSkillStore::new(skill_home.join("skills")));
             let skill_provider: Arc<dyn nero_core::SkillProvider> =
                 Arc::new(SkillManager::new(skill_store).with_policy(config.skills.clone(), Some("mcp")));
-            nero_tools::register_builtin_tools(&tool_registry, terminal_backend, skill_provider);
+            nero_tools::register_builtin_tools_in_profile(&tool_registry, terminal_backend, skill_provider, &skill_home);
 
             let mcp_server = nero_mcp::McpServer::new(tool_registry);
             let transport = Box::new(nero_mcp::ServerStdioTransport::new());

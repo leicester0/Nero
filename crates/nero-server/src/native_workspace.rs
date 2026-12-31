@@ -3,6 +3,7 @@
 //! conversation records can enter a preview; caller-supplied IDs are not data.
 use nero_agent::approval_broker::ApprovalReview;
 use nero_config::project_registry::{ProjectEntry,ProjectEntryKind};
+use crate::native_tasks::TaskView;
 use std::fmt::Write;
 
 pub const THEME: &str = include_str!("native_theme.css");
@@ -367,11 +368,40 @@ fn files_card(session: &str,tabs:&PreviewTabs,view: Option<&FilesView>) -> Strin
     out
 }
 
-fn overlay(summary_data: &ProfileSummary,selected: &str,tabs:&PreviewTabs,files:Option<&FilesView>) -> String {
+fn activity_card(session:&str,tabs:&PreviewTabs,view:Option<&TaskView>) -> String {
+    let mut out=String::from(r#"<h3>Project tasks</h3><p class="muted">Owner planning board · read only. No worker execution or live run status.</p>"#);
+    let clear=escape(&tabs.href(session));
+    let action=|step:&str|format!("/native/chat/{}/tasks/{}",escape(session),step);
+    match view {
+        None=>out.push_str("<p>No selected project.</p>"),
+        Some(TaskView::Start{token})=>{
+            let _=write!(out,r#"<p>No selected project.</p><form method="post" action="{}"><input type="hidden" name="token" value="{}"><button type="submit">Choose project tasks</button></form>"#,action("choose"),escape(token));
+        }
+        Some(TaskView::Choose{choices})=>{
+            out.push_str("<p>Choose a registered project for this conversation.</p>");
+            if choices.is_empty(){out.push_str("<p>No ready registered projects.</p>");}
+            for item in choices{
+                let _=write!(out,r#"<form method="post" action="{}"><input type="hidden" name="token" value="{}"><button type="submit">{} ({})</button></form>"#,action("select"),escape(&item.token),escape(&item.choice.name),escape(&item.choice.id));
+            }
+            let _=write!(out,r#"<p><a href="{clear}">Clear project selection</a></p>"#);
+        }
+        Some(TaskView::Snapshot(data))=>{
+            let _=write!(out,r#"<p>Project: <strong>{}</strong> ({})</p><p class="muted">Snapshot of the owner-recorded planning board. Not a live status feed.</p>"#,escape(&data.project_name),escape(&data.project_id));
+            if data.rows.is_empty(){out.push_str("<p>No planning records for this project.</p>");}
+            for row in &data.rows{
+                let _=write!(out,r#"<article class="task-row"><strong>{}</strong><p class="muted">{} · {} · {} dependencies</p><p class="task-state">{}</p></article>"#,escape(&row.title),escape(&row.id),escape(row.role),row.dependency_count,escape(row.state));
+            }
+            let _=write!(out,r#"<p><a href="{clear}">Clear / choose another project</a></p>"#);
+        }
+    }
+    out
+}
+fn overlay(summary_data: &ProfileSummary,selected: &str,tabs:&PreviewTabs,files:Option<&FilesView>,tasks:Option<&TaskView>) -> String {
     let files_active=files.is_some_and(|f|!matches!(f,FilesView::Start{..}));
+    let tasks_active=tasks.is_some_and(|t|!matches!(t,TaskView::Start{..}));
     let mut out = format!(
         r#"<details class="workspace-drawer agent-popover{}"{}><summary aria-label="Toggle agent Activity, Files and Customize" title="Agent workspace">{}</summary><aside class="agent-flyout" aria-label="Agent workspace"><div class="workspace-body workspace-tabs"><div class="agent-identity"><span class="agent-avatar" aria-hidden="true">N</span><strong>Nero</strong><p class="muted">Selected agent workspace</p></div><div class="workspace-tabbar" role="group" aria-label="Workspace sections">"#,
-        if files_active {" files-active"} else {""}, if files_active {" open"} else {""}, icon("activity")
+        if files_active {" files-active"} else {""}, if files_active || tasks_active {" open"} else {""}, icon("activity")
     );
     for (value, label, name) in [
         ("activity", "Activity", "activity"),
@@ -385,7 +415,9 @@ fn overlay(summary_data: &ProfileSummary,selected: &str,tabs:&PreviewTabs,files:
             icon(name)
         );
     }
-    out.push_str(r#"</div><section class="workspace-tab activity-tab"><h3>In progress</h3><p class="muted">Task board integration is not yet restored.</p><h3>Completed</h3><p class="muted">No task history loaded.</p></section><section class="workspace-tab files-tab">"#);
+    out.push_str(r#"</div><section class="workspace-tab activity-tab">"#);
+    out.push_str(&activity_card(selected,tabs,tasks));
+    out.push_str(r#"</section><section class="workspace-tab files-tab">"#);
     out.push_str(&files_card(selected,tabs,files));
     out.push_str(r#"</section><section class="workspace-tab customize-tab"><div class="workspace-body"><div class="workspace-title"><h2>Agent settings</h2><a href="/native/settings">Open</a></div>"#);
     out.push_str(&summary(summary_data));
@@ -503,12 +535,18 @@ pub fn render_chat_with_files(
     sessions:&[Session],selected:&Session,messages:&[VisibleMessage],requested:&[i64],active:Option<i64>,
     data:&ProfileSummary,composer:Option<&ChatComposer>,review:Option<&ApprovalReview>,files:Option<&FilesView>,
 ) -> String {
+    render_chat_with_panels(sessions,selected,messages,requested,active,data,composer,review,files,None)
+}
+pub(crate) fn render_chat_with_panels(
+    sessions:&[Session],selected:&Session,messages:&[VisibleMessage],requested:&[i64],active:Option<i64>,
+    data:&ProfileSummary,composer:Option<&ChatComposer>,review:Option<&ApprovalReview>,files:Option<&FilesView>,tasks:Option<&TaskView>,
+) -> String {
     assert!(valid_session_id(&selected.id));
     let tabs = PreviewTabs::resolve(messages, requested, active);
     let mut content = String::from(
         r#"<main id="main-content" class="chat-view"><div class="topline chat-identity"><div class="chat-identity-center"><span class="chat-avatar" aria-hidden="true">N</span><strong>Nero</strong></div><span class="local-badge">Local profile</span></div>"#,
     );
-    content.push_str(&overlay(data,&selected.id,&tabs,files));
+    content.push_str(&overlay(data,&selected.id,&tabs,files,tasks));
     let _ = write!(
         content,
         r#"<h1>{}</h1><p class="muted">Latest 50 visible messages</p><div class="chat-stream">"#,

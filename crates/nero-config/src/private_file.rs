@@ -9,7 +9,7 @@ fn unsafe_path() -> io::Error {
 #[cfg(unix)]
 mod unix {
     use super::*;
-    use rustix::fs::{self, AtFlags, FlockOperation, Mode, OFlags};
+    use rustix::fs::{self, AtFlags, Mode, OFlags};
     use std::{
         fs::File,
         io::{Read, Write},
@@ -119,7 +119,7 @@ mod unix {
             Mode::RUSR | Mode::WUSR,
         )?);
         checked(&lock)?;
-        fs::flock(&lock, FlockOperation::NonBlockingLockExclusive)?;
+        let _guard = crate::profile_lock::ProfileLock::acquire(lock)?;
         let old = open_owned(&dir, name)?;
         let old_stamp = old.as_ref().map(checked).transpose()?;
         let input = old.as_ref().map(read).transpose()?;
@@ -234,6 +234,33 @@ mod tests {
         std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert!(write_private_file(&path, b"refused").is_err());
         assert_eq!(mode(&home), 0o755);
+    }
+    #[test]
+    fn private_writer_waits_for_short_lock_contention_without_losing_data() {
+        use rustix::fs::{self, FlockOperation, Mode, OFlags};
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("profile");
+        let path = home.join(".env");
+        write_private_file(&path, b"first").unwrap();
+        let lock = fs::open(
+            home.join(".credential-write.lock"),
+            OFlags::RDWR | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+            Mode::empty(),
+        )
+        .unwrap();
+        fs::flock(&lock, FlockOperation::LockExclusive).unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            fs::flock(&lock, FlockOperation::Unlock).unwrap();
+        });
+        update_private_file(&path, |old| {
+            let mut value = old.unwrap();
+            value.extend_from_slice(b" second");
+            Ok((Some(value), ()))
+        })
+        .unwrap();
+        release.join().unwrap();
+        assert_eq!(read_private_file(&path).unwrap().unwrap(), b"first second");
     }
     #[test]
     fn refuses_parent_symlink_and_preexisting_lock_symlink() {

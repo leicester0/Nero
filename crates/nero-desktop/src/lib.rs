@@ -10,6 +10,7 @@ use eframe::egui::{
 use nero_agent::approval_broker::{ApprovalBroker, ReviewDecision};
 use nero_agent::project_files::{FilesReview, ProjectFilesPanel};
 use nero_config::project_registry::{ProjectEntry, ProjectEntryKind, ProjectStatus, ProjectStore, ProjectSummary};
+use nero_server::native_tasks::{TaskSelection,TaskSnapshot,SNAPSHOT_TTL};
 use nero_server::native_chat::{self, NativeTextContext, SendForm, MAX_PROMPT_BYTES};
 use nero_server::native_workspace::{title, ChatComposer, PreviewTabs, Session, VisibleMessage};
 use std::collections::HashMap;
@@ -42,6 +43,8 @@ pub struct LayoutProof {
     pub review_pending: bool,
     pub files_review_pending: bool,
     pub files_entries_count: usize,
+    pub tasks_count: usize,
+    pub tasks_project: Option<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -123,6 +126,10 @@ pub struct Desktop {
     pending: Option<PendingTurn>,
     approvals: Arc<ApprovalBroker>,
     review_open: bool,
+    task_selection: Option<TaskSelection>,
+    task_snapshot: Option<TaskSnapshot>,
+    task_until: Option<std::time::Instant>,
+    task_notice: Option<String>,
     files_panel: Option<ProjectFilesPanel>,
     files_choices: Vec<ProjectSummary>,
     files_review: Option<FilesReview>,
@@ -164,6 +171,10 @@ impl Desktop {
             pending: None,
             approvals: Arc::new(ApprovalBroker::default()),
             review_open: false,
+            task_selection: None,
+            task_snapshot: None,
+            task_until: None,
+            task_notice: None,
             files_panel: None,
             files_choices: vec![],
             files_review: None,
@@ -177,6 +188,7 @@ impl Desktop {
     /// cancelled before its next persistence check; its result cannot replace
     /// this profile's visible conversation or draft.
     pub fn set_store(&mut self, store: Store) {
+        self.clear_tasks();
         self.approvals.cancel_all();
         self.clear_files();
         self.review_open = false;
@@ -209,6 +221,7 @@ impl Desktop {
         }
     }
     fn leave_view(&mut self) {
+        self.clear_tasks();
         self.approvals.cancel_all();
         self.clear_files();
         self.review_open = false;
@@ -546,7 +559,7 @@ impl Desktop {
             self.go_overview();
         }
         outline_button(ui, "document", Some("Tickets"), false, p)
-            .on_hover_text("Task board not connected");
+            .on_hover_text("Read-only project tasks are in the Activity panel");
         ui.add_space(10.);
         ui.label(RichText::new("Operations").size(11.).color(p.muted));
         for (name, label) in [
@@ -776,7 +789,7 @@ impl Desktop {
                     .clicked()
                 {
                     self.overlay_open = !self.overlay_open;
-                    if !self.overlay_open { self.clear_files(); }
+                    if !self.overlay_open { self.clear_files(); self.clear_tasks(); }
                 }
             });
         });
@@ -947,6 +960,63 @@ impl Desktop {
         }
     }
 
+    fn clear_tasks(&mut self) {
+        self.task_selection=None;
+        self.task_snapshot=None;
+        self.task_until=None;
+        self.task_notice=None;
+    }
+    fn choose_tasks(&mut self) {
+        self.clear_tasks();
+        let Some((store, session))=self.store.as_ref().zip(self.selected.as_ref()) else{return;};
+        match TaskSelection::choose(store.home(),&session.id) {
+            Ok(selection)=>{self.task_until=Some(selection.expires());self.task_selection=Some(selection);}
+            Err(err)=>self.task_notice=Some(err.into()),
+        }
+    }
+    fn load_tasks(&mut self, project:&str) {
+        let selection=self.task_selection.take();
+        self.clear_tasks();
+        let Some((selection,(store,session)))=selection.zip(self.store.as_ref().zip(self.selected.as_ref())) else{return;};
+        match selection.load(store.home(),&session.id,project) {
+            Ok(snapshot)=>{self.task_snapshot=Some(snapshot);self.task_until=Some(std::time::Instant::now()+SNAPSHOT_TTL);}
+            Err(err)=>self.task_notice=Some(err.into()),
+        }
+    }
+    fn tasks_ui(&mut self,ui:&mut Ui,p:Palette) {
+        ui.heading("Project tasks");
+        ui.label(RichText::new("Owner planning board · read only. No worker execution or live run status.").color(p.muted));
+        if self.task_until.is_some_and(|end|end<=std::time::Instant::now()){
+            self.clear_tasks();self.task_notice=Some("Project task snapshot expired. Choose again.".into());
+        }
+        if let Some(end)=self.task_until{ui.ctx().request_repaint_after(end.saturating_duration_since(std::time::Instant::now()));}
+        if let Some(data)=&self.task_snapshot {
+            self.last_layout.tasks_count=data.rows.len();self.last_layout.tasks_project=Some(data.project_id.clone());
+            ui.label(format!("Project: {} ({})",data.project_name,data.project_id));
+            ui.label(RichText::new("Snapshot of the owner-recorded planning board. Not a live status feed.").color(p.muted));
+            if data.rows.is_empty(){ui.label("No planning records for this project.");}
+            for row in &data.rows {
+                ui.separator();
+                ui.label(RichText::new(&row.title).strong());
+                ui.label(RichText::new(format!("{} · {} · {} dependencies",row.id,row.role,row.dependency_count)).small().color(p.muted));
+                ui.label(RichText::new(row.state).strong());
+            }
+            if ui.button("Clear / choose another project").clicked(){self.clear_tasks();}
+        } else if let Some(selection)=&self.task_selection {
+            ui.label("Choose a registered project for this conversation.");
+            let choices=selection.choices();
+            if choices.is_empty(){ui.label("No ready registered projects.");}
+            let mut chosen=None;
+            for choice in choices {if ui.button(format!("{} ({})",choice.name,choice.id)).clicked(){chosen=Some(choice.id);}}
+            if let Some(id)=chosen{self.load_tasks(&id);}
+            if ui.button("Clear project selection").clicked(){self.clear_tasks();}
+        } else {
+            ui.label("No selected project.");
+            if self.selected.is_some() && ui.button("Choose project tasks").clicked(){self.choose_tasks();}
+        }
+        if let Some(notice)=&self.task_notice{ui.label(RichText::new(notice).color(p.muted));}
+    }
+
     fn clear_files(&mut self) {
         if let Some(panel) = &mut self.files_panel { panel.clear(); }
         self.files_panel = None;
@@ -1050,13 +1120,13 @@ impl Desktop {
                 ui.vertical_centered(|ui|{Self::paint_avatar(ui,52.,p);ui.label(RichText::new("Nero").size(20.).strong());ui.label(RichText::new("Selected agent workspace").color(p.muted).size(12.));});
                 ui.horizontal(|ui|{
                     for (tab,label) in [(OverlayTab::Activity,"Activity"),(OverlayTab::Files,"Files"),(OverlayTab::Customize,"Customize")]{
-                        if ui.selectable_label(self.overlay_tab==tab,label).clicked(){if self.overlay_tab!=tab {self.clear_files();} self.overlay_tab=tab;}
+                        if ui.selectable_label(self.overlay_tab==tab,label).clicked(){if self.overlay_tab!=tab {self.clear_files();self.clear_tasks();} self.overlay_tab=tab;}
                     }
                 });
                 ui.separator();
                 ScrollArea::vertical().id_salt("overlay-body").max_height((height-130.).max(50.)).show(ui,|ui|{
                     match self.overlay_tab{
-                        OverlayTab::Activity=>{ui.label(RichText::new("In progress").strong().color(p.muted));ui.label("Task board integration is not yet restored.");ui.add_space(12.);ui.label(RichText::new("Completed").strong().color(p.muted));ui.label("No task history loaded.");}
+                        OverlayTab::Activity=>{self.tasks_ui(ui,p);}
                         OverlayTab::Files=>{self.files_ui(ui,p);}
                         OverlayTab::Customize=>{ui.heading("Agent settings");ui.label("Read-only loaded profile");ui.label(format!("Recent conversations: {}",self.sessions.len()));if ui.button("Open settings").clicked(){self.open_settings();}}
                     }
@@ -1403,9 +1473,42 @@ fn draw_icon(ui: &Ui, rect: Rect, name: &str, color: Color32) {
     }
 }
 
+#[cfg(all(test,unix))]
+#[path="../../nero-server/tests/support/native_task_fixture.rs"]
+mod native_task_fixture;
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    #[test]
+    fn actual_task_activity_paint_owner_snapshot_and_clears_with_selection() {
+        let home=tempfile::tempdir().unwrap();
+        let store=Store::new(home.path().to_path_buf());
+        let id=store.create_empty().unwrap();let other=store.create_empty().unwrap();
+        let _fixture=super::native_task_fixture::create_board(store.home());
+        let board=store.home().join("project.tasks.json");let before=std::fs::read(&board).unwrap();
+        let mut app=Desktop::from_store(store.clone());app.select(&id);
+        app.overlay_open=true;app.overlay_tab=OverlayTab::Activity;
+        let ctx=Context::default();
+        let frame=|app:&mut Desktop|ctx.run(egui::RawInput{screen_rect:Some(Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(1440.,900.))),..Default::default()},|ctx|app.paint(ctx));
+        frame(&mut app);assert!(app.last_layout.tasks_project.is_none());
+        app.choose_tasks();assert!(app.task_selection.is_some());assert!(app.task_snapshot.is_none());
+        app.load_tasks("project-k");assert!(app.task_snapshot.is_some());
+        let data=app.task_snapshot.as_ref().unwrap();
+        assert_eq!(data.rows.iter().map(|r|r.state).collect::<Vec<_>>(),vec!["Planned","Approved for planning","Owner-recorded evidence","Cancelled"]);
+        assert!(!data.rows.iter().any(|r|r.title.contains("PRIVATE")));
+        assert!(!frame(&mut app).shapes.is_empty());
+        assert_eq!(app.last_layout.tasks_count,4);assert_eq!(app.last_layout.tasks_project.as_deref(),Some("project-k"));
+        app.select(&other);assert!(app.task_snapshot.is_none());assert!(app.task_selection.is_none());
+        app.overlay_open=true;app.choose_tasks();app.load_tasks("project-k");
+        app.task_until=Some(std::time::Instant::now());frame(&mut app);
+        assert!(app.task_snapshot.is_none());assert!(app.last_layout.tasks_project.is_none());
+        app.choose_tasks();app.load_tasks("project-k");
+        let new_home=tempfile::tempdir().unwrap();let new_store=Store::new(new_home.path().to_path_buf());new_store.create_empty().unwrap();
+        app.set_store(new_store);assert!(app.task_snapshot.is_none());assert!(app.task_selection.is_none());
+        assert_eq!(std::fs::read(board).unwrap(),before);
+    }
     #[test]
     fn native_store_scope_and_creation() {
         let home = tempfile::tempdir().unwrap();

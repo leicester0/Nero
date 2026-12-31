@@ -276,3 +276,7 @@ nav .disabled-nav{display:flex;align-items:center;gap:8px;padding:5px 8px;min-he
 .files-entry svg{width:16px;height:16px;flex:none}
 .files-result{animation:nero-files-expiry 60s steps(1,end) forwards}
 @keyframes nero-files-expiry{to{visibility:hidden}}
+
+.task-row { border-bottom: 1px solid var(--line); padding: 9px 0; }
+.task-row p { font-size: 12px; margin: 4px 0; }
+.task-state { font-weight: 600; }
