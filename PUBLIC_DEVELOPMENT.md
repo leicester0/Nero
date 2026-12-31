@@ -1,6 +1,6 @@
 # Public development checkpoint — not a production release
 
-Reviewed internal source reference: `520dc9d86646c5079a4e93e0f36d5c0e47b73a47`.
+Reviewed internal source reference: `d7740b39d26c70cb6260053c0f0befa53672abec`.
 This public export contains the native Rust runtime and selected legacy
 references, without the source repository history, credentials, profiles,
 private project data, or test logs. It is a new source snapshot, not a
@@ -27,6 +27,10 @@ recovery of the previously lost work.
 ## Verification
 
 This is a development candidate, not a signed release or production-ready
-system. No claims of full upstream compatibility, real model/browser/worker
+system. The plain HTTP listener is local-loopback only. Remote plaintext
+listeners are rejected; enabling remote access requires independently
+verified TLS and authentication. Local same-origin and optional bearer
+checks are not multi-user operating-system isolation.
+No claims of full upstream compatibility, real model/browser/worker
 acceptance or mobile/desktop platform security are made. Release and
 deployment require independent verification and explicit authorization.

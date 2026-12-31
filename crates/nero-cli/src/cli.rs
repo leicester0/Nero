@@ -49,6 +49,8 @@ pub enum ProjectAction {
     WorkerVerify { id: String, directory: std::path::PathBuf, commit: String },
     /// Review a typed container plan; never launch, export or authorize execution.
     ContainerPlan { project_id: String, id: String, revision: u64, image: String },
+    /// Owner-terminal staged source copy only; two reviews, no worker execution.
+    SourceStage { project_id: String, id: String, revision: u64, image: String },
     /// List project planning tasks; no worker execution status is implied.
     TaskList { project_id: String },
     /// Propose a scoped plan for an existing verified detached worker worktree.
@@ -99,7 +101,7 @@ pub enum CliCommand {
     Serve {
         /// Action: "start", "stop", or "status" (defaults to "start").
         action: Option<String>,
-        /// Host for API server bind address.
+        /// Loopback host for API server bind address (remote/TLS unavailable).
         #[arg(long, default_value = "127.0.0.1")]
         host: String,
         /// Port for API server bind address.

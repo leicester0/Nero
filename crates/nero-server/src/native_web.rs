@@ -4,7 +4,7 @@
 use std::net::SocketAddr;
 
 use crate::native_chat::{self, NativeTextContext};
-use crate::{native_files, native_tasks, native_settings::NativeSettings};
+use crate::{native_files, native_tasks, native_settings::NativeSettings, native_search};
 use axum::body::Body;
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Form, Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, Request, StatusCode};
@@ -195,12 +195,15 @@ async fn search(
     Query(query): Query<SearchQuery>,
 ) -> Result<Html<String>, StatusCode> {
     clear_panels(&state);
-    if query.q.chars().count() > 100 {
+    let requested=!query.q.is_empty();
+    if requested && !native_search::valid_query(&query.q) {
         return Err(StatusCode::BAD_REQUEST);
     }
     let db = db(&state)?;
     let sessions = sessions(&db, None)?;
-    let matching = self::sessions(&db, Some(&query.q))?;
+    let matching=if requested {
+        native_search::search(&state.nero_home,&query.q).map_err(scope_status)?.into_iter().map(|hit|hit.session).collect()
+    }else{vec![]};
     Ok(Html(view::render_search(&sessions, &matching, &query.q)))
 }
 
@@ -288,7 +291,7 @@ fn render_chat_page(
     if identity != snapshot.identity {
         return Err(StatusCode::CONFLICT);
     }
-    let sessions = sessions(&conn, None)?;
+    let mut sessions = sessions(&conn, None)?;
     let selected = Session {
         id: session_id.clone(),
         title: snapshot
@@ -299,6 +302,9 @@ fn render_chat_page(
             .take(200)
             .collect(),
     };
+    if !sessions.iter().any(|s|s.id==selected.id) {
+        sessions.insert(0,selected.clone());sessions.truncate(100);
+    }
     let messages = native_chat::visible(&snapshot);
     let context =
         NativeTextContext::from_loaded_server(state.nero_home.clone(), state.config.clone());

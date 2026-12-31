@@ -80,6 +80,10 @@ fn read_text(parent: &File, name: &str, device: u64) -> Result<Vec<u8>, SkillErr
     Ok(bytes)
 }
 fn content_ok(s: &str) -> bool {
+    // Supplement the supporting-file syntax/assignment guard with the same
+    // bounded credential and injection predicate used by curated memory.
+    // Both reads and proposed replacements must pass; never echo the text
+    // on refusal. This remains conservative, not a full secret classifier.
     safe_text(s) && nero_config::curated_memory::safe_prompt_entry(s)
 }
 fn revision(skill_revision: &str, path: &str, bytes: &[u8]) -> String {
@@ -249,6 +253,73 @@ impl FileSkillStore {
             content: content.to_owned(),
             revision: revision(skill_revision, path, &bytes),
         })
+    }
+    fn absent_snapshot(
+        root: &File, parent: &File, name: &str, skill_revision: &str, path: &str,
+    ) -> Result<String, SkillError> {
+        match rfs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Err(rustix::io::Errno::NOENT) => (),
+            _ => return Err(refusal()),
+        }
+        let root = root.metadata()?;
+        let parent = parent.metadata()?;
+        // Parent change (even create/remove) invalidates absence evidence.
+        let stamp = format!("{}/{}/{}/{}/{}/{}/{}", root.dev(), root.ino(), parent.dev(),
+            parent.ino(), parent.ctime(), parent.ctime_nsec(), parent.mtime_nsec());
+        Ok(revision(skill_revision, path, stamp.as_bytes()))
+    }
+    pub(super) async fn supporting_absence(
+        &self, skill: &Skill, skill_revision: &str, path: &str,
+    ) -> Result<String, SkillError> {
+        if self.supporting_list(skill,skill_revision).await?.len() >= MAX_FILES { return Err(refusal()); }
+        let (relative, root, device) = self.support_root(skill, skill_revision).await?;
+        let (parent, name) = self.support_parent(root.try_clone()?, path, device)?;
+        let snapshot = Self::absent_snapshot(&root,&parent,&name,skill_revision,path)?;
+        self.verify_support_skill(&relative, skill_revision)?;
+        Ok(snapshot)
+    }
+    pub(super) async fn supporting_create(
+        &self, skill: &Skill, skill_revision: &str, path: &str, snapshot: &str, content: &str,
+    ) -> Result<(), SkillError> {
+        use std::io::Write;
+        if !safe_path(path) || !content_ok(content) { return Err(refusal()); }
+        if self.supporting_list(skill,skill_revision).await?.len() >= MAX_FILES { return Err(refusal()); }
+        let (relative, root, device) = self.support_root(skill, skill_revision).await?;
+        let (parent, name) = self.support_parent(root.try_clone()?, path, device)?;
+        if Self::absent_snapshot(&root,&parent,&name,skill_revision,path)? != snapshot {
+            return Err(refusal());
+        }
+        let parent_meta = parent.metadata()?;
+        let root_meta = root.metadata()?;
+        // No path-based directory creation; hold the reviewed directory fd.
+        let temp = format!(".support-create-{}",uuid::Uuid::new_v4());
+        let mut file = File::from(rfs::openat(&parent,temp.as_str(),
+            OFlags::WRONLY|OFlags::CREATE|OFlags::EXCL|OFlags::NOFOLLOW|OFlags::CLOEXEC,
+            Mode::RUSR|Mode::WUSR).map_err(|_|refusal())?);
+        let result = (|| -> Result<(), SkillError> {
+            let m = file.metadata()?;
+            if !m.is_file() || m.nlink()!=1 || m.uid()!=rustix::process::geteuid().as_raw() || m.mode()&0o777 != 0o600 {
+                return Err(refusal());
+            }
+            file.write_all(content.as_bytes())?;
+            file.sync_all()?;
+            self.verify_support_skill(&relative, skill_revision)?;
+            let fresh_root=File::from(self.open_relative_directory(&relative,false)?);
+            refuse_catalog(&fresh_root)?;
+            let m=fresh_root.metadata()?;
+            if (m.dev(),m.ino())!=(root_meta.dev(),root_meta.ino()) {return Err(refusal());}
+            let (fresh_parent,fresh_name)=self.support_parent(fresh_root,path,device)?;
+            let m=fresh_parent.metadata()?;
+            if (m.dev(),m.ino())!=(parent_meta.dev(),parent_meta.ino()) || fresh_name!=name {return Err(refusal());}
+            // No-clobber atomic publication from same private directory.
+            rfs::linkat(&parent,temp.as_str(),&parent,name.as_str(),AtFlags::empty()).map_err(|_|refusal())?;
+            Ok(())
+        })();
+        // Never unlink the requested destination, including on failure.
+        rfs::unlinkat(&parent,temp.as_str(),AtFlags::empty()).map_err(|_|refusal())?;
+        result?;
+        parent.sync_all()?;
+        Ok(())
     }
     pub(super) async fn supporting_replace(
         &self,

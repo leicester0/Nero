@@ -747,7 +747,7 @@ pub fn render_settings(sessions: &[Session], data: &ProfileSummary) -> String {
 }
 pub fn render_search(sessions: &[Session], matching: &[Session], query: &str) -> String {
     let mut content = format!(
-        r#"<main id="main-content"><h1>Search conversations</h1><form class="search-form" action="/native/search" method="get"><label for="search-input">Title</label><input id="search-input" name="q" maxlength="100" value="{}"><button type="submit">Search</button></form><ul class="session-list">"#,
+        r#"<main id="main-content"><h1>Search conversations</h1><form class="search-form" action="/native/search" method="get"><label for="search-input">Title</label><input id="search-input" name="q" maxlength="100" value="{}" required><button type="submit">Search</button></form><p class="muted">Title search only · up to 100 matches in this profile. Message contents are not searched.</p><ul class="session-list">"#,
         escape(query)
     );
     for session in matching.iter().filter(|s| valid_session_id(&s.id)) {
@@ -758,7 +758,9 @@ pub fn render_search(sessions: &[Session], matching: &[Session], query: &str) ->
             escape(&session.title)
         );
     }
-    if matching.is_empty() {
+    if query.is_empty() {
+        content.push_str("<li>Enter a title to search saved local conversations.</li>");
+    } else if matching.is_empty() {
         content.push_str("<li>No matching native conversations.</li>");
     }
     content.push_str("</ul></main>");

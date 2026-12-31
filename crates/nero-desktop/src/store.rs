@@ -5,6 +5,7 @@ use nero_agent::session_scope::{
     HttpSessionSnapshot, ScopeError,
 };
 use nero_server::native_chat::{self, NativeTextContext};
+use nero_server::native_search::{self, SearchHit};
 use nero_server::native_workspace::{valid_session_id, Session, VisibleMessage};
 use std::path::PathBuf;
 
@@ -51,6 +52,14 @@ impl Store {
             .into_iter()
             .filter(|s| valid_session_id(&s.id))
             .collect())
+    }
+    pub fn search(&self, query:&str)->Result<Vec<SearchHit>,&'static str> {
+        native_search::search(&self.home,query).map_err(message)
+    }
+    pub fn open_search_hit(&self,hit:&SearchHit)->Result<(Session,Vec<VisibleMessage>,HttpSessionSnapshot),&'static str> {
+        let (session,snapshot)=native_search::open_hit(&self.home,hit).map_err(message)?;
+        let visible=native_chat::visible(&snapshot);
+        Ok((session,visible,snapshot))
     }
     pub fn load_snapshot(
         &self,

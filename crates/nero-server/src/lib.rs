@@ -3,7 +3,7 @@
 //!
 //! Environment (see also `security` module):
 //! - `NERO_HTTP_MAX_BODY_BYTES` — max JSON body size for POST routes (default 2 MiB).
-//! - `NERO_HTTP_CORS_ORIGINS` — comma-separated explicit browser origins; empty means no cross-origin grants.
+//! - Bound server is local-only, direct loopback/same-origin. Legacy CORS config cannot override admission.
 //! - `NERO_SERVE_WEB_STATIC` — set `0`/`false`/`off` to skip serving `apps/dashboard/dist` (API-only).
 //! Policy HTTP routes are intentionally omitted (Nero Python does not expose them).
 
@@ -14,6 +14,7 @@ mod native_web;
 mod native_files;
 pub mod native_tasks;
 pub mod native_settings;
+pub mod native_search;
 mod security;
 
 pub use security::parse_allowed_ips;
@@ -297,20 +298,16 @@ fn http_cors_layer(origins: Vec<HeaderValue>) -> CorsLayer {
         ]))
 }
 
-/// Refuse non-loopback listeners unless a nonempty bearer key has been
-/// explicitly configured. Never expose unauthenticated metrics remotely.
+/// This server serves plain HTTP, not verified TLS. Refuse every non-loopback
+/// listener even with a bearer key; do not expose owner data remotely.
 fn validate_listener(
     addr: SocketAddr,
     mut security: security::HttpSecurity,
 ) -> Result<security::HttpSecurity, AgentError> {
     if !addr.ip().is_loopback() {
-        if security.api_key.as_deref().is_none_or(|key| key.trim().is_empty()) {
-            return Err(AgentError::Config(
-                "Non-loopback HTTP bind requires an explicitly configured NERO_HTTP_API_KEY".into(),
-            ));
-        }
-        security.metrics_require_auth = true;
+        return Err(AgentError::Config("HTTP listener is local-only until a verified TLS/authenticated remote transport is implemented".into()));
     }
+    security.bound_local_listener = true;
     Ok(security)
 }
 
@@ -437,14 +434,17 @@ fn router_with_security(
         tracing::info!("NERO_SERVE_WEB_STATIC disables bundled SPA static hosting");
     }
 
-    app.layer(middleware::from_fn(move |req, next| {
+    // Origin guard is outside CORS; preflight cannot bypass local admission.
+    app.layer(cors).layer(middleware::from_fn(move |req, next| {
         let sec = sec_guard.clone();
         let rl = rate_guard.clone();
         async move { security::request_guard(sec, rl, req, next).await }
     }))
     .layer(tower_http::limit::RequestBodyLimitLayer::new(body_limit))
-    .layer(tower_http::trace::TraceLayer::new_for_http())
-    .layer(cors)
+    .layer(tower_http::trace::TraceLayer::new_for_http().make_span_with(|req: &axum::http::Request<Body>| {
+        // Never trace query-bearing URI (legacy browser WS uses URL tokens).
+        tracing::debug_span!("http.request", method=%req.method(), path=%req.uri().path())
+    }))
 }
 
 pub async fn run_server(addr: SocketAddr, config: GatewayConfig) -> Result<(), AgentError> {
@@ -945,6 +945,7 @@ mod boundary_tests {
     fn test_security(key: Option<&str>) -> security::HttpSecurity {
         security::HttpSecurity {
             api_key: key.map(Arc::from),
+            bound_local_listener: false,
             metrics_require_auth: false,
             rate_limit_per_minute: 0,
             allowed_ips: None,
@@ -952,16 +953,17 @@ mod boundary_tests {
     }
 
     #[test]
-    fn local_admission_preserved_remote_requires_key_and_metrics_auth() {
+    fn local_admission_refuses_remote_even_with_key_without_tls() {
         for addr in ["127.0.0.1:0", "[::1]:0"] {
             let addr = addr.parse().unwrap();
-            assert!(!validate_listener(addr, test_security(None)).unwrap().metrics_require_auth);
+            assert!(validate_listener(addr, test_security(None)).unwrap().bound_local_listener);
+            assert!(validate_listener(addr, test_security(Some("synthetic-only"))).unwrap().bound_local_listener);
         }
         for addr in ["0.0.0.0:0", "[::]:0", "192.0.2.1:0"] {
             let addr = addr.parse().unwrap();
             assert!(validate_listener(addr, test_security(None)).is_err());
             assert!(validate_listener(addr, test_security(Some("   "))).is_err());
-            assert!(validate_listener(addr, test_security(Some("synthetic-only"))).unwrap().metrics_require_auth);
+            assert!(validate_listener(addr, test_security(Some("synthetic-only"))).is_err());
         }
     }
 
@@ -987,6 +989,73 @@ mod boundary_tests {
                 .uri("/fixture").header(header::ORIGIN,origin).body(Body::empty()).unwrap()).await.unwrap();
             assert_eq!(response.status(), StatusCode::OK);
             assert_eq!(response.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN).and_then(|h| h.to_str().ok()), if granted { Some(origin) } else { None });
+        }
+    }
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bound_legacy_routes_reject_rebinding_cross_origin_and_missing_peers() {
+        use http_body_util::BodyExt;
+        use axum::extract::ConnectInfo;
+        use std::os::unix::fs::PermissionsExt;
+        let temp=tempfile::Builder::new().permissions(std::fs::Permissions::from_mode(0o700)).tempdir().unwrap();
+        let home=temp.path().join("profile");
+        let state=HttpServerState::build_with_nero_home(GatewayConfig::default(),home.clone()).await.unwrap();
+        let fixture="model: synthetic:local\n# synthetic owner data fixture";
+        nero_config::private_file::write_private_file(&home.join("config.yaml"),fixture.as_bytes()).unwrap();
+        let app=router_with_security(state.clone(),Arc::new(validate_listener("127.0.0.1:0".parse().unwrap(),test_security(None)).unwrap()),http_cors_layer(vec![]));
+        let request=|uri:&str,host:&str,origin:Option<&str>,peer:Option<&str>,ws:bool,method:Method| {
+            let mut request=axum::http::Request::builder().uri(uri).method(method).header(header::HOST,host);
+            if let Some(origin)=origin { request=request.header(header::ORIGIN,origin); }
+            if let Some(peer)=peer { request=request.extension(ConnectInfo(peer.parse::<SocketAddr>().unwrap())); }
+            if ws {request=request.header(header::UPGRADE,"websocket").header(header::CONNECTION,"upgrade").header("sec-websocket-version","13").header("sec-websocket-key","dGhlIHNhbXBsZSBub25jZQ==");}
+            request.body(Body::empty()).unwrap()
+        };
+        let local=Some("127.0.0.1:54321");
+        let valid=app.clone().oneshot(request("/api/config/raw","localhost:8080",None,local,false,Method::GET)).await.unwrap();
+        assert_eq!(valid.status(),StatusCode::OK);
+        assert!(String::from_utf8_lossy(&valid.into_body().collect().await.unwrap().to_bytes()).contains("synthetic owner data fixture"));
+        for (host,origin,peer) in [
+            ("attacker.invalid",Some("http://attacker.invalid"),local),
+            ("localhost:8080",Some("https://attacker.invalid"),local),
+            ("localhost:8080",None,None),
+            ("localhost:8080",None,Some("192.0.2.10:54321")),
+            ("localhost.attacker.invalid",None,local),
+            ("localhost:65536",None,local),
+        ] {
+            let response=app.clone().oneshot(request("/api/config/raw",host,origin,peer,false,Method::GET)).await.unwrap();
+            assert_eq!(response.status(),StatusCode::FORBIDDEN);
+            assert!(!String::from_utf8_lossy(&response.into_body().collect().await.unwrap().to_bytes()).contains("synthetic owner data fixture"));
+        }
+        for path in ["/v1/ws/fixture", "/v1/ws-stream/fixture"] {
+            let response=app.clone().oneshot(request(path,"localhost:8080",Some("https://attacker.invalid"),local,true,Method::GET)).await.unwrap();
+            assert_eq!(response.status(),StatusCode::FORBIDDEN);
+        }
+        let mut rebinding=request("/api/config/raw","localhost:8080",None,local,false,Method::GET);
+        rebinding.headers_mut().insert("sec-fetch-site",HeaderValue::from_static("cross-site"));
+        assert_eq!(app.clone().oneshot(rebinding).await.unwrap().status(),StatusCode::FORBIDDEN);
+        let mut forwarded=request("/api/config/raw","localhost:8080",None,local,false,Method::GET);
+        forwarded.headers_mut().insert("x-forwarded-host",HeaderValue::from_static("localhost:8080"));
+        assert_eq!(app.clone().oneshot(forwarded).await.unwrap().status(),StatusCode::FORBIDDEN);
+        // Valid local CLI and canonical IPv6 browser remain allowed.
+        assert_eq!(app.clone().oneshot(request("/api/config/raw","[::1]:8080",Some("http://[::1]:8080"),Some("[::1]:54321"),false,Method::GET)).await.unwrap().status(),StatusCode::OK);
+        // Even a configured key cannot authorize query-token REST or a
+        // cross-origin WS request. A valid socket URL token reaches the WS
+        // extractor; the in-process HTTP fixture has no real upgrade stream.
+        let keyed=router_with_security(state,Arc::new(validate_listener("127.0.0.1:0".parse().unwrap(),test_security(Some("synthetic-fixture-key"))).unwrap()),http_cors_layer(vec![]));
+        let rest=keyed.clone().oneshot(request("/api/config/raw?token=synthetic-fixture-key","localhost:8080",None,local,false,Method::GET)).await.unwrap();
+        assert_eq!(rest.status(),StatusCode::UNAUTHORIZED);
+        let mut cli=request("/api/config/raw","localhost:8080",None,local,false,Method::GET);
+        cli.headers_mut().insert(header::AUTHORIZATION,HeaderValue::from_static("Bearer synthetic-fixture-key"));
+        assert_eq!(keyed.clone().oneshot(cli).await.unwrap().status(),StatusCode::OK);
+        for path in ["/v1/ws/fixture?token=synthetic-fixture-key","/v1/ws-stream/fixture?token=synthetic-fixture-key"] {
+            let cross=keyed.clone().oneshot(request(path,"localhost:8080",Some("https://attacker.invalid"),local,true,Method::GET)).await.unwrap();
+            assert_eq!(cross.status(),StatusCode::FORBIDDEN);
+            let response=keyed.clone().oneshot(request(path,"localhost:8080",Some("http://localhost:8080"),local,true,Method::GET)).await.unwrap();
+            assert_ne!(response.status(),StatusCode::UNAUTHORIZED);
+            assert_ne!(response.status(),StatusCode::FORBIDDEN);
+            assert!(!String::from_utf8_lossy(&response.into_body().collect().await.unwrap().to_bytes()).contains("synthetic-fixture-key"));
+            let response=keyed.clone().oneshot(request(path,"localhost:8080",None,local,false,Method::GET)).await.unwrap();
+            assert_eq!(response.status(),StatusCode::UNAUTHORIZED);
         }
     }
 }

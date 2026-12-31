@@ -201,6 +201,12 @@ pub trait SkillProvider: Send + Sync {
     async fn read_supporting_text(&self,_name:&str,_file_path:&str)->Result<SupportingText,AgentError>{
         Err(AgentError::Config("Reviewed skill supporting text unavailable".into()))
     }
+    async fn review_absent_supporting_text(&self,_name:&str,_file_path:&str)->Result<String,AgentError>{
+        Err(AgentError::Config("Reviewed supporting text creation unavailable".into()))
+    }
+    async fn create_supporting_text(&self,_name:&str,_file_path:&str,_token:&str,_content:&str)->Result<(),AgentError>{
+        Err(AgentError::Config("Reviewed supporting text creation unavailable".into()))
+    }
     async fn replace_supporting_text(&self,_name:&str,_file_path:&str,_revision:&str,_content:&str)->Result<(),AgentError>{
         Err(AgentError::Config("Reviewed skill supporting text unavailable".into()))
     }

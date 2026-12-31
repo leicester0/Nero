@@ -175,6 +175,44 @@ fn project_task_board_cli_lists_and_refuses_noninteractive_mutation() {
             .status
             .success()
     );
+    // An approved planning task is still not export authorization; source
+    // staging must refuse pipes and all shortcut/destination/command flags.
+    for args in [
+        vec!["source-stage", "project", "dev", "2", &image],
+        vec!["source-stage", "project", "dev", "2", &image, "--yes"],
+        vec![
+            "source-stage",
+            "project",
+            "dev",
+            "2",
+            &image,
+            "--destination",
+            "/arbitrary",
+        ],
+        vec![
+            "source-stage",
+            "project",
+            "dev",
+            "2",
+            &image,
+            "--command",
+            "fixture",
+        ],
+        vec![
+            "source-stage",
+            "project",
+            "dev",
+            "2",
+            &image,
+            "--model",
+            "fixture",
+        ],
+    ] {
+        let result = cli(&args);
+        assert!(!result.status.success());
+        assert!(!String::from_utf8_lossy(&result.stdout).contains("export_created"));
+    }
+    assert!(!profile.join("source-staging").exists());
     assert_eq!(
         std::fs::read(profile.join("project.tasks.json")).unwrap(),
         before_plan

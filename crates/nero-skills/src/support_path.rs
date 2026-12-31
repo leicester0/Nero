@@ -124,7 +124,8 @@ mod tests {
         for value in [
             "password : \"synthetic\"",
             "API_KEY = 'synthetic'",
-            "-----BEGIN PRIVATE KEY-----",
+            // Synthetic PEM opening marker only; no key body or private material.
+            concat!("-----BEGIN ", "PRIVATE KEY", "-----"),
             "Authorization: Bearer synthetic",
             "token : synthetic",
             "a\0b",

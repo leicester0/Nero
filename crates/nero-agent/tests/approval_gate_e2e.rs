@@ -485,4 +485,45 @@ async fn reviewed_supporting_text_actual_host_grant_read_list_replace() {
     assert_eq!(std::fs::read_to_string(&path).unwrap(),"# Revised reference");
     let result=run("skill_manage",write.clone(),Some(approved_scope("skill_manage",write))).await;
     assert!(tool_output(&result).contains("Reviewed supporting text replacement refused"));
+    let absent=json!({"name":"workflow","file_path":"references/new.md","review_absent":true});
+    let new_file=root.join("workflow/references/new.md");
+    let result=run("skill_view",absent.clone(),None).await;
+    assert!(tool_output(&result).contains("Approval required"));
+    let result=run("skill_view",absent.clone(),Some(approved_scope("skill_view",absent))).await;
+    let proposal:Value=serde_json::from_str(&tool_output(&result)).unwrap();
+    assert_eq!(proposal["absent"],true);
+    assert!(!new_file.exists());
+    let create=json!({"action":"create_file","name":"workflow","file_path":"references/new.md","review_token":proposal["review_token"],"file_content":"# New synthetic reference"});
+    let result=run("skill_manage",create.clone(),None).await;
+    assert!(tool_output(&result).contains("Approval required"));
+    assert!(!new_file.exists());
+    let result=run("skill_manage",create.clone(),Some(approved_scope("skill_manage",create.clone()))).await;
+    assert!(tool_output(&result).contains("Reviewed supporting text created"));
+    assert_eq!(std::fs::read_to_string(&new_file).unwrap(),"# New synthetic reference");
+    let result=run("skill_manage",create.clone(),Some(approved_scope("skill_manage",create))).await;
+    assert!(tool_output(&result).contains("Reviewed supporting text creation refused"));
+
+    // A trusted host grant authorizes the exact operation, never overriding
+    // content refusal. Construct a synthetic bare token, no real credential.
+    let secret=format!("{}{}","ghp_","Z".repeat(36));
+    let current=mgr.read_supporting_text("workflow","references/readme.md").await.unwrap();
+    let reject_write=json!({"action":"write_file","name":"workflow","file_path":current.path,"expected_revision":current.revision,"file_content":secret});
+    let result=run("skill_manage",reject_write.clone(),Some(approved_scope("skill_manage",reject_write))).await;
+    assert!(tool_output(&result).contains("refused"));
+    assert!(!tool_output(&result).contains(&secret));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(),"# Revised reference");
+    std::fs::write(&path,&secret).unwrap();
+    let read=json!({"name":"workflow","file_path":"references/readme.md"});
+    let result=run("skill_view",read.clone(),Some(approved_scope("skill_view",read))).await;
+    assert!(!tool_output(&result).contains(&secret));
+    assert!(tool_output(&result).contains("unsafe")||tool_output(&result).contains("refused"));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(),secret);
+    let absent=json!({"name":"workflow","file_path":"references/blocked.md","review_absent":true});
+    let result=run("skill_view",absent.clone(),Some(approved_scope("skill_view",absent))).await;
+    let proposal:Value=serde_json::from_str(&tool_output(&result)).unwrap();
+    let create=json!({"action":"create_file","name":"workflow","file_path":"references/blocked.md","review_token":proposal["review_token"],"file_content":secret});
+    let result=run("skill_manage",create.clone(),Some(approved_scope("skill_manage",create))).await;
+    assert!(tool_output(&result).contains("Reviewed supporting text creation refused"));
+    assert!(!tool_output(&result).contains(&secret));
+    assert!(!root.join("workflow/references/blocked.md").exists());
 }

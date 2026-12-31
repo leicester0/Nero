@@ -42,6 +42,12 @@ pub trait SkillStore: Send + Sync {
     async fn read_supporting_text(&self,_skill:&Skill,_skill_revision:&str,_file_path:&str)->Result<SupportingText,SkillError>{
         Err(SkillError::GuardViolation("Reviewed skill supporting text unavailable".into()))
     }
+    async fn review_absent_supporting_text(&self,_skill:&Skill,_skill_revision:&str,_file_path:&str)->Result<String,SkillError>{
+        Err(SkillError::GuardViolation("Reviewed supporting text creation unavailable".into()))
+    }
+    async fn create_supporting_text(&self,_skill:&Skill,_skill_revision:&str,_file_path:&str,_snapshot:&str,_content:&str)->Result<(),SkillError>{
+        Err(SkillError::GuardViolation("Reviewed supporting text creation unavailable".into()))
+    }
     async fn replace_supporting_text(&self,_skill:&Skill,_skill_revision:&str,_file_path:&str,_revision:&str,_content:&str)->Result<(),SkillError>{
         Err(SkillError::GuardViolation("Reviewed skill supporting text unavailable".into()))
     }
@@ -472,6 +478,14 @@ impl SkillStore for FileSkillStore {
     async fn read_supporting_text(&self,skill:&Skill,revision:&str,path:&str)->Result<SupportingText,SkillError>{
         #[cfg(unix)] {self.supporting_read(skill,revision,path).await}
         #[cfg(not(unix))] {let _=(skill,revision,path);Err(SkillError::GuardViolation("Reviewed skill supporting text unavailable".into()))}
+    }
+    async fn review_absent_supporting_text(&self,skill:&Skill,revision:&str,path:&str)->Result<String,SkillError>{
+        #[cfg(unix)] {self.supporting_absence(skill,revision,path).await}
+        #[cfg(not(unix))] {let _=(skill,revision,path);Err(SkillError::GuardViolation("Reviewed supporting text creation unavailable".into()))}
+    }
+    async fn create_supporting_text(&self,skill:&Skill,revision:&str,path:&str,snapshot:&str,content:&str)->Result<(),SkillError>{
+        #[cfg(unix)] {self.supporting_create(skill,revision,path,snapshot,content).await}
+        #[cfg(not(unix))] {let _=(skill,revision,path,snapshot,content);Err(SkillError::GuardViolation("Reviewed supporting text creation unavailable".into()))}
     }
     async fn replace_supporting_text(&self,skill:&Skill,skill_revision:&str,path:&str,revision:&str,content:&str)->Result<(),SkillError>{
         #[cfg(unix)] {self.supporting_replace(skill,skill_revision,path,revision,content).await}

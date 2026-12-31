@@ -958,3 +958,27 @@ async fn native_sidebar_marks_exact_current_route_and_responsive_focus() {
         assert!(!nav.contains("aria-current=\"page\" aria-disabled=\"true\""));
     }
 }
+
+#[tokio::test]
+async fn native_search_explicit_bounded_title_only_results_and_old_session_navigation() {
+    let (_home,app,state,_,_,_)=fixture().await;
+    use nero_agent::session_scope::{create_http_session,open_existing_http_db};
+    create_http_session(&state.nero_home,"old-target","Distinct old title",None).unwrap();
+    let conn=open_existing_http_db(&state.nero_home,true).unwrap().0;
+    conn.execute("UPDATE sessions SET updated_at='2000-01-01T00:00:00Z',system_prompt='SECRET_SEARCH_SYSTEM' WHERE id='old-target'",[]).unwrap();
+    conn.execute("INSERT INTO messages(session_id,role,content,created_at) VALUES('old-target','system','SECRET_SEARCH_MESSAGE','fixture')",[]).unwrap();
+    for i in 0..105 {create_http_session(&state.nero_home,&format!("newer-{i}"),"Recent title",None).unwrap();}
+    let result_list=|html:&str|html.split_once("<ul class=\"session-list\">").unwrap().1.split_once("</ul>").unwrap().0.to_owned();
+    let (status,html)=body(&app,get("/native/search")).await;assert_eq!(status,StatusCode::OK);assert!(result_list(&html).contains("Enter a title"));assert!(!result_list(&html).contains("/native/chat/"));
+    let (status,html)=body(&app,get("/native/search?q=distinct%20old")).await;assert_eq!(status,StatusCode::OK);
+    assert!(result_list(&html).contains("Distinct old title"));assert!(!html.contains("SECRET_SEARCH"));
+    let (_,html)=body(&app,get("/native/search?q=Recent")).await;assert_eq!(result_list(&html).matches("/native/chat/").count(),100);
+    for q in ["SECRET_SEARCH_SYSTEM","SECRET_SEARCH_MESSAGE","Not%20a%20native%20conversation"] {
+        let (_,html)=body(&app,get(&format!("/native/search?q={q}"))).await;assert!(result_list(&html).contains("No matching native conversations"));
+    }
+    assert_eq!(body(&app,get("/native/search?q=%0A")).await.0,StatusCode::BAD_REQUEST);
+    assert_eq!(body(&app,get(&format!("/native/search?q={}","a".repeat(101)))).await.0,StatusCode::BAD_REQUEST);
+    let (status,html)=body(&app,get("/native/chat/old-target")).await;assert_eq!(status,StatusCode::OK);
+    assert!(html.contains(r#"href="/native/chat/old-target" aria-label="Distinct old title" title="Distinct old title" aria-current="page""#));
+    assert!(!html.contains("SECRET_SEARCH"));
+}

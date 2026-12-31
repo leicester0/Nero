@@ -11,6 +11,7 @@ use nero_agent::approval_broker::{ApprovalBroker, ReviewDecision};
 use nero_agent::project_files::{FilesReview, ProjectFilesPanel};
 use nero_config::project_registry::{ProjectEntry, ProjectEntryKind, ProjectStatus, ProjectStore, ProjectSummary};
 use nero_server::native_settings::NativeSettings;
+use nero_server::native_search::{self,SearchHit,MAX_QUERY_CHARS};
 use nero_server::native_tasks::{TaskSelection,TaskSnapshot,SNAPSHOT_TTL};
 use nero_server::native_chat::{self, NativeTextContext, SendForm, MAX_PROMPT_BYTES};
 use nero_server::native_workspace::{title, ChatComposer, NavigationPage, PreviewTabs, Session, VisibleMessage};
@@ -36,6 +37,9 @@ pub struct LayoutProof {
     pub sidebar_current_count: usize,
     pub sidebar_current_rect: Option<Rect>,
     pub sidebar_row_widths: Vec<f32>,
+    pub search_visible: bool,
+    pub search_button: Option<Rect>,
+    pub search_results: Vec<Rect>,
     pub chat: Option<Rect>,
     pub dock: Option<Rect>,
     pub overlay: Option<Rect>,
@@ -123,6 +127,9 @@ pub struct Desktop {
     settings_summary: Option<NativeSettings>,
     search_open: bool,
     search: String,
+    search_hits: Vec<SearchHit>,
+    search_submitted: bool,
+    search_error: Option<String>,
     dark: Option<bool>,
     notice: Option<String>,
     background_notice: Option<String>,
@@ -169,6 +176,9 @@ impl Desktop {
             settings_summary: None,
             search_open: false,
             search: String::new(),
+            search_hits: vec![],
+            search_submitted:false,
+            search_error:None,
             dark: None,
             notice: None,
             background_notice: None,
@@ -198,6 +208,7 @@ impl Desktop {
     /// cancelled before its next persistence check; its result cannot replace
     /// this profile's visible conversation or draft.
     pub fn set_store(&mut self, store: Store) {
+        self.clear_search();
         self.settings_summary=None;
         self.clear_tasks();
         self.approvals.cancel_all();
@@ -232,6 +243,7 @@ impl Desktop {
         }
     }
     fn leave_view(&mut self) {
+        self.clear_search();
         self.settings_summary=None;
         self.clear_tasks();
         self.approvals.cancel_all();
@@ -278,6 +290,79 @@ impl Desktop {
             }
         }
     }
+    fn clear_search(&mut self) {
+        self.search_open=false;self.search.clear();self.search_hits.clear();self.search_submitted=false;self.search_error=None;
+    }
+    fn open_search(&mut self) {
+        if self.store.is_none(){return;}
+        self.leave_view();
+        self.selected=None;self.messages.clear();self.clear_previews();
+        self.overlay_open=false;self.show_settings=false;self.notice=None;
+        self.search_open=true;
+    }
+    fn submit_search(&mut self) {
+        self.search_hits.clear();self.search_error=None;self.search_submitted=false;
+        if !self.search_open||!native_search::valid_query(&self.search) {
+            self.search_error=Some("Enter a non-empty title query of up to 100 characters.".into());return;
+        }
+        let Some(store)=self.store.as_ref()else{return;};
+        match store.search(&self.search){
+            Ok(hits)=>{self.search_hits=hits;self.search_submitted=true;}
+            Err(err)=>self.search_error=Some(err.into()),
+        }
+    }
+    fn open_search_result(&mut self,index:usize){
+        if !self.search_open||!self.search_submitted{return;}
+        let Some(hit)=self.search_hits.get(index)else{return;};
+        let result=self.store.as_ref().map(|store|store.open_search_hit(hit));
+        match result{
+            Some(Ok((session,messages,snapshot)))=>{
+                self.leave_view();self.clear_previews();self.overlay_open=false;self.show_settings=false;
+                self.composer=self.text_context.as_ref().and_then(|ctx|native_chat::composer(ctx,&session.id,&snapshot));
+                self.draft=self.drafts.remove(&session.id).unwrap_or_default();
+                // A matching older session may not be among the recent 100.
+                // Include the exact opened hit in the bounded sidebar, without
+                // writing timestamps or changing persisted ordering.
+                if !self.sessions.iter().any(|s|s.id==session.id){
+                    self.sessions.insert(0,session.clone());self.sessions.truncate(100);
+                }
+                self.selected=Some(session);self.messages=messages;self.notice=None;
+            }
+            Some(Err(err))=>{self.search_hits.clear();self.search_submitted=false;self.search_error=Some(err.into());}
+            None=>{self.clear_search();}
+        }
+    }
+    fn search_ui(&mut self,ui:&mut Ui,p:Palette){
+        self.last_layout.search_visible=true;
+        ui.heading("Search conversations");
+        ui.label(RichText::new("Title search only · up to 100 matches in this profile. Message contents are not searched.").color(p.muted));
+        let mut submit=false;
+        ui.horizontal(|ui|{
+            let edit=ui.add(egui::TextEdit::singleline(&mut self.search).char_limit(MAX_QUERY_CHARS).desired_width((ui.available_width()-110.).max(40.)).hint_text("Conversation title"));
+            if edit.changed(){self.search_hits.clear();self.search_submitted=false;self.search_error=None;}
+            let enabled=native_search::valid_query(&self.search);
+            let button=ui.add_enabled(enabled,egui::Button::new("Search"));
+            self.last_layout.search_button=Some(button.rect);
+            submit=button.clicked()||(enabled&&edit.lost_focus()&&ui.input(|i|i.key_pressed(egui::Key::Enter)));
+        });
+        if submit{self.submit_search();}
+        if let Some(error)=&self.search_error{ui.label(RichText::new(error).color(p.muted));}
+        else if !self.search_submitted{ui.label("Enter a title to search saved local conversations.");}
+        else if self.search_hits.is_empty(){ui.label("No matching native conversations.");}
+        else{
+            let mut open=None;
+            ScrollArea::vertical().id_salt("native-search-results").show(ui,|ui|{
+                for (index,hit) in self.search_hits.iter().enumerate(){
+                    let response=sidebar_row(ui,None,Some(&hit.session.title),&hit.session.title,true,false,p).on_hover_text(&hit.session.title);
+                    self.last_layout.search_results.push(response.rect);
+                    if response.clicked(){open=Some(index);}
+                }
+            });
+            if let Some(index)=open{self.open_search_result(index);}
+        }
+        if ui.button("Close search").clicked(){self.go_overview();}
+    }
+
     fn clear_previews(&mut self) {
         self.tabs = PreviewTabs::default();
         self.picker_open = false;
@@ -538,21 +623,15 @@ impl Desktop {
         {
             self.create();
         }
-        if sidebar_row(ui,Some("search"),(!self.sidebar_collapsed).then_some("Search conversations"),"Search conversations",true,false,p).clicked()
-        {
-            self.search_open = !self.search_open;
-        }
-        if self.sidebar_collapsed {
-            return;
-        }
-        let selected_id=self.selected.as_ref().map(|s|s.id.clone());
-        let page=if self.show_settings { NavigationPage::Settings } else if let Some(id)=selected_id.as_deref() { NavigationPage::Conversation(id) } else { NavigationPage::Overview };
+        let search=sidebar_row(ui,Some("search"),(!self.sidebar_collapsed).then_some("Search conversations"),"Search conversations",self.store.is_some(),self.search_open,p);
         if self.search_open {
-            ui.add(
-                egui::TextEdit::singleline(&mut self.search)
-                    .hint_text("Search recent conversations"),
-            );
+            self.last_layout.sidebar_current_count+=1;self.last_layout.sidebar_current=Some("search".into());self.last_layout.sidebar_current_rect=Some(search.rect);
         }
+        if !self.sidebar_collapsed{self.last_layout.sidebar_row_widths.push(search.rect.width());}
+        if search.clicked() { self.open_search(); }
+        if self.sidebar_collapsed { return; }
+        let selected_id=self.selected.as_ref().map(|s|s.id.clone());
+        let page=if self.search_open { NavigationPage::Search } else if self.show_settings { NavigationPage::Settings } else if let Some(id)=selected_id.as_deref() { NavigationPage::Conversation(id) } else { NavigationPage::Overview };
         for (name, label) in [("folder", "Projects"), ("plugins", "Plugins")] {
             sidebar_row(ui,Some(name),Some(label),label,false,false,p).on_hover_text("Not connected yet");
         }
@@ -594,15 +673,12 @@ impl Desktop {
             }
         });
         let mut clicked = None;
-        let query = self.search.to_lowercase();
         for session in &self.sessions {
-            if !self.search_open || session.title.to_lowercase().contains(&query) {
                 let current=page==NavigationPage::Conversation(session.id.as_str());
                 let response=sidebar_row(ui,None,Some(&session.title),&session.title,true,current,p).on_hover_text(&session.title);
                 self.last_layout.sidebar_row_widths.push(response.rect.width());
                 if current {self.last_layout.sidebar_current_count+=1;self.last_layout.sidebar_current=Some(format!("conversation:{}",session.id));self.last_layout.sidebar_current_rect=Some(response.rect);}
                 if response.clicked(){clicked=Some(session.id.clone());}
-            }
         }
         if let Some(id) = clicked {
             self.select(&id);
@@ -744,6 +820,7 @@ impl Desktop {
     }
 
     fn central(&mut self, ui: &mut Ui, p: Palette) {
+        if self.search_open {self.search_ui(ui,p);return;}
         let was_settings = self.show_settings;
         if was_settings {
             ui.heading("Settings");
@@ -1268,6 +1345,7 @@ impl Desktop {
 }
 impl Drop for Desktop {
     fn drop(&mut self) {
+        self.clear_search();
         self.approvals.cancel_all();
         if let Some(turn) = &self.pending {
             turn.cancel.store(true, Ordering::Release);
@@ -1600,6 +1678,71 @@ skills:
         let another=tempfile::tempdir().unwrap();let store=Store::new(another.path().to_path_buf());store.create_empty().unwrap();
         app.set_store(store);assert!(app.settings_summary.is_none());frame(&mut app);assert!(!app.last_layout.settings_displayed);
     }
+    #[cfg(unix)]
+    #[test]
+    fn owner_title_search_older_sessions_and_stale_scope() {
+        use nero_agent::session_scope::{create_http_session,initialize_http_db,rename_http_session,delete_http_session,open_existing_http_db};
+        let home=tempfile::tempdir().unwrap();let store=Store::new(home.path().to_path_buf());
+        initialize_http_db(home.path()).unwrap();
+        create_http_session(home.path(),"older","Unique older needle",None).unwrap();
+        let conn=open_existing_http_db(home.path(),true).unwrap().0;
+        conn.execute("UPDATE sessions SET updated_at='2000-01-01T00:00:00Z',system_prompt='SYSTEM_PRIVATE_SEARCH' WHERE id='older'",[]).unwrap();
+        conn.execute("INSERT INTO messages(session_id,role,content,created_at) VALUES('older','system','MESSAGE_PRIVATE_SEARCH','fixture')",[]).unwrap();
+        conn.execute("INSERT INTO sessions(id,platform,created_at,updated_at,title,message_count) VALUES ('foreign','cli','fixture','fixture','Unique older needle',0)",[]).unwrap();
+        for i in 0..105 {create_http_session(home.path(),&format!("recent-{i}"),"Recent filler",None).unwrap();}
+        assert!(!store.recent().unwrap().iter().any(|s|s.id=="older"));
+        let hits=store.search("  UNIQUE older  ").unwrap();assert_eq!(hits.len(),1);assert_eq!(hits[0].session.id,"older");
+        assert_eq!(store.search("Recent filler").unwrap().len(),100);
+        for q in ["SYSTEM_PRIVATE_SEARCH","MESSAGE_PRIVATE_SEARCH","' OR 1=1 --"]{assert!(store.search(q).unwrap().is_empty());}
+        assert!(store.search("").is_err());assert!(store.search(&"x".repeat(101)).is_err());assert!(store.search("x\ny").is_err());
+        let (_,visible,_)=store.open_search_hit(&hits[0]).unwrap();assert!(visible.is_empty());
+        let another=tempfile::tempdir().unwrap();initialize_http_db(another.path()).unwrap();create_http_session(another.path(),"older","Unique older needle",None).unwrap();
+        assert!(Store::new(another.path().to_path_buf()).open_search_hit(&hits[0]).is_err());
+        rename_http_session(home.path(),"older","Renamed title").unwrap();assert!(store.open_search_hit(&hits[0]).is_err());
+        let hit=store.search("Renamed title").unwrap().remove(0);
+        delete_http_session(home.path(),"older").unwrap();create_http_session(home.path(),"older","Renamed title",None).unwrap();
+        assert!(store.open_search_hit(&hit).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn actual_native_search_paint_and_click_exact_result_clears_view() {
+        use nero_agent::session_scope::{create_http_session,initialize_http_db};
+        let home=tempfile::tempdir().unwrap();let store=Store::new(home.path().to_path_buf());
+        initialize_http_db(home.path()).unwrap();
+        let persistence=nero_agent::session_persistence::SessionPersistence::new(home.path());
+        persistence.persist_session("native-hit",&[nero_core::Message::assistant("Exact saved result")],None,Some("http"),Some("Search target"),None).unwrap();
+        create_http_session(home.path(),"other","Other session",None).unwrap();
+        let mut app=Desktop::from_store(store);app.select("other");app.open_search();
+        let ctx=Context::default();
+        fn frame(ctx:&Context,app:&mut Desktop,width:f32,events:Vec<egui::Event>){
+            let out=ctx.run(egui::RawInput{screen_rect:Some(Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(width,900.))),events,..Default::default()},|ctx|app.paint(ctx));
+            assert!(!out.shapes.is_empty());
+        }
+        fn click(ctx:&Context,app:&mut Desktop,width:f32,pos:egui::Pos2){
+            frame(ctx,app,width,vec![egui::Event::PointerMoved(pos)]);
+            frame(ctx,app,width,vec![egui::Event::PointerButton{pos,button:egui::PointerButton::Primary,pressed:true,modifiers:egui::Modifiers::default()}]);
+            frame(ctx,app,width,vec![egui::Event::PointerButton{pos,button:egui::PointerButton::Primary,pressed:false,modifiers:egui::Modifiers::default()}]);
+        }
+        frame(&ctx,&mut app,1440.,vec![]);
+        assert!(app.last_layout.search_visible);assert!(app.search_hits.is_empty());assert!(!app.search_submitted);
+        assert_eq!(app.last_layout.sidebar_current.as_deref(),Some("search"));
+        app.search="Search target".into();
+        frame(&ctx,&mut app,1440.,vec![]);
+        assert!(app.search_hits.is_empty());assert!(!app.search_submitted);
+        let button=app.last_layout.search_button.unwrap().center();click(&ctx,&mut app,1440.,button);
+        frame(&ctx,&mut app,1440.,vec![]);
+        assert!(app.search_submitted);assert_eq!(app.search_hits.len(),1);assert_eq!(app.last_layout.search_results.len(),1);
+        let hit=app.last_layout.search_results[0].center();click(&ctx,&mut app,1440.,hit);
+        frame(&ctx,&mut app,1440.,vec![]);
+        assert_eq!(app.selected.as_ref().map(|s|s.id.as_str()),Some("native-hit"));assert_eq!(app.messages[0].text,"Exact saved result");
+        assert!(!app.search_open&&app.search_hits.is_empty()&&app.search.is_empty());
+        app.open_search();app.search="Search target".into();app.submit_search();frame(&Context::default(),&mut app,640.,vec![]);
+        assert!(app.last_layout.search_visible);assert_eq!(app.last_layout.search_results.len(),1);
+        let another=tempfile::tempdir().unwrap();initialize_http_db(another.path()).unwrap();create_http_session(another.path(),"native-hit","Other profile",None).unwrap();
+        app.set_store(Store::new(another.path().to_path_buf()));assert!(!app.search_open);assert!(app.search_hits.is_empty()&&app.search.is_empty());
+    }
+
     #[test]
     fn native_store_scope_and_creation() {
         let home = tempfile::tempdir().unwrap();

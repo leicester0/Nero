@@ -22,6 +22,12 @@ platform compatibility must be validated independently; do not infer parity
 from the successful build alone. There is no verified published installer or
 release yet.
 
+The native HTTP/WebSocket server is local-only: it accepts direct loopback
+connections with a canonical local Host and same-origin browser requests.
+Non-loopback binds are rejected even with an API key because verified TLS
+remote transport is not implemented. Keep the browser on the exact local
+server origin; no split public frontend/backend deployment is supported.
+
 The desktop/browser chat interface is also being rebuilt. The retained JS/TS
 UI and SDK references are separate from the native Rust runtime.
 

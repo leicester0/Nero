@@ -1,4 +1,6 @@
-//! Optional Bearer API key, IP allowlist, and per-IP rate limiting for `nero-server`.
+//! Optional Bearer API key, IP allowlist, and per-IP rate limiting for the
+//! local-only `nero-server`. Bound transport requires direct loopback Host,
+//! peer and same-origin browser checks independently of credentials/CORS.
 //!
 //! Environment:
 //! - `NERO_HTTP_API_KEY` — if set, require `Authorization: Bearer <key>` for all routes except `/health`, and `/metrics` unless `NERO_HTTP_METRICS_REQUIRE_AUTH=1`.
@@ -20,7 +22,7 @@ use std::time::{Duration, Instant};
 
 use axum::body::Body;
 use axum::extract::ConnectInfo;
-use axum::http::header::AUTHORIZATION;
+use axum::http::header::{self, AUTHORIZATION};
 use axum::http::{HeaderMap, Request, Response, StatusCode};
 use axum::middleware::Next;
 use axum::response::IntoResponse;
@@ -29,6 +31,9 @@ use tokio::sync::Mutex;
 #[derive(Clone)]
 pub struct HttpSecurity {
     pub api_key: Option<Arc<str>>,
+    /// True only for actual socket listeners; the in-process router preserves
+    /// direct fixture calls but no bound listener may omit peer metadata.
+    pub bound_local_listener: bool,
     pub metrics_require_auth: bool,
     pub rate_limit_per_minute: u32,
     /// When `Some` and non-empty, client IP must be in this set (not applied to `/health`).
@@ -155,6 +160,7 @@ impl HttpSecurity {
         let allowed_ips = parse_allowed_ips_from_env();
         Self {
             api_key,
+            bound_local_listener: false,
             metrics_require_auth,
             rate_limit_per_minute,
             allowed_ips,
@@ -213,23 +219,116 @@ impl RateLimiter {
 fn client_key(req: &Request<Body>) -> String {
     req.extensions()
         .get::<ConnectInfo<SocketAddr>>()
-        .map(|c| c.0.to_string())
+        .map(|c| c.0.ip().to_string())
         .unwrap_or_else(|| "unknown".to_string())
 }
 
+/// Only actual WebSocket upgrade routes accept URL tokens for browser API
+/// compatibility. No REST capability accepts a token in a URL.
+fn is_ws_upgrade(req: &Request<Body>) -> bool {
+    let path = req.uri().path();
+    let id = path
+        .strip_prefix("/v1/ws/")
+        .or_else(|| path.strip_prefix("/v1/ws-stream/"));
+    req.method() == axum::http::Method::GET
+        && id.is_some_and(nero_agent::session_scope::valid_http_session_id)
+        && req
+            .headers()
+            .get(header::UPGRADE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.eq_ignore_ascii_case("websocket"))
+        && req
+            .headers()
+            .get(header::CONNECTION)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| {
+                v.split(',')
+                    .any(|s| s.trim().eq_ignore_ascii_case("upgrade"))
+            })
+}
 fn query_bearer_token(req: &Request<Body>) -> Option<String> {
-    req.uri().query().and_then(|query| {
-        query.split('&').find_map(|pair| {
-            let mut iter = pair.splitn(2, '=');
-            let key = iter.next()?;
-            let value = iter.next().unwrap_or_default();
-            if key == "token" && !value.trim().is_empty() {
-                Some(value.to_string())
-            } else {
-                None
-            }
+    if !is_ws_upgrade(req) {
+        return None;
+    }
+    let mut tokens = req.uri().query()?.split('&').filter_map(|pair| {
+        let (key, value) = pair.split_once('=')?;
+        (key == "token" && !value.trim().is_empty()).then_some(value)
+    });
+    let token = tokens.next()?;
+    if tokens.next().is_some() {
+        return None;
+    }
+    Some(token.to_owned())
+}
+
+/// Strict local direct origin, independent of optional bearer and CORS.
+/// Canonical loopback Host denies rebinding; Origin and Fetch Metadata deny
+/// browser cross-origin REST and WebSocket requests. CLI may omit Origin.
+fn local_socket_allowed(req: &Request<Body>) -> bool {
+    if !client_ip(req).is_some_and(|ip| ip.is_loopback()) {
+        return false;
+    }
+    let headers = req.headers();
+    if [
+        "forwarded",
+        "x-forwarded-for",
+        "x-forwarded-host",
+        "x-forwarded-proto",
+        "x-forwarded-port",
+        "x-real-ip",
+    ]
+    .iter()
+    .any(|h| headers.contains_key(*h))
+    {
+        return false;
+    }
+    if headers.get_all(header::HOST).iter().count() != 1
+        || headers.get_all(header::ORIGIN).iter().count() > 1
+        || headers.get_all("sec-fetch-site").iter().count() > 1
+    {
+        return false;
+    }
+    let Some(raw) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    let Ok(authority) = raw.parse::<axum::http::uri::Authority>() else {
+        return false;
+    };
+    let host = authority.host();
+    if !matches!(host, "localhost" | "127.0.0.1" | "[::1]") {
+        return false;
+    }
+    let Some(suffix) = raw.strip_prefix(host) else {
+        return false;
+    };
+    if !suffix.is_empty()
+        && !suffix.strip_prefix(':').is_some_and(|p| {
+            !p.is_empty()
+                && p.bytes().all(|b| b.is_ascii_digit())
+                && p.parse::<u16>().ok().is_some_and(|n| n > 0)
         })
-    })
+    {
+        return false;
+    }
+    if req.uri().authority().is_some_and(|a| a.as_str() != raw)
+        || req.uri().scheme_str().is_some_and(|s| s != "http")
+    {
+        return false;
+    }
+    if headers
+        .get(header::ORIGIN)
+        .is_some_and(|v| v.to_str().ok() != Some(format!("http://{raw}").as_str()))
+    {
+        return false;
+    }
+    if headers.get("sec-fetch-site").is_some_and(|v| {
+        !v.to_str()
+            .ok()
+            .is_some_and(|s| matches!(s, "same-origin" | "none"))
+    }) {
+        return false;
+    }
+    true
 }
 
 fn client_ip(req: &Request<Body>) -> Option<IpAddr> {
@@ -257,6 +356,18 @@ pub async fn request_guard(
     req: Request<Body>,
     next: Next,
 ) -> Response<Body> {
+    // Bound serving always sets ConnectInfo; missing peer on that path is a
+    // hard denial, even if a bearer key is correctly supplied. Trusted
+    // in-process callers may omit socket metadata; supplied peers still
+    // require the same boundary.
+    if (security.bound_local_listener || client_ip(&req).is_some()) && !local_socket_allowed(&req) {
+        nero_telemetry::record_http_reject();
+        return (
+            StatusCode::FORBIDDEN,
+            "Direct same-origin loopback connection required",
+        )
+            .into_response();
+    }
     if req.method() == axum::http::Method::OPTIONS {
         return next.run(req).await;
     }

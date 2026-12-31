@@ -36,13 +36,20 @@ use std::sync::Arc;
 
 mod oauth_store;
 mod gateway_worker;
+#[cfg(unix)]
+mod source_stage;
 use oauth_store::{AuthManager, FileTokenStore, OAuthCredential};
 #[tokio::main]
 async fn main() {
     let cli = Cli::parse();
 
-    // Initialize tracing
-    init_tracing(cli.verbose);
+    // Owner-local source staging must not activate a configured telemetry
+    // exporter, even on a refusal. It requires no remote/provider access.
+    if !matches!(cli.effective_command(), CliCommand::Project {
+        action: nero_cli::cli::ProjectAction::SourceStage { .. }
+    }) {
+        init_tracing(cli.verbose);
+    }
 
     tracing::debug!("Nero Agent starting");
 
@@ -446,6 +453,15 @@ fn run_project(cli: &Cli, action: nero_cli::cli::ProjectAction) -> Result<(), Ag
             { serde_json::to_string_pretty(&store.verify_worker(&id, &directory, &commit).map_err(convert)?) }
             #[cfg(not(unix))]
             { let _ = (id, directory, commit); return Err(AgentError::Io("Worker verification unavailable on this platform".into())); }
+        }
+        ProjectAction::SourceStage { project_id, id, revision, image } => {
+            if cli.model.is_some() || cli.personality.is_some() || cli.verbose {
+                return Err(AgentError::Io("Source staging does not accept model, personality or verbose overrides".into()));
+            }
+            #[cfg(unix)]
+            { return source_stage::run(&store, &project_id, &id, revision, &image); }
+            #[cfg(not(unix))]
+            { let _ = (project_id, id, revision, image); return Err(AgentError::Io("Source staging unavailable on this platform".into())); }
         }
         ProjectAction::ContainerPlan { project_id, id, revision, image } => {
             #[cfg(unix)]

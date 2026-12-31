@@ -61,6 +61,17 @@ pub struct SkillManager {
     guard: SkillGuard,
     policy: nero_config::SkillsSettings,
     platform: Option<String>,
+    // One pending, short-lived review per manager; never persist grants.
+    absent_review: std::sync::Mutex<Option<AbsentReview>>,
+}
+
+struct AbsentReview {
+    token: String,
+    name: String,
+    path: String,
+    snapshot: String,
+    skill_revision: String,
+    expires: std::time::Instant,
 }
 
 impl SkillManager {
@@ -102,6 +113,7 @@ impl SkillManager {
             guard: SkillGuard::default(),
             policy: nero_config::SkillsSettings::default(),
             platform: None,
+            absent_review: std::sync::Mutex::new(None),
         }
     }
 
@@ -113,12 +125,14 @@ impl SkillManager {
             guard: SkillGuard::default(),
             policy: nero_config::SkillsSettings::default(),
             platform: None,
+            absent_review: std::sync::Mutex::new(None),
         }
     }
 
     /// Bind loading policy at construction to the owner-selected profile and
     /// surface. The default constructor is for explicit library/test use.
     pub fn with_policy(mut self, policy: nero_config::SkillsSettings, platform: Option<&str>) -> Self {
+        self.absent_review = std::sync::Mutex::new(None);
         self.policy = policy;
         self.platform = platform.map(str::to_owned);
         self
@@ -330,6 +344,32 @@ impl SkillProvider for SkillManager {
         let text=self.store.read_supporting_text(&skill,&revision,path).await.map_err(AgentError::from)?;
         self.guard_supporting(&skill,&text.content)?;
         Ok(text)
+    }
+    async fn review_absent_supporting_text(&self,name:&str,path:&str)->Result<String,AgentError>{
+        let refusal=||AgentError::Config("Reviewed supporting creation unavailable or stale".into());
+        // Clear previous review before any new attempt, including failures.
+        self.absent_review.lock().map_err(|_|refusal())?.take();
+        if !crate::support_path::safe_path(path){return Err(refusal());}
+        let (skill,skill_revision)=self.supporting_scope(name).await?;
+        let snapshot=self.store.review_absent_supporting_text(&skill,&skill_revision,path).await.map_err(AgentError::from)?;
+        let token=uuid::Uuid::new_v4().to_string();
+        *self.absent_review.lock().map_err(|_|refusal())?=Some(AbsentReview{
+            token:token.clone(), name:name.to_owned(), path:path.to_owned(), snapshot, skill_revision,
+            expires:std::time::Instant::now()+std::time::Duration::from_secs(120),
+        });
+        Ok(token)
+    }
+    async fn create_supporting_text(&self,name:&str,path:&str,token:&str,content:&str)->Result<(),AgentError>{
+        let refusal=||AgentError::Config("Reviewed supporting creation unavailable or stale".into());
+        // Consume before validating or awaiting; even failed attempts cannot retry.
+        let review=self.absent_review.lock().map_err(|_|refusal())?.take().ok_or_else(refusal)?;
+        if review.token!=token || review.name!=name || review.path!=path || std::time::Instant::now()>=review.expires{
+            return Err(refusal());
+        }
+        let (skill,revision)=self.supporting_scope(name).await?;
+        if revision!=review.skill_revision || std::time::Instant::now()>=review.expires{return Err(refusal());}
+        self.guard_supporting(&skill,content)?;
+        self.store.create_supporting_text(&skill,&revision,path,&review.snapshot,content).await.map_err(AgentError::from)
     }
     async fn replace_supporting_text(&self,name:&str,path:&str,revision:&str,content:&str)->Result<(),AgentError>{
         if !crate::support_path::safe_path(path){return Err(AgentError::Config("Invalid supporting text path".into()));}
@@ -676,6 +716,91 @@ mod reviewed_supporting_text_tests {
         assert!(mcp.list_supporting_text("ops/workflow").await.is_err());
         assert!(mcp.read_supporting_text("ops/workflow",&rev.path).await.is_err());
         assert!(mcp.replace_supporting_text("ops/workflow",&rev.path,&rev.revision,"new").await.is_err());
+    }
+    #[tokio::test]
+    async fn reviewed_supporting_create_absent_token_single_use_and_nonclobber() {
+        let home=tempfile::tempdir().unwrap();
+        let root=home.path().canonicalize().unwrap().join("skills");
+        let store=Arc::new(FileSkillStore::new(root.clone()));
+        let mgr=SkillManager::new(store.clone()).with_policy(nero_config::SkillsSettings::default(),Some("cli"));
+        mgr.create_skill("workflow","# Workflow\n- local",None).await.unwrap();
+        let dir=root.join("workflow/references");
+        nero_config::private_file::ensure_private_directory(&dir).unwrap();
+        let target=dir.join("new.md");
+        let path="references/new.md";
+        assert!(mgr.create_supporting_text("workflow",path,"forged","safe").await.is_err());
+        let token=mgr.review_absent_supporting_text("workflow",path).await.unwrap();
+        assert!(!target.exists());
+        let other=SkillManager::new(store.clone());
+        assert!(other.create_supporting_text("workflow",path,&token,"safe").await.is_err());
+        mgr.create_supporting_text("workflow",path,&token,"# Synthetic guide").await.unwrap();
+        let meta=std::fs::symlink_metadata(&target).unwrap();
+        assert_eq!(meta.permissions().mode()&0o777,0o600);
+        assert_eq!(std::fs::read_to_string(&target).unwrap(),"# Synthetic guide");
+        assert!(mgr.create_supporting_text("workflow",path,&token,"clobber").await.is_err());
+        assert!(mgr.review_absent_supporting_text("workflow",path).await.is_err());
+        let pending="references/race.md";
+        let token=mgr.review_absent_supporting_text("workflow",pending).await.unwrap();
+        nero_config::private_file::write_private_file(&dir.join("race.md"),b"sentinel").unwrap();
+        assert!(mgr.create_supporting_text("workflow",pending,&token,"clobber").await.is_err());
+        assert_eq!(std::fs::read(dir.join("race.md")).unwrap(),b"sentinel");
+        for path in ["references/missing/a.md","templates/new.md","references/.hidden.md","references/password.md","scripts/new.sh","SKILL.md","references/../outside.md"] {
+            assert!(mgr.review_absent_supporting_text("workflow",path).await.is_err(),"{path}");
+        }
+        assert!(!dir.join("missing").exists());
+        let outside=home.path().join("outside.md");
+        symlink(&outside,dir.join("dangling.md")).unwrap();
+        assert!(mgr.review_absent_supporting_text("workflow","references/dangling.md").await.is_err());
+        assert!(!outside.exists());
+        let token=mgr.review_absent_supporting_text("workflow","references/expired.md").await.unwrap();
+        mgr.absent_review.lock().unwrap().as_mut().unwrap().expires=std::time::Instant::now();
+        assert!(mgr.create_supporting_text("workflow","references/expired.md",&token,"safe").await.is_err());
+        let token=mgr.review_absent_supporting_text("workflow","references/secretcheck.md").await;
+        assert!(token.is_err());
+        let token=mgr.review_absent_supporting_text("workflow","references/bad.md").await.unwrap();
+        assert!(mgr.create_supporting_text("workflow","references/bad.md",&token,"password: synthetic").await.is_err());
+        assert!(mgr.create_supporting_text("workflow","references/bad.md",&token,"safe").await.is_err());
+        let token=mgr.review_absent_supporting_text("workflow","references/stale.md").await.unwrap();
+        mgr.update_skill("workflow","# Workflow\n- changed").await.unwrap();
+        assert!(mgr.create_supporting_text("workflow","references/stale.md",&token,"safe").await.is_err());
+        let token=mgr.review_absent_supporting_text("workflow","references/moved.md").await.unwrap();
+        std::fs::rename(&dir,root.join("workflow/old")).unwrap();
+        nero_config::private_file::ensure_private_directory(&dir).unwrap();
+        assert!(mgr.create_supporting_text("workflow","references/moved.md",&token,"safe").await.is_err());
+        assert!(!dir.join("moved.md").exists());
+        let mut disabled=nero_config::SkillsSettings::default();disabled.disabled=vec!["workflow".into()];
+        assert!(SkillManager::new(store.clone()).with_policy(disabled,Some("cli")).review_absent_supporting_text("workflow","references/new.md").await.is_err());
+        assert!(SkillManager::new(store).with_policy(nero_config::SkillsSettings::default(),Some("mcp")).review_absent_supporting_text("workflow","references/new.md").await.is_err());
+    }
+    #[tokio::test]
+    async fn reviewed_supporting_text_bare_credentials_are_refused_without_echo_or_write() {
+        let home=tempfile::tempdir().unwrap();
+        let root=home.path().canonicalize().unwrap().join("skills");
+        let mgr=SkillManager::new(Arc::new(FileSkillStore::new(root.clone())));
+        mgr.create_skill("workflow","# Workflow\n- local",None).await.unwrap();
+        let file=root.join("workflow/references/readme.md");
+        let safe=b"Ordinary support note: prefer password managers and rotate keys quarterly.";
+        nero_config::private_file::write_private_file(&file,safe).unwrap();
+        let current=mgr.read_supporting_text("workflow","references/readme.md").await.unwrap();
+        assert_eq!(current.content.as_bytes(),safe);
+        for secret in [format!("{}{}","ghp_","A".repeat(36)),format!("{}{}","sk_live_","B".repeat(24)),format!("{}{}","AIza","C".repeat(35))] {
+            let rejected=mgr.replace_supporting_text("workflow",&current.path,&current.revision,&secret).await.unwrap_err();
+            assert!(!rejected.to_string().contains(&secret));
+            assert_eq!(std::fs::read(&file).unwrap(),safe);
+            let absent="references/blocked.md";
+            let review=mgr.review_absent_supporting_text("workflow",absent).await.unwrap();
+            let rejected=mgr.create_supporting_text("workflow",absent,&review,&secret).await.unwrap_err();
+            assert!(!rejected.to_string().contains(&secret));
+            assert!(!root.join("workflow").join(absent).exists());
+            assert!(mgr.create_supporting_text("workflow",absent,&review,"ordinary note").await.is_err());
+            // Simulate manual historic contents. Read must not reveal or mutate them.
+            std::fs::write(&file,&secret).unwrap();
+            let rejected=mgr.read_supporting_text("workflow",&current.path).await.err().expect("bare credential read must fail");
+            assert!(!rejected.to_string().contains(&secret));
+            assert_eq!(std::fs::read_to_string(&file).unwrap(),secret);
+            std::fs::write(&file,safe).unwrap();
+        }
+        assert_eq!(mgr.read_supporting_text("workflow",&current.path).await.unwrap().content.as_bytes(),safe);
     }
     #[tokio::test]
     async fn reviewed_supporting_text_rejects_unsafe_content_and_stale_skill_revision() {

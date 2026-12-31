@@ -24,10 +24,11 @@ npm run dev
 
 The Vite dev server proxies `/api` to `NERO_SERVER_URL` or `http://127.0.0.1:8787` by default.
 
-This retained dashboard is a development reference. Use the local Rust
-server on loopback only. Same-origin is the default; the server grants no
-cross-origin access unless explicit origins are configured. Remote exposure
-requires an authenticated listener and a separate security review.
+This retained dashboard is a development reference. The native Rust plain
+HTTP listener is loopback-only, even when an API key is configured. Bound
+requests require a direct loopback peer, canonical local Host and same-origin
+browser traffic; forwarding and cross-origin WebSocket upgrades are rejected.
+Remote listeners remain unavailable pending verified TLS and authentication.
 No automated hosting configuration is included.
 
 ## Build
