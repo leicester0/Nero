@@ -276,6 +276,45 @@ impl FileSkillStore {
         result
     }
 
+    pub(super) async fn supporting_description_review(
+        &self,skill:&Skill,revision:&str,
+    )->Result<(),SkillError>{
+        let (relative,_,_)=self.support_root(skill,revision).await?;
+        let bytes=nero_config::private_file::read_private_file(&self.skills_dir.join(&relative).join("SKILL.md"))
+            .map_err(|_|refusal())?.ok_or_else(refusal)?;
+        if bytes.len()>crate::patch::MAX_SKILL_BYTES || self.reviewed_revision(&relative,&bytes)?!=revision{return Err(refusal());}
+        let raw=std::str::from_utf8(&bytes).map_err(|_|refusal())?;
+        let old=skill.description.as_deref().ok_or_else(refusal)?;
+        // Validate the same exact scalar shape without persisting a preview.
+        let probe=if old=="Reviewed description."{"Alternate description."}else{"Reviewed description."};
+        crate::description_patch::replace_description(raw,old,probe).ok_or_else(refusal)?;
+        self.verify_support_skill(&relative,revision)?;
+        Ok(())
+    }
+    pub(super) async fn supporting_description_patch(
+        &self,skill:&Skill,revision:&str,old:&str,new:&str,
+    )->Result<(),SkillError>{
+        if skill.description.as_deref()!=Some(old) || !crate::description_patch::changed_description_ok(old,new){return Err(refusal());}
+        let (relative,root,device)=self.support_root(skill,revision).await?;
+        let root_meta=root.metadata()?;
+        let path=self.skills_dir.join(&relative).join("SKILL.md");
+        nero_config::private_file::update_private_file(&path,|current|{
+            let fail=||std::io::Error::new(std::io::ErrorKind::InvalidData,"Reviewed skill description changed or unsafe");
+            let bytes=current.ok_or_else(fail)?;
+            if bytes.len()>crate::patch::MAX_SKILL_BYTES || self.reviewed_revision(&relative,&bytes).map_err(|_|fail())?!=revision{return Err(fail());}
+            self.verify_support_skill(&relative,revision).map_err(|_|fail())?;
+            let fresh=File::from(self.open_relative_directory(&relative,false).map_err(|_|fail())?);
+            directory_ok(&fresh,device).map_err(|_|fail())?;
+            refuse_catalog(&fresh).map_err(|_|fail())?;
+            let m=fresh.metadata().map_err(|_|fail())?;
+            if (m.dev(),m.ino())!=(root_meta.dev(),root_meta.ino()){return Err(fail());}
+            let raw=std::str::from_utf8(&bytes).map_err(|_|fail())?;
+            let output=crate::description_patch::replace_description(raw,old,new).ok_or_else(fail)?;
+            if output.len()>crate::patch::MAX_SKILL_BYTES{return Err(fail());}
+            Ok((Some(output.into_bytes()),()))
+        }).map_err(|_|refusal())
+    }
+
     /// Metadata-only portability report. Does not read any linked file or
     /// emit raw metadata values, filenames, environment names, or host paths.
     pub(super) async fn supporting_compatibility(

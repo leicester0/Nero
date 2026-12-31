@@ -68,7 +68,13 @@ owner-authorized session, after agreeing the exact public commit and test scope.
 ## Gate C: optional separately approved real integrations
 
 Only after A and B pass, choose one test model and one portable skill, then
-measure cold/warm framework latency separately from inference. Do not copy
+measure cold/warm framework latency separately from inference. Native
+text mode requires the selected verified private config. A `${NAME}`
+credential reference must resolve from a unique matching selected private
+`.env` entry; ambiguous or stale ambient values are refused. Restart or
+reload the native context explicitly after changing provider settings.
+Optional SSE is buffered to a complete turn, not incremental rendering.
+Do not copy
 existing agent credentials or execute private extension scripts by default.
 For actual worker isolation, use the separate [worker engine acceptance
 plan](MAC_WORKER_ENGINE_ACCEPTANCE.md); no real execution is granted by A/B.

@@ -590,10 +590,26 @@ fn tab_dock(session: &str, messages: &[VisibleMessage], tabs: &PreviewTabs) -> S
     out
 }
 
+/// The requested model response transport, not a live delivery state.
+/// Both native surfaces display only a complete, successfully saved answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResponseMode {
+    Single,
+    Streamed,
+}
+impl ResponseMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Single => "Single model response · shown only after complete",
+            Self::Streamed => "Streamed model response · shown only after complete (no live token display)",
+        }
+    }
+}
 /// Server-issued one-use text-send ticket and user-facing configured destination.
 pub struct ChatComposer {
     pub ticket: String,
     pub destination: String,
+    pub response_mode: ResponseMode,
 }
 
 pub fn render_chat(
@@ -716,6 +732,7 @@ pub(crate) fn render_chat_with_panels(
             r#"<span>Send</span></button></form><p class="composer-note">Text-only mode · <strong>{}</strong>. Sending shares this message and up to 50 recent visible text messages (48 KiB prior context) with this configured model. Tools, files, browser, memory and system prompts are not connected to this mode.</p>"#,
             escape(&composer.destination)
         );
+        let _=write!(content,r#"<p class="composer-note response-mode">{}</p>"#,escape(composer.response_mode.label()));
     } else if review.is_some() {
         content.push_str(r#"<p class="composer-note">Resolve the pending review before sending another text message.</p>"#);
     } else {
@@ -917,6 +934,7 @@ mod tests {
         let composer = ChatComposer {
             ticket: "synthetic-ticket".into(),
             destination: "http://127.0.0.1:9000 · <configured model>".into(),
+            response_mode: ResponseMode::Streamed,
         };
         let html = render_chat_with_composer(
             &[session.clone()],
@@ -935,6 +953,8 @@ mod tests {
         assert!(!html.contains("<configured model>"));
         assert!(html.contains("Tools, files, browser, memory and system prompts are not connected"));
         assert!(!html.contains("Read-only restoration mode"));
+        assert!(html.contains(ResponseMode::Streamed.label()));
+        assert!(!html.contains(ResponseMode::Single.label()));
     }
     #[test]
     fn review_controls_render_only_safe_projection_and_preserve_dock() {
@@ -952,6 +972,7 @@ mod tests {
         let composer = ChatComposer {
             ticket: "synthetic-ticket".into(),
             destination: "Local fixture".into(),
+            response_mode: ResponseMode::Single,
         };
         let render = |review: Option<&ApprovalReview>| {
             render_chat_with_review(
@@ -969,12 +990,14 @@ mod tests {
         assert!(empty.contains("No pending review"));
         assert!(!empty.contains("value=\"approve\""));
         assert!(empty.contains("/native/chat/session-1/send"));
+        assert!(empty.contains(ResponseMode::Single.label()));
         let pending = render(Some(&review));
         assert!(pending.contains("/native/chat/session-1/approval"));
         assert!(pending.contains("value=\"approve\""));
         assert!(pending.contains("value=\"deny\""));
         assert!(pending.contains("name=\"tabs\" value=\"2\""));
         assert!(!pending.contains("/native/chat/session-1/send"));
+        assert!(!pending.contains(ResponseMode::Single.label()));
         assert!(!pending.contains("synthetic-ticket"));
         review.may_approve = false;
         let blocked = render(Some(&review));

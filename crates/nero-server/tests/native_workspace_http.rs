@@ -448,6 +448,10 @@ mod native_send {
     async fn explicit_text_only_send_persists_exactly_two_rows_and_refuses_replay() {
         let f = setup().await;
         let before = rows(&f, "native-one");
+        let (status,html)=body(&f.app,get("/native/chat/native-one")).await;
+        assert_eq!(status,StatusCode::OK);
+        assert!(html.contains("Single model response · shown only after complete"));
+        assert!(!html.contains("Streamed model response")&&!html.contains("synthetic-not-a-secret"));
         let token = ticket(&f, "native-one").await;
         assert_eq!(f.model.count(), 0, "GET must never call the model");
         assert_eq!(
@@ -543,6 +547,11 @@ mod native_send {
     async fn configured_streaming_text_commits_only_complete_sse_and_refuses_invalid_responses() {
         let f = setup_with_options(false, true).await;
         let before = rows(&f, "native-one");
+        let (status,html)=body(&f.app,get("/native/chat/native-one")).await;
+        assert_eq!(status,StatusCode::OK);
+        assert!(html.contains("Streamed model response · shown only after complete (no live token display)"));
+        assert!(!html.contains("Single model response")&&!html.contains("synthetic-not-a-secret"));
+        assert_eq!(f.model.count(),0);
         for mode in [5, 6, 7, 8, 10, 11, 12, 13] {
             f.model.mode.store(mode, Ordering::SeqCst);
             let token = ticket(&f, "native-one").await;
@@ -665,7 +674,10 @@ mod native_send {
         let state = HttpServerState::build_for_listener(original).await.unwrap();
         f.app = nero_server::router(state.clone());
         f.state = state;
-        assert!(!body(&f.app, get("/native/chat/native-one")).await.1.contains("/native/chat/native-one/send"));
+        let (_,blocked)=body(&f.app,get("/native/chat/native-one")).await;
+        assert!(!blocked.contains("/native/chat/native-one/send"));
+        assert!(!blocked.contains("Single model response")&&!blocked.contains("Streamed model response"));
+        assert!(blocked.contains("Read-only restoration mode"));
         assert_eq!(body(&f.app, post_text("native-one", &token, ORIGIN, "stale fixture")).await.0, StatusCode::CONFLICT);
         assert_eq!(f.model.count(), 0);
         assert_eq!(other.model.count(), 0);

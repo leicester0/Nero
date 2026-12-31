@@ -41,6 +41,12 @@ pub trait SkillStore: Send + Sync {
     async fn load_with_revision(&self, name: &str) -> Result<Option<(Skill,Option<String>)>,SkillError> {
         Ok(self.load(name).await?.map(|skill|(skill,None)))
     }
+    async fn review_description(&self,_skill:&Skill,_revision:&str)->Result<(),SkillError>{
+        Err(SkillError::GuardViolation("Reviewed description unavailable".into()))
+    }
+    async fn compare_description(&self,_skill:&Skill,_revision:&str,_old:&str,_new:&str)->Result<(),SkillError>{
+        Err(SkillError::GuardViolation("Reviewed description patch unavailable".into()))
+    }
     async fn compare_patch(&self,_skill:&Skill,_revision:&str,_body:&str)->Result<(),SkillError>{
         Err(SkillError::GuardViolation("Reviewed patch transaction unsupported".into()))
     }
@@ -466,6 +472,14 @@ impl SkillStore for FileSkillStore {
         Ok(self.load(name).await?.map(|skill|(skill,None)))
     }
 
+    async fn review_description(&self,skill:&Skill,revision:&str)->Result<(),SkillError>{
+        #[cfg(unix)] {self.supporting_description_review(skill,revision).await}
+        #[cfg(not(unix))] {let _=(skill,revision);Err(SkillError::GuardViolation("Reviewed description unavailable".into()))}
+    }
+    async fn compare_description(&self,skill:&Skill,revision:&str,old:&str,new:&str)->Result<(),SkillError>{
+        #[cfg(unix)] {self.supporting_description_patch(skill,revision,old,new).await}
+        #[cfg(not(unix))] {let _=(skill,revision,old,new);Err(SkillError::GuardViolation("Reviewed description unavailable".into()))}
+    }
     async fn compare_patch(&self,skill:&Skill,revision:&str,body:&str)->Result<(),SkillError>{
         self.private_review_root()?;
         let relative=self.skill_dir(&skill.name,skill.category.as_deref())?;

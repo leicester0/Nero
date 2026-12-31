@@ -16,7 +16,7 @@ use nero_server::native_rename::{self,RenameReview,MAX_TITLE_CHARS};
 use nero_server::native_search::{self,SearchHit,MAX_QUERY_CHARS};
 use nero_server::native_tasks::{TaskSelection,TaskSnapshot,SNAPSHOT_TTL};
 use nero_server::native_chat::{self, NativeTextContext, SendForm, MAX_PROMPT_BYTES};
-use nero_server::native_workspace::{title, ChatComposer, NavigationPage, PreviewTabs, Session, VisibleMessage};
+use nero_server::native_workspace::{title, ChatComposer, NavigationPage, PreviewTabs, ResponseMode, Session, VisibleMessage};
 use std::collections::HashMap;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -53,6 +53,7 @@ pub struct LayoutProof {
     pub tab_rects: Vec<Rect>,
     pub visible_tab_titles: Vec<String>,
     pub composer_enabled: bool,
+    pub response_mode: Option<ResponseMode>,
     pub send_button: Option<Rect>,
     pub sending: bool,
     pub review_visible: bool,
@@ -1094,6 +1095,7 @@ impl Desktop {
             self.open_preview(id);
         }
         let destination = self.composer.as_ref().map(|c| c.destination.clone());
+        let response_mode = self.composer.as_ref().map(|c|c.response_mode);
         let pending = self.pending.is_some();
         let editor_enabled = destination.is_some() && !pending;
         self.last_layout.composer_enabled = editor_enabled;
@@ -1139,6 +1141,14 @@ impl Desktop {
             );
         } else if let Some(destination) = destination {
             ui.label(RichText::new(format!("Text-only mode · {destination}. Sending shares this message and up to 50 recent visible text messages (48 KiB prior context). Tools, files, browser, memory and system prompts are not connected.")).size(11.).color(p.muted));
+            // Pending approval is a separate blocker; do not advertise a
+            // response transport while the text-send gate is closed.
+            if review.is_none() {
+                if let Some(mode)=response_mode {
+                    self.last_layout.response_mode=Some(mode);
+                    ui.label(RichText::new(mode.label()).size(11.).color(p.muted));
+                }
+            }
             if self.draft.len() > MAX_PROMPT_BYTES {
                 ui.label("Message exceeds 8 KiB.");
             }
@@ -2558,6 +2568,40 @@ mod native_desktop_text_tests {
             app.pending.is_none(),
             "synthetic desktop worker must finish"
         );
+    }
+
+    #[test]
+    fn selected_response_mode_paint_follows_private_config_without_model_call() {
+        let ep=Endpoint::new(Mode::Success);
+        let home=home(&ep,"mode");
+        let configured=home.path().join("config.yaml");
+        let saved=std::fs::read_to_string(&configured).unwrap();
+        let mut app=Desktop::from_store(Store::new(home.path().to_path_buf()));
+        app.select("native-one");
+        let preview=app.messages.iter().find(|m|m.assistant).unwrap().id;
+        app.open_preview(preview);
+        let ctx=Context::default();
+        paint(&mut app,&ctx,vec![]);
+        assert_eq!(app.last_layout.response_mode,Some(ResponseMode::Single));
+        let before=app.last_layout.clone();
+        app.overlay_open=true;paint(&mut app,&ctx,vec![]);
+        assert_eq!(app.last_layout.response_mode,Some(ResponseMode::Single));
+        assert_eq!(app.last_layout.chat,before.chat);assert_eq!(app.last_layout.dock,before.dock);
+        assert!(app.last_layout.overlay.is_some());
+        // Model config changes invalidate the old selected context. Merely
+        // selecting the chat again must not relabel it with an unreviewed mode.
+        nero_config::private_file::write_private_file(&configured,
+            format!("{saved}streaming:\n  enabled: true\n").as_bytes()).unwrap();
+        app.select("native-one");paint(&mut app,&ctx,vec![]);
+        assert!(app.last_layout.response_mode.is_none());
+        assert!(!app.last_layout.composer_enabled);
+        app.refresh();app.select("native-one");app.open_preview(preview);
+        paint(&mut app,&ctx,vec![]);
+        assert_eq!(app.last_layout.response_mode,Some(ResponseMode::Streamed));
+        assert!(app.last_layout.composer_enabled&&app.last_layout.dock.is_some());
+        app.go_overview();paint(&mut app,&ctx,vec![]);
+        assert!(app.last_layout.response_mode.is_none());
+        assert_eq!(ep.count(),0,"mode projection must not send model requests");
     }
 
     #[test]

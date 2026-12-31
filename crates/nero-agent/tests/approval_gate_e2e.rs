@@ -495,6 +495,26 @@ async fn reviewed_supporting_text_actual_host_grant_read_list_replace() {
     assert!(summary["advisory_lint"]["finding_count"].as_u64().unwrap()>0);
     assert!(!summary.to_string().contains("readme.md"));
     assert!(!summary.to_string().contains("synthetic supporting text"));
+    // Exact description-only grant, no body in its dedicated reviewed view.
+    let skill_md=root.join("workflow/SKILL.md");
+    let raw="---\nname: workflow\ndescription: Original guide.\nversion: legacy\n---\n# Workflow\n- reference";
+    nero_config::private_file::write_private_file(&skill_md,raw.as_bytes()).unwrap();
+    let request=json!({"name":"workflow","review_description":true});
+    let deny=run("skill_view",request.clone(),None).await;
+    assert!(tool_output(&deny).contains("Approval required"));
+    let result=run("skill_view",request.clone(),Some(approved_scope("skill_view",request))).await;
+    let proposal:Value=serde_json::from_str(&tool_output(&result)).unwrap();
+    assert_eq!(proposal["description"],"Original guide.");
+    assert!(!proposal.to_string().contains("# Workflow"));
+    let update=json!({"action":"patch_description","name":"workflow","old_description":"Original guide.","new_description":"Reviewed guide.","expected_revision":proposal["revision"]});
+    let result=run("skill_manage",update.clone(),None).await;
+    assert!(tool_output(&result).contains("Approval required"));
+    assert_eq!(std::fs::read(&skill_md).unwrap(),raw.as_bytes());
+    let done=run("skill_manage",update.clone(),Some(approved_scope("skill_manage",update.clone()))).await;
+    assert!(tool_output(&done).contains("Reviewed skill description updated"));
+    assert_eq!(std::fs::read_to_string(&skill_md).unwrap(),raw.replace("description: Original guide.","description: \"Reviewed guide.\""));
+    let stale=run("skill_manage",update.clone(),Some(approved_scope("skill_manage",update))).await;
+    assert!(tool_output(&stale).contains("Reviewed description patch refused"));
     let list=json!({"name":"workflow","list_files":true});
     let result=run("skill_view",list.clone(),None).await;
     assert!(tool_output(&result).contains("Approval required"));

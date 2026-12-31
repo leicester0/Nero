@@ -197,6 +197,13 @@ pub trait SkillProvider: Send + Sync {
 
     /// Apply a unique targeted body edit only against the exact reviewed revision.
     /// The default fails closed; never emulate CAS via get/update.
+    /// Explicit reviewed description view/update. Unsupported providers refuse.
+    async fn review_skill_description(&self,_name:&str)->Result<serde_json::Value,AgentError>{
+        Err(AgentError::Config("Reviewed skill description unavailable".into()))
+    }
+    async fn patch_skill_description(&self,_name:&str,_revision:&str,_old:&str,_new:&str)->Result<(),AgentError>{
+        Err(AgentError::Config("Reviewed skill description patch unavailable".into()))
+    }
     async fn patch_skill(&self, _name: &str, _expected_revision: &str, _old: &str, _new: &str) -> Result<Skill, AgentError> {
         Err(AgentError::Config("Reviewed targeted skill patch unsupported by this provider".into()))
     }

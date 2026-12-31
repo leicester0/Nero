@@ -32,7 +32,10 @@ const MAX_SSE_EVENTS: usize = 1024;
 const MAX_TICKETS: usize = 256;
 const TICKET_TTL: Duration = Duration::from_secs(300);
 
-use crate::native_workspace::ChatComposer;
+use crate::native_workspace::{ChatComposer, ResponseMode};
+
+// Host-only held primitive. Not wired to either native text UI.
+pub(crate) mod reviewed_turn;
 
 #[derive(Clone, Copy)]
 pub struct ChatFailure {
@@ -485,6 +488,7 @@ pub fn composer(
     // Show destination origin + selected model; never raw key/config or query.
     Some(ChatComposer {
         ticket: token,
+        response_mode: if provider.stream { ResponseMode::Streamed } else { ResponseMode::Single },
         destination: format!(
             "{} · {}",
             provider.url.origin().ascii_serialization(),
