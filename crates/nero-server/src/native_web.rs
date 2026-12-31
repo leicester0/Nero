@@ -3,7 +3,7 @@
 //! provisioning, arbitrary file reads, tool execution, or hidden model requests.
 use std::net::SocketAddr;
 
-use crate::native_chat::{self, NativeTextContext};
+use crate::native_chat;
 use crate::{native_files, native_tasks, native_settings::NativeSettings, native_search, native_skill_compat};
 use axum::body::Body;
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Form, Path, Query, State};
@@ -320,9 +320,8 @@ fn render_chat_page(
         sessions.insert(0,selected.clone());sessions.truncate(100);
     }
     let messages = native_chat::visible(&snapshot);
-    let context =
-        NativeTextContext::from_loaded_server(state.nero_home.clone(), state.config.clone());
-    let composer = native_chat::composer(&context, &session_id, &snapshot);
+    let composer = state.native_text.as_ref().ok()
+        .and_then(|context| native_chat::composer(context, &session_id, &snapshot));
     let review = state.native_approvals.review(&state.nero_home, &session_id);
     let files = match files { Some(view)=>view, None=>state.native_files.lock().map_err(|_|StatusCode::SERVICE_UNAVAILABLE)?.begin(native_files::Scope::from_selected(state,session_id.clone(),requested.clone(),active).map_err(|_|StatusCode::CONFLICT)?), };
     let tasks=match tasks { Some(view)=>view,None=>state.native_tasks.lock().map_err(|_|StatusCode::SERVICE_UNAVAILABLE)?.begin(&state.nero_home,&session_id,requested.clone(),active).map_err(|_|StatusCode::CONFLICT)? };
@@ -555,9 +554,11 @@ async fn send_chat(
         Ok(ids) => ids,
         Err(status) => return (status, "Preview state was not accepted.").into_response(),
     };
-    let context =
-        NativeTextContext::from_loaded_server(state.nero_home.clone(), state.config.clone());
-    match native_chat::submit(&context, &session_id, &form).await {
+    let context = match state.native_text.as_ref() {
+        Ok(context) => context,
+        Err(failure) => return (failure.status, failure.message).into_response(),
+    };
+    match native_chat::submit(context, &session_id, &form).await {
         Ok(()) => {
             let href = snapshot_http_session(&state.nero_home, &session_id)
                 .ok()

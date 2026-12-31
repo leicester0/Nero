@@ -69,6 +69,7 @@ pub struct HttpServerState {
     pub(crate) native_rename: Arc<std::sync::Mutex<native_rename::Flow>>,
     pub(crate) native_skill_compat: Arc<std::sync::Mutex<native_skill_compat::Flow>>,
     pub(crate) native_approvals: Arc<nero_agent::approval_broker::ApprovalBroker>,
+    pub(crate) native_text: Result<native_chat::NativeTextContext, native_chat::ChatFailure>,
 }
 
 impl HttpServerState {
@@ -77,6 +78,18 @@ impl HttpServerState {
         let home = config.home_dir.as_deref().map(std::path::PathBuf::from)
             .unwrap_or_else(nero_config::nero_home);
         Self::build_with_nero_home(config, home).await
+    }
+
+    /// Actual process listener startup. The native send path uses the
+    /// independently loaded, owner-private selected config, and refuses a
+    /// route mismatch with the previously loaded server config. Programmatic
+    /// host/test construction remains separately available.
+    pub async fn build_for_listener(config: GatewayConfig) -> Result<Self, AgentError> {
+        let mut state = Self::build(config).await?;
+        state.native_text = native_chat::NativeTextContext::for_listener(
+            state.nero_home.clone(), &state.config,
+        );
+        Ok(state)
     }
 
     /// Build dashboard state with an explicit Nero data directory (sessions DB, cron dir,
@@ -120,8 +133,10 @@ impl HttpServerState {
             nero_skills::FileSkillStore::new(nero_home.join("skills")),
         );
 
+        let config = Arc::new(config);
+        let native_text = native_chat::NativeTextContext::from_loaded_server(nero_home.clone(), config.clone());
         Ok(Self {
-            config: Arc::new(config),
+            config,
             tool_registry,
             nero_home,
             session_persistence,
@@ -134,6 +149,7 @@ impl HttpServerState {
             native_rename: Arc::new(std::sync::Mutex::new(native_rename::Flow::default())),
             native_skill_compat: Arc::new(std::sync::Mutex::new(native_skill_compat::Flow::default())),
             native_approvals: Arc::new(nero_agent::approval_broker::ApprovalBroker::default()),
+            native_text,
         })
     }
 
@@ -168,8 +184,10 @@ impl HttpServerState {
             nero_skills::FileSkillStore::new(nero_home.join("skills")),
         );
 
+        let config = Arc::new(config);
+        let native_text = native_chat::NativeTextContext::from_loaded_server(nero_home.clone(), config.clone());
         Ok(Self {
-            config: Arc::new(config),
+            config,
             tool_registry,
             nero_home,
             session_persistence,
@@ -182,6 +200,7 @@ impl HttpServerState {
             native_rename: Arc::new(std::sync::Mutex::new(native_rename::Flow::default())),
             native_skill_compat: Arc::new(std::sync::Mutex::new(native_skill_compat::Flow::default())),
             native_approvals: Arc::new(nero_agent::approval_broker::ApprovalBroker::default()),
+            native_text,
         })
     }
 
@@ -457,7 +476,7 @@ fn router_with_security(
 
 pub async fn run_server(addr: SocketAddr, config: GatewayConfig) -> Result<(), AgentError> {
     validate_http_bind(addr)?;
-    let state = HttpServerState::build(config).await?;
+    let state = HttpServerState::build_for_listener(config).await?;
     run_server_with_state(addr, state).await
 }
 

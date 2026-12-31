@@ -669,6 +669,18 @@ impl ProjectStore {
         if selected.iter().any(|r| r.project_directory != project || r.project_identity != identity) {
             return Err(ProjectError::Conflict);
         }
+        Self::candidate_evidence_from_records(&board, &selected, project_id, developer_task_id, expected_revision)
+    }
+
+    // Private helper: only already-validated owner/project-scoped board
+    // records can reach here. Not an API for arbitrary caller-supplied tasks.
+    fn candidate_evidence_from_records(
+        board: &Board,
+        selected: &[&TaskRecord],
+        project_id: &str,
+        developer_task_id: &str,
+        expected_revision: u64,
+    ) -> Result<CandidateEvidenceReport, ProjectError> {
         let developer = selected.iter().copied()
             .find(|r| r.plan.id == developer_task_id && r.plan.role == TaskRole::Developer)
             .ok_or(ProjectError::NotFound)?;
@@ -692,7 +704,7 @@ impl ProjectStore {
                     let exact = developer.candidate_commit.as_deref() == Some(handoff.commit.as_str())
                         && handoff.developer_task_id == developer_task_id
                         && handoff.developer_revision == expected_revision
-                        && handoff_matches(&board, task, handoff);
+                        && handoff_matches(board, task, handoff);
                     if !exact {
                         evidence.different_candidate += 1;
                     } else if task.state == TaskState::OwnerRecordedComplete {
@@ -725,6 +737,30 @@ impl ProjectStore {
             release_ready: false, merge_authorized: false, execution_authorized: false,
             meaning: "Owner-recorded evidence only, not actual test execution or release readiness.",
         })
+    }
+
+    /// Selected-project Activity snapshot with evidence inventories computed
+    /// from the same validated board read. No extra per-candidate filesystem
+    /// or Git reads, no evidence file inspection and no worker execution.
+    pub fn list_project_tasks_with_candidate_evidence(
+        &self,
+        project_id: &str,
+    ) -> Result<(Vec<TaskSummary>, Vec<CandidateEvidenceReport>), ProjectError> {
+        let (project, identity) = self.task_project_scope(project_id)?;
+        let board = self.read_board(&self.directory()?)?;
+        let selected: Vec<_> = board.tasks.iter()
+            .filter(|r| r.plan.project_id == project_id)
+            .collect();
+        if selected.iter().any(|r| r.project_directory != project || r.project_identity != identity) {
+            return Err(ProjectError::Conflict);
+        }
+        let evidence = selected.iter().copied().filter(|r| {
+            r.plan.role == TaskRole::Developer && r.state == TaskState::OwnerRecordedComplete
+                && r.candidate_commit.is_some()
+        }).map(|r| Self::candidate_evidence_from_records(
+            &board, &selected, project_id, &r.plan.id, r.revision,
+        )).collect::<Result<Vec<_>, _>>()?;
+        Ok((selected.into_iter().map(TaskRecord::summary).collect(), evidence))
     }
 
     pub fn list_project_tasks(&self, project_id: &str) -> Result<Vec<TaskSummary>, ProjectError> {
@@ -1121,6 +1157,9 @@ mod tests {
         assert!(complete.owner_recorded_evidence_complete);
         assert!(!complete.actual_test_execution_verified && !complete.runtime_isolation_verified);
         assert!(!complete.release_ready && !complete.merge_authorized && !complete.execution_authorized);
+        let (rows, reports) = store.list_project_tasks_with_candidate_evidence("project").unwrap();
+        assert_eq!(rows, store.list_project_tasks("project").unwrap());
+        assert_eq!(reports, vec![complete.clone()]);
         assert_eq!(stdfs::read(f.home.join(BOARD)).unwrap(), before);
         let json = serde_json::to_string(&complete).unwrap();
         assert!(!json.contains(f.project.to_str().unwrap()));
@@ -1149,6 +1188,9 @@ mod tests {
         assert_eq!(report.reviewer.legacy_without_handoff, 1);
         assert!(report.tester.missing_required_evidence && report.reviewer.missing_required_evidence);
         assert!(!report.owner_recorded_evidence_complete);
+        let (rows, reports) = store.list_project_tasks_with_candidate_evidence("project").unwrap();
+        assert_eq!(rows.len(), 3);
+        assert!(reports.is_empty()); // never present legacy evidence as a candidate inventory
     }
 
     #[test]

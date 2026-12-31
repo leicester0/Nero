@@ -34,8 +34,19 @@ to recognized provider/tool variables saved in the selected private `.env`,
 not process-environment secrets; legacy typed config displays saved layers,
 which can differ from loaded runtime until restart.
 
-The desktop/browser chat interface is also being rebuilt. The retained JS/TS
-UI and SDK references are separate from the native Rust runtime.
+The desktop/browser chat interface is also being rebuilt. Its native text
+mode uses the explicitly selected private profile and configured compatible
+provider only; it does not expose general agent tools, plugin execution,
+ambient provider fallback, redirects, or automatic retries. If the provider
+uses a named `${NAME}` key reference, the actual native listener and desktop
+require an exact matching unique entry in the selected owner-private `.env`
+file; an ambient-only reference is refused. If a host variable is also present
+it must agree. A changed configuration or credential requires explicit reload
+(or restart of the listener); never put a real credential in source control.
+The provider's optional `streaming.enabled: true` supports bounded server-sent
+text events, but only a complete verified response is committed atomically.
+This is not live incremental token rendering. The retained JS/TS UI and SDK
+references are separate from the native Rust runtime.
 
 ## License and provenance
 

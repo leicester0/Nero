@@ -60,6 +60,8 @@ pub struct LayoutProof {
     pub files_review_pending: bool,
     pub files_entries_count: usize,
     pub tasks_count: usize,
+    pub tasks_evidence_count: usize,
+    pub tasks_evidence_recorded_count: usize,
     pub tasks_project: Option<String>,
     pub settings_displayed: bool,
     pub settings_enabled_count: usize,
@@ -1314,6 +1316,20 @@ impl Desktop {
                         }
                     });
                 }
+                if let Some(evidence)=&row.candidate_evidence{
+                    self.last_layout.tasks_evidence_count+=1;
+                    if evidence.owner_recorded_complete{self.last_layout.tasks_evidence_recorded_count+=1;}
+                    ui.group(|ui|{
+                        ui.label(RichText::new("Candidate evidence inventory").strong().size(12.));
+                        ui.label(format!("Candidate source revision: {}",evidence.developer_revision));
+                        ui.label(RichText::new(evidence.status()).strong());
+                        for role in [&evidence.tester,&evidence.reviewer]{
+                            ui.separator();ui.label(RichText::new(role.label).strong());
+                            for line in role.count_lines(){ui.label(line);}
+                        }
+                        ui.label(RichText::new("Owner-recorded evidence only. Actual tests, runtime isolation, release readiness and permission to execute or merge are not verified or granted.").color(p.muted));
+                    });
+                }
             }
             if ui.button("Clear / choose another project").clicked(){self.clear_tasks();}
         } else if let Some(selection)=&self.task_selection {
@@ -1868,12 +1884,31 @@ mod tests {
         assert_eq!(candidates.iter().map(|c|c.label).collect::<Vec<_>>(),vec!["Owner-recorded developer candidate","Owner-reviewed candidate input","Owner-reviewed candidate input","Historical candidate input (cancelled)"]);
         assert!(candidates[0].source.is_none());
         assert!(candidates[1..].iter().all(|c|c.source.as_deref()==Some("Developer task candidate-dev · revision 3")));
+        let evidence:Vec<_>=data.rows.iter().filter_map(|r|r.candidate_evidence.as_ref()).collect();
+        assert_eq!(evidence.len(),1);let evidence=evidence[0];
+        assert_eq!(evidence.developer_revision,3);assert!(!evidence.owner_recorded_complete);
+        assert_eq!(evidence.tester.completed_exact,1);assert_eq!(evidence.tester.different_candidate,1);assert!(!evidence.tester.missing);
+        assert_eq!(evidence.reviewer.pending,1);assert_eq!(evidence.reviewer.cancelled,1);assert!(evidence.reviewer.missing);
         assert!(!frame(&mut app).shapes.is_empty());
         assert_eq!(app.last_layout.tasks_count,9);assert_eq!(app.last_layout.tasks_project.as_deref(),Some("project-k"));
+        assert_eq!(app.last_layout.tasks_evidence_count,1);assert_eq!(app.last_layout.tasks_evidence_recorded_count,0);
+        assert_eq!(std::fs::read(&board).unwrap(),before);
+        // An explicit synthetic owner fixture update is not an automatic UI read.
+        let owner=ProjectStore::open(store.home()).unwrap();
+        owner.apply_reviewed_task(owner.review_task_change("project-k","candidate-review",2,
+            nero_config::project_registry::TaskChange::RecordOwnerEvidence{sha256:"d".repeat(64)}).unwrap()).unwrap();
+        let before=std::fs::read(&board).unwrap();
+        frame(&mut app);assert_eq!(app.last_layout.tasks_evidence_recorded_count,0);
+        app.choose_tasks();app.load_tasks("project-k");frame(&mut app);
+        let evidence=app.task_snapshot.as_ref().unwrap().rows.iter().find_map(|r|r.candidate_evidence.as_ref()).unwrap();
+        assert!(evidence.owner_recorded_complete);assert_eq!(evidence.reviewer.completed_exact,1);
+        assert_eq!(evidence.reviewer.cancelled,1);assert!(!evidence.reviewer.missing);
+        assert_eq!(app.last_layout.tasks_evidence_count,1);assert_eq!(app.last_layout.tasks_evidence_recorded_count,1);
         app.select(&other);assert!(app.task_snapshot.is_none());assert!(app.task_selection.is_none());
+        frame(&mut app);assert_eq!(app.last_layout.tasks_evidence_count,0);
         app.overlay_open=true;app.choose_tasks();app.load_tasks("project-k");
         app.task_until=Some(std::time::Instant::now());frame(&mut app);
-        assert!(app.task_snapshot.is_none());assert!(app.last_layout.tasks_project.is_none());
+        assert!(app.task_snapshot.is_none());assert!(app.last_layout.tasks_project.is_none());assert_eq!(app.last_layout.tasks_evidence_count,0);
         app.choose_tasks();app.load_tasks("project-k");
         let new_home=tempfile::tempdir().unwrap();let new_store=Store::new(new_home.path().to_path_buf());new_store.create_empty().unwrap();
         app.set_store(new_store);assert!(app.task_snapshot.is_none());assert!(app.task_selection.is_none());

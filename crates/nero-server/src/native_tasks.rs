@@ -23,6 +23,7 @@ pub struct TaskRow {
     pub state: &'static str,
     pub dependency_count: usize,
     pub candidate: Option<CandidateView>,
+    pub candidate_evidence: Option<CandidateEvidenceView>,
 }
 /// Fixed owner-recorded metadata only; never a worker status or approval.
 #[derive(Clone)]
@@ -30,6 +31,43 @@ pub struct CandidateView {
     pub label: &'static str,
     pub commit: String,
     pub source: Option<String>,
+}
+/// Fixed count-only owner evidence for one exact candidate revision.
+#[derive(Clone)]
+pub struct CandidateEvidenceView {
+    pub developer_revision: u64,
+    pub owner_recorded_complete: bool,
+    pub tester: CandidateRoleView,
+    pub reviewer: CandidateRoleView,
+}
+#[derive(Clone)]
+pub struct CandidateRoleView {
+    pub label: &'static str,
+    pub completed_exact: usize,
+    pub pending: usize,
+    pub cancelled: usize,
+    pub legacy: usize,
+    pub different_candidate: usize,
+    pub missing: bool,
+}
+impl CandidateEvidenceView {
+    pub fn status(&self) -> &'static str {
+        if self.owner_recorded_complete {
+            "Required owner-recorded evidence present"
+        } else {
+            "Required owner-recorded evidence incomplete"
+        }
+    }
+}
+impl CandidateRoleView {
+    /// Same fixed wording across native renderers; only numeric data enters.
+    pub fn count_lines(&self) -> [String; 3] {
+        [
+            format!("Exact completed: {} · Pending: {}", self.completed_exact, self.pending),
+            format!("Cancelled: {} · Legacy without handoff: {} · Different candidate: {}", self.cancelled, self.legacy, self.different_candidate),
+            format!("Required evidence missing: {}", if self.missing { "Yes" } else { "No" }),
+        ]
+    }
 }
 #[derive(Clone)]
 pub struct TaskSnapshot {
@@ -125,13 +163,13 @@ impl TaskSelection {
         if &current != chosen {
             return Err("Project registration changed.");
         }
-        let tasks = store
-            .list_project_tasks(project)
+        let (tasks, evidence) = store
+            .list_project_tasks_with_candidate_evidence(project)
             .map_err(|_| "Owner task board unavailable.")?;
         // Only owner-approved planning metadata and exact owner-recorded
         // candidate identities. No planned commit, worker path, description,
         // raw evidence digest, or runtime/execution flags.
-        let rows = project_rows(project, &tasks)?;
+        let rows = project_rows(project, &tasks, &evidence)?;
         if store
             .status(project)
             .map_err(|_| "Project selection unavailable.")?
@@ -164,6 +202,7 @@ impl TaskSelection {
 fn project_rows(
     project: &str,
     tasks: &[nero_config::project_registry::TaskSummary],
+    evidence: &[nero_config::project_registry::CandidateEvidenceReport],
 ) -> Result<Vec<TaskRow>, &'static str> {
     use nero_config::project_registry::{TaskRole, TaskState};
     let invalid = "Owner candidate metadata unavailable.";
@@ -172,6 +211,26 @@ fn project_rows(
             && value.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
     }
 
+    use nero_config::project_registry::CandidateRoleEvidence;
+    let role_view = |role: &CandidateRoleEvidence, expected_role, label| {
+        let counts = [role.completed_exact, role.pending, role.cancelled,
+            role.legacy_without_handoff, role.different_candidate];
+        if role.role != expected_role || counts.iter().any(|n| *n > tasks.len())
+            || counts.iter().sum::<usize>() > tasks.len()
+            || role.missing_required_evidence != (role.completed_exact == 0)
+        {
+            return Err(invalid);
+        }
+        Ok(CandidateRoleView {
+            label, completed_exact: role.completed_exact, pending: role.pending,
+            cancelled: role.cancelled, legacy: role.legacy_without_handoff,
+            different_candidate: role.different_candidate,
+            missing: role.missing_required_evidence,
+        })
+    };
+    if evidence.len() != tasks.iter().filter(|t| t.candidate_commit.is_some()).count() {
+        return Err(invalid);
+    }
     tasks.iter().map(|task| {
         if task.plan.project_id != project {
             return Err(invalid);
@@ -222,6 +281,27 @@ fn project_rows(
             }
             (Some(_), Some(_)) => return Err(invalid),
         };
+        let candidate_evidence = if let Some(commit) = &task.candidate_commit {
+            let mut matches = evidence.iter().filter(|report| report.developer_task_id == task.plan.id);
+            let report = matches.next().ok_or(invalid)?;
+            if matches.next().is_some() || report.project_id != project
+                || report.developer_revision != task.revision
+                || report.developer_state != TaskState::OwnerRecordedComplete
+                || report.candidate_commit.as_deref() != Some(commit.as_str())
+                || report.actual_test_execution_verified || report.runtime_isolation_verified
+                || report.release_ready || report.merge_authorized || report.execution_authorized
+                || report.owner_recorded_evidence_complete
+                    != (!report.tester.missing_required_evidence && !report.reviewer.missing_required_evidence)
+            {
+                return Err(invalid);
+            }
+            Some(CandidateEvidenceView {
+                developer_revision: report.developer_revision,
+                owner_recorded_complete: report.owner_recorded_evidence_complete,
+                tester: role_view(&report.tester, TaskRole::Tester, "Tester")?,
+                reviewer: role_view(&report.reviewer, TaskRole::Reviewer, "Reviewer")?,
+            })
+        } else { None };
         Ok(TaskRow {
             id: task.plan.id.clone(),
             title: task.plan.title.clone(),
@@ -238,6 +318,7 @@ fn project_rows(
             },
             dependency_count: task.plan.dependencies.len(),
             candidate,
+            candidate_evidence,
         })
     }).collect()
 }

@@ -10,6 +10,7 @@ mod patch;
 mod support_path;
 mod compatibility;
 mod skill_lint;
+pub mod learning_graph;
 mod text_import;
 mod hub;
 mod skill;

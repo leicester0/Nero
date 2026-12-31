@@ -307,3 +307,8 @@ nav .disabled-nav{display:flex;align-items:center;gap:8px;padding:5px 8px;min-he
 /* Full exact candidate hashes fit the independent narrow Activity panel. */
 .task-candidate{display:grid;gap:4px;margin-top:8px;padding:8px;border:1px solid var(--line);border-radius:8px;min-width:0;font-size:12px}
 .task-candidate code,.task-candidate p{overflow-wrap:anywhere;margin:0;min-width:0;white-space:normal}
+
+/* Count-only evidence is wrapped inside Activity, never a release badge. */
+.task-candidate-evidence{display:grid;gap:6px;margin-top:8px;padding:8px;border:1px solid var(--line);border-radius:8px;font-size:12px;min-width:0}
+.task-candidate-evidence h4,.task-candidate-evidence p{margin:0;overflow-wrap:anywhere}
+.task-role-evidence{padding-top:7px;border-top:1px solid var(--line);display:grid;gap:3px;min-width:0}

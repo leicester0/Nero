@@ -27,6 +27,8 @@ pub const MAX_PROMPT_BYTES: usize = 8 * 1024;
 const MAX_HISTORY_BYTES: usize = 48 * 1024;
 const MAX_RESPONSE_BYTES: usize = 256 * 1024;
 const MAX_REPLY_BYTES: usize = 32 * 1024;
+const MAX_SSE_EVENT_BYTES: usize = 64 * 1024;
+const MAX_SSE_EVENTS: usize = 1024;
 const MAX_TICKETS: usize = 256;
 const TICKET_TTL: Duration = Duration::from_secs(300);
 
@@ -47,6 +49,9 @@ impl ChatFailure {
     }
     fn conflict() -> Self {
         Self { status: StatusCode::CONFLICT, message: "Conversation or profile changed, or another turn is in progress. Open the conversation again before retrying." }
+    }
+    fn reload_required() -> Self {
+        Self { status: StatusCode::CONFLICT, message: "The selected profile configuration changed after loading. Reload the native server or desktop profile before sending again." }
     }
     fn unavailable() -> Self {
         Self { status: StatusCode::SERVICE_UNAVAILABLE, message: "The local native conversation store or explicitly configured text provider is unavailable." }
@@ -82,6 +87,10 @@ struct FileStamp {
 }
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct ProfileStamp {
+    #[cfg(unix)]
+    root_dev: u64,
+    #[cfg(unix)]
+    root_ino: u64,
     config: Option<FileStamp>,
     env: Option<FileStamp>,
     cli_config: Option<FileStamp>,
@@ -122,6 +131,8 @@ pub(crate) fn profile_stamp(home: &Path) -> Result<ProfileStamp, ChatFailure> {
         return Err(ChatFailure::private_profile_required());
     }
     Ok(ProfileStamp {
+        root_dev: root.dev(),
+        root_ino: root.ino(),
         config: file_stamp(&home.join("config.yaml"), owner)?,
         env: file_stamp(&home.join(".env"), owner)?,
         cli_config: file_stamp(&home.join("cli-config.yaml"), owner)?,
@@ -140,15 +151,21 @@ pub(crate) fn profile_stamp(_home: &Path) -> Result<ProfileStamp, ChatFailure> {
 pub struct NativeTextContext {
     home: PathBuf,
     config: Arc<GatewayConfig>,
-    loaded_stamp: Option<ProfileStamp>,
+    loaded_stamp: ProfileStamp,
+    // Captured once at trusted context construction, never resolved from
+    // mutable process environment at send time. No Debug or serialization.
+    credential: Option<Arc<str>>,
 }
 impl NativeTextContext {
-    pub(crate) fn from_loaded_server(home: PathBuf, config: Arc<GatewayConfig>) -> Self {
-        Self {
-            home,
-            config,
-            loaded_stamp: None,
+    /// Capture the profile identity once when immutable server config is
+    /// installed. Never refresh this stamp during a GET or POST.
+    pub(crate) fn from_loaded_server(home: PathBuf, config: Arc<GatewayConfig>) -> Result<Self, ChatFailure> {
+        let loaded_stamp = profile_stamp(&home)?;
+        let credential = capture_credential(&home, provider(&config).and_then(|p| p.key_spec), false)?;
+        if profile_stamp(&home)? != loaded_stamp {
+            return Err(ChatFailure::reload_required());
         }
+        Ok(Self { home, config, loaded_stamp, credential })
     }
 
     /// Selected-profile config only. Do not invoke ambient .env discovery or
@@ -198,9 +215,11 @@ impl NativeTextContext {
         let config: GatewayConfig =
             serde_yaml::from_slice(&bytes).map_err(|_| ChatFailure::unavailable())?;
         nero_config::validate_config(&config).map_err(|_| ChatFailure::unavailable())?;
-        if provider(&config).is_none() {
-            return Err(ChatFailure::unavailable());
-        }
+        // A strict selected-profile environment reference must resolve to
+        // exactly one private .env entry. Ambient values imported by an
+        // earlier config loader cannot override it or establish provenance.
+        let configured = provider(&config).ok_or_else(ChatFailure::unavailable)?;
+        let credential = capture_credential(&home, configured.key_spec, true)?;
         let (_, current) = open_existing_http_db(&home, false).map_err(scope_error)?;
         if current != identity || profile_stamp(&home)? != before {
             return Err(ChatFailure::conflict());
@@ -208,21 +227,32 @@ impl NativeTextContext {
         Ok(Self {
             home,
             config: Arc::new(config),
-            loaded_stamp: Some(before),
+            loaded_stamp: before,
+            credential,
         })
     }
     #[cfg(not(unix))]
     pub fn from_explicit_profile(_home: PathBuf) -> Result<Self, ChatFailure> {
         Err(ChatFailure::unavailable())
     }
+    /// Actual listener startup uses the selected private file, not an
+    /// already merged config plus a later metadata stamp. If the earlier
+    /// loaded route and strict selected-file route disagree, disable native
+    /// sends until the operator restarts with matching configuration.
+    pub(crate) fn for_listener(home: PathBuf, loaded: &GatewayConfig) -> Result<Self, ChatFailure> {
+        let context = Self::from_explicit_profile(home)?;
+        let current = provider(&context.config).ok_or_else(ChatFailure::unavailable)?;
+        let earlier = provider(loaded).ok_or_else(ChatFailure::unavailable)?;
+        if !current.same_destination(&earlier) {
+            return Err(ChatFailure::reload_required());
+        }
+        context.stamp()?;
+        Ok(context)
+    }
     fn stamp(&self) -> Result<ProfileStamp, ChatFailure> {
         let current = profile_stamp(&self.home)?;
-        if self
-            .loaded_stamp
-            .as_ref()
-            .is_some_and(|old| old != &current)
-        {
-            return Err(ChatFailure::conflict());
+        if self.loaded_stamp != current {
+            return Err(ChatFailure::reload_required());
         }
         Ok(current)
     }
@@ -235,23 +265,82 @@ struct TextProvider<'a> {
     key_spec: Option<&'a str>,
     max_tokens: u32,
     temperature: Option<f32>,
+    stream: bool,
 }
-fn explicit_key(value: &str) -> Option<String> {
-    // Only an explicitly named environment reference, never default/fallback
-    // provider environment lookup or another provider's credential.
-    let key = if let Some(name) = value.strip_prefix("${").and_then(|s| s.strip_suffix('}')) {
-        if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
-            return None;
-        }
-        std::env::var(name).ok()?
-    } else {
-        value.to_owned()
-    };
-    if key.trim().is_empty() || key.len() > 8192 || key.chars().any(char::is_control) {
-        None
-    } else {
-        Some(key)
+impl TextProvider<'_> {
+    // Compare exact in-memory request constraints, including the configured
+    // credential spec, without formatting or exposing any of them.
+    fn same_destination(&self, other: &TextProvider<'_>) -> bool {
+        self.route == other.route && self.model == other.model && self.url == other.url
+            && self.key_spec == other.key_spec && self.max_tokens == other.max_tokens
+            && self.temperature == other.temperature && self.stream == other.stream
     }
+}
+fn valid_credential(value: &str) -> bool {
+    !value.trim().is_empty() && value.len() <= 8192 && !value.chars().any(char::is_control)
+}
+/// Read only one explicitly named dotenv entry, using the existing private
+/// descriptor-relative bounded reader. Match the legacy loader's simple
+/// KEY=value quoting semantics; ambiguous duplicate names are refused.
+fn selected_env_value(home: &Path, name: &str) -> Result<Option<String>, ChatFailure> {
+    let bytes = nero_config::private_file::read_private_file(&home.join(".env"))
+        .map_err(|_| ChatFailure::private_profile_required())?;
+    let Some(bytes) = bytes else { return Ok(None); };
+    let text = std::str::from_utf8(&bytes).map_err(|_| ChatFailure::unavailable())?;
+    let mut found = None;
+    for line in text.lines().map(str::trim) {
+        if line.is_empty() || line.starts_with('#') { continue; }
+        let Some((key, value)) = line.split_once('=') else { continue; };
+        if key.trim() != name { continue; }
+        if found.is_some() { return Err(ChatFailure::reload_required()); }
+        let value = value.trim();
+        let value = if value.len() >= 2
+            && ((value.starts_with('"') && value.ends_with('"'))
+                || (value.starts_with('\'') && value.ends_with('\''))) {
+            &value[1..value.len()-1]
+        } else { value };
+        if !valid_credential(value) { return Err(ChatFailure::unavailable()); }
+        found = Some(value.to_owned());
+    }
+    Ok(found)
+}
+fn capture_credential(
+    home: &Path,
+    spec: Option<&str>,
+    require_selected: bool,
+) -> Result<Option<Arc<str>>, ChatFailure> {
+    let Some(spec) = spec else { return Ok(None); };
+    let key = if let Some(name) = spec.strip_prefix("${").and_then(|s| s.strip_suffix('}')) {
+        if name.is_empty() || name.len() > 128
+            || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+            return Err(ChatFailure::unavailable());
+        }
+        let process = match std::env::var(name) {
+            Ok(value) => Some(value),
+            Err(std::env::VarError::NotPresent) => None,
+            Err(_) => return Err(ChatFailure::unavailable()),
+        };
+        if require_selected {
+            // A missing entry/file could mean the earlier process loader
+            // imported an old value before it was removed. Do not guess its
+            // provenance. Operator must use a literal private config key or
+            // an exact selected private .env entry.
+            let selected = selected_env_value(home, name)?.ok_or_else(ChatFailure::reload_required)?;
+            if process.as_ref().is_some_and(|value| value != &selected) {
+                return Err(ChatFailure::reload_required());
+            }
+            selected
+        } else {
+            // Trusted programmatic host config deliberately references a
+            // named host environment key; snapshot it once at construction.
+            process.ok_or_else(ChatFailure::unavailable)?
+        }
+    } else {
+        if spec.contains("${") { return Err(ChatFailure::unavailable()); }
+        spec.to_owned()
+    };
+    if !valid_credential(&key) { return Err(ChatFailure::unavailable()); }
+    Ok(Some(Arc::from(key)))
 }
 fn provider(config: &GatewayConfig) -> Option<TextProvider<'_>> {
     let route = config.model.as_deref()?;
@@ -307,8 +396,8 @@ fn provider(config: &GatewayConfig) -> Option<TextProvider<'_>> {
     {
         return None;
     }
-    // Validate only the credential reference on GET. Resolve the exact
-    // value only inside complete(), after explicit scoped POST authorization.
+    // Validate the credential reference here; the trusted context captures
+    // its value once and no GET/POST resolves a new environment value.
     let key_spec = match configured.api_key.as_deref() {
         Some(value)
             if !value.trim().is_empty()
@@ -343,6 +432,7 @@ fn provider(config: &GatewayConfig) -> Option<TextProvider<'_>> {
         key_spec,
         max_tokens,
         temperature: configured.temperature,
+        stream: config.streaming.enabled,
     })
 }
 
@@ -560,12 +650,178 @@ fn prompt_history(snapshot: &HttpSessionSnapshot, user: &str) -> Vec<Value> {
     history.push(json!({"role":"user","content":user}));
     history
 }
+/// Deserialize a bounded SSE event without silently accepting duplicate
+/// JSON object keys. Otherwise a second "tool_calls" or "finish_reason"
+/// field could hide the first one from the text-only validation below.
+struct UniqueJson(Value);
+impl<'de> Deserialize<'de> for UniqueJson {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where D: serde::Deserializer<'de> {
+        struct UniqueVisitor;
+        impl<'de> serde::de::Visitor<'de> for UniqueVisitor {
+            type Value = UniqueJson;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("unambiguous JSON")
+            }
+            fn visit_bool<E: serde::de::Error>(self, value: bool) -> Result<Self::Value, E> {
+                Ok(UniqueJson(Value::Bool(value)))
+            }
+            fn visit_i64<E: serde::de::Error>(self, value: i64) -> Result<Self::Value, E> {
+                Ok(UniqueJson(Value::Number(value.into())))
+            }
+            fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<Self::Value, E> {
+                Ok(UniqueJson(Value::Number(value.into())))
+            }
+            fn visit_f64<E: serde::de::Error>(self, value: f64) -> Result<Self::Value, E> {
+                serde_json::Number::from_f64(value).map(|n| UniqueJson(Value::Number(n)))
+                    .ok_or_else(|| E::custom("invalid JSON number"))
+            }
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                Ok(UniqueJson(Value::String(value.to_owned())))
+            }
+            fn visit_string<E: serde::de::Error>(self, value: String) -> Result<Self::Value, E> {
+                Ok(UniqueJson(Value::String(value)))
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(UniqueJson(Value::Null))
+            }
+            fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(UniqueJson(Value::Null))
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut values = Vec::new();
+                while let Some(UniqueJson(value)) = seq.next_element()? { values.push(value); }
+                Ok(UniqueJson(Value::Array(values)))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut entries: A) -> Result<Self::Value, A::Error> {
+                let mut map = serde_json::Map::new();
+                while let Some((key, UniqueJson(value))) = entries.next_entry::<String, UniqueJson>()? {
+                    if map.insert(key, value).is_some() {
+                        return Err(serde::de::Error::custom("duplicate JSON object key"));
+                    }
+                }
+                Ok(UniqueJson(Value::Object(map)))
+            }
+        }
+        deserializer.deserialize_any(UniqueVisitor)
+    }
+}
+
+/// Strict bounded OpenAI-compatible SSE text collector. Nothing is emitted
+/// or persisted until the whole response has stop, [DONE], and valid text.
+/// Network chunks may split UTF-8, CRLF, and SSE event boundaries.
+#[derive(Default)]
+struct TextSse {
+    wire_bytes: usize,
+    events: usize,
+    line: Vec<u8>,
+    event: Vec<u8>,
+    answer: String,
+    assistant: bool,
+    stopped: bool,
+    done: bool,
+}
+impl TextSse {
+    fn feed(&mut self, bytes: &[u8]) -> Result<(), ChatFailure> {
+        self.wire_bytes = self.wire_bytes.saturating_add(bytes.len());
+        if self.wire_bytes > MAX_RESPONSE_BYTES {
+            return Err(ChatFailure::upstream());
+        }
+        for &byte in bytes {
+            if byte == b'\n' {
+                let mut line = std::mem::take(&mut self.line);
+                if line.last() == Some(&b'\r') { line.pop(); }
+                self.line(&line)?;
+            } else {
+                if self.line.len() >= MAX_SSE_EVENT_BYTES {
+                    return Err(ChatFailure::upstream());
+                }
+                self.line.push(byte);
+            }
+        }
+        Ok(())
+    }
+    fn line(&mut self, bytes: &[u8]) -> Result<(), ChatFailure> {
+        let line = std::str::from_utf8(bytes).map_err(|_| ChatFailure::upstream())?;
+        if line.is_empty() {
+            if !self.event.is_empty() {
+                let event = std::mem::take(&mut self.event);
+                self.dispatch(&event)?;
+            }
+            return Ok(());
+        }
+        if self.done { return Err(ChatFailure::upstream()); }
+        if line.starts_with(':') { return Ok(()); } // bounded SSE heartbeat
+        let data = line.strip_prefix("data:").ok_or_else(ChatFailure::upstream)?;
+        let data = data.strip_prefix(' ').unwrap_or(data);
+        if data.is_empty() || self.event.len().saturating_add(data.len()).saturating_add(1) > MAX_SSE_EVENT_BYTES {
+            return Err(ChatFailure::upstream());
+        }
+        if !self.event.is_empty() { self.event.push(b'\n'); }
+        self.event.extend_from_slice(data.as_bytes());
+        Ok(())
+    }
+    fn dispatch(&mut self, data: &[u8]) -> Result<(), ChatFailure> {
+        self.events += 1;
+        if self.events > MAX_SSE_EVENTS || self.done { return Err(ChatFailure::upstream()); }
+        if data == b"[DONE]" {
+            if !self.stopped || !self.assistant { return Err(ChatFailure::upstream()); }
+            self.done = true;
+            return Ok(());
+        }
+        if self.stopped { return Err(ChatFailure::upstream()); }
+        let UniqueJson(value) = serde_json::from_slice(data).map_err(|_| ChatFailure::upstream())?;
+        let choices = value.get("choices").and_then(Value::as_array)
+            .filter(|choices| choices.len() == 1).ok_or_else(ChatFailure::upstream)?;
+        let choice = &choices[0];
+        if choice.get("index").and_then(Value::as_u64) != Some(0)
+            || choice.get("message").is_some_and(|v| !v.is_null())
+            || value.get("error").is_some_and(|v| !v.is_null()) {
+            return Err(ChatFailure::upstream());
+        }
+        let delta = choice.get("delta").and_then(Value::as_object).ok_or_else(ChatFailure::upstream)?;
+        // Do not interpret or execute any tooling data. Refuse the whole turn
+        // even if otherwise valid text was already received.
+        if delta.get("function_call").is_some_and(|v| !v.is_null())
+            || delta.get("tool_calls").is_some_and(|v| !v.is_null() && !v.as_array().is_some_and(Vec::is_empty)) {
+            return Err(ChatFailure::upstream());
+        }
+        if let Some(role) = delta.get("role") {
+            if role.as_str() != Some("assistant") { return Err(ChatFailure::upstream()); }
+            self.assistant = true;
+        }
+        if let Some(content) = delta.get("content").filter(|v| !v.is_null()) {
+            let text = content.as_str().ok_or_else(ChatFailure::upstream)?;
+            if !self.assistant
+                || self.answer.len().saturating_add(text.len()) > MAX_REPLY_BYTES
+                || text.chars().any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t')) {
+                return Err(ChatFailure::upstream());
+            }
+            self.answer.push_str(text);
+        }
+        match choice.get("finish_reason") {
+            None | Some(Value::Null) => {}
+            Some(value) if value.as_str() == Some("stop") && self.assistant => self.stopped = true,
+            _ => return Err(ChatFailure::upstream()),
+        }
+        Ok(())
+    }
+    fn finish(self) -> Result<String, ChatFailure> {
+        if !self.done || !self.stopped || !self.assistant || !self.line.is_empty()
+            || !self.event.is_empty() || !valid_text(&self.answer, MAX_REPLY_BYTES) {
+            return Err(ChatFailure::upstream());
+        }
+        Ok(self.answer)
+    }
+}
 async fn complete(
     provider: &TextProvider<'_>,
     messages: Vec<Value>,
+    credential: Option<&str>,
 ) -> Result<String, ChatFailure> {
     let mut builder = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
         .connect_timeout(Duration::from_secs(8))
         .timeout(Duration::from_secs(40));
     if matches!(
@@ -574,7 +830,6 @@ async fn complete(
     ) {
         // Explicitly local configured endpoints must never leave the machine
         // via an ambient HTTP proxy, and localhost must resolve to loopback.
-        builder = builder.no_proxy();
         if provider.url.host_str() == Some("localhost") {
             builder = builder.resolve(
                 "localhost",
@@ -586,14 +841,16 @@ async fn complete(
         }
     }
     let client = builder.build().map_err(|_| ChatFailure::unavailable())?;
-    let mut body = json!({"model":provider.model,"messages":messages,"max_tokens":provider.max_tokens,"stream":false});
+    let mut body = json!({"model":provider.model,"messages":messages,"max_tokens":provider.max_tokens,"stream":provider.stream});
     if let Some(temp) = provider.temperature {
         body["temperature"] = json!(temp);
     }
     // No tools/functions, extra body, provider fallback or retry.
     let mut request = client.post(provider.url.clone()).json(&body);
-    if let Some(spec) = provider.key_spec {
-        let key = explicit_key(spec).ok_or_else(ChatFailure::unavailable)?;
+    if provider.key_spec.is_some() != credential.is_some() {
+        return Err(ChatFailure::unavailable());
+    }
+    if let Some(key) = credential {
         request = request.bearer_auth(key);
     }
     let response = request.send().await.map_err(|_| ChatFailure::upstream())?;
@@ -603,6 +860,18 @@ async fn complete(
             .is_some_and(|n| n > MAX_RESPONSE_BYTES as u64)
     {
         return Err(ChatFailure::upstream());
+    }
+    if provider.stream {
+        let mime = response.headers().get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.split(';').next()).map(str::trim);
+        if mime != Some("text/event-stream") { return Err(ChatFailure::upstream()); }
+        let mut parser = TextSse::default();
+        let mut stream = response.bytes_stream();
+        while let Some(next) = stream.next().await {
+            parser.feed(&next.map_err(|_| ChatFailure::upstream())?)?;
+        }
+        return parser.finish();
     }
     let mut data = Vec::new();
     let mut stream = response.bytes_stream();
@@ -692,13 +961,13 @@ pub async fn submit_with_cancel(
     check_cancel()?;
     let answer = if let Some(flag) = cancel {
         tokio::select! {
-            answer=complete(&configured,history)=>answer?,
+            answer=complete(&configured,history,context.credential.as_deref())=>answer?,
             _=async{
                 while !flag.load(Ordering::Acquire){tokio::time::sleep(Duration::from_millis(100)).await;}
             }=>return Err(ChatFailure{status:StatusCode::CONFLICT,message:"Native text send was cancelled before saving. The provider may have received the request."}),
         }
     } else {
-        complete(&configured, history).await?
+        complete(&configured, history, context.credential.as_deref()).await?
     };
     check_cancel()?;
     claim.still_owned()?;
@@ -755,6 +1024,50 @@ mod tests {
         provider_config.command = Some("not-executed".into());
         assert!(provider(&cfg).is_none());
     }
+    #[test]
+    fn sse_parser_byte_boundaries_and_terminal_refusals() {
+        let start = "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Kōrero \"},\"finish_reason\":null}]}\r\n\r\n";
+        let stop = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"safe\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+        let mut parser = TextSse::default();
+        for byte in format!("{start}{stop}").as_bytes() {
+            assert!(parser.feed(std::slice::from_ref(byte)).is_ok());
+        }
+        assert_eq!(parser.finish().ok().as_deref(), Some("Kōrero safe"));
+        let mut parser = TextSse::default();
+        assert!(parser.feed(start.as_bytes()).is_ok());
+        assert!(parser.finish().is_err());
+        let mut parser = TextSse::default();
+        let empty = b"data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":null}]}\n\n";
+        for _ in 0..MAX_SSE_EVENTS { assert!(parser.feed(empty).is_ok()); }
+        assert!(parser.feed(empty).is_err());
+        let mut parser = TextSse::default();
+        assert!(parser.feed(b"data: \xff\n\n").is_err());
+        for event in [
+            br#"{"choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"name":"terminal"}],"tool_calls":null},"finish_reason":null}]}"#.as_slice(),
+            br#"{"choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":"tool_calls","finish_reason":"stop"}]}"#.as_slice(),
+            br#"{"choices":[],"choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":null}]}"#.as_slice(),
+        ] {
+            let mut parser = TextSse::default();
+            assert!(parser.dispatch(event).is_err());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn selected_credential_parser_reads_only_exact_unique_private_entry() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::Builder::new().permissions(std::fs::Permissions::from_mode(0o700)).tempdir().unwrap();
+        let path = home.path().join(".env");
+        nero_config::private_file::write_private_file(&path, b"# fixture\nOTHER_KEY=ignored\nNERO_FIXTURE_EXACT = 'synthetic-value'\n").unwrap();
+        assert!(selected_env_value(home.path(), "NERO_FIXTURE_EXACT").ok().flatten().as_deref() == Some("synthetic-value"));
+        assert!(selected_env_value(home.path(), "NERO_FIXTURE").ok().flatten().is_none());
+        nero_config::private_file::write_private_file(&path, b"NERO_FIXTURE_EXACT=a\nNERO_FIXTURE_EXACT=b\n").unwrap();
+        assert!(selected_env_value(home.path(), "NERO_FIXTURE_EXACT").is_err());
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(selected_env_value(home.path(), "NERO_FIXTURE_EXACT").is_err());
+        assert_eq!(std::fs::metadata(path).unwrap().permissions().mode() & 0o777, 0o644);
+    }
+
     #[test]
     fn text_payload_bounds() {
         assert!(valid_text("question\nline", MAX_PROMPT_BYTES));

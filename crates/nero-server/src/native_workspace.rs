@@ -469,6 +469,15 @@ fn activity_card(session:&str,tabs:&PreviewTabs,view:Option<&TaskView>) -> Strin
                     }
                     out.push_str("</div>");
                 }
+                if let Some(evidence)=&row.candidate_evidence{
+                    let _=write!(out,r#"<section class="task-candidate-evidence"><h4>Candidate evidence inventory</h4><p>Candidate source revision: {}</p><p><strong>{}</strong></p>"#,evidence.developer_revision,escape(evidence.status()));
+                    for role in [&evidence.tester,&evidence.reviewer]{
+                        let _=write!(out,r#"<div class="task-role-evidence"><strong>{}</strong>"#,escape(role.label));
+                        for line in role.count_lines(){let _=write!(out,r#"<p>{}</p>"#,escape(&line));}
+                        out.push_str("</div>");
+                    }
+                    out.push_str(r#"<p class="muted">Owner-recorded evidence only. Actual tests, runtime isolation, release readiness and permission to execute or merge are not verified or granted.</p></section>"#);
+                }
                 out.push_str("</article>");
             }
             let _=write!(out,r#"<p><a href="{clear}">Clear / choose another project</a></p>"#);

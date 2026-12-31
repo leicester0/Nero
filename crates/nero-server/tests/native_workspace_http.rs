@@ -220,7 +220,9 @@ mod native_send {
         requests: Arc<Mutex<Vec<(Option<String>, Value)>>>,
         started: Arc<Notify>,
         release: Arc<Notify>,
-        // 0 success, 1 fail, 2 blocked success, 3 malicious tool call
+        partial: Arc<Notify>,
+        // 0 success, 1 fail, 2 blocked success, 3 malicious tool call;
+        // 4+ synthetic SSE protocol fixtures
         mode: Arc<AtomicUsize>,
     }
     impl Model {
@@ -249,10 +251,53 @@ mod native_send {
         if mode == 2 {
             model.release.notified().await;
         }
+        if mode >= 4 {
+            return sse_fixture(model, mode);
+        }
         if mode == 3 {
             return Json(json!({"choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","content":"Untrusted","tool_calls":[{"function":{"name":"terminal","arguments":"{\"command\":\"touch unwanted\"}"}}]}}]})).into_response();
         }
         Json(json!({"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"Synthetic <safe> answer"}}]})).into_response()
+    }
+
+    const SSE_START: &str = "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Kōrero \"},\"finish_reason\":null}]}\r\n\r\n";
+    const SSE_STOP: &str = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"<safe>\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+    fn sse_fixture(model: Model, mode: usize) -> axum::response::Response {
+        use axum::body::Bytes;
+        use futures::StreamExt;
+        use std::convert::Infallible;
+        let mime = if mode == 11 { "application/json" } else { "text/event-stream; charset=utf-8" };
+        let body = if mode == 9 {
+            let release = model.release.clone();
+            let partial = model.partial.clone();
+            Body::from_stream(futures::stream::once(async move {
+                partial.notify_one();
+                Ok::<_, Infallible>(Bytes::from_static(SSE_START.as_bytes()))
+            }).chain(futures::stream::once(async move {
+                release.notified().await;
+                Ok::<_, Infallible>(Bytes::from_static(SSE_STOP.as_bytes()))
+            })))
+        } else {
+            let payload = match mode {
+                4 | 11 => format!("{SSE_START}{SSE_STOP}"),
+                5 => format!("{SSE_START}data: invalid JSON\n\n{SSE_STOP}"),
+                6 => format!("{SSE_START}data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":[{{\"function\":{{\"name\":\"terminal\"}}}}]}},\"finish_reason\":null}}]}}\n\n{SSE_STOP}"),
+                7 => format!("{SSE_START}data: [DONE]\n\n"),
+                8 => format!("{SSE_START}data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"{}\"}},\"finish_reason\":\"stop\"}}]}}\n\ndata: [DONE]\n\n", "x".repeat(33*1024)),
+                10 => format!("{SSE_START}{SSE_STOP}data: unexpected\n\n"),
+                12 => format!("{SSE_START}{}", SSE_STOP.split("data: [DONE]").next().unwrap()),
+                13 => format!("{SSE_START}{}{}", ": heartbeat\n".repeat(25*1024), SSE_STOP),
+                _ => unreachable!(),
+            };
+            // Chunk boundaries deliberately split multi-byte UTF-8 and SSE
+            // line framing. TCP may coalesce; the parser unit test separately
+            // feeds exact byte boundaries.
+            let chunks: Vec<_> = payload.as_bytes().chunks(if mode == 4 { 1 } else { 4096 })
+                .map(|chunk| Ok::<_, Infallible>(Bytes::copy_from_slice(chunk))).collect();
+            Body::from_stream(futures::stream::iter(chunks))
+        };
+        axum::response::Response::builder().header(header::CONTENT_TYPE, mime)
+            .body(body).unwrap()
     }
 
     struct Fixture {
@@ -269,6 +314,12 @@ mod native_send {
     }
 
     async fn setup() -> Fixture {
+        setup_with_options(false, false).await
+    }
+    async fn setup_with_profile_files(profile_files: bool) -> Fixture {
+        setup_with_options(profile_files, false).await
+    }
+    async fn setup_with_options(profile_files: bool, stream: bool) -> Fixture {
         use std::os::unix::fs::PermissionsExt;
         let home = tempfile::Builder::new()
             .permissions(std::fs::Permissions::from_mode(0o700))
@@ -278,6 +329,7 @@ mod native_send {
             requests: Arc::new(Mutex::new(vec![])),
             started: Arc::new(Notify::new()),
             release: Arc::new(Notify::new()),
+            partial: Arc::new(Notify::new()),
             mode: Arc::new(AtomicUsize::new(0)),
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -290,6 +342,7 @@ mod native_send {
         });
         let mut config = nero_config::GatewayConfig::default();
         config.model = Some("custom:local-fixture".into());
+        config.streaming.enabled = stream;
         config.llm_providers.insert(
             "custom".into(),
             nero_config::LlmProviderConfig {
@@ -298,6 +351,11 @@ mod native_send {
                 ..Default::default()
             },
         );
+        if profile_files {
+            for name in ["config.yaml", ".env", "cli-config.yaml", "gateway.json"] {
+                nero_config::private_file::write_private_file(&home.path().join(name), b"synthetic fixture, no real credential").unwrap();
+            }
+        }
         let state = HttpServerState::build_with_nero_home(config, home.path().to_path_buf())
             .await
             .unwrap();
@@ -482,6 +540,212 @@ mod native_send {
     }
 
     #[tokio::test]
+    async fn configured_streaming_text_commits_only_complete_sse_and_refuses_invalid_responses() {
+        let f = setup_with_options(false, true).await;
+        let before = rows(&f, "native-one");
+        for mode in [5, 6, 7, 8, 10, 11, 12, 13] {
+            f.model.mode.store(mode, Ordering::SeqCst);
+            let token = ticket(&f, "native-one").await;
+            let (status, html) = body(&f.app, post_text("native-one", &token, ORIGIN, "fixture")).await;
+            assert_eq!(status, StatusCode::BAD_GATEWAY, "mode {mode}");
+            assert!(html.contains("No messages were saved"));
+            assert!(!html.contains("Kōrero"));
+            assert_eq!(rows(&f, "native-one"), before);
+        }
+        f.model.mode.store(4, Ordering::SeqCst);
+        let token = ticket(&f, "native-one").await;
+        let (status, _) = body(&f.app, post_text("native-one", &token, ORIGIN, "complete fixture")).await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        let after = rows(&f, "native-one");
+        assert_eq!(&after[..before.len()], &before);
+        assert_eq!(after.len(), before.len() + 2);
+        assert_eq!(after.last().unwrap().2.as_deref(), Some("Kōrero <safe>"));
+        let requests = f.model.requests.lock().unwrap();
+        assert_eq!(requests.len(), 9);
+        for (_, request) in requests.iter() {
+            assert_eq!(request["stream"], true);
+            for name in ["tools", "functions", "tool_choice", "function_call"] {
+                assert!(request.get(name).is_none());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn streaming_cancel_and_stale_session_never_persist_partial_text() {
+        let f = setup_with_options(false, true).await;
+        f.model.mode.store(9, Ordering::SeqCst);
+        let before = rows(&f, "native-one");
+        let token = ticket(&f, "native-one").await;
+        let app = f.app.clone();
+        let pending = tokio::spawn(async move {
+            body(&app, post_text("native-one", &token, ORIGIN, "cancel fixture")).await
+        });
+        tokio::time::timeout(Duration::from_secs(5), f.model.partial.notified()).await.unwrap();
+        assert_eq!(rows(&f, "native-one"), before);
+        pending.abort();
+        assert!(pending.await.unwrap_err().is_cancelled());
+        f.model.release.notify_waiters();
+        assert_eq!(rows(&f, "native-one"), before);
+
+        // Fresh ticket after dropping the first HTTP future and its claim.
+        f.model.mode.store(4, Ordering::SeqCst);
+        let token = ticket(&f, "native-one").await;
+        assert_eq!(body(&f.app, post_text("native-one", &token, ORIGIN, "retry fixture")).await.0, StatusCode::SEE_OTHER);
+        assert_eq!(rows(&f, "native-one").len(), before.len() + 2);
+        assert_eq!(f.model.count(), 2);
+
+        let f = setup_with_options(false, true).await;
+        let before = rows(&f, "native-one");
+        f.model.mode.store(9, Ordering::SeqCst);
+        let token = ticket(&f, "native-one").await;
+        let app = f.app.clone();
+        let pending = tokio::spawn(async move {
+            body(&app, post_text("native-one", &token, ORIGIN, "stale fixture")).await
+        });
+        tokio::time::timeout(Duration::from_secs(5), f.model.partial.notified()).await.unwrap();
+        assert_eq!(rows(&f, "native-one"), before);
+        // Normal owner-facing rename is correctly denied while the exact
+        // session claim is held. Simulate an out-of-band fixture-only writer
+        // to exercise the final stale snapshot CAS without weakening rename.
+        assert!(matches!(
+            rename_http_session(&f.state.nero_home, "native-one", "Blocked during SSE"),
+            Err(nero_agent::session_scope::ScopeError::Conflict)
+        ));
+        let conn = rusqlite::Connection::open(f.state.nero_home.join("sessions.db")).unwrap();
+        assert_eq!(conn.execute(
+            "UPDATE sessions SET title=?1 WHERE id=?2 AND platform='http'",
+            rusqlite::params!["Synthetic external revision", "native-one"]
+        ).unwrap(), 1);
+        drop(conn);
+        f.model.release.notify_one();
+        let (status, _) = tokio::time::timeout(Duration::from_secs(5), pending).await.unwrap().unwrap();
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(rows(&f, "native-one"), before);
+        f.model.mode.store(4, Ordering::SeqCst);
+        let token = ticket(&f, "native-one").await;
+        assert_eq!(body(&f.app, post_text("native-one", &token, ORIGIN, "retry fixture")).await.0, StatusCode::SEE_OTHER);
+        assert_eq!(rows(&f, "native-one").len(), before.len() + 2);
+        assert_eq!(f.model.count(), 2);
+
+        let f = setup_with_options(false, true).await;
+        let before = rows(&f, "native-one");
+        f.model.mode.store(9, Ordering::SeqCst);
+        let token = ticket(&f, "native-one").await;
+        let app = f.app.clone();
+        let pending = tokio::spawn(async move {
+            body(&app, post_text("native-one", &token, ORIGIN, "profile fixture")).await
+        });
+        tokio::time::timeout(Duration::from_secs(5), f.model.partial.notified()).await.unwrap();
+        nero_config::private_file::write_private_file(&f.state.nero_home.join("config.yaml"), b"synthetic changed profile").unwrap();
+        f.model.release.notify_one();
+        let (status, _) = tokio::time::timeout(Duration::from_secs(5), pending).await.unwrap().unwrap();
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(rows(&f, "native-one"), before);
+        assert!(!body(&f.app, get("/native/chat/native-one")).await.1.contains("/native/chat/native-one/send"));
+        assert_eq!(f.model.count(), 1);
+    }
+
+    #[tokio::test]
+    async fn actual_listener_text_context_refuses_config_changed_between_load_and_build() {
+        let mut f = setup().await;
+        let other = setup().await;
+        let original = (*f.state.config).clone();
+        let before = rows(&f, "native-one");
+        let token = ticket(&f, "native-one").await;
+        // Earlier CLI/server load has already finished. The private file
+        // changes before state construction, pointing to a different local
+        // fixture. Neither the old nor new provider may be called on mismatch.
+        let mut changed = original.clone();
+        changed.llm_providers.get_mut("custom").unwrap().base_url =
+            other.state.config.llm_providers.get("custom").unwrap().base_url.clone();
+        nero_config::private_file::write_private_file(
+            &f.state.nero_home.join("config.yaml"),
+            serde_yaml::to_string(&changed).unwrap().as_bytes(),
+        ).unwrap();
+        let state = HttpServerState::build_for_listener(original).await.unwrap();
+        f.app = nero_server::router(state.clone());
+        f.state = state;
+        assert!(!body(&f.app, get("/native/chat/native-one")).await.1.contains("/native/chat/native-one/send"));
+        assert_eq!(body(&f.app, post_text("native-one", &token, ORIGIN, "stale fixture")).await.0, StatusCode::CONFLICT);
+        assert_eq!(f.model.count(), 0);
+        assert_eq!(other.model.count(), 0);
+        assert_eq!(rows(&f, "native-one"), before);
+
+        // An explicit restart with the matching current provider admits the
+        // newly configured route only. No ambient provider fallback.
+        let state = HttpServerState::build_for_listener(changed).await.unwrap();
+        f.app = nero_server::router(state.clone());
+        f.state = state;
+        let token = ticket(&f, "native-one").await;
+        assert_eq!(body(&f.app, post_text("native-one", &token, ORIGIN, "current fixture")).await.0, StatusCode::SEE_OTHER);
+        assert_eq!(f.model.count(), 0);
+        assert_eq!(other.model.count(), 1);
+        assert_eq!(rows(&f, "native-one").len(), before.len() + 2);
+    }
+
+    #[tokio::test]
+    async fn native_listener_refuses_stale_dotenv_reference_before_any_model_request() {
+        // Set the synthetic process environment only at child process start;
+        // never mutate process-global variables in parallel tests.
+        const CHILD: &str = "NERO_NATIVE_CREDENTIAL_FIXTURE_CHILD";
+        const KEY: &str = "NERO_NATIVE_CREDENTIAL_FIXTURE_KEY";
+        const OLD: &str = "synthetic-earlier-loaded-key";
+        if std::env::var(CHILD).ok().as_deref() != Some("1") {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .env(CHILD, "1").env(KEY, OLD)
+                .args(["--exact", "native_send::native_listener_refuses_stale_dotenv_reference_before_any_model_request"])
+                .output().unwrap();
+            assert!(output.status.success(), "isolated credential fixture failed");
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+            return;
+        }
+        let mut f = setup().await;
+        let before = rows(&f, "native-one");
+        let obsolete_ticket = ticket(&f, "native-one").await;
+        let mut loaded = (*f.state.config).clone();
+        loaded.llm_providers.get_mut("custom").unwrap().api_key = Some(format!("${{{KEY}}}"));
+        let private_config = f.state.nero_home.join("config.yaml");
+        let dotenv = f.state.nero_home.join(".env");
+        nero_config::private_file::write_private_file(&private_config, serde_yaml::to_string(&loaded).unwrap().as_bytes()).unwrap();
+        nero_config::private_file::write_private_file(&dotenv, format!("{KEY}={OLD}\n").as_bytes()).unwrap();
+        // Simulate a previously loaded process credential and same config
+        // spec, then a rotated selected file before actual state creation.
+        nero_config::private_file::write_private_file(&dotenv, format!("{KEY}=synthetic-rotated-key\n").as_bytes()).unwrap();
+        let state = HttpServerState::build_for_listener(loaded.clone()).await.unwrap();
+        f.app = nero_server::router(state.clone());
+        f.state = state;
+        let (_, html) = body(&f.app, get("/native/chat/native-one")).await;
+        assert!(!html.contains("/native/chat/native-one/send"));
+        assert!(!html.contains(OLD));
+        let (status, response) = body(&f.app, post_text("native-one", &obsolete_ticket, ORIGIN, "stale credential fixture")).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(!response.contains(OLD));
+        assert_eq!(f.model.count(), 0);
+        assert_eq!(rows(&f, "native-one"), before);
+
+        // Missing exact selected entry is ambiguous with a formerly imported
+        // process value; do not fall back even if the explicit spec matches.
+        nero_config::private_file::write_private_file(&dotenv, b"# no selected fixture entry\n").unwrap();
+        let state = HttpServerState::build_for_listener(loaded.clone()).await.unwrap();
+        f.app = nero_server::router(state.clone());
+        f.state = state;
+        assert!(!body(&f.app, get("/native/chat/native-one")).await.1.contains("/native/chat/native-one/send"));
+        assert_eq!(f.model.count(), 0);
+
+        // Matching private entry is allowed on explicit reload. Only the
+        // synthetic captured credential reaches the local fixture endpoint.
+        nero_config::private_file::write_private_file(&dotenv, format!("{KEY}='{OLD}'\n").as_bytes()).unwrap();
+        let state = HttpServerState::build_for_listener(loaded).await.unwrap();
+        f.app = nero_server::router(state.clone());
+        f.state = state;
+        let token = ticket(&f, "native-one").await;
+        assert_eq!(body(&f.app, post_text("native-one", &token, ORIGIN, "current credential fixture")).await.0, StatusCode::SEE_OTHER);
+        assert_eq!(f.model.count(), 1);
+        assert!(f.model.requests.lock().unwrap()[0].0.as_deref() == Some("Bearer synthetic-earlier-loaded-key"));
+        assert_eq!(rows(&f, "native-one").len(), before.len() + 2);
+    }
+
+    #[tokio::test]
     async fn stale_foreign_profile_and_model_failures_do_not_persist() {
         let f = setup().await;
         let another = setup().await;
@@ -519,6 +783,15 @@ mod native_send {
             StatusCode::CONFLICT
         );
         assert_eq!(f.model.count(), 0);
+        let (_, html) = body(&f.app, get("/native/chat/native-one")).await;
+        assert!(!html.contains("/native/chat/native-one/send"));
+        assert_eq!(rows(&f, "native-one"), before);
+        // A new server instance is required to bind newly loaded profile
+        // config. Reload against the same stored conversation.
+        let state = HttpServerState::build_with_nero_home((*f.state.config).clone(), f.state.nero_home.clone()).await.unwrap();
+        let mut f = f;
+        f.app = nero_server::router(state.clone());
+        f.state = state;
         let token = ticket(&f, "native-one").await;
         rename_http_session(&f.state.nero_home, "native-one", "Changed after ticket").unwrap();
         assert_eq!(
@@ -566,7 +839,7 @@ mod native_send {
     #[tokio::test]
     async fn private_profile_permissions_fail_before_request_and_are_not_changed() {
         use std::os::unix::fs::PermissionsExt;
-        let f = setup().await;
+        let f = setup_with_profile_files(true).await;
         let before = rows(&f, "native-one");
         let root = &f.state.nero_home;
         let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
@@ -582,18 +855,6 @@ mod native_send {
             } else {
                 root.join(name)
             };
-            if !name.is_empty() {
-                use std::io::Write;
-                use std::os::unix::fs::OpenOptionsExt;
-                std::fs::OpenOptions::new()
-                    .create_new(true)
-                    .write(true)
-                    .mode(0o600)
-                    .open(&path)
-                    .unwrap()
-                    .write_all(b"synthetic fixture, no real credential")
-                    .unwrap();
-            }
             let token = ticket(&f, "native-one").await;
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(unsafe_mode)).unwrap();
             let (status, response) =
@@ -842,13 +1103,13 @@ async fn owner_project_planning_activity_read_only_isolated_and_one_use() {
     }
     const ORIGIN:&str="http://127.0.0.1:8080";
     let (_,html)=body(&app,get(&path)).await;
-    assert!(!html.contains("Project K")&&!html.contains("Planned &lt;fixture&gt;"));
+    assert!(!html.contains("Project K")&&!html.contains("Planned &lt;fixture&gt;")&&!html.contains("Candidate evidence inventory"));
     let choose=token(&html,"choose");
     assert_eq!(body(&app,form("native-one","choose",&choose,"https://evil.invalid","")).await.0,StatusCode::FORBIDDEN);
     assert!(body(&app,form("native-one","choose",&choose,ORIGIN,"&project_id=project-k")).await.0.is_client_error());
     let (status,html)=body(&app,form("native-one","choose",&choose,ORIGIN,"")).await;
     assert_eq!(status,StatusCode::OK);
-    assert!(html.contains("Project K")&&html.contains("Other project")&&!html.contains("Planned &lt;fixture&gt;"));
+    assert!(html.contains("Project K")&&html.contains("Other project")&&!html.contains("Planned &lt;fixture&gt;")&&!html.contains("Candidate evidence inventory"));
     let select=project_k_token(&html);
     let (status,html)=body(&app,form("native-one","select",&select,ORIGIN,"")).await;
     assert_eq!(status,StatusCode::OK);
@@ -863,9 +1124,32 @@ async fn owner_project_planning_activity_read_only_isolated_and_one_use() {
     assert_eq!(html.matches("Historical candidate input (cancelled)").count(),1);
     assert_eq!(html.matches("Developer task candidate-dev · revision 3").count(),3);
     assert!(html.contains("not proof of worker execution, test results or merge approval"));
+    assert_eq!(html.matches("Candidate evidence inventory").count(),1);
+    assert!(html.contains("Candidate source revision: 3"));
+    assert!(html.contains("Required owner-recorded evidence incomplete"));
+    let tester=r#"<strong>Tester</strong><p>Exact completed: 1 · Pending: 0</p><p>Cancelled: 0 · Legacy without handoff: 0 · Different candidate: 1</p><p>Required evidence missing: No</p>"#;
+    let reviewer_pending=r#"<strong>Reviewer</strong><p>Exact completed: 0 · Pending: 1</p><p>Cancelled: 1 · Legacy without handoff: 0 · Different candidate: 0</p><p>Required evidence missing: Yes</p>"#;
+    assert!(html.contains(tester)&&html.contains(reviewer_pending));
+    assert!(html.contains("Actual tests, runtime isolation, release readiness and permission to execute or merge are not verified or granted."));
     assert_eq!(std::fs::read(&board).unwrap(),before);
     assert_eq!(body(&app,form("native-one","select",&select,ORIGIN,"")).await.0,StatusCode::CONFLICT);
+    // Synthetic owner CLI action only; UI itself never changes the board.
+    let owner=nero_config::project_registry::ProjectStore::open(&scope).unwrap();
+    owner.apply_reviewed_task(owner.review_task_change("project-k","candidate-review",2,
+        nero_config::project_registry::TaskChange::RecordOwnerEvidence{sha256:"d".repeat(64)}).unwrap()).unwrap();
+    let before=std::fs::read(&board).unwrap();
     let (_,html)=body(&app,get(&path)).await;let choose=token(&html,"choose");
+    assert!(!html.contains("Candidate evidence inventory"));
+    let (_,html)=body(&app,form("native-one","choose",&choose,ORIGIN,"")).await;let select=project_k_token(&html);
+    let(status,html)=body(&app,form("native-one","select",&select,ORIGIN,"")).await;
+    assert_eq!(status,StatusCode::OK);
+    assert!(html.contains("Required owner-recorded evidence present")&&!html.contains("Required owner-recorded evidence incomplete"));
+    let reviewer_complete=r#"<strong>Reviewer</strong><p>Exact completed: 1 · Pending: 0</p><p>Cancelled: 1 · Legacy without handoff: 0 · Different candidate: 0</p><p>Required evidence missing: No</p>"#;
+    assert!(html.contains(tester)&&html.contains(reviewer_complete));
+    assert!(html.contains("Actual tests, runtime isolation, release readiness and permission to execute or merge are not verified or granted."));
+    assert!(!html.contains(&"d".repeat(64)));assert_eq!(std::fs::read(&board).unwrap(),before);
+    let (_,html)=body(&app,get(&path)).await;let choose=token(&html,"choose");
+    assert!(!html.contains("Candidate evidence inventory"));
     assert_eq!(body(&app,form("native-two","choose",&choose,ORIGIN,"")).await.0,StatusCode::CONFLICT);
     let (_,html)=body(&app,get(&path)).await;let choose=token(&html,"choose");
     let (_,html)=body(&app,form("native-one","choose",&choose,ORIGIN,"")).await;let select=project_k_token(&html);
