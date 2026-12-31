@@ -223,19 +223,36 @@ fn disabled(out: &mut String, label: &str, name: &str) {
     );
 }
 
-fn sidebar(sessions: &[Session], selected: Option<&str>) -> String {
+/// Shared actual navigation context. The desktop has inline search and creates
+/// chats directly; only the browser renders those as separate pages.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NavigationPage<'a> {
+    Overview,
+    New,
+    Search,
+    Settings,
+    Conversation(&'a str),
+}
+impl<'a> NavigationPage<'a> {
+    pub fn session(self) -> Option<&'a str> {
+        match self { Self::Conversation(id)=>Some(id), _=>None }
+    }
+}
+
+fn sidebar(sessions: &[Session], page: NavigationPage<'_>) -> String {
+    let selected=page.session();
     let mut out = format!(
         r#"<aside class="sidebar"><div class="brand"><span class="brand-mark" aria-hidden="true">N</span><div><strong>Nero</strong><span class="brand-sub">Agent workspace</span></div><label class="desktop-nav-toggle" title="Toggle sidebar"><input type="checkbox" aria-label="Toggle sidebar"><span>{}</span></label></div><div class="sidebar-nav"><label class="compact-menu"><input type="checkbox" aria-label="Show workspace navigation"><span>{}</span><span>Menu</span></label><nav aria-label="Workspace navigation"><div class="nav-group">Workspace</div>"#,
         icon("sidebar"),
         icon("sidebar")
     );
-    link(&mut out, "/native/chat/new", "New chat", "new", false);
+    link(&mut out, "/native/chat/new", "New chat", "new", page==NavigationPage::New);
     link(
         &mut out,
         "/native/search",
         "Search conversations",
         "search",
-        false,
+        page==NavigationPage::Search,
     );
     disabled(&mut out, "Projects", "projects");
     disabled(&mut out, "Plugins", "plugins");
@@ -244,7 +261,7 @@ fn sidebar(sessions: &[Session], selected: Option<&str>) -> String {
         "/native",
         "Overview",
         "overview",
-        selected.is_none(),
+        page==NavigationPage::Overview,
     );
     disabled(&mut out, "Tickets", "document");
     out.push_str(r#"<div class="nav-group">Operations</div>"#);
@@ -264,7 +281,7 @@ fn sidebar(sessions: &[Session], selected: Option<&str>) -> String {
     }
     out.push_str(r#"<div class="nav-group">Configuration</div>"#);
     disabled(&mut out, "Skills", "skills");
-    link(&mut out, "/native/settings", "Settings", "settings", false);
+    link(&mut out, "/native/settings", "Settings", "settings", page==NavigationPage::Settings);
     out.push_str(r#"<div class="nav-group">Sessions</div>"#);
     for s in sessions.iter().filter(|s| valid_session_id(&s.id)) {
         let current = if selected == Some(s.id.as_str()) {
@@ -274,8 +291,10 @@ fn sidebar(sessions: &[Session], selected: Option<&str>) -> String {
         };
         let _ = write!(
             out,
-            r#"<a class="session-row" href="/native/chat/{}"{}><span>{}</span></a>"#,
+            r#"<a class="session-row" href="/native/chat/{}" aria-label="{}" title="{}"{}><span>{}</span></a>"#,
             escape(&s.id),
+            escape(&s.title),
+            escape(&s.title),
             current,
             escape(&s.title)
         );
@@ -287,13 +306,13 @@ fn sidebar(sessions: &[Session], selected: Option<&str>) -> String {
     out
 }
 
-fn shell(sessions: &[Session], selected: Option<&str>, body: &str, dock: Option<&str>) -> String {
+fn shell(sessions: &[Session], page: NavigationPage<'_>, body: &str, dock: Option<&str>) -> String {
     let mut out = String::from(
         r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Nero</title><style>"#,
     );
     out.push_str(THEME);
     out.push_str(r#"</style></head><body><div class="shell chat-shell">"#);
-    out.push_str(&sidebar(sessions, selected));
+    out.push_str(&sidebar(sessions, page));
     out.push_str(body);
     if let Some(dock) = dock {
         out.push_str(dock);
@@ -643,7 +662,7 @@ pub(crate) fn render_chat_with_panels(
     } else {
         Some(tab_dock(&selected.id, messages, &tabs))
     };
-    shell(sessions, Some(&selected.id), &content, dock.as_deref())
+    shell(sessions, NavigationPage::Conversation(&selected.id), &content, dock.as_deref())
 }
 
 fn review_card(id: &str, tabs: &PreviewTabs, review: Option<&ApprovalReview>) -> String {
@@ -702,13 +721,13 @@ pub fn render_overview(sessions: &[Session], data: &ProfileSummary) -> String {
         sessions.len(),
         data.available_tools
     );
-    shell(sessions, None, &content, None)
+    shell(sessions, NavigationPage::Overview, &content, None)
 }
 
 pub fn render_new(sessions: &[Session]) -> String {
     shell(
         sessions,
-        None,
+        NavigationPage::New,
         r#"<main id="main-content" class="chat-view"><div class="chat-landing"><h1>New conversation</h1><p class="muted">Creates an empty native conversation locally. No model or tool calls.</p><form action="/native/chat/new" method="post"><label for="new-title">Title</label> <input id="new-title" name="title" maxlength="100" required value="New chat"><button type="submit">Create conversation</button></form></div></main>"#,
         None,
     )
@@ -718,7 +737,7 @@ pub fn render_settings(sessions: &[Session], data: &ProfileSummary) -> String {
     if let Some(effective)=&data.effective { details.push_str(&effective_settings(effective)); }
     shell(
         sessions,
-        None,
+        NavigationPage::Settings,
         &format!(
             r#"<main id="main-content"><div class="topline"><span class="eyebrow">Configuration</span><span class="local-badge">Local profile</span></div><h1>Settings</h1>{}</main>"#,
             details
@@ -743,7 +762,7 @@ pub fn render_search(sessions: &[Session], matching: &[Session], query: &str) ->
         content.push_str("<li>No matching native conversations.</li>");
     }
     content.push_str("</ul></main>");
-    shell(sessions, None, &content, None)
+    shell(sessions, NavigationPage::Search, &content, None)
 }
 
 #[cfg(test)]

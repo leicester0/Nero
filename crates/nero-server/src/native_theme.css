@@ -280,3 +280,8 @@ nav .disabled-nav{display:flex;align-items:center;gap:8px;padding:5px 8px;min-he
 .task-row { border-bottom: 1px solid var(--line); padding: 9px 0; }
 .task-row p { font-size: 12px; margin: 4px 0; }
 .task-state { font-weight: 600; }
+
+/* A single page selection and keyboard-visible focus across responsive rails. */
+.sidebar nav a,.sidebar nav .disabled-nav{box-sizing:border-box;width:100%;min-height:28px}
+.sidebar nav a:focus-visible{outline:2px solid var(--accent);outline-offset:-2px}
+@media(max-width:760px){.sidebar-nav:has(.compact-menu input:checked) nav{flex-direction:column;flex-wrap:nowrap;align-items:stretch}.sidebar nav a,.sidebar nav .disabled-nav{min-height:28px;flex-shrink:0}}

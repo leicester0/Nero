@@ -7,7 +7,7 @@ use serde_json::Value;
 
 use crate::errors::{AgentError, GatewayError, ToolError};
 use crate::tool_schema::ToolSchema;
-use crate::types::{CommandOutput, LlmResponse, Message, Skill, SkillMeta, StreamChunk};
+use crate::types::{CommandOutput, LlmResponse, Message, Skill, SkillMeta, SupportingText, StreamChunk};
 
 // ---------------------------------------------------------------------------
 // LlmProvider
@@ -191,6 +191,18 @@ pub trait SkillProvider: Send + Sync {
     /// The default fails closed; never emulate CAS via get/update.
     async fn patch_skill(&self, _name: &str, _expected_revision: &str, _old: &str, _new: &str) -> Result<Skill, AgentError> {
         Err(AgentError::Config("Reviewed targeted skill patch unsupported by this provider".into()))
+    }
+
+    /// Explicit host-reviewed local text attachments. Unsupported providers
+    /// refuse; do not emulate with arbitrary filesystem tools.
+    async fn list_supporting_text(&self,_name:&str)->Result<Vec<String>,AgentError>{
+        Err(AgentError::Config("Reviewed skill supporting text unavailable".into()))
+    }
+    async fn read_supporting_text(&self,_name:&str,_file_path:&str)->Result<SupportingText,AgentError>{
+        Err(AgentError::Config("Reviewed skill supporting text unavailable".into()))
+    }
+    async fn replace_supporting_text(&self,_name:&str,_file_path:&str,_revision:&str,_content:&str)->Result<(),AgentError>{
+        Err(AgentError::Config("Reviewed skill supporting text unavailable".into()))
     }
 
     /// List all skills with metadata.

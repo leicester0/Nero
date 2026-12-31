@@ -90,7 +90,10 @@ fn mandatory_floor(tool: &str, params: &Value) -> PolicyVerb {
     // edit files, manage credentials, schedule actions, call custom/plugin
     // tools, or delete/replace persistent memory need trusted approval.
     match tool {
-        "skills_list" | "skill_view" | "session_search" | "clarify" | "web_search" => {
+        // Only the original name-only skill body view is low-risk. A linked
+        // file list/read requires its own exact trusted host review.
+        "skill_view" if params.as_object().is_some_and(|p|p.len()==1&&p.get("name").and_then(Value::as_str).is_some()) => PolicyVerb::Allow,
+        "skills_list" | "session_search" | "clarify" | "web_search" => {
             PolicyVerb::Allow
         }
         "todo" if matches!(action, Some("list" | "create" | "update")) => PolicyVerb::Allow,
@@ -200,6 +203,16 @@ mod tests {
             assert_eq!(decide(None, tool, &args), Ok(PolicyVerb::Ask), "{tool}");
         }
     }
+    #[test]
+    fn reviewed_supporting_text_requires_host_grant_for_list_read_write() {
+        let mut policy=ApprovalConfig::default();policy.tools.insert("*".into(),"allow".into());
+        assert_eq!(decide(Some(&policy),"skill_view",&json!({"name":"allowed"})),Ok(PolicyVerb::Allow));
+        for args in [json!({"name":"allowed","list_files":true}),json!({"name":"allowed","file_path":"references/a.md"})]{
+            assert_eq!(decide(Some(&policy),"skill_view",&args),Ok(PolicyVerb::Ask));
+        }
+        assert_eq!(decide(Some(&policy),"skill_manage",&json!({"action":"write_file","name":"allowed","file_path":"references/a.md"})),Ok(PolicyVerb::Ask));
+    }
+
     #[test]
     fn grants_are_bound_to_all_fields_and_fresh_nonce() {
         let original = ApprovalRequest::new(

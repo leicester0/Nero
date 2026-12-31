@@ -19,7 +19,7 @@ pub use errors::{AgentError, ConfigError, GatewayError, ToolError};
 pub use types::{
     AgentResult, BudgetConfig, CacheControl, CacheType, CommandOutput, FunctionCall,
     FunctionCallDelta, LlmResponse, Message, MessageRole, ReasoningContent, ReasoningFormat, Skill,
-    SkillMeta, StreamChunk, StreamDelta, ToolCall, ToolCallDelta, ToolErrorRecord, ToolResult,
+    SkillMeta, SupportingText, StreamChunk, StreamDelta, ToolCall, ToolCallDelta, ToolErrorRecord, ToolResult,
     UsageStats,
 };
 

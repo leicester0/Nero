@@ -8,9 +8,11 @@ use serde::{Deserialize, Serialize};
 use tokio::fs;
 use tracing::{debug, instrument};
 
-use nero_core::types::{Skill, SkillMeta};
+use nero_core::types::{Skill, SkillMeta, SupportingText};
 
 use crate::skill::SkillError;
+#[cfg(unix)]
+mod supporting;
 
 // ---------------------------------------------------------------------------
 // SkillStore trait
@@ -32,6 +34,16 @@ pub trait SkillStore: Send + Sync {
     }
     async fn compare_patch(&self,_skill:&Skill,_revision:&str,_body:&str)->Result<(),SkillError>{
         Err(SkillError::GuardViolation("Reviewed patch transaction unsupported".into()))
+    }
+
+    async fn list_supporting_text(&self,_skill:&Skill,_skill_revision:&str)->Result<Vec<String>,SkillError>{
+        Err(SkillError::GuardViolation("Reviewed skill supporting text unavailable".into()))
+    }
+    async fn read_supporting_text(&self,_skill:&Skill,_skill_revision:&str,_file_path:&str)->Result<SupportingText,SkillError>{
+        Err(SkillError::GuardViolation("Reviewed skill supporting text unavailable".into()))
+    }
+    async fn replace_supporting_text(&self,_skill:&Skill,_skill_revision:&str,_file_path:&str,_revision:&str,_content:&str)->Result<(),SkillError>{
+        Err(SkillError::GuardViolation("Reviewed skill supporting text unavailable".into()))
     }
 
     /// List metadata for all stored skills.
@@ -451,6 +463,19 @@ impl SkillStore for FileSkillStore {
         }
         #[cfg(not(unix))]
         {let _=(revision,body);Err(SkillError::GuardViolation("Reviewed skill patch unavailable on this platform".into()))}
+    }
+
+    async fn list_supporting_text(&self,skill:&Skill,revision:&str)->Result<Vec<String>,SkillError>{
+        #[cfg(unix)] {self.supporting_list(skill,revision).await}
+        #[cfg(not(unix))] {let _=(skill,revision);Err(SkillError::GuardViolation("Reviewed skill supporting text unavailable".into()))}
+    }
+    async fn read_supporting_text(&self,skill:&Skill,revision:&str,path:&str)->Result<SupportingText,SkillError>{
+        #[cfg(unix)] {self.supporting_read(skill,revision,path).await}
+        #[cfg(not(unix))] {let _=(skill,revision,path);Err(SkillError::GuardViolation("Reviewed skill supporting text unavailable".into()))}
+    }
+    async fn replace_supporting_text(&self,skill:&Skill,skill_revision:&str,path:&str,revision:&str,content:&str)->Result<(),SkillError>{
+        #[cfg(unix)] {self.supporting_replace(skill,skill_revision,path,revision,content).await}
+        #[cfg(not(unix))] {let _=(skill,skill_revision,path,revision,content);Err(SkillError::GuardViolation("Reviewed skill supporting text unavailable".into()))}
     }
 
     #[instrument(skip(self))]

@@ -11,7 +11,7 @@ pub use worker_verify::WorkerReadiness;
 #[cfg(unix)]
 mod container_plan;
 #[cfg(unix)]
-pub use container_plan::{ContainerExecutionPlan, ContainerPlanReview};
+pub use container_plan::{ContainerExecutionPlan, ContainerPlanReview, SourceExportReview, SourceExportPreview, SourceStageReceipt};
 #[cfg(unix)]
 mod task_board;
 #[cfg(unix)]

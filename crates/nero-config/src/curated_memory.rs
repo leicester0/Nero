@@ -176,7 +176,7 @@ pub fn separator_safe(entries: &[String]) -> bool {
 /// Conservative high-confidence credential screen. Only explicit credential
 /// assignments, recognizable secret-token syntax, or private-key markers.
 /// This is not a secret classifier and cannot certify arbitrary free text.
-fn contains_clear_credential(s: &str) -> bool {
+pub(crate) fn contains_clear_credential(s: &str) -> bool {
     let upper = s.to_ascii_uppercase();
     if [
         "PRIVATE KEY",
@@ -227,18 +227,20 @@ fn contains_clear_credential(s: &str) -> bool {
         {
             return true;
         }
-        let jwt: Vec<_> = token.split('.').collect();
-        if jwt.len() == 3
-            && jwt[0].starts_with("eyJ")
-            && jwt[1].starts_with("eyJ")
-            && jwt.iter().all(|part| {
-                part.len() >= 8
-                    && part
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-            })
+        let mut jwt = token.split('.');
+        if let (Some(a), Some(b), Some(c), None) = (jwt.next(), jwt.next(), jwt.next(), jwt.next())
         {
-            return true;
+            if a.starts_with("eyJ")
+                && (b.starts_with("eyJ") || (a.len() >= 12 && b.len() >= 16 && c.len() >= 16))
+                && [a, b, c].iter().all(|part| {
+                    part.len() >= 8
+                        && part
+                            .bytes()
+                            .all(|x| x.is_ascii_alphanumeric() || x == b'-' || x == b'_')
+                })
+            {
+                return true;
+            }
         }
     }
     // Require a recognizable assignment name and an actual literal value.
@@ -246,7 +248,11 @@ fn contains_clear_credential(s: &str) -> bool {
     // variable references and prose without a literal are not credentials.
     for line in s.lines() {
         for (idx, sep) in line.char_indices().filter(|(_, c)| *c == '=' || *c == ':') {
-            let lhs = line[..idx]
+            let mut left = idx.saturating_sub(256);
+            while !line.is_char_boundary(left) {
+                left += 1;
+            }
+            let lhs = line[left..idx]
                 .trim_end()
                 .trim_end_matches(['\'', '"'])
                 .trim_end()
@@ -297,7 +303,13 @@ fn contains_clear_credential(s: &str) -> bool {
             if !named {
                 continue;
             }
-            let rhs = line[idx + sep.len_utf8()..].trim_start();
+            let right = idx + sep.len_utf8();
+            let mut end = (right + 512).min(line.len());
+            while !line.is_char_boundary(end) {
+                end -= 1;
+            }
+            let rhs = line[right..end].trim_start();
+            let truncated = end < line.len();
             if lhs.ends_with("authorization") {
                 if let Some(token) = rhs
                     .strip_prefix("Bearer ")
@@ -318,6 +330,7 @@ fn contains_clear_credential(s: &str) -> bool {
                     let rest = &rhs[q.len_utf8()..];
                     match rest.find(q) {
                         Some(end) => (&rest[..end], true),
+                        None if truncated && rest.len() >= 8 => return true,
                         None => continue,
                     }
                 } else {
@@ -330,6 +343,25 @@ fn contains_clear_credential(s: &str) -> bool {
                     (tail, false)
                 };
             let value = value.trim();
+            // Unquoted source expressions and declared-variable references
+            // are not literal credentials. Recognizable token syntax has
+            // already been screened independently above. Keep direct literal
+            // assignments such as API_KEY=opaque-value or password: pass123.
+            if !quoted
+                && (value.contains(['(', ')', '{', '}', '[', ']', '?'])
+                    || value.contains("::")
+                    || value.starts_with("process.env.")
+                    || value.starts_with("os.environ.")
+                    || value.starts_with("env.")
+                    || (lhs
+                        .split_whitespace()
+                        .any(|part| matches!(part, "let" | "const" | "var"))
+                        && value
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'_')))
+            {
+                continue;
+            }
             let lower = value.to_ascii_lowercase();
             if value.is_empty()
                 || value.starts_with('<')

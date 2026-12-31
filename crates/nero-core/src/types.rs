@@ -387,6 +387,14 @@ pub struct Skill {
     pub description: Option<String>,
 }
 
+/// Text from one explicitly selected private skill reference/template.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SupportingText {
+    pub path: String,
+    pub content: String,
+    pub revision: String,
+}
+
 // ---------------------------------------------------------------------------
 // CommandOutput (referenced by TerminalBackend trait)
 // ---------------------------------------------------------------------------

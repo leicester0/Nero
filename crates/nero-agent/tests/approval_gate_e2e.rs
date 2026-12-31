@@ -435,3 +435,54 @@ async fn reviewed_skill_patch_actual_tool_requires_exact_host_grant() {
     assert!(tool_output(&result).contains("no supporting file"));
     assert!(manager.get_skill("ops/workflow").await.unwrap().unwrap().content.contains("new step"));
 }
+
+#[cfg(unix)]
+#[tokio::test(flavor="multi_thread",worker_threads=2)]
+async fn reviewed_supporting_text_actual_host_grant_read_list_replace() {
+    use nero_agent::agent_builder::bridge_tool_registry;
+    use nero_core::{SkillProvider,ToolHandler};
+    use nero_skills::{FileSkillStore,SkillManager};
+    let home=tempfile::tempdir().unwrap();
+    let selected=home.path().canonicalize().unwrap();
+    let root=selected.join("skills");
+    let mgr=Arc::new(SkillManager::new(Arc::new(FileSkillStore::new(root.clone()))).with_policy(nero_config::SkillsSettings::default(),Some("cli")));
+    mgr.create_skill("workflow","# Workflow\n- reference",None).await.unwrap();
+    let path=root.join("workflow/references/readme.md");
+    nero_config::private_file::write_private_file(&path,b"# Reference\n- synthetic supporting text").unwrap();
+    let registry=nero_tools::ToolRegistry::new();
+    let viewer=Arc::new(nero_tools::SkillViewHandler::new(mgr.clone()));
+    let manager=Arc::new(nero_tools::SkillManageHandler::new(mgr.clone()));
+    registry.register("skill_view","skills",viewer.schema(),viewer,Arc::new(||true),vec![],true,"Reviewed view","",None);
+    registry.register("skill_manage","skills",manager.schema(),manager,Arc::new(||true),vec![],true,"Reviewed write","",None);
+    let run=|tool:&str,args:Value,cb:Option<ApprovalCallback>| {
+        let provider=Arc::new(FixtureProvider{requests:vec![call(tool,&args)],calls:AtomicUsize::new(0)});
+        let mut agent=AgentLoop::new(AgentConfig{
+            session_id:Some(SESSION.into()),nero_home:Some(selected.to_string_lossy().into_owned()),
+            background_review_enabled:false,background_review_metrics_enabled:false,rollback_on_tool_error_threshold:0,max_turns:4,..AgentConfig::default()
+        },Arc::new(bridge_tool_registry(&registry)),provider);
+        if let Some(cb)=cb{agent=agent.with_approval_callback(cb);}
+        async move{agent.run(vec![Message::user("synthetic supporting review")],None).await.unwrap()}
+    };
+    let list=json!({"name":"workflow","list_files":true});
+    let result=run("skill_view",list.clone(),None).await;
+    assert!(tool_output(&result).contains("Approval required"));
+    let result=run("skill_view",list.clone(),Some(approved_scope("skill_view",list))).await;
+    assert!(tool_output(&result).contains("references/readme.md"));
+    assert!(!tool_output(&result).contains("synthetic supporting text"));
+    let read=json!({"name":"workflow","file_path":"references/readme.md"});
+    let result=run("skill_view",read.clone(),None).await;
+    assert!(tool_output(&result).contains("Approval required"));
+    assert!(!tool_output(&result).contains("synthetic supporting text"));
+    let result=run("skill_view",read.clone(),Some(approved_scope("skill_view",read))).await;
+    let read_result:Value=serde_json::from_str(&tool_output(&result)).unwrap();
+    assert!(read_result["content"].as_str().unwrap().contains("synthetic supporting text"));
+    let write=json!({"action":"write_file","name":"workflow","file_path":"references/readme.md","expected_revision":read_result["revision"],"file_content":"# Revised reference"});
+    let result=run("skill_manage",write.clone(),None).await;
+    assert!(tool_output(&result).contains("Approval required"));
+    assert!(std::fs::read_to_string(&path).unwrap().contains("synthetic supporting text"));
+    let result=run("skill_manage",write.clone(),Some(approved_scope("skill_manage",write.clone()))).await;
+    assert!(tool_output(&result).contains("Reviewed supporting text replaced"));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(),"# Revised reference");
+    let result=run("skill_manage",write.clone(),Some(approved_scope("skill_manage",write))).await;
+    assert!(tool_output(&result).contains("Reviewed supporting text replacement refused"));
+}

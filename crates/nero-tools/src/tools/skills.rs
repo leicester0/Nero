@@ -78,6 +78,20 @@ impl ToolHandler for SkillViewHandler {
             .and_then(|v| v.as_str())
             .ok_or_else(|| ToolError::InvalidParams("Missing 'name' parameter".into()))?;
 
+        let fields=params.as_object().ok_or_else(||ToolError::InvalidParams("Skill view arguments must be an object".into()))?;
+        if fields.keys().any(|k|!matches!(k.as_str(),"name"|"file_path"|"list_files")) || (fields.contains_key("file_path")&&fields.contains_key("list_files")){
+            return Err(ToolError::InvalidParams("Use one explicit skill supporting text selection".into()));
+        }
+        if let Some(path)=fields.get("file_path"){
+            let path=path.as_str().ok_or_else(||ToolError::InvalidParams("file_path must be a safe relative text path".into()))?;
+            let text=self.provider.read_supporting_text(name,path).await.map_err(|_|ToolError::ExecutionFailed("Reviewed supporting text access refused".into()))?;
+            return Ok(json!({"file_path":text.path,"content":text.content,"revision":text.revision}).to_string());
+        }
+        if let Some(list)=fields.get("list_files"){
+            if list.as_bool()!=Some(true){return Err(ToolError::InvalidParams("list_files must be true".into()));}
+            let names=self.provider.list_supporting_text(name).await.map_err(|_|ToolError::ExecutionFailed("Reviewed supporting text listing refused".into()))?;
+            return Ok(json!({"linked_files":names}).to_string());
+        }
         match self.provider.get_skill_with_revision(name).await {
             Ok(Some((skill,Some(revision)))) => Ok(json!({"name":skill.name,"category":skill.category,"content":skill.content,"revision":revision}).to_string()),
             Ok(Some((skill,None))) => Ok(skill.content.clone()),
@@ -96,9 +110,11 @@ impl ToolHandler for SkillViewHandler {
             }),
         );
 
+        props.insert("file_path".into(),json!({"type":"string","description":"Explicit reviewed relative text path under references/ or templates/"}));
+        props.insert("list_files".into(),json!({"type":"boolean","description":"Explicit reviewed list of private supporting text names"}));
         tool_schema(
             "skill_view",
-            "View skill content; a private revision is included when exact reviewed patch is available.",
+            "View skill content; revision included when exact patch is available. Explicit reviewed supporting text list/read only.",
             JsonSchema::object(props, vec!["name".into()]),
         )
     }
@@ -153,6 +169,18 @@ impl ToolHandler for SkillManageHandler {
                 let new=params.get("new_string").and_then(Value::as_str).ok_or_else(||ToolError::InvalidParams("Missing new_string".into()))?;
                 self.provider.patch_skill(name,revision,old,new).await.map_err(|_|ToolError::ExecutionFailed("Reviewed patch refused; check current revision, unique anchor, selected policy and private storage".into()))?;
                 Ok(json!({"success":true,"message":"Reviewed exact skill body patch applied; view again for new revision."}).to_string())
+            }
+            "write_file" => {
+                let fields=params.as_object().ok_or_else(||ToolError::InvalidParams("Supporting write arguments must be an object".into()))?;
+                if fields.keys().any(|k|!matches!(k.as_str(),"action"|"name"|"file_path"|"expected_revision"|"file_content")){
+                    return Err(ToolError::InvalidParams("Only one reviewed existing supporting text replacement is supported".into()));
+                }
+                let name=params.get("name").and_then(Value::as_str).ok_or_else(||ToolError::InvalidParams("Missing skill name".into()))?;
+                let path=params.get("file_path").and_then(Value::as_str).ok_or_else(||ToolError::InvalidParams("Missing supporting text path".into()))?;
+                let rev=params.get("expected_revision").and_then(Value::as_str).ok_or_else(||ToolError::InvalidParams("Read and review current exact supporting text revision".into()))?;
+                let content=params.get("file_content").and_then(Value::as_str).ok_or_else(||ToolError::InvalidParams("Missing supporting text content".into()))?;
+                self.provider.replace_supporting_text(name,path,rev,content).await.map_err(|_|ToolError::ExecutionFailed("Reviewed supporting text replacement refused".into()))?;
+                Ok(json!({"success":true,"message":"Reviewed supporting text replaced; view again for new revision."}).to_string())
             }
             "update" => {
                 let name = params.get("name")
@@ -242,7 +270,7 @@ impl ToolHandler for SkillManageHandler {
                 }
                 Ok(format!("Installed {} built-in skills", created))
             }
-            other => Err(ToolError::InvalidParams(format!("Unknown action: '{}'. Use create/update/patch/delete/auto_create/self_improve/sync/install_builtins.", other))),
+            other => Err(ToolError::InvalidParams(format!("Unknown action: '{}'. Use create/update/patch/write_file/delete/auto_create/self_improve/sync/install_builtins.", other))),
         }
     }
 
@@ -251,7 +279,7 @@ impl ToolHandler for SkillManageHandler {
         props.insert("action".into(), json!({
             "type": "string",
             "description": "Action to perform",
-            "enum": ["create", "update", "patch", "delete", "auto_create", "self_improve", "sync", "install_builtins"]
+            "enum": ["create", "update", "patch", "write_file", "delete", "auto_create", "self_improve", "sync", "install_builtins"]
         }));
         props.insert(
             "name".into(),
@@ -274,7 +302,9 @@ impl ToolHandler for SkillManageHandler {
                 "description": "Skill category (for create)"
             }),
         );
-        props.insert("expected_revision".into(),json!({"type":"string","description":"Exact revision returned by skill_view; required for patch"}));
+        props.insert("file_path".into(),json!({"type":"string","description":"Reviewed existing relative references/templates text file; write_file only"}));
+        props.insert("file_content".into(),json!({"type":"string","description":"Complete new text for reviewed write_file replacement"}));
+        props.insert("expected_revision".into(),json!({"type":"string","description":"Exact revision returned by skill_view; required for patch or write_file"}));
         props.insert("old_string".into(),json!({"type":"string","description":"Unique exact existing body text; required for patch"}));
         props.insert("new_string".into(),json!({"type":"string","description":"Replacement body text; required for patch, may be empty"}));
         props.insert(
@@ -302,7 +332,7 @@ impl ToolHandler for SkillManageHandler {
 
         tool_schema(
             "skill_manage",
-            "Create, update, or delete skills, or apply one host-reviewed exact body patch against a revision from skill_view.",
+            "Create, update, delete, or host-reviewed exact body patch; replace one existing reviewed supporting text with a revision from skill_view.",
             JsonSchema::object(props, vec!["action".into(), "name".into()]),
         )
     }

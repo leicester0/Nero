@@ -13,7 +13,7 @@ use nero_config::project_registry::{ProjectEntry, ProjectEntryKind, ProjectStatu
 use nero_server::native_settings::NativeSettings;
 use nero_server::native_tasks::{TaskSelection,TaskSnapshot,SNAPSHOT_TTL};
 use nero_server::native_chat::{self, NativeTextContext, SendForm, MAX_PROMPT_BYTES};
-use nero_server::native_workspace::{title, ChatComposer, PreviewTabs, Session, VisibleMessage};
+use nero_server::native_workspace::{title, ChatComposer, NavigationPage, PreviewTabs, Session, VisibleMessage};
 use std::collections::HashMap;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -32,6 +32,10 @@ enum OverlayTab {
 #[derive(Clone, Debug, Default)]
 pub struct LayoutProof {
     pub sidebar: Option<Rect>,
+    pub sidebar_current: Option<String>,
+    pub sidebar_current_count: usize,
+    pub sidebar_current_rect: Option<Rect>,
+    pub sidebar_row_widths: Vec<f32>,
     pub chat: Option<Rect>,
     pub dock: Option<Rect>,
     pub overlay: Option<Rect>,
@@ -530,31 +534,19 @@ impl Desktop {
         if !self.sidebar_collapsed {
             ui.label(RichText::new("Workspace").size(11.).color(p.muted));
         }
-        if outline_button(
-            ui,
-            "new",
-            (!self.sidebar_collapsed).then_some("New chat"),
-            self.store.is_some(),
-            p,
-        )
-        .clicked()
+        if sidebar_row(ui,Some("new"),(!self.sidebar_collapsed).then_some("New chat"),"New chat",self.store.is_some(),false,p).clicked()
         {
             self.create();
         }
-        if outline_button(
-            ui,
-            "search",
-            (!self.sidebar_collapsed).then_some("Search conversations"),
-            true,
-            p,
-        )
-        .clicked()
+        if sidebar_row(ui,Some("search"),(!self.sidebar_collapsed).then_some("Search conversations"),"Search conversations",true,false,p).clicked()
         {
             self.search_open = !self.search_open;
         }
         if self.sidebar_collapsed {
             return;
         }
+        let selected_id=self.selected.as_ref().map(|s|s.id.clone());
+        let page=if self.show_settings { NavigationPage::Settings } else if let Some(id)=selected_id.as_deref() { NavigationPage::Conversation(id) } else { NavigationPage::Overview };
         if self.search_open {
             ui.add(
                 egui::TextEdit::singleline(&mut self.search)
@@ -562,12 +554,14 @@ impl Desktop {
             );
         }
         for (name, label) in [("folder", "Projects"), ("plugins", "Plugins")] {
-            outline_button(ui, name, Some(label), false, p).on_hover_text("Not connected yet");
+            sidebar_row(ui,Some(name),Some(label),label,false,false,p).on_hover_text("Not connected yet");
         }
-        if outline_button(ui, "overview", Some("Overview"), true, p).clicked() {
-            self.go_overview();
-        }
-        outline_button(ui, "document", Some("Tickets"), false, p)
+        let current=page==NavigationPage::Overview;
+        let overview=sidebar_row(ui,Some("overview"),Some("Overview"),"Overview",true,current,p);
+        self.last_layout.sidebar_row_widths.push(overview.rect.width());
+        if current {self.last_layout.sidebar_current_count+=1;self.last_layout.sidebar_current=Some("overview".into());self.last_layout.sidebar_current_rect=Some(overview.rect);}
+        if overview.clicked() { self.go_overview(); }
+        sidebar_row(ui,Some("document"),Some("Tickets"),"Tickets",false,false,p)
             .on_hover_text("Read-only project tasks are in the Activity panel");
         ui.add_space(10.);
         ui.label(RichText::new("Operations").size(11.).color(p.muted));
@@ -578,25 +572,20 @@ impl Desktop {
             ("monitor", "Monitoring"),
             ("document", "Logs"),
         ] {
-            outline_button(ui, name, Some(label), false, p).on_hover_text("Not connected yet");
+            sidebar_row(ui,Some(name),Some(label),label,false,false,p).on_hover_text("Not connected yet");
         }
-        if outline_button(
-            ui,
-            "review",
-            Some("Review inbox"),
-            self.selected.is_some() && !self.show_settings,
-            p,
-        )
-        .clicked()
+        if sidebar_row(ui,Some("review"),Some("Review inbox"),"Review inbox",self.selected.is_some() && !self.show_settings,false,p).clicked()
         {
             self.review_open = !self.review_open;
         }
         ui.add_space(10.);
         ui.label(RichText::new("Configuration").size(11.).color(p.muted));
-        outline_button(ui, "skills", Some("Skills"), false, p).on_hover_text("Not connected yet");
-        if outline_button(ui, "settings", Some("Settings"), true, p).clicked() {
-            self.open_settings();
-        }
+        sidebar_row(ui,Some("skills"),Some("Skills"),"Skills",false,false,p).on_hover_text("Not connected yet");
+        let current=page==NavigationPage::Settings;
+        let settings=sidebar_row(ui,Some("settings"),Some("Settings"),"Settings",true,current,p);
+        self.last_layout.sidebar_row_widths.push(settings.rect.width());
+        if current {self.last_layout.sidebar_current_count+=1;self.last_layout.sidebar_current=Some("settings".into());self.last_layout.sidebar_current_rect=Some(settings.rect);}
+        if settings.clicked(){self.open_settings();}
         ui.separator();
         ui.horizontal(|ui| {
             ui.label(RichText::new("Sessions").size(11.).color(p.muted));
@@ -604,19 +593,15 @@ impl Desktop {
                 self.refresh();
             }
         });
-        let selected = self.selected.as_ref().map(|s| s.id.clone());
         let mut clicked = None;
         let query = self.search.to_lowercase();
         for session in &self.sessions {
             if !self.search_open || session.title.to_lowercase().contains(&query) {
-                let label = clip_title(&session.title, 31);
-                if ui
-                    .selectable_label(selected.as_deref() == Some(session.id.as_str()), label)
-                    .on_hover_text(&session.title)
-                    .clicked()
-                {
-                    clicked = Some(session.id.clone())
-                }
+                let current=page==NavigationPage::Conversation(session.id.as_str());
+                let response=sidebar_row(ui,None,Some(&session.title),&session.title,true,current,p).on_hover_text(&session.title);
+                self.last_layout.sidebar_row_widths.push(response.rect.width());
+                if current {self.last_layout.sidebar_current_count+=1;self.last_layout.sidebar_current=Some(format!("conversation:{}",session.id));self.last_layout.sidebar_current_rect=Some(response.rect);}
+                if response.clicked(){clicked=Some(session.id.clone());}
             }
         }
         if let Some(id) = clicked {
@@ -1306,6 +1291,35 @@ fn clip_title(s: &str, max: usize) -> String {
 
 /// Unified small outline icon family: draw via native egui painter, no emoji
 /// substitution, remote fonts, screenshots, or inaccessible icon-only text.
+/// One native flat navigation row: full-width when expanded, centered icon
+/// when compact. Current selection and keyboard focus are independently
+/// painted and exposed through egui's selected widget metadata.
+fn sidebar_row(ui:&mut Ui,icon:Option<&str>,label:Option<&str>,accessible:&str,enabled:bool,current:bool,p:Palette)->egui::Response{
+    ui.add_enabled_ui(enabled,|ui|{
+        let width=if label.is_some(){ui.available_width().max(28.)}else{28.};
+        let (rect,response)=ui.allocate_exact_size(egui::vec2(width,28.),egui::Sense::click());
+        if current||response.hovered(){ui.painter().rect_filled(rect,8.,p.selection);}
+        if response.has_focus(){ui.painter().rect_stroke(rect.shrink(1.),7.,egui::Stroke::new(1.5_f32,p.text),egui::StrokeKind::Inside);}
+        let color=if enabled{p.text}else{p.muted};
+        if let Some(icon)=icon{
+            let left=if label.is_none(){rect.center().x-8.}else{rect.min.x+8.};
+            let icon_rect=Rect::from_min_size(egui::pos2(left,rect.center().y-8.),egui::vec2(16.,16.));
+            draw_icon(ui,icon_rect,icon,color);
+        }
+        if let Some(label)=label{
+            let x=if icon.is_some(){rect.min.x+32.}else{rect.min.x+8.};
+            let mut job=egui::text::LayoutJob::simple(label.to_owned(),egui::FontId::proportional(13.),color,(rect.max.x-x-8.).max(1.));
+            job.wrap.max_rows=1;
+            job.wrap.break_anywhere=true;
+            let galley=ui.painter().layout_job(job);
+            let y=rect.center().y-galley.size().y*0.5;
+            ui.painter().with_clip_rect(rect.shrink(3.)).galley(egui::pos2(x,y),galley,color);
+        }
+        response.widget_info(||egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel,enabled,current,accessible));
+        response
+    }).inner
+}
+
 fn outline_button(
     ui: &mut Ui,
     name: &str,
@@ -1685,6 +1699,38 @@ skills:
         assert!(app.files_entries.is_empty() && app.files_review.is_none());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn actual_sidebar_current_full_width_paint_wide_and_compact() {
+        let home=tempfile::tempdir().unwrap();let store=Store::new(home.path().to_path_buf());
+        let id=store.create_empty().unwrap();
+        let persistence=nero_agent::session_persistence::SessionPersistence::new(home.path());
+        persistence.persist_session("with-preview",&[nero_core::Message::assistant("Saved answer")],None,Some("http"),Some("Fixture conversation"),None).unwrap();
+        let mut app=Desktop::from_store(store);app.select("with-preview");
+        let preview=app.messages.iter().find(|m|m.assistant).unwrap().id;app.open_preview(preview);
+        let ctx=Context::default();
+        let frame=|ctx:&Context,app:&mut Desktop,width:f32|{
+            let out=ctx.run(egui::RawInput{screen_rect:Some(Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(width,900.))),..Default::default()},|ctx|app.paint(ctx));
+            assert!(!out.shapes.is_empty());
+        };
+        let assert_current=|app:&Desktop,expected:&str|{
+            let proof=&app.last_layout;
+            assert_eq!(proof.sidebar_current_count,1);
+            assert_eq!(proof.sidebar_current.as_deref(),Some(expected));
+            let rect=proof.sidebar_current_rect.unwrap();let rail=proof.sidebar.unwrap();
+            assert!((rect.height()-28.).abs()<0.1);
+            assert!(rect.width()>100. && rect.width()<=rail.width()+1.);
+            assert!(proof.sidebar_row_widths.iter().all(|w|(*w-rect.width()).abs()<1.1));
+        };
+        frame(&ctx,&mut app,1440.);assert_current(&app,"conversation:with-preview");
+        let before=app.last_layout.clone();assert!(before.dock.is_some());
+        app.overlay_open=true;frame(&ctx,&mut app,1440.);assert_current(&app,"conversation:with-preview");
+        assert_eq!(before.chat,app.last_layout.chat);assert_eq!(before.dock,app.last_layout.dock);
+        app.open_settings();frame(&ctx,&mut app,1440.);assert_current(&app,"settings");
+        app.go_overview();let narrow=Context::default();frame(&narrow,&mut app,640.);assert_current(&app,"overview");
+        app.select(&id);frame(&narrow,&mut app,640.);assert_current(&app,&format!("conversation:{id}"));
+        app.open_settings();frame(&narrow,&mut app,640.);assert_current(&app,"settings");
+    }
     #[test]
     fn actual_egui_paint_keeps_overlay_and_dock_independent() {
         let mut desktop = Desktop::empty();

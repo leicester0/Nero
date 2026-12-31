@@ -929,3 +929,32 @@ system_prompt: 'HIDDEN_PROMPT_FIXTURE'
     assert_eq!(std::fs::metadata(home.path()).unwrap().permissions().mode()&0o777,0o755);
     std::fs::set_permissions(home.path(),std::fs::Permissions::from_mode(0o700)).unwrap();
 }
+
+#[tokio::test]
+async fn native_sidebar_marks_exact_current_route_and_responsive_focus() {
+    let (_home,app,_,first,_,_)=fixture().await;
+    let chat=format!("/native/chat/native-one?tabs={first}&active={first}");
+    let customize=format!("/native/chat/native-one/settings?tabs={first}&active={first}");
+    for (path,expected) in [
+        ("/native","/native"),
+        ("/native/chat/new","/native/chat/new"),
+        ("/native/search?q=Visible","/native/search"),
+        ("/native/settings","/native/settings"),
+        (chat.as_str(),"/native/chat/native-one"),
+        (customize.as_str(),"/native/chat/native-one"),
+    ] {
+        let (status,html)=body(&app,get(path)).await;assert_eq!(status,StatusCode::OK);
+        let nav=html.split_once("<nav aria-label=\"Workspace navigation\">").unwrap().1.split_once("</nav>").unwrap().0;
+        assert_eq!(nav.matches("aria-current=\"page\"").count(),1,"{path}");
+        let current=nav.split("<a ").find(|item|item.split('>').next().unwrap_or("").contains("aria-current=\"page\"")).unwrap();
+        assert!(current.starts_with(&format!("href=\"{expected}\" "))||current.starts_with(&format!("class=\"session-row\" href=\"{expected}\" ")),"{path}");
+        assert!(html.contains(".sidebar nav a:focus-visible"));
+        assert!(html.contains("flex-direction:column;flex-wrap:nowrap;align-items:stretch"));
+        if expected=="/native/chat/native-one" {
+            assert!(current.contains("aria-label=\"Visible &lt;one&gt;\""));
+            assert!(html.contains(r#"<aside class="artifact-dock""#));
+            assert!(html.contains("workspace-drawer agent-popover"));
+        }
+        assert!(!nav.contains("aria-current=\"page\" aria-disabled=\"true\""));
+    }
+}

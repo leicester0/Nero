@@ -1,0 +1,484 @@
+{
+  "upstream_commit": "fc21b1988dfb20325014cc473c25430d595da5c1",
+  "source_sha256": "45f62e0e8260577f2f31da91ad661ba0cdb15c3361d3b2a2a913c57819e222b2",
+  "path_safety_sha256": "64daa6366638f0beb000825401173be122f08296ab61ea0482d82a88590572a5",
+  "provenance_sha256": "b2d7ffedf8ef89dad80554b41ff7fdcf69947a72a8767f4e1bf13c236a076682",
+  "scope": "Native strict subset of upstream supporting file path gate; deliberate tighter restrictions recorded separately",
+  "cases": [
+    {
+      "path": "references/a.md",
+      "upstream_accept": true,
+      "native_expected": true
+    },
+    {
+      "path": "references/my-note.txt",
+      "upstream_accept": true,
+      "native_expected": true
+    },
+    {
+      "path": "references/nested/a.md",
+      "upstream_accept": true,
+      "native_expected": true
+    },
+    {
+      "path": "templates/example.yaml",
+      "upstream_accept": true,
+      "native_expected": true
+    },
+    {
+      "path": "templates/nested/example.json",
+      "upstream_accept": true,
+      "native_expected": true
+    },
+    {
+      "path": "templates/example.yml",
+      "upstream_accept": true,
+      "native_expected": true
+    },
+    {
+      "path": "templates/nested/deeper/example.md",
+      "upstream_accept": true,
+      "native_expected": true
+    },
+    {
+      "path": "templates/README.txt",
+      "upstream_accept": true,
+      "native_expected": true
+    },
+    {
+      "path": "references/one.md",
+      "upstream_accept": true,
+      "native_expected": true
+    },
+    {
+      "path": "references/nested/one.md",
+      "upstream_accept": true,
+      "native_expected": true
+    },
+    {
+      "path": "references/second.txt",
+      "upstream_accept": true,
+      "native_expected": true
+    },
+    {
+      "path": "references/nested/second.txt",
+      "upstream_accept": true,
+      "native_expected": true
+    },
+    {
+      "path": "references/NOTES.md",
+      "upstream_accept": true,
+      "native_expected": true
+    },
+    {
+      "path": "references/nested/NOTES.md",
+      "upstream_accept": true,
+      "native_expected": true
+    },
+    {
+      "path": "references/n-1.md",
+      "upstream_accept": true,
+      "native_expected": true
+    },
+    {
+      "path": "references/nested/n-1.md",
+      "upstream_accept": true,
+      "native_expected": true
+    },
+    {
+      "path": "references/n_2.txt",
+      "upstream_accept": true,
+      "native_expected": true
+    },
+    {
+      "path": "references/nested/n_2.txt",
+      "upstream_accept": true,
+      "native_expected": true
+    },
+    {
+      "path": "templates/one.md",
+      "upstream_accept": true,
+      "native_expected": true
+    },
+    {
+      "path": "templates/nested/one.md",
+      "upstream_accept": true,
+      "native_expected": true
+    },
+    {
+      "path": "templates/second.txt",
+      "upstream_accept": true,
+      "native_expected": true
+    },
+    {
+      "path": "templates/nested/second.txt",
+      "upstream_accept": true,
+      "native_expected": true
+    },
+    {
+      "path": "templates/NOTES.md",
+      "upstream_accept": true,
+      "native_expected": true
+    },
+    {
+      "path": "templates/nested/NOTES.md",
+      "upstream_accept": true,
+      "native_expected": true
+    },
+    {
+      "path": "templates/n-1.md",
+      "upstream_accept": true,
+      "native_expected": true
+    },
+    {
+      "path": "templates/nested/n-1.md",
+      "upstream_accept": true,
+      "native_expected": true
+    },
+    {
+      "path": "templates/n_2.txt",
+      "upstream_accept": true,
+      "native_expected": true
+    },
+    {
+      "path": "templates/nested/n_2.txt",
+      "upstream_accept": true,
+      "native_expected": true
+    },
+    {
+      "path": "",
+      "upstream_accept": false,
+      "native_expected": false
+    },
+    {
+      "path": "references",
+      "upstream_accept": false,
+      "native_expected": false
+    },
+    {
+      "path": "templates",
+      "upstream_accept": false,
+      "native_expected": false
+    },
+    {
+      "path": "../a.md",
+      "upstream_accept": false,
+      "native_expected": false
+    },
+    {
+      "path": "/references/a.md",
+      "upstream_accept": false,
+      "native_expected": false
+    },
+    {
+      "path": "references/../a.md",
+      "upstream_accept": false,
+      "native_expected": false
+    },
+    {
+      "path": "references/./a.md",
+      "upstream_accept": true,
+      "native_expected": false
+    },
+    {
+      "path": "references//a.md",
+      "upstream_accept": true,
+      "native_expected": false
+    },
+    {
+      "path": "references/.env",
+      "upstream_accept": true,
+      "native_expected": false
+    },
+    {
+      "path": "references/.hidden.md",
+      "upstream_accept": true,
+      "native_expected": false
+    },
+    {
+      "path": "references/token.md",
+      "upstream_accept": true,
+      "native_expected": false
+    },
+    {
+      "path": "templates/credentials.json",
+      "upstream_accept": true,
+      "native_expected": false
+    },
+    {
+      "path": "templates/API_KEY.yaml",
+      "upstream_accept": true,
+      "native_expected": false
+    },
+    {
+      "path": "templates/secret.txt",
+      "upstream_accept": true,
+      "native_expected": false
+    },
+    {
+      "path": "references/SKILL.md",
+      "upstream_accept": true,
+      "native_expected": false
+    },
+    {
+      "path": "SKILL.md",
+      "upstream_accept": true,
+      "native_expected": false
+    },
+    {
+      "path": "workflow/SKILL.md",
+      "upstream_accept": true,
+      "native_expected": false
+    },
+    {
+      "path": "references/evil\\path.md",
+      "upstream_accept": true,
+      "native_expected": false
+    },
+    {
+      "path": "templates/c:foo.json",
+      "upstream_accept": true,
+      "native_expected": false
+    },
+    {
+      "path": "references/nested/deep/too/far/a.md",
+      "upstream_accept": true,
+      "native_expected": false
+    },
+    {
+      "path": "references/a..b.md",
+      "upstream_accept": true,
+      "native_expected": false
+    },
+    {
+      "path": "references/a.md.",
+      "upstream_accept": true,
+      "native_expected": false
+    },
+    {
+      "path": "references/space name.md",
+      "upstream_accept": true,
+      "native_expected": false
+    },
+    {
+      "path": "references/a\nname.md",
+      "upstream_accept": true,
+      "native_expected": false
+    },
+    {
+      "path": "references/nonlatin-例.md",
+      "upstream_accept": true,
+      "native_expected": false
+    },
+    {
+      "path": "scripts/run.py",
+      "upstream_accept": true,
+      "native_expected": false
+    },
+    {
+      "path": "assets/logo.txt",
+      "upstream_accept": true,
+      "native_expected": false
+    },
+    {
+      "path": "templates/run.sh",
+      "upstream_accept": true,
+      "native_expected": false
+    },
+    {
+      "path": "templates/a.py",
+      "upstream_accept": true,
+      "native_expected": false
+    },
+    {
+      "path": "references/image.png",
+      "upstream_accept": true,
+      "native_expected": false
+    },
+    {
+      "path": "templates/auth/config.json",
+      "upstream_accept": true,
+      "native_expected": false
+    },
+    {
+      "path": "templates/private-key.yaml",
+      "upstream_accept": true,
+      "native_expected": false
+    },
+    {
+      "path": "references/provenance.md",
+      "upstream_accept": true,
+      "native_expected": false
+    },
+    {
+      "path": "templates/.catalog.json",
+      "upstream_accept": true,
+      "native_expected": false
+    },
+    {
+      "path": "references/xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx.md",
+      "upstream_accept": true,
+      "native_expected": false
+    },
+    {
+      "path": "references/password.txt",
+      "upstream_accept": true,
+      "native_expected": false
+    },
+    {
+      "path": "references/nested/password.txt",
+      "upstream_accept": true,
+      "native_expected": false
+    },
+    {
+      "path": "references/credentials.md",
+      "upstream_accept": true,
+      "native_expected": false
+    },
+    {
+      "path": "references/nested/credentials.md",
+      "upstream_accept": true,
+      "native_expected": false
+    },
+    {
+      "path": "references/api-key.txt",
+      "upstream_accept": true,
+      "native_expected": false
+    },
+    {
+      "path": "references/nested/api-key.txt",
+      "upstream_accept": true,
+      "native_expected": false
+    },
+    {
+      "path": "references/.hidden.md",
+      "upstream_accept": true,
+      "native_expected": false
+    },
+    {
+      "path": "references/nested/.hidden.md",
+      "upstream_accept": true,
+      "native_expected": false
+    },
+    {
+      "path": "references/a.sh",
+      "upstream_accept": true,
+      "native_expected": false
+    },
+    {
+      "path": "references/nested/a.sh",
+      "upstream_accept": true,
+      "native_expected": false
+    },
+    {
+      "path": "references/a.bin",
+      "upstream_accept": true,
+      "native_expected": false
+    },
+    {
+      "path": "references/nested/a.bin",
+      "upstream_accept": true,
+      "native_expected": false
+    },
+    {
+      "path": "references/a..md",
+      "upstream_accept": true,
+      "native_expected": false
+    },
+    {
+      "path": "references/nested/a..md",
+      "upstream_accept": true,
+      "native_expected": false
+    },
+    {
+      "path": "references/token.json",
+      "upstream_accept": true,
+      "native_expected": false
+    },
+    {
+      "path": "references/nested/token.json",
+      "upstream_accept": true,
+      "native_expected": false
+    },
+    {
+      "path": "templates/password.txt",
+      "upstream_accept": true,
+      "native_expected": false
+    },
+    {
+      "path": "templates/nested/password.txt",
+      "upstream_accept": true,
+      "native_expected": false
+    },
+    {
+      "path": "templates/credentials.md",
+      "upstream_accept": true,
+      "native_expected": false
+    },
+    {
+      "path": "templates/nested/credentials.md",
+      "upstream_accept": true,
+      "native_expected": false
+    },
+    {
+      "path": "templates/api-key.txt",
+      "upstream_accept": true,
+      "native_expected": false
+    },
+    {
+      "path": "templates/nested/api-key.txt",
+      "upstream_accept": true,
+      "native_expected": false
+    },
+    {
+      "path": "templates/.hidden.md",
+      "upstream_accept": true,
+      "native_expected": false
+    },
+    {
+      "path": "templates/nested/.hidden.md",
+      "upstream_accept": true,
+      "native_expected": false
+    },
+    {
+      "path": "templates/a.sh",
+      "upstream_accept": true,
+      "native_expected": false
+    },
+    {
+      "path": "templates/nested/a.sh",
+      "upstream_accept": true,
+      "native_expected": false
+    },
+    {
+      "path": "templates/a.bin",
+      "upstream_accept": true,
+      "native_expected": false
+    },
+    {
+      "path": "templates/nested/a.bin",
+      "upstream_accept": true,
+      "native_expected": false
+    },
+    {
+      "path": "templates/a..md",
+      "upstream_accept": true,
+      "native_expected": false
+    },
+    {
+      "path": "templates/nested/a..md",
+      "upstream_accept": true,
+      "native_expected": false
+    },
+    {
+      "path": "templates/token.json",
+      "upstream_accept": true,
+      "native_expected": false
+    },
+    {
+      "path": "templates/nested/token.json",
+      "upstream_accept": true,
+      "native_expected": false
+    }
+  ]
+}

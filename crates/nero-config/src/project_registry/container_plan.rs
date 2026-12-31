@@ -12,6 +12,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod source_export;
+use source_export::SourceBinding;
+pub use source_export::{SourceExportPreview, SourceExportReview, SourceStageReceipt};
+
 const MAX_MANIFEST_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -149,6 +153,8 @@ pub struct ContainerExecutionPlan {
     image_verified: bool,
     runtime_isolation_verified: bool,
     execution_authorized: bool,
+    #[serde(skip)]
+    export_binding: Option<SourceBinding>,
 }
 impl ContainerExecutionPlan {
     pub fn plan_id(&self) -> &str {
@@ -337,6 +343,7 @@ impl ProjectStore {
             image_verified: false,
             runtime_isolation_verified: false,
             execution_authorized: false,
+            export_binding: None,
         };
         Ok(ContainerPlanReview {
             profile: self.profile,
@@ -381,6 +388,15 @@ impl ProjectStore {
         }
         let mut plan = proposal.preview;
         plan.owner_reviewed_plan = true;
+        plan.export_binding = Some(SourceBinding {
+            profile: self.profile,
+            profile_path: self.home.clone(),
+            task: expected.0,
+            board_revision: expected.1,
+            project_identity: expected.2,
+            worker_identity: expected.3,
+            confirmed_at: Instant::now(),
+        });
         Ok(plan)
     }
 }
