@@ -196,7 +196,23 @@ mod tests {
         local::write(&sentinel, b"OUTSIDE").unwrap();
         local::hard_link(&sentinel, project.join("hardlinked")).unwrap();
         symlink(&sentinel, project.join("symlink")).unwrap();
+        // Rustix does not expose mkfifoat on Apple targets. Keep testing a real
+        // FIFO on macOS using the system utility with a fixed fixture path.
+        #[cfg(not(target_os = "macos"))]
         fs::mkfifoat(open_dir(&project).unwrap(), "fifo", Mode::RUSR | Mode::WUSR).unwrap();
+        #[cfg(target_os = "macos")]
+        assert!(std::process::Command::new("/usr/bin/mkfifo")
+            .env_clear()
+            .args(["-m", "600"])
+            .arg(project.join("fifo"))
+            .status()
+            .unwrap()
+            .success());
+        use std::os::unix::fs::FileTypeExt;
+        assert!(local::symlink_metadata(project.join("fifo"))
+            .unwrap()
+            .file_type()
+            .is_fifo());
         local::write(project.join("unsafe"), b"mode").unwrap();
         local::set_permissions(project.join("unsafe"), local::Permissions::from_mode(0o666))
             .unwrap();
