@@ -62,6 +62,8 @@ pub enum ProjectAction {
     },
     /// Review a plan once its dependencies have owner-recorded evidence.
     TaskReview { project_id: String, id: String, revision: u64 },
+    /// Read-only exact candidate evidence inventory; no execution or release decision.
+    TaskCandidateEvidence { project_id: String, developer_task_id: String, revision: u64 },
     /// Review a tester/reviewer against the exact completed developer candidate.
     TaskCandidateReview { project_id: String, id: String, revision: u64, developer_task_id: String },
     /// Record the developer's exact clean detached candidate and owner evidence.

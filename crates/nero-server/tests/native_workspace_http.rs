@@ -1067,7 +1067,7 @@ async fn explicit_skill_compatibility_owner_local_counts_only_and_stale_selectio
     write_private_file(&home.path().join("config.yaml"),config.as_bytes()).unwrap();
     for name in ["plain","blocked"]{
         let root=home.path().join("skills").join(name);
-        let markdown=format!("---\nname: {name}\ndescription: SECRET_SKILL_DESCRIPTION\ndeps: [SECRET_DEPENDENCY]\nrequired_environment_variables: [SECRET_ENV_NAME]\n---\n# SECRET_SKILL_BODY");
+        let markdown=format!("---\nname: {name}\ndescription: SECRET_SKILL_DESCRIPTION\ndeps: [SECRET_DEPENDENCY]\nrequired_environment_variables: [SECRET_ENV_NAME]\n---\n# SECRET_SKILL_BODY\nUse `cat` with `grep` and PRIVATE_LINT_SOURCE.");
         write_private_file(&root.join("SKILL.md"),markdown.as_bytes()).unwrap();
         write_private_file(&root.join("references/reference-note.md"),b"SECRET_LINKED_CONTENT").unwrap();
         write_private_file(&root.join("scripts/helper.py"),b"SECRET_SCRIPT_NEVER_RUN").unwrap();
@@ -1088,28 +1088,29 @@ async fn explicit_skill_compatibility_owner_local_counts_only_and_stale_selectio
     }
     const ORIGIN:&str="http://127.0.0.1:8080";
     let (_,html)=body(&app,get("/native/settings")).await;
-    assert!(html.contains("Load skill compatibility")&&!html.contains("Declared requirement categories:"));
+    assert!(html.contains("Load skill compatibility")&&!html.contains("Declared requirement categories:")&&!html.contains("Advisory findings:"));
     let start=token(&html,"load");
     assert_eq!(body(&app,form("/native/settings","load",&start,"","https://wrong.invalid")).await.0,StatusCode::FORBIDDEN);
     let(status,html)=body(&app,form("/native/settings","load",&start,"",ORIGIN)).await;assert_eq!(status,StatusCode::OK);
     assert!(html.contains("<option value=\"plain\">")&&!html.contains("<option value=\"blocked\">")&&!html.contains("/private/path"));
-    assert!(!html.contains("Declared requirement categories:"));
+    assert!(!html.contains("Declared requirement categories:")&&!html.contains("Advisory findings:"));
     let choose=token(&html,"select");
     assert_eq!(body(&app,form("/native/settings","select",&choose,"blocked",ORIGIN)).await.0,StatusCode::BAD_REQUEST);
     let (_,html)=body(&app,get("/native/settings")).await;let start=token(&html,"load");
     let (_,html)=body(&app,form("/native/settings","load",&start,"",ORIGIN)).await;let choose=token(&html,"select");
     let(status,html)=body(&app,form("/native/settings","select",&choose,"plain",ORIGIN)).await;assert_eq!(status,StatusCode::OK);
-    for label in ["Needs owner review","Declared requirement categories: 2","Reference text candidates: 1","Script / executable artifacts: 1","Unreviewed entries: 1","not a compatibility verdict"]{assert!(html.contains(label),"{label}");}
-    for hidden in ["SECRET_SKILL_DESCRIPTION","SECRET_DEPENDENCY","SECRET_ENV_NAME","SECRET_SKILL_BODY","SECRET_LINKED_CONTENT","SECRET_SCRIPT_NEVER_RUN","reference-note.md","helper.py","credentials.md","SECRET_REFUSED_CONTENT","required_environment_variables"]{assert!(!html.contains(hidden),"{hidden}");}
+    for label in ["Needs owner review","Declared requirement categories: 2","Reference text candidates: 1","Script / executable artifacts: 1","Unreviewed entries: 1","not a compatibility verdict","Advisory source lint","Advisory findings: 6","Warning · Missing metadata fields: 3","Warning · Missing usage section: 1","Warning · Shell utility references: 2","not a safety verdict or compatibility guarantee"]{assert!(html.contains(label),"{label}");}
+    for hidden in ["SECRET_SKILL_DESCRIPTION","SECRET_DEPENDENCY","SECRET_ENV_NAME","SECRET_SKILL_BODY","SECRET_LINKED_CONTENT","SECRET_SCRIPT_NEVER_RUN","reference-note.md","helper.py","credentials.md","SECRET_REFUSED_CONTENT","required_environment_variables","PRIVATE_LINT_SOURCE","`cat`","`grep`","missing-metadata","shell-utility-reference"]{assert!(!html.contains(hidden),"{hidden}");}
     assert_eq!(body(&app,form("/native/settings","select",&choose,"plain",ORIGIN)).await.0,StatusCode::CONFLICT);
     let base="/native/chat/native-one/settings";let url=format!("{base}?tabs={first}&active={first}");
     let (_,html)=body(&app,get(&url)).await;let start=token(&html,"load");
     let (_,html)=body(&app,form(base,"load",&start,"",ORIGIN)).await;let choose=token(&html,"select");
     let(status,html)=body(&app,form(base,"select",&choose,"plain",ORIGIN)).await;assert_eq!(status,StatusCode::OK);
-    assert!(html.contains("artifact-dock")&&html.contains("value=\"customize\" checked")&&html.contains("Needs owner review"));
+    assert!(html.contains("artifact-dock")&&html.contains("value=\"customize\" checked")&&html.contains("Needs owner review")&&html.contains("Advisory findings: 6"));
     let (_,html)=body(&app,get(&url)).await;let start=token(&html,"load");
     let (_,html)=body(&app,form(base,"load",&start,"",ORIGIN)).await;let choose=token(&html,"select");
-    let _=body(&app,get("/native/chat/native-two")).await;
+    let (_,other)=body(&app,get("/native/chat/native-two")).await;
+    assert!(!other.contains("Advisory findings:"));
     assert_eq!(body(&app,form(base,"select",&choose,"plain",ORIGIN)).await.0,StatusCode::CONFLICT);
     assert_eq!(std::fs::read_to_string(home.path().join("config.yaml")).unwrap(),config);
     assert_eq!(std::fs::read_to_string(home.path().join("skills/plain/scripts/helper.py")).unwrap(),"SECRET_SCRIPT_NEVER_RUN");

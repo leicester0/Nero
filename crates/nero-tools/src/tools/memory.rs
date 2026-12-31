@@ -29,6 +29,9 @@ pub trait MemoryBackend: Send + Sync {
     async fn patch(&self,_target:&str,_matched_entry:&str,_old_text:&str,_new_content:&str)->Result<String,ToolError>{
         Err(ToolError::ExecutionFailed("Reviewed memory patch unavailable".into()))
     }
+    async fn batch(&self,_target:&str,_ops:&[nero_config::curated_memory::BatchEdit<'_>])->Result<String,ToolError>{
+        Err(ToolError::ExecutionFailed("Reviewed memory batch unavailable".into()))
+    }
     /// Remove a memory entry.
     async fn remove(&self, target: &str, old_text: &str) -> Result<String, ToolError>;
 }
@@ -52,7 +55,7 @@ impl MemoryHandler {
 impl ToolHandler for MemoryHandler {
     async fn execute(&self, params: Value) -> Result<String, ToolError> {
         let fields=params.as_object().ok_or_else(||ToolError::InvalidParams("Memory arguments must be an object".into()))?;
-        if fields.keys().any(|k|!matches!(k.as_str(),"action"|"target"|"content"|"old_text"|"matched_entry")) {
+        if fields.keys().any(|k|!matches!(k.as_str(),"action"|"target"|"content"|"old_text"|"matched_entry"|"operations")) {
             return Err(ToolError::InvalidParams("Unsupported memory argument".into()));
         }
         let action = params
@@ -69,6 +72,26 @@ impl ToolHandler for MemoryHandler {
             ));
         }
 
+        if action=="batch" {
+            use nero_config::curated_memory::BatchEdit;
+            if !self.backend.supports_reviewed_patch() || fields.len()!=3{return Err(ToolError::InvalidParams("Reviewed batch requires one target and operations only on an approved native surface".into()));}
+            let rows=fields.get("operations").and_then(Value::as_array).ok_or_else(||ToolError::InvalidParams("Explicit operations required".into()))?;
+            if !(2..=16).contains(&rows.len()){return Err(ToolError::InvalidParams("Batch requires 2–16 operations".into()));}
+            let mut ops=Vec::with_capacity(rows.len());
+            for row in rows{
+                let row=row.as_object().ok_or_else(||ToolError::InvalidParams("Each operation must be an object".into()))?;
+                let get=|k:&str|row.get(k).and_then(Value::as_str).ok_or_else(||ToolError::InvalidParams("Exact batch operation fields required".into()));
+                let op=match get("action")?{
+                    "add" if row.len()==2=>BatchEdit::Add(get("content")?),
+                    "remove" if row.len()==2=>BatchEdit::Remove{matched_entry:get("matched_entry")?},
+                    "patch" if row.len()==4=>BatchEdit::Patch{matched_entry:get("matched_entry")?,old:get("old_text")?,new:get("content")?},
+                    _=>return Err(ToolError::InvalidParams("Unsupported batch operation; no nested targets, aliases or extra fields".into())),
+                };
+                ops.push(op);
+            }
+            return self.backend.batch(target,&ops).await;
+        }
+        if fields.contains_key("operations"){return Err(ToolError::InvalidParams("operations requires batch action".into()));}
         if action!="patch" && fields.contains_key("matched_entry"){
             return Err(ToolError::InvalidParams("matched_entry is only supported for reviewed patch".into()));
         }
@@ -131,7 +154,7 @@ impl ToolHandler for MemoryHandler {
             json!({
                 "type": "string",
                 "description": "Action to perform.",
-                "enum": if self.backend.supports_reviewed_patch(){vec!["add","patch","replace","remove"]}else{vec!["add","replace","remove"]}
+                "enum": if self.backend.supports_reviewed_patch(){vec!["add","patch","replace","remove","batch"]}else{vec!["add","replace","remove"]}
             }),
         );
         props.insert(
@@ -158,6 +181,7 @@ impl ToolHandler for MemoryHandler {
         );
 
         if self.backend.supports_reviewed_patch(){
+            props.insert("operations".into(),json!({"type":"array","minItems":2,"maxItems":16,"description":"One reviewed atomic batch: add {action,content}; remove {action,matched_entry}; patch {action,matched_entry,old_text,content}. No per-operation target. Final budget checked once.","items":{"type":"object"}}));
             props.insert("matched_entry".into(),json!({"type":"string","description":"Full exact reviewed current entry; required for patch so stale changes are refused."}));
         }
 

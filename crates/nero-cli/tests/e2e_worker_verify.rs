@@ -141,6 +141,17 @@ fn project_task_board_cli_lists_and_refuses_noninteractive_mutation() {
     let json: serde_json::Value = serde_json::from_slice(&response.stdout).unwrap();
     assert_eq!(json[0]["state"], "proposed");
     assert_eq!(json[0]["execution_authorized"], false);
+    let report = cli(&["task-candidate-evidence", "project", "dev", "1"]);
+    assert!(report.status.success());
+    let report: serde_json::Value = serde_json::from_slice(&report.stdout).unwrap();
+    assert_eq!(report["developer_state"], "proposed");
+    assert_eq!(report["owner_recorded_evidence_complete"], false);
+    assert_eq!(report["tester"]["missing_required_evidence"], true);
+    assert_eq!(report["reviewer"]["missing_required_evidence"], true);
+    assert_eq!(report["release_ready"], false);
+    assert_eq!(report["merge_authorized"], false);
+    assert_eq!(report["execution_authorized"], false);
+    assert!(!cli(&["task-candidate-evidence", "project", "dev", "2"]).status.success());
     assert!(!cli(&["task-review", "project", "dev", "1"])
         .status
         .success());

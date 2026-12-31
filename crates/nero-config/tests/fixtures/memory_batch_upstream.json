@@ -1,0 +1,107 @@
+{
+  "source_sha256": "3c1ab5be7bdecb46a9305a7b1f3d2a95c6866aa575119278258d7cc9c8a1a38e",
+  "cases": [
+    {
+      "seed": [
+        "a"
+      ],
+      "ops": [
+        {
+          "action": "add",
+          "content": "b"
+        },
+        {
+          "action": "remove",
+          "matched_entry": "a"
+        }
+      ],
+      "status": "none",
+      "expected": [
+        "b"
+      ]
+    },
+    {
+      "seed": [
+        "a"
+      ],
+      "ops": [
+        {
+          "action": "add",
+          "content": "a"
+        },
+        {
+          "action": "add",
+          "content": "b"
+        }
+      ],
+      "status": "none",
+      "expected": [
+        "a",
+        "b"
+      ]
+    },
+    {
+      "seed": [
+        "Use tea."
+      ],
+      "ops": [
+        {
+          "action": "patch",
+          "matched_entry": "Use tea.",
+          "old_text": "tea",
+          "content": "water"
+        },
+        {
+          "action": "patch",
+          "matched_entry": "Use water.",
+          "old_text": "water",
+          "content": "juice"
+        }
+      ],
+      "status": "none",
+      "expected": [
+        "Use juice."
+      ]
+    },
+    {
+      "seed": [
+        "a"
+      ],
+      "ops": [
+        {
+          "action": "add",
+          "content": "b"
+        },
+        {
+          "action": "remove",
+          "matched_entry": "stale"
+        }
+      ],
+      "status": "stale_entry",
+      "expected": [
+        "a"
+      ]
+    },
+    {
+      "seed": [
+        "1000"
+      ],
+      "ops": [
+        {
+          "action": "add",
+          "content": "b"
+        },
+        {
+          "action": "patch",
+          "matched_entry": "1000",
+          "old_text": "00",
+          "content": "22"
+        }
+      ],
+      "status": "ambiguous",
+      "expected": [
+        "1000"
+      ]
+    }
+  ]
+}

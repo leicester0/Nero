@@ -454,6 +454,12 @@ fn run_project(cli: &Cli, action: nero_cli::cli::ProjectAction) -> Result<(), Ag
             #[cfg(not(unix))]
             { let _ = (id, directory, commit); return Err(AgentError::Io("Worker verification unavailable on this platform".into())); }
         }
+        ProjectAction::TaskCandidateEvidence { project_id, developer_task_id, revision } => {
+            #[cfg(unix)]
+            { serde_json::to_string_pretty(&store.candidate_evidence_report(&project_id, &developer_task_id, revision).map_err(convert)?) }
+            #[cfg(not(unix))]
+            { let _ = (project_id, developer_task_id, revision); return Err(AgentError::Io("Candidate evidence unavailable on this platform".into())); }
+        }
         ProjectAction::SourceStage { project_id, id, revision, image } => {
             if cli.model.is_some() || cli.personality.is_some() || cli.verbose {
                 return Err(AgentError::Io("Source staging does not accept model, personality or verbose overrides".into()));

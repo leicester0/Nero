@@ -114,6 +114,12 @@ impl MemoryBackend for FileMemoryBackend {
         if !self.reviewed_patch{return Err(ToolError::ExecutionFailed("Reviewed memory patch unavailable".into()));}
         self.execute(target,Edit::Patch{matched_entry,old:old_text,new:new_content})
     }
+    async fn batch(&self,target:&str,ops:&[nero_config::curated_memory::BatchEdit<'_>])->Result<String,ToolError>{
+        if !self.reviewed_patch{return Err(ToolError::ExecutionFailed("Reviewed memory batch unavailable".into()));}
+        let target=Target::parse(target).ok_or_else(||ToolError::InvalidParams("Invalid memory target".into()))?;
+        let result=self.store.batch(target,ops).map_err(map_error)?;
+        Ok(json!({"success":true,"target":target.as_str(),"message":result.message,"entry_count":result.entries.len(),"unchanged":result.unchanged,"operation_count":ops.len()}).to_string())
+    }
     async fn remove(&self, target: &str, old_text: &str) -> Result<String, ToolError> {
         self.execute(target, Edit::Remove(old_text))
     }
@@ -160,6 +166,19 @@ mod tests {
             .unwrap();
         assert!(!result.contains(&secret));
         assert!(!std::fs::read_to_string(&path).unwrap().contains(&secret));
+    }
+    #[tokio::test]
+    async fn reviewed_memory_batch_adapter_native_only_and_pinned(){
+        let tmp=tempfile::tempdir().unwrap();
+        let home=tmp.path().canonicalize().unwrap().join("owner");
+        let direct=MemoryHandler::new(std::sync::Arc::new(FileMemoryBackend::with_profile(home.clone())));
+        direct.execute(json!({"action":"add","target":"memory","content":"First"})).await.unwrap();
+        let args=json!({"action":"batch","target":"memory","operations":[{"action":"add","content":"Second"},{"action":"remove","matched_entry":"First"}]});
+        assert!(direct.execute(args.clone()).await.is_err());
+        let approved=MemoryHandler::new(std::sync::Arc::new(FileMemoryBackend::with_profile(home.clone()).enable_reviewed_patch()));
+        assert!(approved.execute(args.clone()).await.unwrap().contains("Atomic memory batch applied."));
+        assert!(approved.execute(args).await.is_err());
+        assert_eq!(CuratedMemory::new(home).read_prompt(Target::Memory).unwrap(),["Second"]);
     }
     #[tokio::test]
     async fn reviewed_memory_patch_adapter_requires_native_opt_in_and_exact_entry(){

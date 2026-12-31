@@ -378,7 +378,17 @@ fn skill_compatibility(view:&SkillView,base:&str,clear:&str)->String{
         SkillView::Report(report)=>{
             let _=write!(out,r#"<p>Skill: <strong>{}</strong></p><p><strong>{}</strong></p><p>Declared requirement categories: {}</p><ul class="compat-counts">"#,escape(&report.name),escape(report.status),report.declarations);
             for (label,count) in &report.counts{let _=write!(out,r#"<li>{}: {count}</li>"#,escape(label));}
-            out.push_str(r#"</ul><p class="muted">Metadata snapshot only, not a compatibility verdict or installed/active claim. No linked content, environment, commands, plugins or execution inspected.</p>"#);
+            out.push_str(r#"</ul><p class="muted">Metadata snapshot only, not a compatibility verdict or installed/active claim. No linked file content, environment, installed commands, plugins or execution inspected.</p><h4>Advisory source lint</h4>"#);
+            let _=write!(out,r#"<p>Advisory findings: {}</p>"#,report.advisory_lint.finding_count);
+            if report.advisory_lint.findings.is_empty(){out.push_str("<p>No findings in this limited source check.</p>");}
+            else {
+                out.push_str(r#"<ul class="compat-counts">"#);
+                for finding in &report.advisory_lint.findings{
+                    let _=write!(out,r#"<li>{} · {}: {}</li>"#,escape(finding.severity),escape(finding.label),finding.count);
+                }
+                out.push_str("</ul>");
+            }
+            out.push_str(r#"<p class="muted">Advisory source checks only, not a safety verdict or compatibility guarantee. No linked file review, installation, execution or automatic edits.</p>"#);
         }
     }
     if !matches!(view,SkillView::Start{..}){let _=write!(out,r#"<p><a href="{}">Clear skill review</a></p>"#,escape(clear));}

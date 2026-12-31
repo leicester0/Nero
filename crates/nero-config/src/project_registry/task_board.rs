@@ -94,6 +94,35 @@ pub struct TaskSummary {
     pub runtime_isolation_verified: bool,
     pub execution_authorized: bool,
 }
+/// Owner-local evidence inventory, not an execution or release decision.
+/// Counts exclude other projects and tasks not naming the selected developer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CandidateRoleEvidence {
+    pub role: TaskRole,
+    pub completed_exact: usize,
+    pub pending: usize,
+    pub cancelled: usize,
+    pub legacy_without_handoff: usize,
+    pub different_candidate: usize,
+    pub missing_required_evidence: bool,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CandidateEvidenceReport {
+    pub project_id: String,
+    pub developer_task_id: String,
+    pub developer_revision: u64,
+    pub developer_state: TaskState,
+    pub candidate_commit: Option<String>,
+    pub tester: CandidateRoleEvidence,
+    pub reviewer: CandidateRoleEvidence,
+    pub owner_recorded_evidence_complete: bool,
+    pub actual_test_execution_verified: bool,
+    pub runtime_isolation_verified: bool,
+    pub release_ready: bool,
+    pub merge_authorized: bool,
+    pub execution_authorized: bool,
+    pub meaning: &'static str,
+}
 impl TaskRecord {
     fn summary(&self) -> TaskSummary {
         TaskSummary {
@@ -620,6 +649,84 @@ impl ProjectStore {
         ))
     }
 
+    /// Read-only historical evidence for the exact selected developer
+    /// revision. Never invokes Git, checks out source, writes the board,
+    /// dispatches workers, approves a release or authorizes a merge.
+    pub fn candidate_evidence_report(
+        &self,
+        project_id: &str,
+        developer_task_id: &str,
+        expected_revision: u64,
+    ) -> Result<CandidateEvidenceReport, ProjectError> {
+        if !valid_id(project_id) || !valid_id(developer_task_id) || expected_revision == 0 {
+            return Err(ProjectError::Invalid);
+        }
+        let (project, identity) = self.task_project_scope(project_id)?;
+        let board = self.read_board(&self.directory()?)?;
+        let selected: Vec<_> = board.tasks.iter()
+            .filter(|t| t.plan.project_id == project_id)
+            .collect();
+        if selected.iter().any(|r| r.project_directory != project || r.project_identity != identity) {
+            return Err(ProjectError::Conflict);
+        }
+        let developer = selected.iter().copied()
+            .find(|r| r.plan.id == developer_task_id && r.plan.role == TaskRole::Developer)
+            .ok_or(ProjectError::NotFound)?;
+        if developer.revision != expected_revision {
+            return Err(ProjectError::Conflict);
+        }
+        let role_evidence = |role| {
+            let mut evidence = CandidateRoleEvidence {
+                role, completed_exact: 0, pending: 0, cancelled: 0,
+                legacy_without_handoff: 0, different_candidate: 0,
+                missing_required_evidence: true,
+            };
+            for task in selected.iter().copied().filter(|t| {
+                t.plan.role == role && t.plan.dependencies.iter().any(|id| id == developer_task_id)
+            }) {
+                if task.state == TaskState::Cancelled {
+                    evidence.cancelled += 1;
+                    continue;
+                }
+                if let Some(handoff) = &task.candidate_handoff {
+                    let exact = developer.candidate_commit.as_deref() == Some(handoff.commit.as_str())
+                        && handoff.developer_task_id == developer_task_id
+                        && handoff.developer_revision == expected_revision
+                        && handoff_matches(&board, task, handoff);
+                    if !exact {
+                        evidence.different_candidate += 1;
+                    } else if task.state == TaskState::OwnerRecordedComplete {
+                        evidence.completed_exact += 1;
+                    } else {
+                        evidence.pending += 1;
+                    }
+                } else if developer.candidate_commit.as_ref().is_some_and(|commit| commit != &task.plan.commit) {
+                    evidence.different_candidate += 1;
+                } else if task.state == TaskState::Proposed {
+                    evidence.pending += 1;
+                } else {
+                    evidence.legacy_without_handoff += 1;
+                }
+            }
+            evidence.missing_required_evidence = evidence.completed_exact == 0;
+            evidence
+        };
+        let tester = role_evidence(TaskRole::Tester);
+        let reviewer = role_evidence(TaskRole::Reviewer);
+        let complete = developer.state == TaskState::OwnerRecordedComplete
+            && developer.candidate_commit.is_some()
+            && !tester.missing_required_evidence && !reviewer.missing_required_evidence;
+        Ok(CandidateEvidenceReport {
+            project_id: project_id.into(), developer_task_id: developer_task_id.into(),
+            developer_revision: expected_revision, developer_state: developer.state,
+            candidate_commit: developer.candidate_commit.clone(),
+            tester, reviewer, owner_recorded_evidence_complete: complete,
+            actual_test_execution_verified: false, runtime_isolation_verified: false,
+            release_ready: false, merge_authorized: false, execution_authorized: false,
+            meaning: "Owner-recorded evidence only, not actual test execution or release readiness.",
+        })
+    }
+
     pub fn list_project_tasks(&self, project_id: &str) -> Result<Vec<TaskSummary>, ProjectError> {
         let (project, identity) = self.task_project_scope(project_id)?;
         let board = self.read_board(&self.directory()?)?;
@@ -956,6 +1063,92 @@ mod tests {
         assert_eq!(reviewed.candidate_handoff.as_ref().unwrap(), &binding);
         assert!(!reviewed.runtime_isolation_verified && !reviewed.execution_authorized);
         assert_eq!(f.store().list_project_tasks("project").unwrap().len(), 5);
+    }
+
+    #[test]
+    fn candidate_report_counts_only_exact_completed_roles_and_never_authorizes_release() {
+        let f = Fixture::new();
+        let store = f.store();
+        f.create(TaskRole::Developer, &[]);
+        let report = store.candidate_evidence_report("project", "dev", 1).unwrap();
+        assert!(report.candidate_commit.is_none());
+        assert!(report.tester.missing_required_evidence && report.reviewer.missing_required_evidence);
+        assert!(!report.owner_recorded_evidence_complete);
+        f.change("dev", 1, TaskChange::ReviewPlan);
+        f.create(TaskRole::Tester, &["dev"]);
+        stdfs::write(f.workers[0].join("fixture.txt"), "candidate").unwrap();
+        git(&f.workers[0], &["add", "fixture.txt"]);
+        git(&f.workers[0], &["commit", "-qm", "candidate"]);
+        let candidate = git(&f.workers[0], &["rev-parse", "HEAD"]);
+        f.change("dev", 2, TaskChange::RecordDeveloperCandidate {
+            sha256: "a".repeat(64), commit: candidate.clone()
+        });
+        assert!(store.candidate_evidence_report("project", "dev", 2).is_err());
+        let report = store.candidate_evidence_report("project", "dev", 3).unwrap();
+        assert_eq!(report.tester.different_candidate, 1);
+        assert_eq!(report.tester.completed_exact, 0);
+        assert!(report.reviewer.missing_required_evidence);
+        assert!(!report.owner_recorded_evidence_complete);
+        f.change("test", 1, TaskChange::Cancel);
+
+        for (role, id, worker) in [(TaskRole::Tester, "candidate-test", &f.workers[1]),
+                                   (TaskRole::Reviewer, "candidate-review", &f.workers[2])] {
+            git(worker, &["checkout", "--detach", &candidate]);
+            let mut plan = f.plan(role, &["dev"]);
+            plan.id = id.into();
+            plan.commit = candidate.clone();
+            store.apply_reviewed_task(store.review_task_proposal(plan).unwrap()).unwrap();
+            f.change(id, 1, TaskChange::ReviewCandidate { developer_task_id: "dev".into() });
+        }
+        let pending = store.candidate_evidence_report("project", "dev", 3).unwrap();
+        assert_eq!(pending.tester.pending, 1);
+        assert_eq!(pending.tester.cancelled, 1);
+        assert_eq!(pending.reviewer.pending, 1);
+        f.change("candidate-test", 2, TaskChange::RecordOwnerEvidence { sha256: "b".repeat(64) });
+        let partial = store.candidate_evidence_report("project", "dev", 3).unwrap();
+        assert_eq!(partial.tester.completed_exact, 1);
+        assert!(!partial.tester.missing_required_evidence);
+        assert!(partial.reviewer.missing_required_evidence && !partial.owner_recorded_evidence_complete);
+        f.change("candidate-review", 2, TaskChange::RecordOwnerEvidence { sha256: "c".repeat(64) });
+        // Historical report needs no worker filesystem or Git. Remove the
+        // fixture's worktree path from its original location.
+        stdfs::rename(&f.workers[2], f.workers[2].with_extension("moved")).unwrap();
+        let before = stdfs::read(f.home.join(BOARD)).unwrap();
+        let complete = store.candidate_evidence_report("project", "dev", 3).unwrap();
+        assert_eq!(complete.candidate_commit.as_deref(), Some(candidate.as_str()));
+        assert_eq!(complete.tester.completed_exact, 1);
+        assert_eq!(complete.reviewer.completed_exact, 1);
+        assert!(complete.owner_recorded_evidence_complete);
+        assert!(!complete.actual_test_execution_verified && !complete.runtime_isolation_verified);
+        assert!(!complete.release_ready && !complete.merge_authorized && !complete.execution_authorized);
+        assert_eq!(stdfs::read(f.home.join(BOARD)).unwrap(), before);
+        let json = serde_json::to_string(&complete).unwrap();
+        assert!(!json.contains(f.project.to_str().unwrap()));
+        assert!(!json.contains("b".repeat(64).as_str()) && !json.contains("c".repeat(64).as_str()));
+        assert!(store.candidate_evidence_report("other", "dev", 3).is_err());
+        let other = ProjectStore::open(&f.other_home).unwrap();
+        assert!(other.candidate_evidence_report("project", "dev", 3).is_err());
+        assert!(!f.other_home.join(BOARD).exists());
+    }
+
+    #[test]
+    fn legacy_completed_roles_are_not_candidate_evidence() {
+        let f = Fixture::new();
+        let store = f.store();
+        f.create(TaskRole::Developer, &[]);
+        f.change("dev", 1, TaskChange::ReviewPlan);
+        f.change("dev", 2, TaskChange::RecordOwnerEvidence { sha256: "a".repeat(64) });
+        for (role, id) in [(TaskRole::Tester, "test"), (TaskRole::Reviewer, "review")] {
+            f.create(role, &["dev"]);
+            f.change(id, 1, TaskChange::ReviewPlan);
+            f.change(id, 2, TaskChange::RecordOwnerEvidence { sha256: "b".repeat(64) });
+        }
+        let report = store.candidate_evidence_report("project", "dev", 3).unwrap();
+        assert!(report.candidate_commit.is_none());
+        assert_eq!(report.tester.legacy_without_handoff, 1);
+        assert_eq!(report.reviewer.legacy_without_handoff, 1);
+        assert!(report.tester.missing_required_evidence && report.reviewer.missing_required_evidence);
+        assert!(!report.owner_recorded_evidence_complete);
     }
 
     #[test]

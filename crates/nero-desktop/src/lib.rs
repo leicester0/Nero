@@ -67,6 +67,7 @@ pub struct LayoutProof {
     pub skill_compat_visible:bool,
     pub skill_compat_choices:usize,
     pub skill_compat_report:bool,
+    pub skill_lint_count:Option<usize>,
     pub skill_compat_load:Option<Rect>,
     pub skill_compat_select:Option<Rect>,
 }
@@ -1233,7 +1234,15 @@ impl Desktop {
             ui.label(format!("Skill: {}",report.name));ui.label(RichText::new(report.status).strong());
             ui.label(format!("Declared requirement categories: {}",report.declarations));
             for (name,count) in &report.counts{ui.label(format!("{name}: {count}"));}
-            ui.label(RichText::new("Metadata snapshot only, not a compatibility verdict or installed/active claim. No linked content, environment, commands, plugins or execution inspected.").color(p.muted));
+            ui.label(RichText::new("Metadata snapshot only, not a compatibility verdict or installed/active claim. No linked file content, environment, installed commands, plugins or execution inspected.").color(p.muted));
+            self.last_layout.skill_lint_count=Some(report.advisory_lint.finding_count);
+            ui.heading("Advisory source lint");
+            ui.label(format!("Advisory findings: {}",report.advisory_lint.finding_count));
+            if report.advisory_lint.findings.is_empty(){ui.label("No findings in this limited source check.");}
+            for finding in &report.advisory_lint.findings{
+                ui.label(format!("{} · {}: {}",finding.severity,finding.label,finding.count));
+            }
+            ui.label(RichText::new("Advisory source checks only, not a safety verdict or compatibility guarantee. No linked file review, installation, execution or automatic edits.").color(p.muted));
         }else if let Some(selection)=&self.skill_selection{
             self.last_layout.skill_compat_choices=selection.choices().len();
             ui.label("Configured names allowed by saved local policy (not installed inventory). Select or enter an exact bare local skill name.");
@@ -2026,13 +2035,13 @@ skills:
         let config="skills:\n  enabled: [plain, blocked]\n  disabled: [blocked]\n";
         write_private_file(&home.path().join("config.yaml"),config.as_bytes()).unwrap();
         let root=home.path().join("skills/plain");
-        write_private_file(&root.join("SKILL.md"),b"---\nname: plain\ndeps: [PRIVATE_DEP]\n---\n# PRIVATE_BODY").unwrap();
+        write_private_file(&root.join("SKILL.md"),b"---\nname: plain\ndeps: [PRIVATE_DEP]\n---\n# PRIVATE_BODY\nUse `cat` with `grep` and PRIVATE_LINT_SOURCE.").unwrap();
         write_private_file(&root.join("references/reference-note.md"),b"PRIVATE_CONTENT").unwrap();
         write_private_file(&root.join("references/credentials.md"),b"PRIVATE_REFUSED_CONTENT").unwrap();
         let mut app=Desktop::from_store(store);app.open_settings();
         let ctx=Context::default();
         let frame=|app:&mut Desktop|ctx.run(egui::RawInput{screen_rect:Some(Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(1440.,900.))),..Default::default()},|ctx|app.paint(ctx));
-        frame(&mut app);assert!(app.last_layout.skill_compat_visible);assert!(app.skill_selection.is_none()&&app.skill_report.is_none());
+        frame(&mut app);assert!(app.last_layout.skill_compat_visible);assert!(app.skill_selection.is_none()&&app.skill_report.is_none());assert!(app.last_layout.skill_lint_count.is_none());
         app.load_skill_compat();assert_eq!(app.skill_selection.as_ref().unwrap().choices(),&["plain".to_owned()]);
         frame(&mut app);assert_eq!(app.last_layout.skill_compat_choices,1);assert!(!app.last_layout.skill_compat_report);
         app.skill_name="plain".into();app.select_skill_compat(&ctx);
@@ -2041,11 +2050,17 @@ skills:
         let report=app.skill_report.as_ref().unwrap();assert_eq!(report.name,"plain");assert_eq!(report.status,"Needs owner review");assert_eq!(report.declarations,1);
         assert!(report.counts.contains(&("Reference text candidates",1)));
         assert!(report.counts.contains(&("Unreviewed entries",1)));
+        assert_eq!(report.advisory_lint.finding_count,6);
+        assert_eq!(report.advisory_lint.findings.len(),3);
+        assert!(report.advisory_lint.findings.iter().any(|r|r.label=="Missing metadata fields"&&r.severity=="Warning"&&r.count==3));
+        assert!(report.advisory_lint.findings.iter().any(|r|r.label=="Missing usage section"&&r.count==1));
+        assert!(report.advisory_lint.findings.iter().any(|r|r.label=="Shell utility references"&&r.count==2));
         assert!(!frame(&mut app).shapes.is_empty());assert!(app.last_layout.skill_compat_report);
+        assert_eq!(app.last_layout.skill_lint_count,Some(6));
         assert_eq!(std::fs::read_to_string(root.join("references/reference-note.md")).unwrap(),"PRIVATE_CONTENT");
         app.load_skill_compat();app.skill_name="plain".into();app.select_skill_compat(&ctx);
         let other=tempfile::tempdir().unwrap();let other_store=Store::new(other.path().to_path_buf());other_store.create_empty().unwrap();
-        app.set_store(other_store);assert!(app.skill_selection.is_none()&&app.skill_report.is_none()&&app.skill_pending.is_none()&&app.skill_name.is_empty());
+        app.set_store(other_store);assert!(app.skill_selection.is_none()&&app.skill_report.is_none()&&app.skill_pending.is_none()&&app.skill_name.is_empty());frame(&mut app);assert!(app.last_layout.skill_lint_count.is_none());
         assert_eq!(std::fs::read_to_string(home.path().join("config.yaml")).unwrap(),config);
     }
 

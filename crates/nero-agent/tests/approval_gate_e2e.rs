@@ -616,4 +616,12 @@ async fn reviewed_memory_patch_actual_host_grant_pins_full_entry(){
     let stale=run(args.clone(),Some(approved_scope("memory",args))).await;
     assert!(tool_output(&stale).contains("changed since review"));
     assert_eq!(memory.read_prompt(Target::Memory).unwrap(),["Use coffee daily; keep sibling facts."]);
+    let batch=json!({"action":"batch","target":"memory","operations":[{"action":"add","content":"New durable note."},{"action":"remove","matched_entry":"Use coffee daily; keep sibling facts."}]});
+    let refused=run(batch.clone(),None).await;
+    assert!(tool_output(&refused).contains("Approval required"));
+    assert_eq!(memory.read_prompt(Target::Memory).unwrap(),["Use coffee daily; keep sibling facts."]);
+    let done=run(batch.clone(),Some(approved_scope("memory",batch))).await;
+    assert!(tool_output(&done).contains("Atomic memory batch applied."));
+    assert_eq!(memory.read_prompt(Target::Memory).unwrap(),["New durable note."]);
+
 }

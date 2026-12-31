@@ -181,6 +181,77 @@ pub struct SkillReport {
     pub status: &'static str,
     pub declarations: usize,
     pub counts: Vec<(&'static str, usize)>,
+    pub advisory_lint: AdvisoryLint,
+}
+
+/// Fixed source-lint labels and bounded counts only. Do not pass arbitrary
+/// fields or messages through from a skill, a future provider, or a plugin.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdvisoryLint {
+    pub finding_count: usize,
+    pub findings: Vec<LintFinding>,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LintFinding {
+    pub label: &'static str,
+    pub severity: &'static str,
+    pub count: usize,
+}
+impl AdvisoryLint {
+    fn project(raw: &serde_json::Value) -> Result<Self, ScopeError> {
+        // The reviewed native lint implementation has a finite, closed set of
+        // rules and each has a bounded maximum count. Unknown schema changes
+        // are rejected rather than rendered as trustworthy findings.
+        const RULES: [(&str, &str, &str, &str, u64); 9] = [
+            ("name-format", "error", "Name format", "Error", 1),
+            ("description-length", "warning", "Description length", "Warning", 1),
+            ("description-marketing", "warning", "Description wording", "Warning", 1),
+            ("missing-metadata", "warning", "Missing metadata fields", "Warning", 3),
+            ("platforms-value", "warning", "Platform declaration value", "Warning", 1),
+            ("oversized-body", "warning", "Body length", "Warning", 1),
+            ("shell-utility-reference", "warning", "Shell utility references", "Warning", 9),
+            ("missing-section", "warning", "Missing usage section", "Warning", 1),
+            ("incident-log-shape", "warning", "Incident-log structure", "Warning", 1),
+        ];
+        const MAX_TOTAL: u64 = 19;
+        if raw.as_object().is_none_or(|m| m.len() != 6)
+            || raw["scope"].as_str() != Some("advisory_source_only")
+            || raw["description_budget_chars"].as_u64() != Some(60)
+            || raw["body_budget_chars"].as_u64() != Some(24_000)
+            || raw["limitations"].as_str() != Some("No safety verdict, attached file review, execution, compatibility guarantee or automatic edits.")
+        {
+            return Err(ScopeError::Unavailable);
+        }
+        let expected = raw["finding_count"].as_u64().ok_or(ScopeError::Unavailable)?;
+        let findings = raw["findings"].as_array().ok_or(ScopeError::Unavailable)?;
+        if expected > MAX_TOTAL || findings.len() > RULES.len() {
+            return Err(ScopeError::Unavailable);
+        }
+        let mut seen = [false; RULES.len()];
+        let mut total = 0;
+        let mut projected = Vec::with_capacity(findings.len());
+        for finding in findings {
+            if finding.as_object().is_none_or(|m| m.len() != 3) {
+                return Err(ScopeError::Unavailable);
+            }
+            let rule = finding["rule"].as_str().ok_or(ScopeError::Unavailable)?;
+            let severity = finding["severity"].as_str().ok_or(ScopeError::Unavailable)?;
+            let count = finding["count"].as_u64().ok_or(ScopeError::Unavailable)?;
+            let index = RULES.iter().position(|r| r.0 == rule && r.1 == severity)
+                .ok_or(ScopeError::Unavailable)?;
+            let (_, _, label, severity, max) = RULES[index];
+            if seen[index] || count == 0 || count > max {
+                return Err(ScopeError::Unavailable);
+            }
+            seen[index] = true;
+            total += count;
+            projected.push(LintFinding { label, severity, count: count as usize });
+        }
+        if total != expected {
+            return Err(ScopeError::Unavailable);
+        }
+        Ok(Self { finding_count: total as usize, findings: projected })
+    }
 }
 impl SkillReport {
     fn project(name: &str, raw: &serde_json::Value) -> Result<Self, ScopeError> {
@@ -227,6 +298,7 @@ impl SkillReport {
             status,
             declarations,
             counts,
+            advisory_lint: AdvisoryLint::project(&raw["advisory_lint"])?,
         })
     }
 }
@@ -345,4 +417,68 @@ pub(crate) async fn review_web(
     selection
         .review_scoped(home, session, name, Some(loaded))
         .await
+}
+
+
+#[cfg(test)]
+mod lint_projection_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn fixture() -> serde_json::Value {
+        json!({
+            "scope":"advisory_source_only",
+            "finding_count":4,
+            "description_budget_chars":60,
+            "body_budget_chars":24_000,
+            "findings":[
+                {"rule":"name-format","severity":"error","count":1},
+                {"rule":"missing-metadata","severity":"warning","count":3},
+            ],
+            "limitations":"No safety verdict, attached file review, execution, compatibility guarantee or automatic edits."
+        })
+    }
+    #[test]
+    fn advisory_lint_projection_refuses_unknown_or_unbounded_report() {
+        let valid=fixture();
+        let projected=AdvisoryLint::project(&valid).unwrap();
+        assert_eq!(projected.finding_count,4);
+        assert_eq!(projected.findings,vec![
+            LintFinding{label:"Name format",severity:"Error",count:1},
+            LintFinding{label:"Missing metadata fields",severity:"Warning",count:3},
+        ]);
+        for (path,value) in [
+            ("/scope",json!("arbitrary")),
+            ("/finding_count",json!(5)),
+            ("/finding_count",json!(20)),
+            ("/description_budget_chars",json!(61)),
+            ("/body_budget_chars",json!(24_001)),
+            ("/limitations",json!("PRIVATE_SENTINEL")),
+            ("/findings/0/rule",json!("PRIVATE_SENTINEL")),
+            ("/findings/0/severity",json!("warning")),
+            ("/findings/0/count",json!(0)),
+            ("/findings/1/count",json!(4)),
+            ("/findings/0",json!({"rule":"name-format","severity":"error","count":1,"source":"PRIVATE_SENTINEL"})),
+            ("/findings",json!(vec![json!({"rule":"name-format","severity":"error","count":1}); 10])),
+            ("/findings/1",json!({"rule":"name-format","severity":"error","count":1})),
+        ] {
+            let mut invalid=valid.clone();
+            *invalid.pointer_mut(path).unwrap()=value;
+            assert!(AdvisoryLint::project(&invalid).is_err(),"{path}");
+        }
+        let mut invalid=valid.clone();
+        invalid["raw_content"]=json!("PRIVATE_SENTINEL");
+        assert!(AdvisoryLint::project(&invalid).is_err());
+        let mut duplicate=valid.clone();
+        duplicate["finding_count"]=json!(2);
+        duplicate["findings"]=json!([
+            {"rule":"name-format","severity":"error","count":1},
+            {"rule":"name-format","severity":"error","count":1},
+        ]);
+        assert!(AdvisoryLint::project(&duplicate).is_err());
+        let mut empty=valid;
+        empty["finding_count"]=json!(0);
+        empty["findings"]=json!([]);
+        assert_eq!(AdvisoryLint::project(&empty).unwrap().finding_count,0);
+    }
 }
