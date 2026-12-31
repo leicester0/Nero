@@ -158,9 +158,10 @@ pub struct NativeTextContext {
     // Captured once at trusted context construction, never resolved from
     // mutable process environment at send time. No Debug or serialization.
     credential: Option<Arc<str>>,
-    // Only actual strict listener construction can admit the separate UTC
-    // pilot; programmatic contexts and desktop text mode cannot opt in.
+    // Only separately established strict owner host constructions admit
+    // the UTC pilot. Programmatic contexts and ordinary desktop text stay off.
     utc_pilot_listener: bool,
+    utc_pilot_desktop: bool,
 }
 impl NativeTextContext {
     /// Capture the profile identity once when immutable server config is
@@ -171,7 +172,7 @@ impl NativeTextContext {
         if profile_stamp(&home)? != loaded_stamp {
             return Err(ChatFailure::reload_required());
         }
-        Ok(Self { home, config, loaded_stamp, credential, utc_pilot_listener: false })
+        Ok(Self { home, config, loaded_stamp, credential, utc_pilot_listener: false, utc_pilot_desktop: false })
     }
 
     /// Selected-profile config only. Do not invoke ambient .env discovery or
@@ -179,6 +180,20 @@ impl NativeTextContext {
     /// verify file ownership/identity before parsing credentials in memory.
     #[cfg(unix)]
     pub fn from_explicit_profile(home: PathBuf) -> Result<Self, ChatFailure> {
+        Self::load_explicit_profile(home, false)
+    }
+    /// Dedicated trusted desktop utility context only. Never accepts an
+    /// ambient/programmatic provider config or captures credential references.
+    #[cfg(unix)]
+    pub(crate) fn for_desktop_utc(home: PathBuf) -> Result<Self, ChatFailure> {
+        Self::load_explicit_profile(home, true)
+    }
+    #[cfg(not(unix))]
+    pub(crate) fn for_desktop_utc(_home: PathBuf) -> Result<Self, ChatFailure> {
+        Err(ChatFailure::unavailable())
+    }
+    #[cfg(unix)]
+    fn load_explicit_profile(home: PathBuf, desktop_utc: bool) -> Result<Self, ChatFailure> {
         use std::io::Read;
         use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
         // Shared helper enforces regular owned profile/store, no symlink
@@ -224,8 +239,15 @@ impl NativeTextContext {
         // A strict selected-profile environment reference must resolve to
         // exactly one private .env entry. Ambient values imported by an
         // earlier config loader cannot override it or establish provenance.
-        let configured = provider(&config).ok_or_else(ChatFailure::unavailable)?;
-        let credential = capture_credential(&home, configured.key_spec, true)?;
+        let credential = if desktop_utc {
+            // Refuse every incompatible selected route or key reference
+            // BEFORE resolving any credential or reading selected .env bytes.
+            reviewed_turn::manager::local_provider_config(&config)?;
+            None
+        } else {
+            let configured = provider(&config).ok_or_else(ChatFailure::unavailable)?;
+            capture_credential(&home, configured.key_spec, true)?
+        };
         let (_, current) = open_existing_http_db(&home, false).map_err(scope_error)?;
         if current != identity || profile_stamp(&home)? != before {
             return Err(ChatFailure::conflict());
@@ -236,6 +258,7 @@ impl NativeTextContext {
             loaded_stamp: before,
             credential,
             utc_pilot_listener: false,
+            utc_pilot_desktop: desktop_utc,
         })
     }
     #[cfg(not(unix))]

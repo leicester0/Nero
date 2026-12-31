@@ -9,14 +9,21 @@ const START_WINDOW: Duration = Duration::from_secs(60);
 const FIXED_QUESTION: &str = "What is the current UTC date and time? Request the defined UTC time function exactly once.";
 
 fn local_provider(context: &NativeTextContext) -> Result<TextProvider<'_>, ChatFailure> {
-    if !context.utc_pilot_listener || !context.config.native_utc_pilot {
+    if !(context.utc_pilot_listener || context.utc_pilot_desktop) || context.credential.is_some() {
         return Err(ChatFailure::unavailable());
     }
     context.stamp()?;
-    let configured = provider(&context.config).ok_or_else(ChatFailure::unavailable)?;
+    local_provider_config(&context.config)
+}
+
+/// Shared strict, no-I/O eligibility check. The desktop constructor invokes
+/// this before any credential resolution, and the manager repeats it.
+pub(in crate::native_chat) fn local_provider_config(config: &GatewayConfig) -> Result<TextProvider<'_>, ChatFailure> {
+    if !config.native_utc_pilot { return Err(ChatFailure::unavailable()); }
+    let configured = provider(config).ok_or_else(ChatFailure::unavailable)?;
     let port = configured.url.port().ok_or_else(ChatFailure::unavailable)?;
     let (name, _) = configured.route.split_once(':').ok_or_else(ChatFailure::unavailable)?;
-    let base = context.config.llm_providers.get(name).and_then(|p| p.base_url.as_deref())
+    let base = config.llm_providers.get(name).and_then(|p| p.base_url.as_deref())
         .ok_or_else(ChatFailure::unavailable)?;
     // Check the RAW selected URL as well as the parsed endpoint, disallowing
     // alternate IPv4 spellings, localhost DNS, userinfo, other paths, remote
@@ -24,7 +31,7 @@ fn local_provider(context: &NativeTextContext) -> Result<TextProvider<'_>, ChatF
     let expected = format!("http://127.0.0.1:{port}/v1");
     if port == 0 || (base != expected && base != format!("{expected}/"))
         || configured.url.as_str() != format!("{expected}/chat/completions")
-        || configured.stream || configured.key_spec.is_some() || context.credential.is_some()
+        || configured.stream || configured.key_spec.is_some()
     {
         return Err(ChatFailure::unavailable());
     }

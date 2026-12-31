@@ -10,6 +10,7 @@
 pub mod dashboard;
 pub mod native_workspace;
 pub mod native_chat;
+pub mod desktop_utc;
 mod native_web;
 mod native_utc_web;
 mod native_files;

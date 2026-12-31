@@ -2,6 +2,7 @@
 //! Shared same-conversation PreviewTabs state from the web renderer, real
 //! local session store, independent dock and Activity/Files/Customize overlay.
 pub mod store;
+mod utc_worker;
 pub use store::Store;
 
 use eframe::egui::{
@@ -11,6 +12,7 @@ use nero_agent::approval_broker::{ApprovalBroker, ReviewDecision};
 use nero_agent::project_files::{FilesReview, ProjectFilesPanel};
 use nero_config::project_registry::{ProjectEntry, ProjectEntryKind, ProjectStatus, ProjectStore, ProjectSummary};
 use nero_server::native_settings::NativeSettings;
+use nero_server::desktop_utc::{DesktopUtcDecision,DesktopUtcOutcome,DesktopUtcPilot,DesktopUtcReview};
 use nero_server::native_skill_compat::{DescriptionReport,DescriptionSelection,SkillSelection,SkillReport,SkillReview};
 use nero_server::native_rename::{self,RenameReview,MAX_TITLE_CHARS};
 use nero_server::native_search::{self,SearchHit,MAX_QUERY_CHARS};
@@ -54,6 +56,13 @@ pub struct LayoutProof {
     pub visible_tab_titles: Vec<String>,
     pub composer_enabled: bool,
     pub response_mode: Option<ResponseMode>,
+    pub utc_visible: bool,
+    pub utc_start: Option<Rect>,
+    pub utc_approve: Option<Rect>,
+    pub utc_deny: Option<Rect>,
+    pub utc_cancel: Option<Rect>,
+    pub utc_review_pending: bool,
+    pub utc_captured: bool,
     pub send_button: Option<Rect>,
     pub sending: bool,
     pub review_visible: bool,
@@ -131,6 +140,28 @@ struct PendingTurn {
     result: Receiver<Result<(), &'static str>>,
 }
 
+struct UtcTurn {
+    session: String,
+    identity: nero_agent::session_scope::SessionDbIdentity,
+    revision: [u8;32],
+    profile_generation: u64,
+    view_generation: u64,
+    worker: utc_worker::Worker,
+    review: Option<DesktopUtcReview>,
+    decision_sent: bool,
+    cancelling: bool,
+    terminal: Option<utc_worker::Terminal>,
+}
+impl UtcTurn {
+    fn cancel(&mut self) {
+        if !self.cancelling {
+            self.cancelling=true;
+            self.review=None;
+            self.worker.cancel();
+        }
+    }
+}
+
 enum SkillWorkerResult {
     Compatibility(SkillReview),
     Description(DescriptionReport),
@@ -175,6 +206,10 @@ pub struct Desktop {
     profile_generation: u64,
     view_generation: u64,
     pending: Option<PendingTurn>,
+    utc_pilot: Option<Arc<DesktopUtcPilot>>,
+    utc_turn: Option<UtcTurn>,
+    utc_outcome: Option<DesktopUtcOutcome>,
+    utc_notice: Option<&'static str>,
     approvals: Arc<ApprovalBroker>,
     review_open: bool,
     task_selection: Option<TaskSelection>,
@@ -236,6 +271,10 @@ impl Desktop {
             profile_generation: 0,
             view_generation: 0,
             pending: None,
+            utc_pilot: None,
+            utc_turn: None,
+            utc_outcome: None,
+            utc_notice: None,
             approvals: Arc::new(ApprovalBroker::default()),
             review_open: false,
             task_selection: None,
@@ -255,6 +294,7 @@ impl Desktop {
     /// cancelled before its next persistence check; its result cannot replace
     /// this profile's visible conversation or draft.
     pub fn set_store(&mut self, store: Store) {
+        self.close_utc_profile();
         self.clear_skill_compat();
         self.clear_rename();
         self.clear_search();
@@ -292,6 +332,7 @@ impl Desktop {
         }
     }
     fn leave_view(&mut self) {
+        self.leave_utc_view();
         self.clear_skill_compat();
         self.clear_rename();
         self.clear_search();
@@ -319,6 +360,8 @@ impl Desktop {
         let previous = self.selected.as_ref().map(|s| s.id.clone());
         self.leave_view();
         self.text_context = store.text_context();
+        self.close_utc_profile();
+        self.utc_pilot=DesktopUtcPilot::open(store.home().to_path_buf()).ok();
         self.clear_previews();
         self.overlay_open = false;
         self.show_settings = false;
@@ -345,12 +388,13 @@ impl Desktop {
         self.rename_review=None;self.rename_draft.clear();self.rename_notice=None;self.rename_focus=false;
     }
     fn can_rename(&self)->bool{
-        self.pending.is_none()&&!self.show_settings&&!self.search_open&&self.store.as_ref().zip(self.selected.as_ref()).is_some_and(|(store,session)|
+        self.pending.is_none()&&self.utc_turn.is_none()&&!self.show_settings&&!self.search_open&&self.store.as_ref().zip(self.selected.as_ref()).is_some_and(|(store,session)|
             self.approvals.review(store.home(),&session.id).is_none())
     }
     fn open_rename(&mut self){
         self.clear_rename();
         if !self.can_rename(){return;}
+        self.leave_utc_view();
         let Some((store,session))=self.store.as_ref().zip(self.selected.as_ref())else{return;};
         match RenameReview::prepare(store.home(),&session.id){
             Ok(review)=>{self.rename_draft=review.initial_title();self.rename_review=Some(review);self.rename_focus=true;}
@@ -539,6 +583,164 @@ impl Desktop {
         self.overlay_open = false;
     }
 
+    fn leave_utc_view(&mut self) {
+        if let Some(turn)=&mut self.utc_turn{turn.cancel();}
+        if let Some(pilot)=&self.utc_pilot{pilot.leave_view();}
+        self.utc_outcome=None;self.utc_notice=None;
+    }
+    fn close_utc_profile(&mut self) {
+        self.leave_utc_view();
+        if let Some(pilot)=self.utc_pilot.take(){pilot.shutdown();}
+    }
+    // The wrapper's available check only verifies its selected private
+    // profile metadata stamp and already-loaded fixed local constraints. No
+    // credential/config bytes or model request are fetched on a paint.
+    fn refresh_utc_availability(&mut self) {
+        if self.utc_pilot.as_ref().is_some_and(|pilot|!pilot.available()) {
+            self.close_utc_profile();
+            // Keep any cancelling worker owned until poll_utc joins it.
+        }
+    }
+    fn can_start_utc(&self)->bool {
+        self.utc_pilot.as_ref().is_some_and(|pilot|pilot.available())&&self.utc_turn.is_none()&&self.pending.is_none()
+            &&self.composer.is_some()&&!self.show_settings&&!self.search_open&&self.rename_review.is_none()
+            &&self.store.as_ref().zip(self.selected.as_ref()).is_some_and(|(store,session)|
+                self.approvals.review(store.home(),&session.id).is_none())
+    }
+    fn start_utc(&mut self,ctx:&Context) {
+        self.refresh_utc_availability();
+        if !self.can_start_utc(){return;}
+        let Some(pilot)=self.utc_pilot.clone()else{return;};
+        let Some(session)=self.selected.as_ref().map(|s|s.id.clone())else{return;};
+        let Some(store)=self.store.as_ref()else{return;};
+        self.utc_outcome=None;self.utc_notice=None;
+        // Only identities/revisions are retained, never session messages.
+        let Ok(snapshot)=nero_agent::session_scope::snapshot_http_session(store.home(),&session)else{
+            self.utc_notice=Some("Selected conversation unavailable. Refresh before trying again.");return;
+        };
+        let identity=snapshot.identity;let revision=snapshot.revision;
+        match utc_worker::Worker::start(pilot,session.clone(),ctx.clone()){
+            Ok(worker)=>{
+                self.utc_turn=Some(UtcTurn{session,identity,revision,profile_generation:self.profile_generation,
+                    view_generation:self.view_generation,worker,review:None,decision_sent:false,cancelling:false,terminal:None});
+                ctx.request_repaint_after(Duration::from_millis(100));
+            }
+            Err(_)=>self.utc_notice=Some("Local UTC pilot unavailable. Reload the selected private profile before trying again."),
+        }
+    }
+    fn utc_matches(&self,turn:&UtcTurn)->bool {
+        turn.profile_generation==self.profile_generation&&turn.view_generation==self.view_generation
+            &&self.selected.as_ref().is_some_and(|s|s.id==turn.session)
+            &&!self.show_settings&&!self.search_open
+    }
+    // Revalidate exact scope before showing a worker's safe review/result or
+    // sending an owner decision. Not an automatic model or history operation.
+    fn utc_scope_current(&self,turn:&UtcTurn)->bool {
+        self.utc_matches(turn) && self.utc_pilot.as_ref().is_some_and(|pilot|pilot.available())
+            && self.store.as_ref().and_then(|store|
+                nero_agent::session_scope::snapshot_http_session(store.home(),&turn.session).ok())
+                .is_some_and(|snapshot|snapshot.identity==turn.identity&&snapshot.revision==turn.revision)
+    }
+    fn decide_utc(&mut self,decision:DesktopUtcDecision) {
+        let valid=self.utc_turn.as_ref().is_some_and(|turn|self.utc_scope_current(turn)
+            &&turn.review.is_some()&&!turn.decision_sent&&!turn.cancelling);
+        if !valid{self.cancel_utc();return;}
+        if let Some(turn)=&mut self.utc_turn {
+            if turn.worker.decision(decision){turn.decision_sent=true;turn.review=None;}
+        }
+    }
+    fn cancel_utc(&mut self) {
+        if let Some(turn)=&mut self.utc_turn{turn.cancel();}
+        self.utc_outcome=None;
+    }
+    fn poll_utc(&mut self,ctx:&Context) {
+        let Some(mut turn)=self.utc_turn.take()else{return;};
+        let current=self.utc_matches(&turn);
+        if !current{turn.cancel();}
+        while let Some(event)=turn.worker.event(){
+            match event{
+                utc_worker::Event::Review(review)=>{
+                    if current&&!turn.cancelling&&!turn.decision_sent&&self.utc_scope_current(&turn){
+                        turn.review=Some(review);
+                    }else{turn.cancel();}
+                }
+                utc_worker::Event::Finished(terminal)=>{turn.review=None;turn.terminal=Some(terminal);}
+            }
+        }
+        if turn.worker.is_finished(){
+            turn.worker.join();
+            // A terminal event can be queued between the first drain and
+            // thread completion. Drain only after joining before unblocking.
+            while let Some(event)=turn.worker.event(){
+                if let utc_worker::Event::Finished(terminal)=event{turn.terminal=Some(terminal);}
+            }
+            if current {
+                if turn.cancelling || !self.utc_scope_current(&turn) {
+                    self.utc_notice=Some("UTC pilot closed or selected scope changed. No result forwarded or conversation history saved.");
+                    self.utc_outcome=None;
+                }else{
+                    match turn.terminal.take(){
+                        Some(utc_worker::Terminal::Outcome(outcome))=>self.utc_outcome=Some(outcome),
+                        Some(utc_worker::Terminal::Closed)=>self.utc_notice=Some("UTC pilot expired, changed or closed. No result forwarded or conversation history saved."),
+                        _=>self.utc_notice=Some("Local UTC proposal or review unavailable. No result forwarded or conversation history saved."),
+                    }
+                }
+            }
+            // Dropping the already joined exact worker releases its handles.
+        }else{
+            self.utc_turn=Some(turn);ctx.request_repaint_after(Duration::from_millis(100));
+        }
+    }
+    fn utc_pilot_ui(&mut self,ui:&mut Ui,p:Palette) {
+        self.refresh_utc_availability();
+        if self.utc_pilot.is_none(){return;}
+        self.last_layout.utc_visible=true;
+        Frame::new().fill(p.panel).stroke(egui::Stroke::new(1_f32,p.line))
+            .corner_radius(egui::CornerRadius::same(12)).inner_margin(egui::Margin::same(10)).show(ui,|ui|{
+            ui.label(RichText::new("Local UTC pilot").strong());
+            ui.label(RichText::new("Separate opt-in utility · fixed local question only. No history, files, memory, browser, shell or other tools.").small().color(p.muted));
+            if let Some(turn)=self.utc_turn.as_ref().filter(|turn|self.utc_matches(turn)){
+                if turn.cancelling{ui.label("Closing UTC pilot…");}
+                else if turn.decision_sent{ui.label("Applying exact owner decision…");}
+                else if let Some(review)=&turn.review{
+                    self.last_layout.utc_review_pending=true;
+                    ui.label(RichText::new(review.title).strong());ui.label(review.scope);
+                    ui.label(RichText::new("One-use owner review, at most 60 seconds. No clock has been read yet.").small().color(p.muted));
+                    let mut choice=None;
+                    ui.horizontal_wrapped(|ui|{
+                        let approve=ui.button("Approve UTC read");self.last_layout.utc_approve=Some(approve.rect);
+                        if approve.clicked(){choice=Some(DesktopUtcDecision::ApproveUtcRead);}
+                        let deny=ui.button("Deny");self.last_layout.utc_deny=Some(deny.rect);
+                        if deny.clicked(){choice=Some(DesktopUtcDecision::Deny);}
+                    });
+                    if let Some(choice)=choice{self.decide_utc(choice);}
+                }else{ui.label("Requesting the fixed UTC proposal…");}
+                if !self.utc_turn.as_ref().is_some_and(|turn|turn.cancelling){
+                    let cancel=ui.button("Cancel UTC pilot");self.last_layout.utc_cancel=Some(cancel.rect);
+                    if cancel.clicked(){self.cancel_utc();}
+                }
+            }else{
+                if let Some(outcome)=&self.utc_outcome{
+                    match outcome{
+                        DesktopUtcOutcome::Denied=>{ui.label(RichText::new("UTC read denied").strong());ui.label("No result forwarded or conversation history saved.");}
+                        DesktopUtcOutcome::Captured{timestamp_utc,meaning}=>{
+                            self.last_layout.utc_captured=true;
+                            ui.label(RichText::new("UTC time captured").strong());
+                            ui.add(egui::Label::new(RichText::new(timestamp_utc).monospace()).wrap().selectable(true));
+                            ui.label(*meaning);
+                        }
+                    }
+                }
+                if let Some(notice)=self.utc_notice{ui.label(RichText::new(notice).small().color(p.muted));}
+                ui.label("What is the current UTC date and time? Request the defined UTC time function exactly once.");
+                let start=ui.add_enabled(self.can_start_utc(),egui::Button::new("Request UTC time proposal"));
+                self.last_layout.utc_start=Some(start.rect);
+                if start.clicked(){self.start_utc(ui.ctx());}
+            }
+        });
+        ui.add_space(8.);
+    }
+
     fn can_send(&self) -> bool {
         let review = self
             .store
@@ -547,6 +749,7 @@ impl Desktop {
             .and_then(|(store, session)| self.approvals.review(store.home(), &session.id));
         review.is_none()
             && self.pending.is_none()
+            && self.utc_turn.is_none()
             && self.composer.is_some()
             && self.selected.is_some()
             && !self.show_settings
@@ -565,6 +768,7 @@ impl Desktop {
         if !self.can_send() {
             return;
         }
+        self.leave_utc_view();
         let Some(context) = self.text_context.clone() else {
             return;
         };
@@ -1056,6 +1260,7 @@ impl Desktop {
             .max_height((available - 96.).max(50.))
             .auto_shrink([false, false])
             .show(ui, |ui| {
+                self.utc_pilot_ui(ui,p);
                 if self.messages.is_empty() {
                     ui.vertical_centered(|ui| {
                         ui.heading("What can I help with?");
@@ -1150,6 +1355,8 @@ impl Desktop {
                 .size(11.)
                 .color(p.muted),
             );
+        } else if self.utc_turn.is_some() {
+            ui.label(RichText::new("Local UTC pilot must finish or close before sending another text message. Your draft is preserved.").size(11.).color(p.muted));
         } else if let Some(destination) = destination {
             ui.label(RichText::new(format!("Text-only mode · {destination}. Sending shares this message and up to 50 recent visible text messages (48 KiB prior context). Tools, files, browser, memory and system prompts are not connected.")).size(11.).color(p.muted));
             // Pending approval is a separate blocker; do not advertise a
@@ -1550,6 +1757,8 @@ impl Desktop {
     /// Paint the actual widget layout, also callable in non-GPU regression tests.
     pub fn paint(&mut self, ctx: &Context) {
         self.poll_send(ctx);
+        self.refresh_utc_availability();
+        self.poll_utc(ctx);
         self.poll_skill_compat(ctx);
         self.tabs_valid();
         self.last_layout = LayoutProof::default();
@@ -1658,6 +1867,8 @@ impl Desktop {
 }
 impl Drop for Desktop {
     fn drop(&mut self) {
+        self.close_utc_profile();
+        if let Some(mut turn)=self.utc_turn.take(){turn.cancel();turn.worker.join();}
         self.clear_skill_compat();
         self.clear_rename();
         self.clear_search();
@@ -2424,6 +2635,8 @@ mod native_desktop_text_tests {
         Success,
         Blocked,
         Failure,
+        UtcProposal,
+        UtcBlocked,
     }
 
     struct Endpoint {
@@ -2466,7 +2679,7 @@ mod native_desktop_text_tests {
                             };
                             model_headers.lock().unwrap().push(header);
                             model_requests.lock().unwrap().push(value);
-                            if matches!(mode, Mode::Blocked) {
+                            if matches!(mode, Mode::Blocked|Mode::UtcBlocked) {
                                 let (ready, cv) = &*model_release;
                                 let guard = ready.lock().unwrap();
                                 let _guard = cv
@@ -2477,6 +2690,8 @@ mod native_desktop_text_tests {
                             }
                             let (status, body) = if matches!(mode, Mode::Failure) {
                                 ("502 Bad Gateway", "SYNTHETIC_PRIVATE_PROVIDER_FAILURE")
+                            } else if matches!(mode,Mode::UtcProposal|Mode::UtcBlocked){
+                                ("200 OK",r#"{"choices":[{"index":0,"finish_reason":"tool_calls","message":{"role":"assistant","content":null,"tool_calls":[{"id":"PRIVATE_UTC_MODEL_CALL","type":"function","function":{"name":"native_utc_time","arguments":"{}"}}]}}]}"#)
                             } else {
                                 (
                                     "200 OK",
@@ -2637,6 +2852,209 @@ mod native_desktop_text_tests {
             app.pending.is_none(),
             "synthetic desktop worker must finish"
         );
+    }
+
+    fn utc_home(endpoint:&Endpoint)->tempfile::TempDir {
+        let home=home(endpoint,"utc private fixture");
+        let config=format!("model: 'fixture:local-desktop'\nnative_utc_pilot: true\nllm_providers:\n  fixture:\n    base_url: 'http://{}/v1'\n",endpoint.addr);
+        nero_config::private_file::write_private_file(&home.path().join("config.yaml"),config.as_bytes()).unwrap();
+        home
+    }
+    fn click(app:&mut Desktop,ctx:&Context,rect:Rect) {
+        let pos=rect.center();
+        paint(app,ctx,vec![egui::Event::PointerMoved(pos)]);
+        paint(app,ctx,vec![egui::Event::PointerButton{pos,button:egui::PointerButton::Primary,pressed:true,modifiers:egui::Modifiers::NONE}]);
+        paint(app,ctx,vec![egui::Event::PointerButton{pos,button:egui::PointerButton::Primary,pressed:false,modifiers:egui::Modifiers::NONE}]);
+    }
+    fn await_utc_review(app:&mut Desktop,ctx:&Context) {
+        let deadline=Instant::now()+Duration::from_secs(6);
+        while !app.last_layout.utc_review_pending&&app.utc_turn.is_some()&&Instant::now()<deadline{
+            paint(app,ctx,vec![]);thread::sleep(Duration::from_millis(10));
+        }
+        assert!(app.last_layout.utc_review_pending,"expected synthetic exact owner UTC review");
+    }
+    fn await_utc_close(app:&mut Desktop,ctx:&Context) {
+        let deadline=Instant::now()+Duration::from_secs(6);
+        while app.utc_turn.is_some()&&Instant::now()<deadline{
+            paint(app,ctx,vec![]);thread::sleep(Duration::from_millis(10));
+        }
+        assert!(app.utc_turn.is_none(),"UTC worker must be completed and joined");
+        paint(app,ctx,vec![]);
+    }
+    #[test]
+    fn desktop_utc_owner_pilot_paint_exact_approve_no_history_or_forwarding(){
+        let ep=Endpoint::new(Mode::UtcProposal);
+        let home=utc_home(&ep);
+        let before=rows(&home,"native-one");
+        let mut app=Desktop::from_store(Store::new(home.path().to_path_buf()));app.select("native-one");
+        let preview=app.messages.iter().find(|m|m.assistant).unwrap().id;
+        app.open_preview(preview);app.draft="Keep this draft".into();
+        let ctx=Context::default();paint(&mut app,&ctx,vec![]);
+        // Let egui settle its first-frame scroll/content rounding before
+        // recording panel geometry; remaining sub-point fractional edges
+        // must not be mistaken for a displaced independent panel.
+        paint(&mut app,&ctx,vec![]);
+        fn assert_same_panel(actual:Option<Rect>, expected:Option<Rect>){
+            let actual=actual.expect("panel must remain present");
+            let expected=expected.expect("baseline panel must be present");
+            let edges=[actual.left()-expected.left(),actual.right()-expected.right(),
+                actual.top()-expected.top(),actual.bottom()-expected.bottom()];
+            assert!(edges.iter().all(|d|d.abs()<=1.0),"panel shifted: {actual:?} vs {expected:?}");
+        }
+        assert!(app.last_layout.utc_visible&&app.last_layout.utc_start.is_some());
+        assert!(app.can_send()&&app.can_rename());
+        assert_eq!(ep.count(),0);
+        let layout=app.last_layout.clone();
+        let start=app.last_layout.utc_start.unwrap();click(&mut app,&ctx,start);
+        ep.wait_for_request();
+        await_utc_review(&mut app,&ctx);
+        assert!(app.utc_turn.is_some()&&!app.can_send()&&!app.can_rename());
+        assert_eq!(rows(&home,"native-one"),before);
+        // A completed provider response leaves the owner review and worker
+        // runtime alive; normal chat/dock are not replaced by a fake answer.
+        for _ in 0..3{thread::sleep(Duration::from_millis(100));paint(&mut app,&ctx,vec![]);}
+        assert!(app.last_layout.utc_review_pending);
+        assert_same_panel(app.last_layout.chat,layout.chat);assert_same_panel(app.last_layout.dock,layout.dock);
+        assert_eq!(app.tabs.active,Some(preview));assert_eq!(app.draft,"Keep this draft");
+        app.overlay_open=true;paint(&mut app,&ctx,vec![]);
+        assert!(app.last_layout.overlay.is_some());
+        let chat=app.last_layout.chat.unwrap();
+        let dock=app.last_layout.dock.unwrap();
+        let overlay=app.last_layout.overlay.unwrap();
+        assert!(chat.intersects(overlay)&&overlay.right()<=dock.left()+1.0);
+        assert!(chat.right()<=dock.left()+1.0);
+        assert_same_panel(app.last_layout.chat,layout.chat);assert_same_panel(app.last_layout.dock,layout.dock);
+        // Close the independent overlay before clicking a central card.
+        app.close_workspace();paint(&mut app,&ctx,vec![]);
+        let lower=chrono::Utc::now();
+        let approve=app.last_layout.utc_approve.unwrap();click(&mut app,&ctx,approve);
+        await_utc_close(&mut app,&ctx);
+        let upper=chrono::Utc::now();
+        let Some(DesktopUtcOutcome::Captured{timestamp_utc,meaning})=&app.utc_outcome else{panic!("expected owner clock capture");};
+        let stamp=chrono::DateTime::parse_from_rfc3339(timestamp_utc).unwrap().with_timezone(&chrono::Utc);
+        assert!(stamp>=lower&&stamp<=upper);
+        assert!(meaning.contains("no result forwarded"));
+        assert!(app.last_layout.utc_captured&&app.can_send()&&app.can_rename());
+        assert_eq!(app.draft,"Keep this draft");assert_eq!(app.tabs.active,Some(preview));
+        assert_eq!(rows(&home,"native-one"),before);assert_eq!(ep.count(),1);
+        let requests=ep.requests.lock().unwrap();let request=&requests[0];
+        assert_eq!(request["messages"],serde_json::json!([{"role":"user","content":"What is the current UTC date and time? Request the defined UTC time function exactly once."}]));
+        assert_eq!(request["tools"].as_array().unwrap().len(),1);
+        assert_eq!(request["tools"][0]["function"]["name"],"native_utc_time");
+        assert!(!request.to_string().contains("Keep this draft")&&!request.to_string().contains("PRIVATE_TOOL_FIXTURE"));
+        assert!(!ep.headers.lock().unwrap()[0].to_ascii_lowercase().contains("authorization:"));
+    }
+    #[test]
+    fn desktop_utc_owner_deny_cancel_expire_and_stale_view(){
+        for action in ["deny","cancel","expire","switch","profile","stale","revision"]{
+            let ep=Endpoint::new(if matches!(action,"switch"|"profile"){Mode::UtcBlocked}else{Mode::UtcProposal});
+            let home=utc_home(&ep);let before=rows(&home,"native-one");
+            let mut app=Desktop::from_store(Store::new(home.path().to_path_buf()));app.select("native-one");
+            let ctx=Context::default();paint(&mut app,&ctx,vec![]);
+            let start=app.last_layout.utc_start.unwrap();click(&mut app,&ctx,start);ep.wait_for_request();
+            let other_home=if action=="profile"{Some(utc_home(&ep))}else{None};
+            if matches!(action,"switch"|"profile") {
+                if let Some(other)=&other_home{
+                    app.set_store(Store::new(other.path().to_path_buf()));
+                }else{app.select("native-two");}
+                assert!(app.utc_turn.is_some()&&!app.can_send()&&!app.can_rename());
+                ep.finish();
+            } else {
+                await_utc_review(&mut app,&ctx);
+                match action{
+                    "deny"=>{let rect=app.last_layout.utc_deny.unwrap();click(&mut app,&ctx,rect);}
+                    "cancel"=>{let rect=app.last_layout.utc_cancel.unwrap();click(&mut app,&ctx,rect);}
+                    "expire"=>{
+                        let conn=rusqlite::Connection::open(home.path().join("sessions.db")).unwrap();
+                        conn.execute("UPDATE nero_native_turn_claims SET expires_at=0 WHERE session_id='native-one'",[]).unwrap();
+                    }
+                    "revision"=>{
+                        // Out-of-band fixture mutation bypasses normal owner
+                        // rename (which is correctly disabled during the pilot).
+                        let conn=rusqlite::Connection::open(home.path().join("sessions.db")).unwrap();
+                        conn.execute("UPDATE sessions SET title='Synthetic changed title' WHERE id='native-one'",[]).unwrap();
+                    }
+                    "stale"=>{
+                        let path=home.path().join("config.yaml");
+                        let changed=std::fs::read_to_string(&path).unwrap()+"\n";
+                        nero_config::private_file::write_private_file(&path,changed.as_bytes()).unwrap();
+                    }
+                    _=>unreachable!(),
+                }
+            }
+            await_utc_close(&mut app,&ctx);
+            assert!(!app.last_layout.utc_captured&&!app.last_layout.utc_review_pending);
+            if action=="deny"{assert!(matches!(app.utc_outcome.as_ref(),Some(DesktopUtcOutcome::Denied)));}
+            else{assert!(app.utc_outcome.is_none());}
+            if action=="stale"{assert!(!app.last_layout.utc_visible&&app.last_layout.utc_start.is_none()&&app.utc_pilot.is_none());}
+            assert_eq!(rows(&home,"native-one"),before);assert_eq!(ep.count(),1);
+            let conn=rusqlite::Connection::open(home.path().join("sessions.db")).unwrap();
+            assert_eq!(conn.query_row("SELECT COUNT(*) FROM nero_native_turn_claims",[],|row|row.get::<_,i64>(0)).unwrap(),0);
+            assert!(app.can_rename());
+        }
+    }
+    #[test]
+    fn desktop_utc_app_close_joins_blocked_request_and_releases_claim(){
+        let ep=Endpoint::new(Mode::UtcBlocked);
+        let home=utc_home(&ep);let before=rows(&home,"native-one");
+        let mut app=Desktop::from_store(Store::new(home.path().to_path_buf()));app.select("native-one");
+        let ctx=Context::default();paint(&mut app,&ctx,vec![]);
+        let start=app.last_layout.utc_start.unwrap();click(&mut app,&ctx,start);ep.wait_for_request();
+        drop(app); // synchronous cancellation and join, not detached execution
+        ep.finish();
+        assert_eq!(rows(&home,"native-one"),before);assert_eq!(ep.count(),1);
+        let conn=rusqlite::Connection::open(home.path().join("sessions.db")).unwrap();
+        assert_eq!(conn.query_row("SELECT COUNT(*) FROM nero_native_turn_claims",[],|row|row.get::<_,i64>(0)).unwrap(),0);
+    }
+
+    #[test]
+    fn desktop_utc_stale_profile_hides_card_and_clears_ephemeral_result(){
+        let ep=Endpoint::new(Mode::UtcProposal);
+        let home=utc_home(&ep);
+        let mut app=Desktop::from_store(Store::new(home.path().to_path_buf()));app.select("native-one");
+        let ctx=Context::default();paint(&mut app,&ctx,vec![]);
+        assert!(app.last_layout.utc_visible&&app.last_layout.utc_start.is_some());
+        // Real successful pilot, then make the loaded private stamp stale.
+        let start=app.last_layout.utc_start.unwrap();click(&mut app,&ctx,start);ep.wait_for_request();
+        await_utc_review(&mut app,&ctx);
+        let approve=app.last_layout.utc_approve.unwrap();click(&mut app,&ctx,approve);
+        await_utc_close(&mut app,&ctx);
+        assert!(app.last_layout.utc_captured);
+        let before=rows(&home,"native-one");
+        let config=home.path().join("config.yaml");
+        let updated=std::fs::read_to_string(&config).unwrap()+"\n";
+        nero_config::private_file::write_private_file(&config,updated.as_bytes()).unwrap();
+        paint(&mut app,&ctx,vec![]);
+        assert!(!app.last_layout.utc_visible&&app.last_layout.utc_start.is_none()&&!app.last_layout.utc_captured);
+        assert!(app.utc_pilot.is_none()&&app.utc_outcome.is_none()&&!app.can_start_utc());
+        app.start_utc(&ctx);paint(&mut app,&ctx,vec![]);
+        assert_eq!(ep.count(),1);assert_eq!(rows(&home,"native-one"),before);
+        // Even an eligible profile that has never clicked Start is hidden
+        // immediately on a stale metadata stamp, without calling a provider.
+        let idle=utc_home(&ep);
+        app.set_store(Store::new(idle.path().to_path_buf()));app.select("native-one");paint(&mut app,&ctx,vec![]);
+        assert!(app.last_layout.utc_visible);
+        let path=idle.path().join("config.yaml");
+        let updated=std::fs::read_to_string(&path).unwrap()+"\n";
+        nero_config::private_file::write_private_file(&path,updated.as_bytes()).unwrap();
+        paint(&mut app,&ctx,vec![]);
+        assert!(!app.last_layout.utc_visible&&app.utc_pilot.is_none());
+        assert_eq!(ep.count(),1);
+    }
+
+    #[test]
+    fn desktop_utc_default_off_and_keyed_opt_in_have_no_launch(){
+        let ep=Endpoint::new(Mode::UtcProposal);
+        let home=home(&ep,"not opted in");
+        let mut app=Desktop::from_store(Store::new(home.path().to_path_buf()));app.select("native-one");
+        let ctx=Context::default();paint(&mut app,&ctx,vec![]);
+        assert!(!app.last_layout.utc_visible&&app.last_layout.utc_start.is_none());
+        let file=home.path().join("config.yaml");
+        let existing=std::fs::read_to_string(&file).unwrap();
+        nero_config::private_file::write_private_file(&file,format!("{existing}native_utc_pilot: true\n").as_bytes()).unwrap();
+        app.refresh();app.select("native-one");paint(&mut app,&ctx,vec![]);
+        assert!(!app.last_layout.utc_visible&&app.last_layout.utc_start.is_none());
+        assert_eq!(ep.count(),0);
     }
 
     #[test]

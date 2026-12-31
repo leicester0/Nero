@@ -228,7 +228,7 @@ impl ToolHandler for SkillManageHandler {
                     .map_err(|e| ToolError::ExecutionFailed(e.to_string()))?;
                 Ok(format!("Skill '{}' created successfully", name))
             }
-            "patch_description" => {
+            "patch_description" | "preview_description_patch" => {
                 let fields=params.as_object().ok_or_else(||ToolError::InvalidParams("Description patch arguments must be an object".into()))?;
                 if fields.keys().any(|k|!matches!(k.as_str(),"action"|"name"|"expected_revision"|"old_description"|"new_description")){
                     return Err(ToolError::InvalidParams("Only one reviewed existing description edit is supported".into()));
@@ -237,6 +237,11 @@ impl ToolHandler for SkillManageHandler {
                 let revision=params.get("expected_revision").and_then(Value::as_str).ok_or_else(||ToolError::InvalidParams("Review exact skill description and revision first".into()))?;
                 let old=params.get("old_description").and_then(Value::as_str).ok_or_else(||ToolError::InvalidParams("Missing old description".into()))?;
                 let new=params.get("new_description").and_then(Value::as_str).ok_or_else(||ToolError::InvalidParams("Missing new description".into()))?;
+                if action=="preview_description_patch"{
+                    let report=self.provider.preview_skill_description_patch(name,revision,old,new).await
+                        .map_err(|_|ToolError::ExecutionFailed("Reviewed description preview refused".into()))?;
+                    return Ok(report.to_string());
+                }
                 self.provider.patch_skill_description(name,revision,old,new).await.map_err(|_|ToolError::ExecutionFailed("Reviewed description patch refused".into()))?;
                 Ok(json!({"success":true,"message":"Reviewed skill description updated; body and other metadata unchanged."}).to_string())
             }
@@ -375,7 +380,7 @@ impl ToolHandler for SkillManageHandler {
                 }
                 Ok(format!("Installed {} built-in skills", created))
             }
-            other => Err(ToolError::InvalidParams(format!("Unknown action: '{}'. Use review_bundle_import/import_bundle/review_import/import_text/create/update/patch/patch_description/write_file/create_file/quarantine_file/delete/auto_create/self_improve/sync/install_builtins.", other))),
+            other => Err(ToolError::InvalidParams(format!("Unknown action: '{}'. Use review_bundle_import/import_bundle/review_import/import_text/create/update/patch/patch_description/preview_description_patch/write_file/create_file/quarantine_file/delete/auto_create/self_improve/sync/install_builtins.", other))),
         }
     }
 
@@ -384,7 +389,7 @@ impl ToolHandler for SkillManageHandler {
         props.insert("action".into(), json!({
             "type": "string",
             "description": "Action to perform",
-            "enum": ["review_bundle_import", "import_bundle", "review_import", "import_text", "create", "update", "patch", "patch_description", "write_file", "create_file", "quarantine_file", "delete", "auto_create", "self_improve", "sync", "install_builtins"]
+            "enum": ["review_bundle_import", "import_bundle", "review_import", "import_text", "create", "update", "patch", "patch_description", "preview_description_patch", "write_file", "create_file", "quarantine_file", "delete", "auto_create", "self_improve", "sync", "install_builtins"]
         }));
         props.insert(
             "name".into(),
@@ -412,8 +417,8 @@ impl ToolHandler for SkillManageHandler {
         props.insert("references".into(),json!({"type":"array","minItems":1,"maxItems":8,"description":"Explicit supplied direct lowercase references/*.md or *.txt text files cited in SKILL.md; no source paths, scripts or nested directories","items":{"type":"object","properties":{"file_path":{"type":"string"},"file_content":{"type":"string"}},"required":["file_path","file_content"],"additionalProperties":false}}));
         props.insert("review_token".into(),json!({"type":"string","description":"Fresh one-use token from reviewed skill_view create_file proposal or skill_manage review_import/review_bundle_import"}));
         props.insert("expected_revision".into(),json!({"type":"string","description":"Exact revision from skill_view for patch/write_file; quarantine_file requires quarantine_revision from review_quarantine"}));
-        props.insert("old_description".into(),json!({"type":"string","description":"Exact current reviewed description; patch_description only"}));
-        props.insert("new_description".into(),json!({"type":"string","description":"New safe description, 1–60 characters; patch_description only"}));
+        props.insert("old_description".into(),json!({"type":"string","description":"Exact current reviewed description; patch_description or preview_description_patch only"}));
+        props.insert("new_description".into(),json!({"type":"string","description":"New safe description, 1–60 characters; patch_description or preview_description_patch only"}));
         props.insert("old_string".into(),json!({"type":"string","description":"Unique exact existing body text; required for patch"}));
         props.insert("new_string".into(),json!({"type":"string","description":"Replacement body text; required for patch, may be empty"}));
         props.insert(

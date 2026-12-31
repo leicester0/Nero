@@ -51,6 +51,9 @@ pub trait SkillStore: Send + Sync {
     async fn review_description(&self,_skill:&Skill,_revision:&str)->Result<(),SkillError>{
         Err(SkillError::GuardViolation("Reviewed description unavailable".into()))
     }
+    async fn preview_description_patch(&self,_skill:&Skill,_revision:&str,_old:&str,_new:&str)->Result<serde_json::Value,SkillError>{
+        Err(SkillError::GuardViolation("Reviewed description patch preview unavailable".into()))
+    }
     async fn compare_description(&self,_skill:&Skill,_revision:&str,_old:&str,_new:&str)->Result<(),SkillError>{
         Err(SkillError::GuardViolation("Reviewed description patch unavailable".into()))
     }
@@ -491,6 +494,10 @@ impl SkillStore for FileSkillStore {
     async fn review_description(&self,skill:&Skill,revision:&str)->Result<(),SkillError>{
         #[cfg(unix)] {self.supporting_description_review(skill,revision).await}
         #[cfg(not(unix))] {let _=(skill,revision);Err(SkillError::GuardViolation("Reviewed description unavailable".into()))}
+    }
+    async fn preview_description_patch(&self,skill:&Skill,revision:&str,old:&str,new:&str)->Result<serde_json::Value,SkillError>{
+        #[cfg(unix)] {self.supporting_description_preview(skill,revision,old,new).await}
+        #[cfg(not(unix))] {let _=(skill,revision,old,new);Err(SkillError::GuardViolation("Reviewed description patch preview unavailable".into()))}
     }
     async fn compare_description(&self,skill:&Skill,revision:&str,old:&str,new:&str)->Result<(),SkillError>{
         #[cfg(unix)] {self.supporting_description_patch(skill,revision,old,new).await}

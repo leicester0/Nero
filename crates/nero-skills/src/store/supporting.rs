@@ -426,6 +426,37 @@ impl FileSkillStore {
         self.verify_support_skill(&relative,revision)?;
         Ok(())
     }
+    /// Read the exact reviewed current private text and evaluate the actual
+    /// scalar edit in memory; no locks created or file mutation. The preview
+    /// deliberately applies the smaller 64 KiB portable text bound.
+    pub(super) async fn supporting_description_preview(
+        &self,skill:&Skill,revision:&str,old:&str,new:&str,
+    )->Result<serde_json::Value,SkillError>{
+        if skill.description.as_deref()!=Some(old) || !crate::description_patch::changed_description_ok(old,new){return Err(refusal());}
+        let (relative,root,device)=self.support_root(skill,revision).await?;
+        let root_meta=root.metadata()?;
+        let before=rfs::statat(&root,"SKILL.md",AtFlags::SYMLINK_NOFOLLOW).map_err(|_|refusal())?;
+        let bytes=read_text(&root,"SKILL.md",device)?;
+        if self.reviewed_revision(&relative,&bytes)?!=revision{return Err(refusal());}
+        let raw=std::str::from_utf8(&bytes).map_err(|_|refusal())?;
+        let proposed=crate::description_patch::replace_description(raw,old,new).ok_or_else(refusal)?;
+        if proposed.len()>MAX_TEXT{return Err(refusal());}
+        let report=crate::skill_lint::description_lint_delta(raw,&proposed).ok_or_else(refusal)?;
+        // Revalidate selected namespace, exact current bytes and owner-private
+        // directory identity. Still only an advisory snapshot, not a grant.
+        let (fresh_relative,fresh,fresh_device)=self.support_root(skill,revision).await?;
+        let fresh_meta=fresh.metadata()?;
+        if fresh_relative!=relative || fresh_device!=device ||
+            (root_meta.dev(),root_meta.ino())!=(fresh_meta.dev(),fresh_meta.ino()) ||
+            read_text(&fresh,"SKILL.md",device)?!=bytes{return Err(refusal());}
+        let after=rfs::statat(&fresh,"SKILL.md",AtFlags::SYMLINK_NOFOLLOW).map_err(|_|refusal())?;
+        if before.st_dev!=after.st_dev || before.st_ino!=after.st_ino || before.st_mode!=after.st_mode ||
+            before.st_uid!=after.st_uid || before.st_nlink!=1 || after.st_nlink!=1 ||
+            before.st_size!=after.st_size || before.st_ctime!=after.st_ctime || before.st_ctime_nsec!=after.st_ctime_nsec {
+            return Err(refusal());
+        }
+        Ok(report)
+    }
     pub(super) async fn supporting_description_patch(
         &self,skill:&Skill,revision:&str,old:&str,new:&str,
     )->Result<(),SkillError>{

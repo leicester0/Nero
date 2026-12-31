@@ -2532,6 +2532,7 @@ dependencies = [
 name = "nero-desktop"
 version = "0.1.1"
 dependencies = [
+ "chrono",
  "eframe",
  "nero-agent",
  "nero-config",

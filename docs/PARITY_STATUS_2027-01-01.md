@@ -1,8 +1,8 @@
 # Nero parity and acceptance matrix
 
-**As of 1 January 2027, approximately 03:30 NZ time.** Source matrix initially
+**As of 1 January 2027, approximately 03:52 NZ time.** Source matrix initially
 reviewed at native `91cecf4c262068af43ee0b05ec6f40d6b7032205` and updated against
-latest internal `8583eabe3bb74f5c944d53ae64866d571895180e`; behavioral reference pinned to `fc21b1988dfb20325014cc473c25430d595da5c1` (see
+latest internal `a848a596c3c7cf8bd5994be2f76f89ee3adfcc93`; behavioral reference pinned to `fc21b1988dfb20325014cc473c25430d595da5c1` (see
 [`PROVENANCE.md`](../PROVENANCE.md) for upstream attribution). This is a
 source-grounded gap review, not a declaration of full conversion. A Rust
 module, feature flag, stub, copied UI file or passing fixture is not evidence
@@ -115,9 +115,30 @@ Local acceptance = actual isolated Mac/platform testing still required.
   Independent audit verified all 633 tracked files. Ordinary native text
   mode remains tool-free; no live external integration or Mac acceptance.
 
+- **Published fifteenth `54d3aad`: 1,782 passed, 0 failed, 5 ignored**
+  (82 result rows); both native builds and actual setup, loopback, candidate
+  and SSE executable smoke passed. Portable skills may contain explicitly
+  reviewed bounded supplied reference-only text bundles (up to eight
+  references), with atomic no-clobber publication and owned stage cancellation
+  cleanup. Crash/private scratch recovery remains separate. Both native UIs
+  can separately review only an admitted selected skill's exact description.
+  A default-off strict local UTC controller was tested against synthetic
+  loopback proposals, owner approval and real UTC reads but had no route.
+- **Published sixteenth `d6d710a`: 1,789 passed, 0 failed, 5 ignored** (83
+  result rows), both native builds and actual executable/setup/loopback/
+  candidate/SSE tests passed. The actual CLI server was also tested with the
+  local UTC pilot OFF (no requests) and explicitly ON (one fixed synthetic
+  loopback question, exact one-use owner confirmation, actual UTC clock read,
+  no forwarding or history mutation, replay and cross-origin refusal).
+  Dedicated web link is only eligible under strict verified selected local
+  configuration. Desktop UTC interaction and general native agent tools are
+  not yet enabled. Actual browser disconnect timing and live provider/worker
+  isolation are not established; bounded request/review expiry and explicit
+  cancellation are verified. Source-only audit verified all 637 files.
+
 ## Capability matrix
 
-| User goal / upstream reference anchor | Native evidence at 91cecf4, updated through internal 8583eab | Remaining limitation / acceptance gate |
+| User goal / upstream reference anchor | Native evidence at 91cecf4, updated through internal a848a59 | Remaining limitation / acceptance gate |
 |---|---|---|
 | **Persistent memory and personal context** — upstream `agent/memory_manager.py`, `agent/memory_provider.py`, `tools/memory_tool_store.py` | **Native-tested (bounded local subset):** `nero-config/src/curated_memory.rs`, `nero-tools/src/backends/memory.rs`, agent prompt/session/lineage code implement curated memory reads, edits, persistence and recognized-secret refusal; recorded config/prompt/snapshot/tool/child tests. | **Partial:** several `nero-agent/src/memory_plugins/*` implementations explicitly contain placeholders for real external calls. Full upstream background learning, retrieval, multi-provider synchronization and compatibility with the existing operator's installed memory extensions are not established. Verify restart, profile isolation, removal and durable updates on Mac; separately approve any real remote memory provider. |
 | **Reusable skills, evolving reports and plugins** — upstream `tools/skill_manager_tool.py`, `tools/skills_guard.py`, `tools/skills_hub_install.py` and plugin lifecycle | **Native-tested subset:** `nero-skills/src/{guard,store,patch,support_path}.rs` and agent skill policy; selected-profile admission/settings, exact approved body revisions, scoped supporting text read/create/update/quarantine and safety regression. Native skills suite 60 passes in the earlier focused run; internal 60a5304 adds reviewed, redacted compatibility metadata (63 skills + 7 approval tests passed). | **Partial/unknown:** reviewed compatibility summaries report requirements/metadata without executing scripts or revealing secrets. Generic plugin interfaces and skill management are not proof that existing custom memory/reporting/coding extensions or upstream automatic skill evolution install and behave identically. Test a portable skill and each required local extension on an isolated profile, including restart, permission denial, upgrade and reproducible reports; external plugin calls need their own security acceptance. |

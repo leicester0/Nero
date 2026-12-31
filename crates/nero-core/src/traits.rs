@@ -210,6 +210,9 @@ pub trait SkillProvider: Send + Sync {
     async fn review_skill_description(&self,_name:&str)->Result<serde_json::Value,AgentError>{
         Err(AgentError::Config("Reviewed skill description unavailable".into()))
     }
+    async fn preview_skill_description_patch(&self,_name:&str,_revision:&str,_old:&str,_new:&str)->Result<serde_json::Value,AgentError>{
+        Err(AgentError::Config("Reviewed description patch preview unavailable".into()))
+    }
     async fn patch_skill_description(&self,_name:&str,_revision:&str,_old:&str,_new:&str)->Result<(),AgentError>{
         Err(AgentError::Config("Reviewed skill description patch unavailable".into()))
     }

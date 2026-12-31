@@ -52,7 +52,7 @@ fn body_rules(body:&str,findings:&mut Findings){
     }
 }
 
-pub(crate) fn lint_report(raw:&str)->Option<serde_json::Value>{
+fn collect_findings(raw:&str)->Option<Findings>{
     // The same fixed reviewed LF-only header bound as compatibility report.
     let (header,body)=raw.strip_prefix("---\n")?.split_once("\n---\n")?;
     if header.len()>16*1024 || header.contains('\r') || raw.len()>crate::patch::MAX_SKILL_BYTES{return None;}
@@ -82,6 +82,11 @@ pub(crate) fn lint_report(raw:&str)->Option<serde_json::Value>{
         }
     }
     body_rules(body,&mut findings);
+    Some(findings)
+}
+
+pub(crate) fn lint_report(raw:&str)->Option<serde_json::Value>{
+    let findings=collect_findings(raw)?;
     let total:usize=findings.values().sum();
     let rows:Vec<_>=findings.into_iter().map(|((rule,severity),count)|serde_json::json!({"rule":rule,"severity":severity,"count":count})).collect();
     Some(serde_json::json!({
@@ -91,6 +96,28 @@ pub(crate) fn lint_report(raw:&str)->Option<serde_json::Value>{
         "body_budget_chars":BODY_BUDGET,
         "findings":rows,
         "limitations":"No safety verdict, attached file review, execution, compatibility guarantee or automatic edits.",
+    }))
+}
+
+/// Compare only the fixed rule counts. Do not return source, snippets, dynamic
+/// labels, filenames, revisions or a safety/compatibility verdict.
+pub(crate) fn description_lint_delta(before:&str,after:&str)->Option<serde_json::Value>{
+    let old=collect_findings(before)?;
+    let new=collect_findings(after)?;
+    let keys:std::collections::BTreeSet<_>=old.keys().chain(new.keys()).collect();
+    let rows:Vec<_>=keys.into_iter().map(|key|{
+        let (rule,severity)=*key;
+        let a=old.get(key).copied().unwrap_or_default();
+        let b=new.get(key).copied().unwrap_or_default();
+        serde_json::json!({"rule":rule,"severity":severity,"before":a,"after":b})
+    }).collect();
+    Some(serde_json::json!({
+        "scope":"advisory_description_patch_preview",
+        "proposal_only":true,
+        "before_finding_count":old.values().sum::<usize>(),
+        "after_finding_count":new.values().sum::<usize>(),
+        "findings":rows,
+        "limitations":"Source-only count comparison; no edit, authorization, attached-file review, execution, safety verdict or compatibility guarantee."
     }))
 }
 
