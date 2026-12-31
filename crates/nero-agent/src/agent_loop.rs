@@ -4672,6 +4672,18 @@ impl AgentLoop {
                 continue;
             }
             if tc.function.name == "delegate_task" {
+                // A provider response reports usage only after inference.
+                // Without an authoritative upper bound, even one child could
+                // exceed a monetary cap. Neither model arguments nor a host
+                // tool approval can override this independent budget floor.
+                // Check before either the orchestrator or registry handler.
+                if self.config.max_cost_usd.is_some() || parent_budget_remaining_usd.is_some() {
+                    orchestrated.push(ToolResult::err(
+                        &tc.id,
+                        crate::sub_agent_orchestrator::DELEGATE_BUDGET_REFUSAL,
+                    ));
+                    continue;
+                }
                 if current_delegate_depth >= max_delegate_depth {
                     orchestrated.push(ToolResult::err(&tc.id, "Delegation depth limit reached."));
                     continue;
@@ -4684,9 +4696,6 @@ impl AgentLoop {
                 );
                 obj.insert("max_depth".into(), Value::from(max_delegate_depth));
                 obj.remove("parent_budget_remaining_usd");
-                if let Some(remaining) = parent_budget_remaining_usd {
-                    obj.insert("parent_budget_remaining_usd".into(), Value::from(remaining));
-                }
                 if !params
                     .get("task")
                     .and_then(Value::as_str)

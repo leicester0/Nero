@@ -78,6 +78,15 @@ Portable memory import preview validates only explicitly supplied text and
 returns entry and budget counts without reading or modifying saved notes.
 Actual additions require a separate approval of the existing atomic batch.
 
+Text-only child delegation requires an exact trusted host approval. A
+configured monetary cap (or a trusted remaining monetary cap) now refuses
+child dispatch because the provider contract cannot reserve an authoritative
+upper cost for a child request. Uncapped approved children remain text-only
+and sequential. Their provider-reported usage is separate from parent
+estimates; missing child usage is unknown, not zero. Neither the parent
+estimate nor this child guard is a whole-session billing guarantee. Actual
+parallel isolated workers remain subject to the separate engine acceptance.
+
 The retained JS/TS UI and SDK references are separate from the native Rust
 runtime.
 

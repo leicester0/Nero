@@ -693,3 +693,129 @@ async fn reviewed_memory_patch_actual_host_grant_pins_full_entry(){
     assert_eq!(memory.read_prompt(Target::Memory).unwrap(),["New durable note."]);
 
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn delegate_monetary_cap_refuses_before_every_dispatch_path() {
+    use nero_agent::sub_agent_orchestrator::SubAgentOrchestrator;
+    use std::os::unix::fs::PermissionsExt;
+
+    for streaming in [false, true] {
+        for attach_orchestrator in [false, true] {
+            let home = tempfile::Builder::new()
+                .permissions(std::fs::Permissions::from_mode(0o700))
+                .tempdir()
+                .unwrap();
+            // Even a stale uncapped orchestrator or a registered fallback
+            // handler must not dispatch once an explicit parent cap is set.
+            let args = json!({"task":"fixture","parent_budget_remaining_usd":null,"approved":true});
+            let mut registry = ToolRegistry::new();
+            let handler_calls = Arc::new(AtomicUsize::new(0));
+            let count = handler_calls.clone();
+            registry.register(
+                "delegate_task",
+                ToolSchema::new("delegate_task", "fixture", JsonSchema::new("object")),
+                Arc::new(move |_| {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    Ok("unexpected".into())
+                }),
+            );
+            let provider = Arc::new(FixtureProvider {
+                requests: vec![call("delegate_task", &args)],
+                calls: AtomicUsize::new(0),
+            });
+            let approval_calls = Arc::new(AtomicUsize::new(0));
+            let count = approval_calls.clone();
+            let callback: ApprovalCallback = Arc::new(move |request| {
+                count.fetch_add(1, Ordering::SeqCst);
+                Some(ApprovalGrant::for_request(request))
+            });
+            let config = AgentConfig {
+                model: "fixture".into(),
+                session_id: Some(SESSION.into()),
+                background_review_enabled: false,
+                background_review_metrics_enabled: false,
+                rollback_on_tool_error_threshold: 0,
+                max_turns: 4,
+                ..Default::default()
+            };
+            let mut agent = AgentLoop::new(config, Arc::new(registry), provider.clone())
+                .with_approval_callback(callback);
+            if attach_orchestrator {
+                let orch = Arc::new(SubAgentOrchestrator::from_parent(&agent, home.path().into()));
+                agent = agent.with_sub_agent_orchestrator(orch);
+            }
+            agent.config.max_cost_usd = Some(1.0);
+            let messages = vec![Message::user("synthetic fixture")];
+            let result = if streaming {
+                agent.run_stream(messages, None, Some(Box::new(|_| {}))).await
+            } else {
+                agent.run(messages, None).await
+            }.unwrap();
+            assert!(tool_output(&result).contains("monetary cap is set"));
+            assert_eq!(provider.calls.load(Ordering::SeqCst), 2, "parent requests only");
+            assert_eq!(handler_calls.load(Ordering::SeqCst), 0);
+            assert_eq!(approval_calls.load(Ordering::SeqCst), 0);
+            assert!(!home.path().join("subagents").exists());
+        }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn uncapped_delegate_still_requires_trusted_review_and_reports_unknown_usage() {
+    use nero_agent::sub_agent_orchestrator::SubAgentOrchestrator;
+    use std::os::unix::fs::PermissionsExt;
+    for approved in [false, true] {
+        let home = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        let mut registry = ToolRegistry::new();
+        registry.register(
+            "delegate_task",
+            ToolSchema::new("delegate_task", "fixture", JsonSchema::new("object")),
+            Arc::new(|_| panic!("orchestrated child must not invoke fallback handler")),
+        );
+        let provider = Arc::new(FixtureProvider {
+            requests: vec![call("delegate_task", &json!({"task":"fixture"}))],
+            calls: AtomicUsize::new(0),
+        });
+        let config = AgentConfig {
+            model: "fixture".into(),
+            session_id: Some(SESSION.into()),
+            background_review_enabled: false,
+            background_review_metrics_enabled: false,
+            rollback_on_tool_error_threshold: 0,
+            max_turns: 4,
+            ..Default::default()
+        };
+        let mut agent = AgentLoop::new(config, Arc::new(registry), provider.clone());
+        let orch = Arc::new(SubAgentOrchestrator::from_parent(&agent, home.path().into()));
+        agent = agent.with_sub_agent_orchestrator(orch);
+        if approved {
+            agent = agent.with_approval_callback(Arc::new(|request|
+                (request.session_id == SESSION && request.call_id == CALL
+                    && request.tool_name == "delegate_task"
+                    && request.arguments["task"] == "fixture"
+                    && request.arguments.get("parent_budget_remaining_usd").is_none())
+                    .then(|| ApprovalGrant::for_request(request))
+            ));
+        }
+        let result = agent.run(vec![Message::user("synthetic fixture")], None).await.unwrap();
+        let output = tool_output(&result);
+        if approved {
+            let child: Value = serde_json::from_str(&output).unwrap();
+            assert_eq!(child["status"], "completed");
+            assert_eq!(child["execution_authorized"], false);
+            assert_eq!(child["usage_scope"], "provider_reported_child_only");
+            assert_eq!(child["parent_session_usage_includes_child"], false);
+            assert!(child["usage"].is_null());
+            assert_eq!(provider.calls.load(Ordering::SeqCst), 3);
+        } else {
+            assert!(output.contains("Approval required"));
+            assert_eq!(provider.calls.load(Ordering::SeqCst), 2);
+            assert!(!home.path().join("subagents").exists());
+        }
+    }
+}

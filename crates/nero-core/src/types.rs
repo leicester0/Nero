@@ -273,12 +273,15 @@ pub struct AgentResult {
     pub total_turns: u32,
     #[serde(default)]
     pub tool_errors: Vec<ToolErrorRecord>,
+    /// Direct loop provider usage, excluding separate delegated requests.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<UsageStats>,
     /// Set when the loop stopped due to [`crate::AgentError::Interrupted`] (Python parity).
     #[serde(default, skip_serializing_if = "is_false")]
     pub interrupted: bool,
-    /// Estimated session spend in USD when cost tracking is active.
+    /// Estimated direct loop spend in USD when cost tracking is active.
+    /// Not a billing total: delegated provider requests are reported separately
+    /// and missing provider usage/cost cannot be treated as zero.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_cost_usd: Option<f64>,
     /// Hook / plugin parity: `on_session_start` ran this run (new session, not restored prompt).

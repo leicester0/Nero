@@ -6,6 +6,11 @@
 //! The provider future is owned by the current call: timeout/cancellation
 //! drops it rather than detaching a Tokio child task. No spawned watcher is
 //! left behind. This is not a sandbox or independent employee worker.
+//! Any explicit monetary cap refuses a child request before dispatch; the
+//! provider interface has no authoritative reservation contract. This is a
+//! child-only guard, not a hard monetary cap for ordinary parent inference.
+//! Child usage is provider reported and does not form part of parent totals.
+//! Missing or interrupted usage does not establish that no charge occurred.
 
 use std::future::Future;
 use std::path::PathBuf;
@@ -34,6 +39,8 @@ const MAX_TASK_BYTES: usize = 32 * 1024;
 const MAX_CONTEXT_BYTES: usize = 64 * 1024;
 const MAX_RESULT_BYTES: usize = 64 * 1024;
 const MAX_COMPLETION_TOKENS: u32 = 2048;
+pub(crate) const DELEGATE_BUDGET_REFUSAL: &str =
+    "Text-only delegation is unavailable when a monetary cap is set: the provider cannot reserve an authoritative maximum cost before dispatch.";
 
 /// Lineage record persisted to disk for each spawned sub-agent.
 ///
@@ -99,7 +106,8 @@ pub struct SubAgentRequest {
     pub child_depth: u32,
     /// Propagated max depth for lineage / bookkeeping.
     pub max_depth: u32,
-    /// Parent budget remaining (USD) — exposed to the child for cost awareness.
+    /// Host-provided remaining monetary cap; any value refuses delegation
+    /// until authoritative provider cost reservations are supported.
     pub parent_budget_remaining_usd: Option<f64>,
 }
 
@@ -251,6 +259,10 @@ impl SubAgentOrchestrator {
                     "total_turns": result.total_turns,
                     "finished_naturally": result.finished_naturally,
                     "result": final_text,
+                    // No authoritative billing or aggregate parent accounting.
+                    // Missing provider usage remains unknown, never zero.
+                    "usage_scope": "provider_reported_child_only",
+                    "parent_session_usage_includes_child": false,
                     "usage": result.usage.as_ref().map(|u| json!({
                         "prompt_tokens": u.prompt_tokens,
                         "completion_tokens": u.completion_tokens,
@@ -266,7 +278,9 @@ impl SubAgentOrchestrator {
                 let status = match &e {
                     SubAgentError::Timeout => SubAgentStatus::Timeout,
                     SubAgentError::Cancelled => SubAgentStatus::Cancelled,
-                    SubAgentError::Provider | SubAgentError::Restricted => SubAgentStatus::Failed,
+                    SubAgentError::Provider
+                    | SubAgentError::Restricted
+                    | SubAgentError::BudgetRestricted => SubAgentStatus::Failed,
                 };
                 lineage.status = status;
                 lineage.error = Some(e.to_string());
@@ -286,6 +300,9 @@ impl SubAgentOrchestrator {
                     "mode": "text_only",
                     "execution_authorized": false,
                     "error": e.to_string(),
+                    "usage": null,
+                    "usage_scope": "provider_reported_child_only",
+                    "parent_session_usage_includes_child": false,
                     "depth": req.child_depth,
                     "max_depth": req.max_depth,
                 })
@@ -296,6 +313,12 @@ impl SubAgentOrchestrator {
 
     fn validate_request(&self, req: &SubAgentRequest) -> Result<(), SubAgentError> {
         let parent = &self.cfg.parent_config;
+        // LlmProvider has no preflight quote/reservation contract. Refuse any
+        // explicit cap, including positive, exhausted, or invalid values.
+        // Protect direct invocation as well as the parent AgentLoop gate.
+        if parent.max_cost_usd.is_some() || req.parent_budget_remaining_usd.is_some() {
+            return Err(SubAgentError::BudgetRestricted);
+        }
         // No process-capable route and no model-directed provider/model swap.
         let process_route = parent.acp_command.is_some()
             || !parent.acp_args.is_empty()
@@ -324,10 +347,6 @@ impl SubAgentOrchestrator {
             || parent.model.trim().is_empty()
             || parent.max_turns == 0
             || parent.max_tokens == Some(0)
-            || [parent.max_cost_usd, req.parent_budget_remaining_usd]
-                .into_iter()
-                .flatten()
-                .any(|b| !b.is_finite() || b <= 0.0)
         {
             return Err(SubAgentError::Restricted);
         }
@@ -460,6 +479,7 @@ enum SubAgentError {
     Cancelled,
     Provider,
     Restricted,
+    BudgetRestricted,
 }
 
 impl std::fmt::Display for SubAgentError {
@@ -468,6 +488,7 @@ impl std::fmt::Display for SubAgentError {
             SubAgentError::Timeout => write!(f, "sub-agent timed out"),
             SubAgentError::Cancelled => write!(f, "sub-agent cancelled"),
             SubAgentError::Provider => write!(f, "text-only provider request failed"),
+            SubAgentError::BudgetRestricted => f.write_str(DELEGATE_BUDGET_REFUSAL),
             SubAgentError::Restricted => write!(
                 f,
                 "text-only delegation rejected: unsupported scope, capability, or response"
@@ -807,6 +828,41 @@ mod tests {
         }))
     }
     #[tokio::test]
+    async fn explicit_child_monetary_cap_refuses_before_provider_or_receipt() {
+        use std::sync::atomic::Ordering;
+        let temp = private_fixture();
+        let provider = observed_provider(temp.path().join("never-called"), Duration::ZERO, false);
+        for cap in [0.0, 1.0, -1.0, f64::NAN, f64::INFINITY] {
+            // Independently cover the configured parent cap and the trusted
+            // call-site remaining cap, including a positive remaining budget.
+            for configured in [true, false] {
+                let orch = Arc::new(SubAgentOrchestrator::new(SubAgentOrchestratorConfig {
+                    parent_config: AgentConfig {
+                        model: "fixture".into(),
+                        max_cost_usd: configured.then_some(cap),
+                        ..Default::default()
+                    },
+                    tool_registry: Arc::new(ToolRegistry::new()),
+                    llm_provider: provider.clone(),
+                    parent_interrupt: InterruptController::new(),
+                    nero_home: temp.path().into(),
+                    parent_session_id: None,
+                    timeout: Duration::from_secs(1),
+                }));
+                let mut request = fixture_request();
+                request.parent_budget_remaining_usd = (!configured).then_some(cap);
+                let result: Value = serde_json::from_str(&orch.execute(request).await).unwrap();
+                assert_eq!(result["status"], "failed");
+                assert_eq!(result["error"], DELEGATE_BUDGET_REFUSAL);
+                assert_eq!(result["execution_authorized"], false);
+                assert_eq!(provider.started.load(Ordering::SeqCst), 0);
+                assert!(!temp.path().join("subagents").exists());
+                assert!(!temp.path().join("never-called").exists());
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn timeout_drops_owned_provider_future_before_lineage_result_and_no_late_output() {
         use std::sync::atomic::Ordering;
         let temp = private_fixture();
@@ -921,6 +977,9 @@ mod tests {
         assert_eq!(result["execution_authorized"], false);
         assert_eq!(result["total_turns"], 1);
         assert_eq!(result["result"], "fixture findings");
+        assert_eq!(result["usage_scope"], "provider_reported_child_only");
+        assert_eq!(result["parent_session_usage_includes_child"], false);
+        assert!(result["usage"].is_null(), "missing usage must stay unknown");
         let record = temp
             .path()
             .join("subagents")
