@@ -8,7 +8,7 @@ use nero_agent::{
 use nero_cli::webhook_delivery::LocalWebhookReceivers;
 use nero_config::GatewayConfig;
 use nero_core::AgentError;
-use nero_cron::{CronRunner, CronScheduler, FileJobPersistence};
+use nero_cron::{CronRunner, CronScheduler, ProfileCronLease};
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
@@ -18,14 +18,10 @@ use std::{
 #[cfg(unix)]
 mod lease {
     use super::*;
-    use std::fs::{self, File, OpenOptions};
+    use std::fs::{self, OpenOptions};
     use std::io::Write;
-    use std::os::{
-        fd::AsRawFd,
-        unix::fs::{MetadataExt, OpenOptionsExt},
-    };
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
-    const LOCK_NAME: &str = "gateway.lock";
     const PID_NAME: &str = "gateway.pid";
     const CONTROL_NAME: &str = "gateway.control";
 
@@ -34,47 +30,9 @@ mod lease {
     }
 
     fn secure_owner(metadata: &fs::Metadata) -> bool {
-        metadata.uid() == unsafe { libc::geteuid() } && metadata.mode() & 0o022 == 0
-    }
-
-    fn prepare_home(home: &Path) -> Result<(), AgentError> {
-        fs::create_dir_all(home).map_err(io_error)?;
-        let m = fs::symlink_metadata(home).map_err(io_error)?;
-        if !m.is_dir() || m.file_type().is_symlink() || !secure_owner(&m) {
-            return Err(AgentError::Config("Gateway state directory must be owned, not symlinked, and not group/world-writable".into()));
-        }
-        Ok(())
-    }
-
-    fn open_lock(home: &Path) -> Result<File, AgentError> {
-        prepare_home(home)?;
-        let f = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(home.join(LOCK_NAME))
-            .map_err(io_error)?;
-        let m = f.metadata().map_err(io_error)?;
-        if !m.is_file() || !secure_owner(&m) {
-            return Err(AgentError::Config(
-                "Gateway lock has unsafe ownership/type".into(),
-            ));
-        }
-        Ok(f)
-    }
-
-    fn try_lock(f: &File) -> Result<bool, AgentError> {
-        if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-            return Ok(true);
-        }
-        let err = std::io::Error::last_os_error();
-        if err.kind() == std::io::ErrorKind::WouldBlock {
-            Ok(false)
-        } else {
-            Err(io_error(err))
-        }
+        metadata.uid() == unsafe { libc::geteuid() }
+            && metadata.mode() & 0o7777 == 0o600
+            && metadata.nlink() == 1
     }
 
     /// Read small owned regular state only. Reject symlinks and avoid
@@ -134,7 +92,7 @@ mod lease {
     pub struct GatewayLease {
         // The descriptor remains locked for the process lifetime; never
         // unlink the lock file (which could create a second lock inode).
-        _lock: File,
+        lock: Arc<ProfileCronLease>,
         home: PathBuf,
         token: String,
         pid: String,
@@ -142,12 +100,9 @@ mod lease {
 
     impl GatewayLease {
         pub fn acquire(home: &Path) -> Result<Self, AgentError> {
-            let lock = open_lock(home)?;
-            if !try_lock(&lock)? {
-                return Err(AgentError::Config(
-                    "Gateway worker is already running or its state lease is held.".into(),
-                ));
-            }
+            let lock = Arc::new(
+                ProfileCronLease::acquire(home).map_err(|e| AgentError::Config(e.to_string()))?,
+            );
 
             // Handle a stale PID only when no worker owns the lease and
             // the state files are regular/owned. Never signal any PID read
@@ -186,14 +141,21 @@ mod lease {
             let pid = std::process::id().to_string();
             create_owned(&control_path, &token)?;
             Ok(Self {
-                _lock: lock,
+                lock,
                 home: home.to_owned(),
                 token,
                 pid,
             })
         }
 
+        pub fn cron_lease(&self) -> Arc<ProfileCronLease> {
+            self.lock.clone()
+        }
+
         pub fn publish_ready(&self) -> Result<(), AgentError> {
+            self.lock
+                .verify()
+                .map_err(|e| AgentError::Config(e.to_string()))?;
             // A PID file denotes an already validated, signal-ready worker.
             create_owned(&self.home.join(PID_NAME), &self.pid)
         }
@@ -217,11 +179,7 @@ mod lease {
 
     /// Check the real lease, not the PID alone. No signal is sent by status.
     pub fn status(home: &Path) -> Result<Option<u32>, AgentError> {
-        if !home.join(LOCK_NAME).exists() {
-            return Ok(None);
-        }
-        let lock = open_lock(home)?;
-        if try_lock(&lock)? {
+        if !ProfileCronLease::held(home).map_err(|e| AgentError::Config(e.to_string()))? {
             return Ok(None);
         }
         Ok(read_owned(&home.join(PID_NAME))?
@@ -279,10 +237,15 @@ pub async fn run(home: PathBuf, config: GatewayConfig) -> Result<(), AgentError>
         CronRunner::new(provider, Arc::new(ToolRegistry::new()))
             .with_bound_model(provider_name, model_name),
     );
-    let persistence = Arc::new(FileJobPersistence::with_dir(home.join("cron")));
-    let mut scheduler = CronScheduler::new(persistence, runner);
+    let mut scheduler = CronScheduler::for_gateway(lease.cron_lease(), runner);
     scheduler
         .load_persisted_jobs()
+        .await
+        .map_err(|e| AgentError::Config(e.to_string()))?;
+    // The gateway lease is already owned; a prior Running record is now
+    // uncertain, not a due job. Do not auto-replay after process restart.
+    scheduler
+        .recover_interrupted_jobs_after_owner_restart()
         .await
         .map_err(|e| AgentError::Config(e.to_string()))?;
     let (tx, mut rx) = tokio::sync::broadcast::channel(64);

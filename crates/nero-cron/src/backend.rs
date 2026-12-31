@@ -82,7 +82,7 @@ impl CronjobBackend for ScheduledCronjobBackend {
     }
 
     async fn list(&self) -> Result<String, ToolError> {
-        let jobs = self.scheduler.list_jobs().await;
+        let jobs = self.scheduler.read_jobs().await.map_err(cron_err_to_tool)?;
         let rendered: Vec<_> = jobs
             .iter()
             .map(|j| {
@@ -115,10 +115,12 @@ impl CronjobBackend for ScheduledCronjobBackend {
     ) -> Result<String, ToolError> {
         let mut job = self
             .scheduler
-            .get_job(id)
+            .read_job(id)
             .await
+            .map_err(cron_err_to_tool)?
             .ok_or_else(|| ToolError::ExecutionFailed(format!("cron job not found: {}", id)))?;
 
+        let expected = job.clone();
         if let Some(s) = schedule {
             job.schedule = s.to_string();
         }
@@ -137,7 +139,7 @@ impl CronjobBackend for ScheduledCronjobBackend {
         }
 
         self.scheduler
-            .update_job(id, job)
+            .update_job_if_current(id, &expected, job)
             .await
             .map_err(cron_err_to_tool)?;
 

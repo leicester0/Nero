@@ -10,6 +10,7 @@ mod unix {
     use nero_cron::CronJob;
     use serde_json::json;
     use std::fs;
+    use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
     use std::process::{Command as SysCommand, Stdio};
     use std::thread;
@@ -19,6 +20,12 @@ mod unix {
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     const WEBHOOK_WAIT_SECS: u64 = 45;
+    fn private_tempdir() -> std::io::Result<tempfile::TempDir> {
+        tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()
+    }
+
     const READY_TIMEOUT: StdDuration = StdDuration::from_secs(45);
     const EXIT_TIMEOUT: StdDuration = StdDuration::from_secs(30);
 
@@ -98,10 +105,11 @@ mod unix {
             server
         });
 
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = private_tempdir().expect("tempdir");
         let home = dir.path();
         let cron_dir = home.join("cron");
         fs::create_dir_all(&cron_dir).expect("cron dir");
+        fs::set_permissions(&cron_dir, fs::Permissions::from_mode(0o700)).unwrap();
 
         let mut job = CronJob::new("0 * * * *", "e2e cron webhook probe");
         job.id = "e2e-gateway-webhook-job".to_string();
@@ -114,6 +122,11 @@ mod unix {
             job_json.as_bytes(),
         )
         .expect("write job json");
+        fs::set_permissions(
+            cron_dir.join(format!("{}.json", job.id)),
+            fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
 
         let hook_url = format!("{}/hook", mock.uri());
         let webhooks = json!({

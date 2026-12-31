@@ -2065,13 +2065,13 @@ async fn run_cron(
     prompt: Option<String>,
 ) -> Result<(), AgentError> {
     let data_dir = nero_state_root(&cli).join("cron");
-    std::fs::create_dir_all(&data_dir)
-        .map_err(|e| AgentError::Io(format!("cron dir {}: {}", data_dir.display(), e)))?;
+    // Independent mutations acquire the exact gateway lease before any
+    // private profile/cron state is created or refreshed.
     let sched = cron_scheduler_for_data_dir(data_dir.clone());
 
     match action.as_deref().unwrap_or("list") {
         "list" => {
-            let jobs = sched.list_jobs().await;
+            let jobs = sched.read_jobs().await.map_err(cron_cli_error)?;
             if jobs.is_empty() {
                 println!("(no cron jobs in {})", data_dir.display());
                 return Ok(());
@@ -2123,8 +2123,8 @@ async fn run_cron(
                 }
                 "history" => {
                     let job = sched
-                        .get_job(&jid)
-                        .await
+                        .read_job(&jid)
+                        .await.map_err(cron_cli_error)?
                         .ok_or_else(|| AgentError::Config(format!("unknown job id: {}", jid)))?;
                     let json = serde_json::to_string_pretty(&job)
                         .map_err(|e| AgentError::Config(e.to_string()))?;

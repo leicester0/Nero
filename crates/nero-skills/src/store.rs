@@ -24,6 +24,15 @@ pub trait SkillStore: Send + Sync {
     /// Persist a skill. Creates or overwrites.
     async fn save(&self, skill: &Skill) -> Result<(), SkillError>;
 
+    /// Inspect proposed import destination; no filesystem mutation.
+    async fn review_text_import(&self,_skill:&Skill,_raw:&str)->Result<String,SkillError>{
+        Err(SkillError::GuardViolation("Reviewed text skill import unavailable".into()))
+    }
+    /// Publish only a new private skill, no fallback to save/overwrite.
+    async fn commit_text_import(&self,_skill:&Skill,_raw:&str,_snapshot:&str)->Result<(),SkillError>{
+        Err(SkillError::GuardViolation("Reviewed text skill import unavailable".into()))
+    }
+
     /// Load a skill by name. Returns `None` if not found.
     async fn load(&self, name: &str) -> Result<Option<Skill>, SkillError>;
 
@@ -337,6 +346,15 @@ impl FileSkillStore {
 
 #[async_trait]
 impl SkillStore for FileSkillStore {
+    async fn review_text_import(&self,skill:&Skill,raw:&str)->Result<String,SkillError>{
+        #[cfg(any(target_os="linux",target_os="macos"))] {self.review_import_destination(skill,raw).await}
+        #[cfg(not(any(target_os="linux",target_os="macos")))] {let _=(skill,raw);Err(SkillError::GuardViolation("Atomic reviewed text import unavailable".into()))}
+    }
+    async fn commit_text_import(&self,skill:&Skill,raw:&str,snapshot:&str)->Result<(),SkillError>{
+        #[cfg(any(target_os="linux",target_os="macos"))] {self.publish_text_import(skill,raw,snapshot).await}
+        #[cfg(not(any(target_os="linux",target_os="macos")))] {let _=(skill,raw,snapshot);Err(SkillError::GuardViolation("Atomic reviewed text import unavailable".into()))}
+    }
+
     #[instrument(skip(self, skill), fields(name = %skill.name))]
     async fn save(&self, skill: &Skill) -> Result<(), SkillError> {
         let relative = self.skill_dir(&skill.name, skill.category.as_deref())?;

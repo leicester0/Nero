@@ -1,8 +1,8 @@
 //! Explicit owner-private selected-profile settings projection. This never
 //! loads dotenv/environment overrides, probes a provider, scans skill files,
 //! or exposes paths, credentials, raw config, prompts, or endpoint URLs.
-use crate::native_chat::{configured_native_route, profile_stamp};
-use nero_agent::session_scope::open_existing_http_db;
+use crate::native_chat::{configured_native_route, profile_stamp, ProfileStamp};
+use nero_agent::session_scope::{open_existing_http_db,SessionDbIdentity};
 use nero_config::{GatewayConfig, SkillsSettings};
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -85,7 +85,24 @@ fn safe_label(value: &str, configs: &[GatewayConfig]) -> Option<String> {
     Some(value.into())
 }
 
-fn read(home: &Path, loaded: Option<&GatewayConfig>) -> Result<NativeSettings, ()> {
+/// Shared ephemeral owner-private read. No stored config values leave this
+/// module; compatibility callers use the policy only within a scoped read.
+pub(crate) struct PrivateProfile {
+    pub(crate) stamp: ProfileStamp,
+    pub(crate) identity: SessionDbIdentity,
+    primary: Option<GatewayConfig>,
+    configs: Vec<GatewayConfig>,
+    pub(crate) skills: Option<SkillsSettings>,
+}
+impl PrivateProfile {
+    pub(crate) fn allowed_name(&self,name:&str)->bool {
+        safe_label(name,&self.configs).is_some() && self.skills.as_ref().is_some_and(|s|s.is_skill_enabled(name,Some("local")))
+    }
+    pub(crate) fn choices(&self)->Vec<String> {
+        self.skills.as_ref().map(|s|s.enabled.iter().filter(|n|self.allowed_name(n)).take(32).cloned().collect()).unwrap_or_default()
+    }
+}
+pub(crate) fn read_private_profile(home:&Path,loaded:Option<&GatewayConfig>)->Result<PrivateProfile,()> {
     let stamp = profile_stamp(home).map_err(|_| ())?;
     let (_, identity) = open_existing_http_db(home, false).map_err(|_| ())?;
     let mut policy = serde_json::json!({});
@@ -140,6 +157,13 @@ fn read(home: &Path, loaded: Option<&GatewayConfig>) -> Result<NativeSettings, (
         return Err(());
     }
 
+    let skills=serde_json::from_value::<SkillsSettings>(policy).ok().filter(|skills|
+        !policy_invalid && skills.policy_available && loaded.is_none_or(|c|c.skills==*skills));
+    Ok(PrivateProfile{stamp,identity,primary,configs:cfgs,skills})
+}
+
+fn read(home:&Path,loaded:Option<&GatewayConfig>)->Result<NativeSettings,()> {
+    let PrivateProfile{primary,configs:cfgs,skills,..}=read_private_profile(home,loaded)?;
     let mut summary = NativeSettings::unavailable();
     summary.model = "Not configured for native text".into();
     summary.provider = "Not configured".into();
@@ -166,13 +190,10 @@ fn read(home: &Path, loaded: Option<&GatewayConfig>) -> Result<NativeSettings, (
             }
         }
     }
-    let Ok(skills) = serde_json::from_value::<SkillsSettings>(policy) else {
-        return Ok(summary);
-    };
-    if policy_invalid || !skills.policy_available || loaded.is_some_and(|c| c.skills != skills) {
+    let Some(skills)=skills else {
         summary.policy_note="Saved skill policy invalid or differs from loaded web runtime. No effective entries displayed.";
         return Ok(summary);
-    }
+    };
     let mut candidates = BTreeSet::new();
     candidates.extend(skills.enabled.iter().map(String::as_str));
     candidates.extend(skills.disabled.iter().map(String::as_str));

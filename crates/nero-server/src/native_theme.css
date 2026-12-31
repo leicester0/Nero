@@ -292,3 +292,5 @@ nav .disabled-nav{display:flex;align-items:center;gap:8px;padding:5px 8px;min-he
 .native-rename summary:focus-visible,.native-rename button:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
 .native-rename form{display:flex;flex-wrap:wrap;align-items:center;gap:8px;padding:8px;border:1px solid var(--line);border-radius:10px}
 .native-rename form input:not([type=hidden]){min-width:120px;flex:1}
+
+.skill-compat form{display:flex;align-items:center;gap:8px;flex-wrap:wrap}.skill-compat input:not([type=hidden]){min-width:110px;flex:1}.compat-counts{font-size:13px;padding-left:18px}

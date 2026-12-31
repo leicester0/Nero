@@ -29,7 +29,10 @@ HTTP listener is loopback-only, even when an API key is configured. Bound
 requests require a direct loopback peer, canonical local Host and same-origin
 browser traffic; forwarding and cross-origin WebSocket upgrades are rejected.
 Remote listeners remain unavailable pending verified TLS and authentication.
-No automated hosting configuration is included.
+Legacy raw configuration/credential reveal requires an explicitly configured
+local bearer header (never a URL query); native redacted settings remain
+available on the local owner interface. No automated hosting configuration
+is included.
 
 ## Build
 

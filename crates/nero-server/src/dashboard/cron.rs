@@ -13,12 +13,32 @@ fn no_scheduler() -> HttpError {
     }
 }
 
+fn cron_error(error: nero_cron::CronError) -> HttpError {
+    use axum::http::StatusCode;
+    use nero_cron::CronError;
+    let status = match &error {
+        CronError::JobNotFound(_) => StatusCode::NOT_FOUND,
+        CronError::InvalidJob(_) => StatusCode::BAD_REQUEST,
+        CronError::OwnerBusy
+        | CronError::JobRunning(_)
+        | CronError::JobInterrupted(_)
+        | CronError::JobConflict
+        | CronError::JobAlreadyExists(_) => StatusCode::CONFLICT,
+        CronError::ManualUnavailable | CronError::OwnerRequired => StatusCode::SERVICE_UNAVAILABLE,
+        _ => StatusCode::SERVICE_UNAVAILABLE,
+    };
+    HttpError {
+        status,
+        message: error.to_string(),
+    }
+}
+
 /// GET /api/cron/jobs
 pub async fn list_jobs(
     State(state): State<HttpServerState>,
 ) -> Result<Json<Vec<CronJobResponse>>, HttpError> {
     let sched = state.cron_scheduler.as_ref().ok_or_else(no_scheduler)?;
-    let jobs = sched.list_jobs().await;
+    let jobs = sched.read_jobs().await.map_err(cron_error)?;
     Ok(Json(jobs.into_iter().map(into_cron_response).collect()))
 }
 
@@ -44,11 +64,13 @@ pub async fn create_job(
             platform: None,
         });
     }
-    let _id = sched.create_job(job.clone()).await.map_err(|e| HttpError {
-        status: axum::http::StatusCode::BAD_REQUEST,
-        message: e.to_string(),
-    })?;
-    Ok(Json(into_cron_response(job)))
+    let id = sched.create_job(job).await.map_err(cron_error)?;
+    let created = sched
+        .read_job(&id)
+        .await
+        .map_err(cron_error)?
+        .ok_or_else(|| cron_error(nero_cron::CronError::JobConflict))?;
+    Ok(Json(into_cron_response(created)))
 }
 
 /// POST /api/cron/jobs/{job_id}/pause
@@ -57,10 +79,7 @@ pub async fn pause_job(
     Path(job_id): Path<String>,
 ) -> Result<Json<OkResponse>, HttpError> {
     let sched = state.cron_scheduler.as_ref().ok_or_else(no_scheduler)?;
-    sched.pause_job(&job_id).await.map_err(|e| HttpError {
-        status: axum::http::StatusCode::NOT_FOUND,
-        message: e.to_string(),
-    })?;
+    sched.pause_job(&job_id).await.map_err(cron_error)?;
     Ok(Json(OkResponse { ok: true }))
 }
 
@@ -70,10 +89,7 @@ pub async fn resume_job(
     Path(job_id): Path<String>,
 ) -> Result<Json<OkResponse>, HttpError> {
     let sched = state.cron_scheduler.as_ref().ok_or_else(no_scheduler)?;
-    sched.resume_job(&job_id).await.map_err(|e| HttpError {
-        status: axum::http::StatusCode::NOT_FOUND,
-        message: e.to_string(),
-    })?;
+    sched.resume_job(&job_id).await.map_err(cron_error)?;
     Ok(Json(OkResponse { ok: true }))
 }
 
@@ -83,10 +99,7 @@ pub async fn trigger_job(
     Path(job_id): Path<String>,
 ) -> Result<Json<OkResponse>, HttpError> {
     let sched = state.cron_scheduler.as_ref().ok_or_else(no_scheduler)?;
-    sched.run_job(&job_id).await.map_err(|e| HttpError {
-        status: axum::http::StatusCode::NOT_FOUND,
-        message: e.to_string(),
-    })?;
+    sched.run_job(&job_id).await.map_err(cron_error)?;
     Ok(Json(OkResponse { ok: true }))
 }
 
@@ -96,10 +109,7 @@ pub async fn delete_job(
     Path(job_id): Path<String>,
 ) -> Result<Json<OkResponse>, HttpError> {
     let sched = state.cron_scheduler.as_ref().ok_or_else(no_scheduler)?;
-    sched.remove_job(&job_id).await.map_err(|e| HttpError {
-        status: axum::http::StatusCode::NOT_FOUND,
-        message: e.to_string(),
-    })?;
+    sched.remove_job(&job_id).await.map_err(cron_error)?;
     Ok(Json(OkResponse { ok: true }))
 }
 

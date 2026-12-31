@@ -12,12 +12,21 @@
 //! Provides a cron-based scheduler that can create, manage, persist, and
 //! execute recurring agent tasks. Jobs are defined by a cron expression
 //! schedule, an agent prompt, and optional skill/model/deliver configurations.
+//!
+//! A durable `running` record is a pre-dispatch claim, not a result. The
+//! exclusive native gateway owner marks surviving claims `interrupted` at
+//! restart without replaying them. An interrupted job requires explicit
+//! owner review/recreation; it cannot be resumed or manually triggered.
+//! This protects the single owned scheduler, not distributed exactly-once
+//! execution or external delivery guarantees.
 
 pub mod backend;
 pub mod cli_support;
 pub mod completion;
 pub mod job;
+pub mod owner_lease;
 pub mod persistence;
+pub use owner_lease::ProfileCronLease;
 pub mod runner;
 pub mod scheduler;
 

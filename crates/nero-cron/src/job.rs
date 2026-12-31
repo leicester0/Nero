@@ -20,6 +20,10 @@ pub enum JobStatus {
     Completed,
     /// Job failed during its last execution.
     Failed,
+    /// Durable in-flight claim persisted before dispatch. Never due.
+    Running,
+    /// Prior claim may have run; outcome uncertain. Never auto-retry.
+    Interrupted,
 }
 
 impl std::fmt::Display for JobStatus {
@@ -29,6 +33,8 @@ impl std::fmt::Display for JobStatus {
             JobStatus::Paused => write!(f, "paused"),
             JobStatus::Completed => write!(f, "completed"),
             JobStatus::Failed => write!(f, "failed"),
+            JobStatus::Running => write!(f, "running"),
+            JobStatus::Interrupted => write!(f, "interrupted"),
         }
     }
 }
@@ -250,7 +256,10 @@ impl CronJob {
 
     /// Check whether this job is due to run at the given time.
     pub fn is_due(&self, now: DateTime<Utc>) -> bool {
-        if self.status != JobStatus::Active {
+        if self.status != JobStatus::Active
+            || self.run_count == u32::MAX
+            || self.repeat.is_some_and(|repeat| self.run_count >= repeat)
+        {
             return false;
         }
         match self.next_run {
@@ -262,7 +271,7 @@ impl CronJob {
     /// Mark the job as having just been run: increment run_count, set last_run,
     /// and compute next_run. Returns false if the job has reached its repeat limit.
     pub fn mark_executed(&mut self, now: DateTime<Utc>) -> bool {
-        self.run_count += 1;
+        self.run_count = self.run_count.saturating_add(1);
         self.last_run = Some(now);
 
         // Check repeat limit
@@ -274,6 +283,11 @@ impl CronJob {
             }
         }
 
+        if self.run_count == u32::MAX {
+            self.status = JobStatus::Completed;
+            self.next_run = None;
+            return false;
+        }
         // Schedule next run
         self.next_run = self.compute_next_run(now);
         true

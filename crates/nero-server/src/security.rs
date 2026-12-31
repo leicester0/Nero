@@ -3,7 +3,7 @@
 //! peer and same-origin browser checks independently of credentials/CORS.
 //!
 //! Environment:
-//! - `NERO_HTTP_API_KEY` — if set, require `Authorization: Bearer <key>` for all routes except `/health`, and `/metrics` unless `NERO_HTTP_METRICS_REQUIRE_AUTH=1`.
+//! - `NERO_HTTP_API_KEY` — if set, require `Authorization: Bearer <key>` for all routes except `/health`, and `/metrics` unless `NERO_HTTP_METRICS_REQUIRE_AUTH=1`. Raw owner config GET/reveal explicitly requires a configured header key even on loopback.
 //! - `NERO_HTTP_ALLOWED_IPS` — comma-separated client IPs (e.g. `127.0.0.1,::1`). When non-empty, only these IPs may access routes other than `/health` (metrics follow the same rule unless exempt below).
 //! - `NERO_HTTP_RATE_LIMIT_PER_MINUTE` — max requests per client IP per rolling 60s window (0 = disabled).
 //! - `NERO_HTTP_METRICS_REQUIRE_AUTH` — set to `1` to protect `/metrics` with the same Bearer rules.
@@ -389,6 +389,25 @@ pub async fn request_guard(
         return (StatusCode::FORBIDDEN, "client IP not in allowlist").into_response();
     }
 
+    let raw_secret_read = (matches!(path, "/api/config" | "/api/config/raw")
+        && (req.method() == axum::http::Method::GET || req.method() == axum::http::Method::HEAD))
+        || (path == "/api/env/reveal" && req.method() == axum::http::Method::POST);
+    // Loopback prevents remote/rebinding access, but an untrusted local
+    // process can still reach an optional-key listener. Raw configuration
+    // and credential reveal explicitly require a configured header bearer.
+    if raw_secret_read
+        && security
+            .api_key
+            .as_ref()
+            .is_none_or(|key| key.trim().is_empty())
+    {
+        nero_telemetry::record_http_reject();
+        return (
+            StatusCode::UNAUTHORIZED,
+            "Raw owner configuration requires a configured local Authorization: Bearer key",
+        )
+            .into_response();
+    }
     if let Some(key) = security.api_key.as_ref() {
         let header_token = req
             .headers()
@@ -397,7 +416,13 @@ pub async fn request_guard(
             .and_then(|s| s.strip_prefix("Bearer ").map(str::trim));
         let token = header_token
             .map(std::string::ToString::to_string)
-            .or_else(|| query_bearer_token(&req));
+            .or_else(|| {
+                if raw_secret_read {
+                    None
+                } else {
+                    query_bearer_token(&req)
+                }
+            });
         let ok = token.as_deref() == Some(key.as_ref());
         if !ok {
             nero_telemetry::record_http_reject();
@@ -415,7 +440,14 @@ pub async fn request_guard(
         return (StatusCode::TOO_MANY_REQUESTS, "rate limit exceeded").into_response();
     }
 
-    next.run(req).await
+    let mut response = next.run(req).await;
+    if raw_secret_read {
+        response.headers_mut().insert(
+            header::CACHE_CONTROL,
+            axum::http::HeaderValue::from_static("no-store"),
+        );
+    }
+    response
 }
 
 #[cfg(test)]

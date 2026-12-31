@@ -161,7 +161,7 @@ export const api = {
   },
 
   // Cron jobs
-  getCronJobs: () => fetchJSON<CronJob[]>("/api/cron/jobs"),
+  getCronJobs: (signal?: AbortSignal) => fetchJSON<CronJob[]>("/api/cron/jobs", { signal }),
   createCronJob: (job: { prompt: string; schedule: string; name?: string; deliver?: string }) =>
     fetchJSON<CronJob>("/api/cron/jobs", {
       method: "POST",

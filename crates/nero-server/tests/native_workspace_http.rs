@@ -908,6 +908,7 @@ system_prompt: 'HIDDEN_PROMPT_FIXTURE'
     }
     for hidden in ["fixture-credential-not-display","/private/qualified/path","private-endpoint","HIDDEN_PROMPT_FIXTURE","PRIVATE_ENV_FIXTURE","old-rule","Private CLI fixture"]{assert!(!html.contains(hidden),"{hidden}");}
     let (status,full)=body(&app,get("/native/settings")).await;assert_eq!(status,StatusCode::OK);assert!(full.contains("Enabled policy entries (1)"));
+    assert!(full.contains("Schedule store configured (not execution health)")&&!full.contains("Scheduler connected"));
     assert_eq!(body(&app,get("/native/chat/foreign-cli/settings")).await.0,StatusCode::NOT_FOUND);
     let foreign=Request::builder().uri(&detailed).header(header::HOST,"127.0.0.1:8080").header("sec-fetch-site","cross-site").extension(ConnectInfo("127.0.0.1:54321".parse::<SocketAddr>().unwrap())).body(Body::empty()).unwrap();
     assert_eq!(body(&app,foreign).await.0,StatusCode::FORBIDDEN);
@@ -1028,4 +1029,62 @@ async fn native_rename_title_only_explicit_scoped_and_preserves_preview(){
     assert_eq!(snapshot_http_session(&state.nero_home,"native-one").unwrap().title.as_deref(),Some("Concurrent rename"));
     assert_eq!(metadata(),original);
     let foreign:String=conn.query_row("SELECT title FROM sessions WHERE id='foreign-cli'",[],|r|r.get(0)).unwrap();assert_eq!(foreign,"Not a native conversation");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn explicit_skill_compatibility_owner_local_counts_only_and_stale_selection(){
+    use std::os::unix::fs::PermissionsExt;
+    use nero_config::private_file::write_private_file;
+    let home=tempfile::Builder::new().permissions(std::fs::Permissions::from_mode(0o700)).tempdir().unwrap();
+    let config="skills:\n  enabled: [plain, blocked, /private/path]\n  disabled: [blocked]\n";
+    write_private_file(&home.path().join("config.yaml"),config.as_bytes()).unwrap();
+    for name in ["plain","blocked"]{
+        let root=home.path().join("skills").join(name);
+        let markdown=format!("---\nname: {name}\ndescription: SECRET_SKILL_DESCRIPTION\ndeps: [SECRET_DEPENDENCY]\nrequired_environment_variables: [SECRET_ENV_NAME]\n---\n# SECRET_SKILL_BODY");
+        write_private_file(&root.join("SKILL.md"),markdown.as_bytes()).unwrap();
+        write_private_file(&root.join("references/reference-note.md"),b"SECRET_LINKED_CONTENT").unwrap();
+        write_private_file(&root.join("scripts/helper.py"),b"SECRET_SCRIPT_NEVER_RUN").unwrap();
+        write_private_file(&root.join("references/credentials.md"),b"SECRET_REFUSED_CONTENT").unwrap();
+    }
+    let cfg:nero_config::GatewayConfig=serde_yaml::from_str(config).unwrap();
+    let state=HttpServerState::build_with_nero_home(cfg,home.path().to_path_buf()).await.unwrap();
+    state.session_persistence.persist_session("native-one",&[Message::assistant("Saved preview")],None,Some("http"),None,None).unwrap();
+    state.session_persistence.persist_session("native-two",&[Message::assistant("Other synthetic session")],None,Some("http"),None,None).unwrap();
+    let first:i64=rusqlite::Connection::open(home.path().join("sessions.db")).unwrap().query_row("SELECT id FROM messages WHERE session_id='native-one'",[],|r|r.get(0)).unwrap();
+    let app=nero_server::router(state.clone());
+    let form=|base:&str,step:&str,token:&str,name:&str,origin:&str|Request::builder().method("POST").uri(format!("{base}/skills/{step}")).header(header::HOST,"127.0.0.1:8080").header(header::ORIGIN,origin).header(header::CONTENT_TYPE,"application/x-www-form-urlencoded")
+        .extension(ConnectInfo("127.0.0.1:54321".parse::<SocketAddr>().unwrap()))
+        .body(Body::from(if name.is_empty(){format!("skill_token={token}")}else{format!("skill_token={token}&name={name}")})).unwrap();
+    fn token(html:&str,step:&str)->String{
+        let marker=format!("/skills/{step}\"><input type=\"hidden\" name=\"skill_token\" value=\"");
+        let start=html.find(&marker).unwrap()+marker.len();html[start..].split('"').next().unwrap().into()
+    }
+    const ORIGIN:&str="http://127.0.0.1:8080";
+    let (_,html)=body(&app,get("/native/settings")).await;
+    assert!(html.contains("Load skill compatibility")&&!html.contains("Declared requirement categories:"));
+    let start=token(&html,"load");
+    assert_eq!(body(&app,form("/native/settings","load",&start,"","https://wrong.invalid")).await.0,StatusCode::FORBIDDEN);
+    let(status,html)=body(&app,form("/native/settings","load",&start,"",ORIGIN)).await;assert_eq!(status,StatusCode::OK);
+    assert!(html.contains("<option value=\"plain\">")&&!html.contains("<option value=\"blocked\">")&&!html.contains("/private/path"));
+    assert!(!html.contains("Declared requirement categories:"));
+    let choose=token(&html,"select");
+    assert_eq!(body(&app,form("/native/settings","select",&choose,"blocked",ORIGIN)).await.0,StatusCode::BAD_REQUEST);
+    let (_,html)=body(&app,get("/native/settings")).await;let start=token(&html,"load");
+    let (_,html)=body(&app,form("/native/settings","load",&start,"",ORIGIN)).await;let choose=token(&html,"select");
+    let(status,html)=body(&app,form("/native/settings","select",&choose,"plain",ORIGIN)).await;assert_eq!(status,StatusCode::OK);
+    for label in ["Needs owner review","Declared requirement categories: 2","Reference text candidates: 1","Script / executable artifacts: 1","Unreviewed entries: 1","not a compatibility verdict"]{assert!(html.contains(label),"{label}");}
+    for hidden in ["SECRET_SKILL_DESCRIPTION","SECRET_DEPENDENCY","SECRET_ENV_NAME","SECRET_SKILL_BODY","SECRET_LINKED_CONTENT","SECRET_SCRIPT_NEVER_RUN","reference-note.md","helper.py","credentials.md","SECRET_REFUSED_CONTENT","required_environment_variables"]{assert!(!html.contains(hidden),"{hidden}");}
+    assert_eq!(body(&app,form("/native/settings","select",&choose,"plain",ORIGIN)).await.0,StatusCode::CONFLICT);
+    let base="/native/chat/native-one/settings";let url=format!("{base}?tabs={first}&active={first}");
+    let (_,html)=body(&app,get(&url)).await;let start=token(&html,"load");
+    let (_,html)=body(&app,form(base,"load",&start,"",ORIGIN)).await;let choose=token(&html,"select");
+    let(status,html)=body(&app,form(base,"select",&choose,"plain",ORIGIN)).await;assert_eq!(status,StatusCode::OK);
+    assert!(html.contains("artifact-dock")&&html.contains("value=\"customize\" checked")&&html.contains("Needs owner review"));
+    let (_,html)=body(&app,get(&url)).await;let start=token(&html,"load");
+    let (_,html)=body(&app,form(base,"load",&start,"",ORIGIN)).await;let choose=token(&html,"select");
+    let _=body(&app,get("/native/chat/native-two")).await;
+    assert_eq!(body(&app,form(base,"select",&choose,"plain",ORIGIN)).await.0,StatusCode::CONFLICT);
+    assert_eq!(std::fs::read_to_string(home.path().join("config.yaml")).unwrap(),config);
+    assert_eq!(std::fs::read_to_string(home.path().join("skills/plain/scripts/helper.py")).unwrap(),"SECRET_SCRIPT_NEVER_RUN");
 }

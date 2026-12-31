@@ -463,6 +463,27 @@ async fn reviewed_supporting_text_actual_host_grant_read_list_replace() {
         if let Some(cb)=cb{agent=agent.with_approval_callback(cb);}
         async move{agent.run(vec![Message::user("synthetic supporting review")],None).await.unwrap()}
     };
+    #[cfg(any(target_os="linux",target_os="macos"))]
+    {
+        let raw="---\nname: portable\ndescription: Synthetic text.\n---\n# Local guide\n- Review scope.";
+        let proposal=json!({"action":"review_import","name":"portable","content":raw});
+        let result=run("skill_manage",proposal.clone(),None).await;
+        assert!(tool_output(&result).contains("Approval required"));
+        let result=run("skill_manage",proposal.clone(),Some(approved_scope("skill_manage",proposal))).await;
+        let report:Value=serde_json::from_str(&tool_output(&result)).unwrap();
+        assert_eq!(report["status"],"proposal_only");
+        let imported=root.join("portable/SKILL.md");
+        assert!(!imported.exists());
+        let args=json!({"action":"import_text","name":"portable","content":raw,"review_token":report["review_token"]});
+        let result=run("skill_manage",args.clone(),None).await;
+        assert!(tool_output(&result).contains("Approval required"));
+        assert!(!imported.exists());
+        let result=run("skill_manage",args.clone(),Some(approved_scope("skill_manage",args.clone()))).await;
+        assert!(tool_output(&result).contains("Reviewed text-only skill imported"));
+        assert_eq!(std::fs::read(&imported).unwrap(),raw.as_bytes());
+        let result=run("skill_manage",args.clone(),Some(approved_scope("skill_manage",args))).await;
+        assert!(tool_output(&result).contains("Reviewed text import refused"));
+    }
     let compatibility=json!({"name":"workflow","compatibility_summary":true});
     let result=run("skill_view",compatibility.clone(),None).await;
     assert!(tool_output(&result).contains("Approval required"));

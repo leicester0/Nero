@@ -4,7 +4,7 @@
 use std::net::SocketAddr;
 
 use crate::native_chat::{self, NativeTextContext};
-use crate::{native_files, native_tasks, native_settings::NativeSettings, native_search};
+use crate::{native_files, native_tasks, native_settings::NativeSettings, native_search, native_skill_compat};
 use axum::body::Body;
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Form, Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, Request, StatusCode};
@@ -38,6 +38,10 @@ pub fn router() -> Router<HttpServerState> {
         .route("/native/chat/{session_id}/tasks/select", post(select_tasks))
         .route("/native/search", get(search))
         .route("/native/settings", get(settings))
+        .route("/native/settings/skills/load",post(settings_skill_load))
+        .route("/native/settings/skills/select",post(settings_skill_select))
+        .route("/native/chat/{session_id}/settings/skills/load",post(chat_skill_load))
+        .route("/native/chat/{session_id}/settings/skills/select",post(chat_skill_select))
         .layer(DefaultBodyLimit::max(32 * 1024))
         .layer(middleware::from_fn(local_guard))
 }
@@ -159,6 +163,7 @@ fn summary(state: &HttpServerState) -> ProfileSummary {
         scheduler_connected: state.cron_scheduler.is_some(),
         effective: None,
         rename: None,
+        skill_compat: None,
     }
 }
 
@@ -168,7 +173,9 @@ fn clear_files(state:&HttpServerState) {
 fn clear_tasks(state:&HttpServerState) {
     if let Ok(mut flow)=state.native_tasks.lock(){flow.clear();}
 }
+fn clear_skill(state:&HttpServerState){if let Ok(mut flow)=state.native_skill_compat.lock(){flow.clear();}}
 fn clear_panels(state:&HttpServerState) {
+    clear_skill(state);
     clear_files(state);
     clear_tasks(state);
     if let Ok(mut flow)=state.native_rename.lock(){flow.clear();}
@@ -181,10 +188,14 @@ async fn overview(State(state): State<HttpServerState>) -> Result<Html<String>, 
 
 async fn settings(State(state): State<HttpServerState>) -> Result<Html<String>, StatusCode> {
     clear_panels(&state);
-    let sessions = sessions(&db(&state)?, None)?;
-    let mut data=summary(&state);
+    render_settings_page(&state,None)
+}
+fn render_settings_page(state:&HttpServerState,skill:Option<native_skill_compat::SkillView>)->Result<Html<String>,StatusCode>{
+    let sessions=sessions(&db(state)?,None)?;
+    let mut data=summary(state);
     data.effective=Some(NativeSettings::load_web(&state.nero_home,&state.config));
-    Ok(Html(view::render_settings(&sessions, &data)))
+    data.skill_compat=Some(match skill{Some(view)=>view,None=>state.native_skill_compat.lock().map_err(|_|StatusCode::SERVICE_UNAVAILABLE)?.begin(&state.nero_home,None,vec![],None).map_err(scope_status)?});
+    Ok(Html(view::render_settings(&sessions,&data)))
 }
 
 #[derive(Deserialize, Default)]
@@ -273,17 +284,17 @@ async fn chat(
 ) -> Result<Html<String>, StatusCode> {
     clear_panels(&state);
     let requested=requested_tabs(&query)?;
-    render_chat_page(&state,session_id,requested,query.active,None,None,false)
+    render_chat_page(&state,session_id,requested,query.active,None,None,false,None)
 }
 
 async fn chat_settings(State(state):State<HttpServerState>,Path(session_id):Path<String>,Query(query):Query<ChatQuery>)->Result<Html<String>,StatusCode>{
     clear_panels(&state);
     let requested=requested_tabs(&query)?;
-    render_chat_page(&state,session_id,requested,query.active,None,None,true)
+    render_chat_page(&state,session_id,requested,query.active,None,None,true,None)
 }
 
 fn render_chat_page(
-    state:&HttpServerState,session_id:String,requested:Vec<i64>,active:Option<i64>,files:Option<view::FilesView>,tasks:Option<native_tasks::TaskView>,show_settings:bool,
+    state:&HttpServerState,session_id:String,requested:Vec<i64>,active:Option<i64>,files:Option<view::FilesView>,tasks:Option<native_tasks::TaskView>,show_settings:bool,skill:Option<native_skill_compat::SkillView>,
 ) -> Result<Html<String>, StatusCode> {
     if !view::valid_session_id(&session_id) {
         return Err(StatusCode::BAD_REQUEST);
@@ -319,6 +330,7 @@ fn render_chat_page(
     if review.is_none(){data.rename=Some(state.native_rename.lock().map_err(|_|StatusCode::SERVICE_UNAVAILABLE)?.begin(&state.nero_home,&session_id,&snapshot).map_err(scope_status)?);}else if let Ok(mut flow)=state.native_rename.lock(){flow.clear();}
     if show_settings {
         data.effective=Some(NativeSettings::load_web(&state.nero_home,&state.config));
+        data.skill_compat=Some(match skill{Some(view)=>view,None=>state.native_skill_compat.lock().map_err(|_|StatusCode::SERVICE_UNAVAILABLE)?.begin(&state.nero_home,Some(&session_id),requested.clone(),active).map_err(scope_status)?});
         let current=snapshot_http_session(&state.nero_home,&session_id).map_err(scope_status)?;
         if current.identity!=snapshot.identity || current.revision!=snapshot.revision{return Err(StatusCode::CONFLICT);}
     }
@@ -338,9 +350,48 @@ fn render_chat_page(
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct SkillLoadForm{skill_token:String}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SkillSelectForm{skill_token:String,name:String}
+fn clear_other_panels(state:&HttpServerState){
+    clear_files(state);clear_tasks(state);if let Ok(mut flow)=state.native_rename.lock(){flow.clear();}
+}
+fn render_skill_page(state:&HttpServerState,session:Option<String>,tabs:Vec<i64>,active:Option<i64>,skill:native_skill_compat::SkillView)->Response{
+    let result=if let Some(id)=session{render_chat_page(state,id,tabs,active,None,None,true,Some(skill))}else{render_settings_page(state,Some(skill))};
+    match result{Ok(html)=>html.into_response(),Err(status)=>(status,"Selected settings view unavailable.").into_response()}
+}
+fn skill_load(state:&HttpServerState,session:Option<String>,form:SkillLoadForm)->Response{
+    clear_other_panels(state);
+    let result=state.native_skill_compat.lock().map_err(|_|ScopeError::Unavailable).and_then(|mut flow|flow.load(&state.nero_home,session.as_deref(),&form.skill_token,&state.config));
+    match result{
+        Ok((tabs,active,view))=>render_skill_page(state,session,tabs,active,view),
+        Err(err)=>(scope_status(err),"Skill compatibility selection unavailable or expired.").into_response(),
+    }
+}
+async fn skill_select(state:&HttpServerState,session:Option<String>,form:SkillSelectForm)->Response{
+    clear_other_panels(state);
+    let result=state.native_skill_compat.lock().map_err(|_|ScopeError::Unavailable).and_then(|mut flow|flow.take_selection(&state.nero_home,session.as_deref(),&form.skill_token));
+    let (selection,tabs,active,generation)=match result{Ok(value)=>value,Err(err)=>return(scope_status(err),"Skill selection unavailable or expired.").into_response()};
+    let report=native_skill_compat::review_web(selection,&state.nero_home,session.as_deref(),&form.name,&state.config).await;
+    if !state.native_skill_compat.lock().is_ok_and(|flow|flow.current(generation)){
+        return (StatusCode::CONFLICT,"Selected settings view changed.").into_response();
+    }
+    match report{
+        Ok(report)=>render_skill_page(state,session,tabs,active,native_skill_compat::SkillView::Report(report)),
+        Err(err)=>(scope_status(err),"Selected local skill metadata unavailable or not permitted.").into_response()
+    }
+}
+async fn settings_skill_load(State(state):State<HttpServerState>,Form(form):Form<SkillLoadForm>)->Response{skill_load(&state,None,form)}
+async fn settings_skill_select(State(state):State<HttpServerState>,Form(form):Form<SkillSelectForm>)->Response{skill_select(&state,None,form).await}
+async fn chat_skill_load(State(state):State<HttpServerState>,Path(id):Path<String>,Form(form):Form<SkillLoadForm>)->Response{skill_load(&state,Some(id),form)}
+async fn chat_skill_select(State(state):State<HttpServerState>,Path(id):Path<String>,Form(form):Form<SkillSelectForm>)->Response{skill_select(&state,Some(id),form).await}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RenameForm{rename_ticket:String,title:String,tabs:Option<String>,active:Option<i64>}
 async fn rename_chat(State(state):State<HttpServerState>,Path(session):Path<String>,Form(form):Form<RenameForm>)->Response{
-    clear_files(&state);clear_tasks(&state);
+    clear_files(&state);clear_tasks(&state);clear_skill(&state);
     if !view::valid_session_id(&session){clear_panels(&state);return (StatusCode::BAD_REQUEST,"Rename scope not accepted.").into_response();}
     if state.native_approvals.review(&state.nero_home,&session).is_some(){clear_panels(&state);return (StatusCode::CONFLICT,"Resolve pending review before renaming.").into_response();}
     let query=ChatQuery{tabs:form.tabs,active:form.active};
@@ -362,7 +413,7 @@ struct FilesForm { token: String }
 enum FilesAction { Choose, Review, Confirm }
 
 fn files_step(state:&HttpServerState,session:&str,form:FilesForm,action:FilesAction) -> Response {
-    clear_tasks(state);
+    clear_tasks(state);clear_skill(state);
     if !view::valid_session_id(session) || uuid::Uuid::parse_str(&form.token).is_err() {
         clear_panels(state);
         return (StatusCode::BAD_REQUEST,"Review request not accepted.").into_response();
@@ -378,7 +429,7 @@ fn files_step(state:&HttpServerState,session:&str,form:FilesForm,action:FilesAct
 
     drop(flow);
     match result {
-        Ok((scope,files)) => match render_chat_page(state,scope.session,scope.tabs,scope.active,Some(files),None,false) {
+        Ok((scope,files)) => match render_chat_page(state,scope.session,scope.tabs,scope.active,Some(files),None,false,None) {
             Ok(html)=>html.into_response(),
             Err(status)=>{clear_panels(state);(status,"Selected conversation unavailable.").into_response()}
         },
@@ -396,7 +447,7 @@ async fn confirm_files(State(state):State<HttpServerState>,Path(session):Path<St
 }
 
 fn tasks_step(state:&HttpServerState, session:&str, form:FilesForm, choose:bool)->Response {
-    clear_files(state);
+    clear_files(state);clear_skill(state);
     if !view::valid_session_id(session) || uuid::Uuid::parse_str(&form.token).is_err() {
         clear_panels(state);
         return (StatusCode::BAD_REQUEST,"Project selection not accepted.").into_response();
@@ -405,7 +456,7 @@ fn tasks_step(state:&HttpServerState, session:&str, form:FilesForm, choose:bool)
     let result=if choose {flow.choose(&state.nero_home,session,&form.token)} else {flow.select(&state.nero_home,session,&form.token)};
     drop(flow);
     match result {
-        Ok((tabs,active,tasks))=>match render_chat_page(state,session.into(),tabs,active,None,Some(tasks),false) {
+        Ok((tabs,active,tasks))=>match render_chat_page(state,session.into(),tabs,active,None,Some(tasks),false,None) {
             Ok(html)=>html.into_response(),
             Err(status)=>{clear_panels(state);(status,"Selected conversation unavailable.").into_response()}
         },

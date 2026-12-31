@@ -213,6 +213,9 @@ mod tests {
         assert_eq!(decide(Some(&policy),"skill_manage",&json!({"action":"write_file","name":"allowed","file_path":"references/a.md"})),Ok(PolicyVerb::Ask));
         assert_eq!(decide(Some(&policy),"skill_manage",&json!({"action":"create_file","name":"allowed","file_path":"references/new.md","review_token":"fixture"})),Ok(PolicyVerb::Ask));
         assert_eq!(decide(Some(&policy),"skill_manage",&json!({"action":"quarantine_file","name":"allowed","file_path":"references/new.md","expected_revision":"fixture"})),Ok(PolicyVerb::Ask));
+        for action in ["review_import","import_text"] {
+            assert_eq!(decide(Some(&policy),"skill_manage",&json!({"action":action,"name":"candidate","content":"fixture"})),Ok(PolicyVerb::Ask));
+        }
     }
 
     #[test]

@@ -178,6 +178,14 @@ pub trait SkillProvider: Send + Sync {
         category: Option<&str>,
     ) -> Result<Skill, AgentError>;
 
+    /// Explicit reviewed text-only import into a selected local profile.
+    async fn review_text_skill_import(&self,_name:&str,_raw:&str)->Result<serde_json::Value,AgentError>{
+        Err(AgentError::Config("Reviewed text skill import unavailable".into()))
+    }
+    async fn import_text_skill(&self,_name:&str,_raw:&str,_token:&str)->Result<(),AgentError>{
+        Err(AgentError::Config("Reviewed text skill import unavailable".into()))
+    }
+
     /// Get a skill by name.
     async fn get_skill(&self, name: &str) -> Result<Option<Skill>, AgentError>;
 

@@ -63,6 +63,13 @@ pub struct SkillManager {
     platform: Option<String>,
     // One pending, short-lived review per manager; never persist grants.
     absent_review: std::sync::Mutex<Option<AbsentReview>>,
+    import_review: std::sync::Mutex<Option<ImportReview>>,
+}
+
+struct ImportReview{
+    token:String,
+    snapshot:String,
+    expires:std::time::Instant,
 }
 
 struct AbsentReview {
@@ -114,6 +121,7 @@ impl SkillManager {
             policy: nero_config::SkillsSettings::default(),
             platform: None,
             absent_review: std::sync::Mutex::new(None),
+            import_review: std::sync::Mutex::new(None),
         }
     }
 
@@ -126,6 +134,7 @@ impl SkillManager {
             policy: nero_config::SkillsSettings::default(),
             platform: None,
             absent_review: std::sync::Mutex::new(None),
+            import_review: std::sync::Mutex::new(None),
         }
     }
 
@@ -133,6 +142,7 @@ impl SkillManager {
     /// surface. The default constructor is for explicit library/test use.
     pub fn with_policy(mut self, policy: nero_config::SkillsSettings, platform: Option<&str>) -> Self {
         self.absent_review = std::sync::Mutex::new(None);
+        self.import_review = std::sync::Mutex::new(None);
         self.policy = policy;
         self.platform = platform.map(str::to_owned);
         self
@@ -171,6 +181,7 @@ impl SkillManager {
 
     /// Replace the default guard with a custom one.
     pub fn with_guard(mut self, guard: SkillGuard) -> Self {
+        self.import_review = std::sync::Mutex::new(None);
         self.guard = guard;
         self
     }
@@ -252,6 +263,39 @@ impl SkillManager {
 
 #[async_trait]
 impl SkillProvider for SkillManager {
+    async fn review_text_skill_import(&self,name:&str,raw:&str)->Result<serde_json::Value,AgentError>{
+        let refuse=||AgentError::Config("Reviewed text import unavailable or unsafe".into());
+        self.import_review.lock().map_err(|_|refuse())?.take();
+        let skill=crate::text_import::candidate(name,raw).ok_or_else(refuse)?;
+        self.enforce(name,skill.category.as_deref())?;
+        if self.platform.as_deref()==Some("mcp"){return Err(refuse());}
+        self.guard.validate_skill(&skill)?;
+        let mut full=skill.clone();full.content=raw.to_owned();
+        self.guard.validate_skill(&full)?;
+        let snapshot=self.store.review_text_import(&skill,raw).await.map_err(AgentError::from)?;
+        let token=uuid::Uuid::new_v4().to_string();
+        *self.import_review.lock().map_err(|_|refuse())?=Some(ImportReview{
+            token:token.clone(),snapshot,expires:std::time::Instant::now()+std::time::Duration::from_secs(120),
+        });
+        Ok(serde_json::json!({"name":name,"category":skill.category,"review_token":token,
+            "expires_in_seconds":120,"status":"proposal_only",
+            "limitations":"Text-only candidate: no supporting files, dependency activation, runtime compatibility or hub upload."}))
+    }
+    async fn import_text_skill(&self,name:&str,raw:&str,token:&str)->Result<(),AgentError>{
+        let refuse=||AgentError::Config("Reviewed text import unavailable or stale".into());
+        let review=self.import_review.lock().map_err(|_|refuse())?.take().ok_or_else(refuse)?;
+        if review.token!=token || std::time::Instant::now()>=review.expires{return Err(refuse());}
+        let skill=crate::text_import::candidate(name,raw).ok_or_else(refuse)?;
+        self.enforce(name,skill.category.as_deref())?;
+        if self.platform.as_deref()==Some("mcp"){return Err(refuse());}
+        self.guard.validate_skill(&skill)?;
+        let mut full=skill.clone();full.content=raw.to_owned();
+        self.guard.validate_skill(&full)?;
+        if std::time::Instant::now()>=review.expires{return Err(refuse());}
+        // Bypass generic save/create to avoid overwrite and optional hub upload.
+        self.store.commit_text_import(&skill,raw,&review.snapshot).await.map_err(AgentError::from)
+    }
+
     #[instrument(skip(self, content), fields(name = %name))]
     async fn create_skill(
         &self,
@@ -694,6 +738,89 @@ mod reviewed_supporting_text_tests {
     use super::*;
     use crate::store::FileSkillStore;
     use std::os::unix::fs::{symlink,PermissionsExt};
+    #[cfg(any(target_os="linux",target_os="macos"))]
+    #[tokio::test]
+    async fn reviewed_text_skill_import_exact_owner_scope_and_no_clobber(){
+        let home=tempfile::tempdir().unwrap();
+        std::fs::set_permissions(home.path(),std::fs::Permissions::from_mode(0o700)).unwrap();
+        let root=home.path().canonicalize().unwrap().join("skills");
+        nero_config::private_file::ensure_private_directory(&root).unwrap();
+        nero_config::private_file::ensure_private_directory(&root.join("ops")).unwrap();
+        let store=Arc::new(FileSkillStore::new(root.clone()));
+        let mgr=SkillManager::new(store.clone()).with_policy(nero_config::SkillsSettings::default(),Some("cli"));
+        let content="---\nname: candidate\ncategory: ops\ndescription: Tēnā koe.\nversion: '1.2'\nauthor: Synthetic\nlicense: MIT\ntags: [local]\n---\n# Aroha\n- He mahi pai.\n";
+        let target=root.join("ops/candidate/SKILL.md");
+        assert!(mgr.import_text_skill("candidate",content,"forged").await.is_err());
+        let proposal=mgr.review_text_skill_import("candidate",content).await.unwrap();
+        assert_eq!(proposal["status"],"proposal_only");
+        assert!(!target.exists());
+        assert!(!proposal.to_string().contains("He mahi pai"));
+        let token=proposal["review_token"].as_str().unwrap();
+        assert!(SkillManager::new(store.clone()).import_text_skill("candidate",content,token).await.is_err());
+        assert!(mgr.import_text_skill("candidate",&content.replace("He mahi pai","Different text"),token).await.is_err());
+        assert!(mgr.import_text_skill("candidate",content,token).await.is_err());
+        let proposal=mgr.review_text_skill_import("candidate",content).await.unwrap();
+        let token=proposal["review_token"].as_str().unwrap();
+        mgr.import_text_skill("candidate",content,token).await.unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(),content.as_bytes());
+        assert_eq!(std::fs::metadata(&target).unwrap().permissions().mode()&0o777,0o600);
+        assert_eq!(std::fs::metadata(target.parent().unwrap()).unwrap().permissions().mode()&0o777,0o700);
+        assert_eq!(mgr.get_skill("ops/candidate").await.unwrap().unwrap().description.as_deref(),Some("Tēnā koe."));
+        assert!(mgr.import_text_skill("candidate",content,token).await.is_err());
+        assert!(mgr.review_text_skill_import("candidate",content).await.is_err());
+        assert!(mgr.review_text_skill_import("candidate",&content.replace("category: ops\n","")).await.is_err());
+        let next=content.replace("name: candidate","name: other");
+        let proposal=mgr.review_text_skill_import("other",&next).await.unwrap();
+        let token=proposal["review_token"].as_str().unwrap();
+        std::fs::create_dir(root.join("ops/other")).unwrap();
+        assert!(mgr.import_text_skill("other",&next,token).await.is_err());
+        assert!(!root.join("ops/other/SKILL.md").exists());
+        assert!(mgr.review_text_skill_import("other",&next).await.is_err());
+        let next=content.replace("name: candidate","name: race");
+        let proposal=mgr.review_text_skill_import("race",&next).await.unwrap();
+        std::fs::rename(root.join("ops"),root.join("old")).unwrap();
+        nero_config::private_file::ensure_private_directory(&root.join("ops")).unwrap();
+        assert!(mgr.import_text_skill("race",&next,proposal["review_token"].as_str().unwrap()).await.is_err());
+        let proposal=mgr.review_text_skill_import("race",&next).await.unwrap();
+        mgr.import_review.lock().unwrap().as_mut().unwrap().expires=std::time::Instant::now();
+        assert!(mgr.import_text_skill("race",&next,proposal["review_token"].as_str().unwrap()).await.is_err());
+        let mut disabled=nero_config::SkillsSettings::default();disabled.disabled=vec!["ops/race".into()];
+        assert!(SkillManager::new(store.clone()).with_policy(disabled,Some("cli")).review_text_skill_import("race",&next).await.is_err());
+        assert!(SkillManager::new(store.clone()).with_policy(nero_config::SkillsSettings::default(),Some("mcp")).review_text_skill_import("race",&next).await.is_err());
+        let other=SkillManager::new(store).with_guard(crate::guard::SkillGuard::new(vec!["mahi".into()],vec![]));
+        assert!(other.review_text_skill_import("race",&next).await.is_err());
+        assert!(!root.join("ops/race").exists());
+    }
+    #[cfg(any(target_os="linux",target_os="macos"))]
+    #[tokio::test]
+    async fn reviewed_text_skill_import_rejects_symlink_and_unsupported_candidates(){
+        let home=tempfile::tempdir().unwrap();
+        std::fs::set_permissions(home.path(),std::fs::Permissions::from_mode(0o700)).unwrap();
+        let root=home.path().canonicalize().unwrap().join("skills");
+        nero_config::private_file::ensure_private_directory(&root).unwrap();
+        let mgr=SkillManager::new(Arc::new(FileSkillStore::new(root.clone())));
+        let raw="---\nname: candidate\ndescription: Safe text.\n---\n# Local guide\n- Review context.";
+        let outside=home.path().join("outside");
+        symlink(&outside,root.join("candidate")).unwrap();
+        assert!(mgr.review_text_skill_import("candidate",raw).await.is_err());
+        assert!(!outside.exists());
+        std::fs::remove_file(root.join("candidate")).unwrap();
+        let category=raw.replace("description:","category: missing\ndescription:");
+        assert!(mgr.review_text_skill_import("candidate",&category).await.is_err());
+        assert!(!root.join("missing").exists());
+        let unsupported=raw.replace("description:","deps: [synthetic-tool]\ndescription:");
+        assert!(mgr.review_text_skill_import("candidate",&unsupported).await.is_err());
+        let proposal=mgr.review_text_skill_import("candidate",raw).await.unwrap();
+        symlink(&outside,root.join(".text-import.lock")).unwrap();
+        assert!(mgr.import_text_skill("candidate",raw,proposal["review_token"].as_str().unwrap()).await.is_err());
+        assert!(!outside.exists());
+        assert!(!root.join("candidate").exists());
+        std::fs::remove_file(root.join(".text-import.lock")).unwrap();
+        let proposal=mgr.review_text_skill_import("candidate",raw).await.unwrap();
+        mgr.import_text_skill("candidate",raw,proposal["review_token"].as_str().unwrap()).await.unwrap();
+        assert_eq!(std::fs::read(root.join("candidate/SKILL.md")).unwrap(),raw.as_bytes());
+    }
+
     #[tokio::test]
     async fn reviewed_skill_compatibility_metadata_only_scope_and_artifacts() {
         let home=tempfile::tempdir().unwrap();

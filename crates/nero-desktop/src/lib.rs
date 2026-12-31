@@ -11,6 +11,7 @@ use nero_agent::approval_broker::{ApprovalBroker, ReviewDecision};
 use nero_agent::project_files::{FilesReview, ProjectFilesPanel};
 use nero_config::project_registry::{ProjectEntry, ProjectEntryKind, ProjectStatus, ProjectStore, ProjectSummary};
 use nero_server::native_settings::NativeSettings;
+use nero_server::native_skill_compat::{SkillSelection,SkillReport};
 use nero_server::native_rename::{self,RenameReview,MAX_TITLE_CHARS};
 use nero_server::native_search::{self,SearchHit,MAX_QUERY_CHARS};
 use nero_server::native_tasks::{TaskSelection,TaskSnapshot,SNAPSHOT_TTL};
@@ -62,6 +63,11 @@ pub struct LayoutProof {
     pub settings_displayed: bool,
     pub settings_enabled_count: usize,
     pub settings_disabled_count: usize,
+    pub skill_compat_visible:bool,
+    pub skill_compat_choices:usize,
+    pub skill_compat_report:bool,
+    pub skill_compat_load:Option<Rect>,
+    pub skill_compat_select:Option<Rect>,
 }
 
 #[derive(Clone, Copy)]
@@ -130,6 +136,12 @@ pub struct Desktop {
     sidebar_collapsed: bool,
     show_settings: bool,
     settings_summary: Option<NativeSettings>,
+    skill_selection:Option<SkillSelection>,
+    skill_name:String,
+    skill_report:Option<SkillReport>,
+    skill_until:Option<std::time::Instant>,
+    skill_notice:Option<String>,
+    skill_pending:Option<(Arc<AtomicBool>,Receiver<Result<SkillReport,nero_agent::session_scope::ScopeError>>)>,
     rename_review:Option<RenameReview>,
     rename_draft:String,
     rename_notice:Option<String>,
@@ -183,6 +195,12 @@ impl Desktop {
             sidebar_collapsed: false,
             show_settings: false,
             settings_summary: None,
+            skill_selection:None,
+            skill_name:String::new(),
+            skill_report:None,
+            skill_until:None,
+            skill_notice:None,
+            skill_pending:None,
             rename_review:None,
             rename_draft:String::new(),
             rename_notice:None,
@@ -221,6 +239,7 @@ impl Desktop {
     /// cancelled before its next persistence check; its result cannot replace
     /// this profile's visible conversation or draft.
     pub fn set_store(&mut self, store: Store) {
+        self.clear_skill_compat();
         self.clear_rename();
         self.clear_search();
         self.settings_summary=None;
@@ -257,6 +276,7 @@ impl Desktop {
         }
     }
     fn leave_view(&mut self) {
+        self.clear_skill_compat();
         self.clear_rename();
         self.clear_search();
         self.settings_summary=None;
@@ -343,7 +363,7 @@ impl Desktop {
                 self.tabs_valid();
                 // Old independently reviewed metadata must not inherit a
                 // changed snapshot. Keep the overlay open, clear its data.
-                self.approvals.cancel_all();self.clear_tasks();self.clear_files();self.settings_summary=None;
+                self.approvals.cancel_all();self.clear_tasks();self.clear_files();self.settings_summary=None;self.clear_skill_compat();
                 self.rename_notice=Some("Conversation title saved.".into());
             }
             Err(_)=>self.rename_notice=Some("Rename expired, changed or was not accepted. Reopen the conversation.".into()),
@@ -951,7 +971,7 @@ impl Desktop {
                     .clicked()
                 {
                     self.overlay_open = !self.overlay_open;
-                    if !self.overlay_open { self.clear_files(); self.clear_tasks(); self.settings_summary=None; }
+                    if !self.overlay_open { self.clear_files(); self.clear_tasks(); self.settings_summary=None;self.clear_skill_compat(); }
                 }
             });
         });
@@ -1124,6 +1144,7 @@ impl Desktop {
     }
 
     fn load_effective_settings(&mut self) {
+        self.clear_skill_compat();
         self.settings_summary=Some(self.store.as_ref().map(|s|NativeSettings::load(s.home())).unwrap_or_else(NativeSettings::unavailable));
     }
     fn settings_ui(&mut self,ui:&mut Ui,p:Palette) {
@@ -1145,10 +1166,87 @@ impl Desktop {
             }
             if data.withheld!=0{ui.label(RichText::new(format!("{} qualified or sensitive-looking entries withheld.",data.withheld)).color(p.muted));}
             if ui.button("Reload selected profile settings").clicked(){self.load_effective_settings();}
-            if ui.button("Clear settings summary").clicked(){self.settings_summary=None;}
+            if ui.button("Clear settings summary").clicked(){self.settings_summary=None;self.clear_skill_compat();}
         } else if ui.button("Load selected profile settings").clicked() {
             self.load_effective_settings();
         }
+        if self.settings_summary.is_some(){self.skill_compat_ui(ui,p);}
+    }
+
+    fn clear_skill_compat(&mut self){
+        if let Some((cancel,_))=self.skill_pending.take(){cancel.store(true,Ordering::Release);}
+        self.skill_selection=None;self.skill_name.clear();self.skill_report=None;self.skill_until=None;self.skill_notice=None;
+    }
+    fn skill_session(&self)->Option<&str>{
+        if self.show_settings{None}else{self.selected.as_ref().map(|s|s.id.as_str())}
+    }
+    fn load_skill_compat(&mut self){
+        self.clear_skill_compat();
+        let Some(store)=self.store.as_ref()else{return;};
+        match SkillSelection::load(store.home(),self.skill_session()){
+            Ok(selection)=>{self.skill_until=Some(selection.expires());self.skill_selection=Some(selection);}
+            Err(_)=>self.skill_notice=Some("Private local skill policy unavailable.".into()),
+        }
+    }
+    fn select_skill_compat(&mut self,ctx:&Context){
+        let Some(selection)=self.skill_selection.take()else{return;};
+        let Some(store)=self.store.as_ref()else{return;};
+        let home=store.home().to_path_buf();let session=self.skill_session().map(str::to_owned);let name=std::mem::take(&mut self.skill_name);
+        self.skill_until=None;self.skill_notice=None;
+        let cancel=Arc::new(AtomicBool::new(false));let flag=cancel.clone();let (tx,rx)=mpsc::channel();let repaint=ctx.clone();
+        let worker=std::thread::Builder::new().name("nero-skill-compat".into()).spawn(move||{
+            let outcome=if flag.load(Ordering::Acquire){Err(nero_agent::session_scope::ScopeError::Conflict)}
+            else{match tokio::runtime::Builder::new_current_thread().enable_all().build(){
+                Ok(rt)=>rt.block_on(selection.review(&home,session.as_deref(),&name)),
+                Err(_)=>Err(nero_agent::session_scope::ScopeError::Unavailable),
+            }};
+            if !flag.load(Ordering::Acquire){let _=tx.send(outcome);}
+            repaint.request_repaint();
+        });
+        if worker.is_ok(){self.skill_pending=Some((cancel,rx));ctx.request_repaint_after(Duration::from_millis(100));}
+        else{self.skill_notice=Some("Unable to start selected metadata review.".into());}
+    }
+    fn poll_skill_compat(&mut self,ctx:&Context){
+        let outcome=match self.skill_pending.as_ref().map(|(_,rx)|rx.try_recv()){
+            None=>return,
+            Some(Err(TryRecvError::Empty))=>{ctx.request_repaint_after(Duration::from_millis(100));return;},
+            Some(Ok(value))=>value,
+            Some(Err(TryRecvError::Disconnected))=>Err(nero_agent::session_scope::ScopeError::Unavailable),
+        };
+        self.skill_pending=None;
+        match outcome{
+            Ok(report)=>{self.skill_report=Some(report);self.skill_until=Some(std::time::Instant::now()+Duration::from_secs(60));}
+            Err(_)=>self.skill_notice=Some("Selected local skill metadata unavailable or not permitted.".into()),
+        }
+    }
+    fn skill_compat_ui(&mut self,ui:&mut Ui,p:Palette){
+        self.last_layout.skill_compat_visible=true;
+        ui.separator();ui.heading("Skill compatibility");ui.label(RichText::new("Selected local metadata only. No install, activation, content display or execution.").color(p.muted));
+        if self.skill_until.is_some_and(|end|end<=std::time::Instant::now()){self.clear_skill_compat();self.skill_notice=Some("Skill review expired. Load again.".into());}
+        if let Some(end)=self.skill_until{ui.ctx().request_repaint_after(end.saturating_duration_since(std::time::Instant::now()));}
+        if let Some(report)=&self.skill_report{
+            self.last_layout.skill_compat_report=true;
+            ui.label(format!("Skill: {}",report.name));ui.label(RichText::new(report.status).strong());
+            ui.label(format!("Declared requirement categories: {}",report.declarations));
+            for (name,count) in &report.counts{ui.label(format!("{name}: {count}"));}
+            ui.label(RichText::new("Metadata snapshot only, not a compatibility verdict or installed/active claim. No linked content, environment, commands, plugins or execution inspected.").color(p.muted));
+        }else if let Some(selection)=&self.skill_selection{
+            self.last_layout.skill_compat_choices=selection.choices().len();
+            ui.label("Configured names allowed by saved local policy (not installed inventory). Select or enter an exact bare local skill name.");
+            if selection.choices().is_empty(){ui.label("No safe configured names displayed.");}
+            for name in selection.choices(){if ui.small_button(name).clicked(){self.skill_name=name.clone();}}
+            ui.label("Local skill name");
+            let edit=ui.add(egui::TextEdit::singleline(&mut self.skill_name).char_limit(64).hint_text("Known bare local name"));
+            let enabled=!self.skill_name.trim().is_empty();
+            let button=ui.add_enabled(enabled,egui::Button::new("Review selected metadata"));self.last_layout.skill_compat_select=Some(button.rect);
+            if button.clicked()||(enabled&&edit.lost_focus()&&ui.input(|i|i.key_pressed(egui::Key::Enter))){self.select_skill_compat(ui.ctx());}
+        }else if self.skill_pending.is_some(){ui.label("Reviewing selected local metadata…");}
+        else {
+            let button=ui.button("Load skill compatibility");self.last_layout.skill_compat_load=Some(button.rect);
+            if button.clicked(){self.load_skill_compat();}
+        }
+        if self.skill_report.is_some()||self.skill_selection.is_some()||self.skill_pending.is_some(){if ui.button("Clear skill review").clicked(){self.clear_skill_compat();}}
+        if let Some(notice)=&self.skill_notice{ui.label(RichText::new(notice).color(p.muted));}
     }
 
     fn clear_tasks(&mut self) {
@@ -1311,7 +1409,7 @@ impl Desktop {
                 ui.vertical_centered(|ui|{Self::paint_avatar(ui,52.,p);ui.label(RichText::new("Nero").size(20.).strong());ui.label(RichText::new("Selected agent workspace").color(p.muted).size(12.));});
                 ui.horizontal(|ui|{
                     for (tab,label) in [(OverlayTab::Activity,"Activity"),(OverlayTab::Files,"Files"),(OverlayTab::Customize,"Customize")]{
-                        if ui.selectable_label(self.overlay_tab==tab,label).clicked(){if self.overlay_tab!=tab {self.clear_files();self.clear_tasks();self.settings_summary=None;} self.overlay_tab=tab;}
+                        if ui.selectable_label(self.overlay_tab==tab,label).clicked(){if self.overlay_tab!=tab {self.clear_files();self.clear_tasks();self.settings_summary=None;self.clear_skill_compat();} self.overlay_tab=tab;}
                     }
                 });
                 ui.separator();
@@ -1330,6 +1428,7 @@ impl Desktop {
     /// Paint the actual widget layout, also callable in non-GPU regression tests.
     pub fn paint(&mut self, ctx: &Context) {
         self.poll_send(ctx);
+        self.poll_skill_compat(ctx);
         self.tabs_valid();
         self.last_layout = LayoutProof::default();
         let dark = self.dark.unwrap_or_else(|| ctx.style().visuals.dark_mode);
@@ -1437,6 +1536,7 @@ impl Desktop {
 }
 impl Drop for Desktop {
     fn drop(&mut self) {
+        self.clear_skill_compat();
         self.clear_rename();
         self.clear_search();
         self.approvals.cancel_all();
@@ -1875,6 +1975,39 @@ skills:
         let new_home=tempfile::tempdir().unwrap();let new_store=Store::new(new_home.path().to_path_buf());new_store.create_empty().unwrap();
         app.set_store(new_store);assert!(app.rename_review.is_none()&&app.rename_draft.is_empty());
         assert_eq!(snapshot_http_session(home.path(),"rename-owned").unwrap().title.as_deref(),Some("Renamed fixture"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn actual_selected_skill_compatibility_paint_and_profile_clear(){
+        use std::os::unix::fs::PermissionsExt;
+        use nero_config::private_file::write_private_file;
+        let home=tempfile::Builder::new().permissions(std::fs::Permissions::from_mode(0o700)).tempdir().unwrap();
+        let store=Store::new(home.path().to_path_buf());store.create_empty().unwrap();
+        let config="skills:\n  enabled: [plain, blocked]\n  disabled: [blocked]\n";
+        write_private_file(&home.path().join("config.yaml"),config.as_bytes()).unwrap();
+        let root=home.path().join("skills/plain");
+        write_private_file(&root.join("SKILL.md"),b"---\nname: plain\ndeps: [PRIVATE_DEP]\n---\n# PRIVATE_BODY").unwrap();
+        write_private_file(&root.join("references/reference-note.md"),b"PRIVATE_CONTENT").unwrap();
+        write_private_file(&root.join("references/credentials.md"),b"PRIVATE_REFUSED_CONTENT").unwrap();
+        let mut app=Desktop::from_store(store);app.open_settings();
+        let ctx=Context::default();
+        let frame=|app:&mut Desktop|ctx.run(egui::RawInput{screen_rect:Some(Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(1440.,900.))),..Default::default()},|ctx|app.paint(ctx));
+        frame(&mut app);assert!(app.last_layout.skill_compat_visible);assert!(app.skill_selection.is_none()&&app.skill_report.is_none());
+        app.load_skill_compat();assert_eq!(app.skill_selection.as_ref().unwrap().choices(),&["plain".to_owned()]);
+        frame(&mut app);assert_eq!(app.last_layout.skill_compat_choices,1);assert!(!app.last_layout.skill_compat_report);
+        app.skill_name="plain".into();app.select_skill_compat(&ctx);
+        let until=std::time::Instant::now()+Duration::from_secs(5);
+        while app.skill_pending.is_some(){frame(&mut app);assert!(std::time::Instant::now()<until);std::thread::sleep(Duration::from_millis(10));}
+        let report=app.skill_report.as_ref().unwrap();assert_eq!(report.name,"plain");assert_eq!(report.status,"Needs owner review");assert_eq!(report.declarations,1);
+        assert!(report.counts.contains(&("Reference text candidates",1)));
+        assert!(report.counts.contains(&("Unreviewed entries",1)));
+        assert!(!frame(&mut app).shapes.is_empty());assert!(app.last_layout.skill_compat_report);
+        assert_eq!(std::fs::read_to_string(root.join("references/reference-note.md")).unwrap(),"PRIVATE_CONTENT");
+        app.load_skill_compat();app.skill_name="plain".into();app.select_skill_compat(&ctx);
+        let other=tempfile::tempdir().unwrap();let other_store=Store::new(other.path().to_path_buf());other_store.create_empty().unwrap();
+        app.set_store(other_store);assert!(app.skill_selection.is_none()&&app.skill_report.is_none()&&app.skill_pending.is_none()&&app.skill_name.is_empty());
+        assert_eq!(std::fs::read_to_string(home.path().join("config.yaml")).unwrap(),config);
     }
 
     #[test]

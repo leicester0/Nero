@@ -5,9 +5,19 @@ use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt;
 use tower::ServiceExt;
 
+fn private_tempdir() -> std::io::Result<tempfile::TempDir> {
+    let mut builder = tempfile::Builder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    builder.tempdir()
+}
+
 /// Each unrelated API test retains its own private temporary profile.
 async fn test_app() -> (tempfile::TempDir, axum::Router) {
-    let home = tempfile::tempdir().expect("isolated profile");
+    let home = private_tempdir().expect("isolated profile");
     let app = test_app_with_nero_home(home.path().to_path_buf()).await;
     (home, app)
 }
@@ -92,7 +102,7 @@ async fn dashboard_plugins_get_returns_shape() {
 
 #[tokio::test]
 async fn dashboard_plugins_put_then_get_roundtrip() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = private_tempdir().expect("tempdir");
     let home = dir.path().to_path_buf();
     let app = test_app_with_nero_home(home.clone()).await;
 
@@ -144,7 +154,7 @@ async fn dashboard_themes_get_returns_builtin_list() {
 
 #[tokio::test]
 async fn dashboard_theme_put_then_get_roundtrip() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = private_tempdir().expect("tempdir");
     let home = dir.path().to_path_buf();
     let app = test_app_with_nero_home(home.clone()).await;
 
@@ -191,7 +201,7 @@ async fn dashboard_plugin_manifests_returns_array() {
 
 #[tokio::test]
 async fn dashboard_plugin_manifests_and_rescan_use_disk_bundles() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = private_tempdir().expect("tempdir");
     let home = dir.path().to_path_buf();
     let demo = home.join("dashboard-plugins").join("demo");
     std::fs::create_dir_all(&demo).expect("mkdir");
@@ -270,7 +280,7 @@ async fn session_detail_not_found() {
 
 #[tokio::test]
 async fn session_messages_not_found_does_not_reveal_or_create_session() {
-    let dir = tempfile::tempdir().expect("isolated home");
+    let dir = private_tempdir().expect("isolated home");
     let app = test_app_with_nero_home(dir.path().to_path_buf()).await;
     let uri = "/api/sessions/unknown-session";
     let (before_status, before) = get_json(app.clone(), "/api/sessions").await;
@@ -301,12 +311,10 @@ async fn session_search_returns_results_array() {
 // ── /api/config ─────────────────────────────────────────────────────
 
 #[tokio::test]
-async fn config_get_returns_json() {
+async fn config_get_requires_configured_owner_bearer() {
     let (_home, app) = test_app().await;
-    let (status, body) = get_json(app, "/api/config").await;
-    assert_eq!(status, StatusCode::OK);
-    // Should be a JSON object (the serialized GatewayConfig)
-    assert!(body.is_object());
+    let (status, _) = get_json(app, "/api/config").await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
 }
 
 #[tokio::test]
@@ -326,12 +334,10 @@ async fn config_schema_returns_fields() {
 }
 
 #[tokio::test]
-async fn config_raw_returns_yaml() {
+async fn config_raw_requires_configured_owner_bearer() {
     let (_home, app) = test_app().await;
-    let (status, body) = get_json(app, "/api/config/raw").await;
-    assert_eq!(status, StatusCode::OK);
-    // Should have a "yaml" field (may be empty string if no config file)
-    assert!(body["yaml"].is_string());
+    let (status, _) = get_json(app, "/api/config/raw").await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
 }
 
 // ── /api/model/info ─────────────────────────────────────────────────
@@ -391,6 +397,90 @@ async fn cron_jobs_unavailable_without_scheduler() {
     let (_home, app) = test_app().await;
     let (status, _body) = get_json(app, "/api/cron/jobs").await;
     assert_eq!(status, StatusCode::OK);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn dashboard_cron_stale_scheduler_cannot_mutate_owned_running_claim_or_stub_trigger() {
+    use nero_cron::{FileJobPersistence, JobPersistence, JobStatus, ProfileCronLease};
+    let home = private_tempdir().unwrap();
+    let app = test_app_with_nero_home(home.path().to_path_buf()).await;
+    let cron = home.path().join("cron");
+    let payload = serde_json::json!({"schedule":"* * * * *","prompt":"synthetic fixture"});
+    // The dashboard previously cached its own Active record. Create idle
+    // local CRUD through the exact independent scheduler first.
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/cron/jobs")
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(&payload).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let created: serde_json::Value =
+        serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let id = created["id"].as_str().unwrap();
+    let store = FileJobPersistence::with_dir(cron.clone());
+    let owner = ProfileCronLease::acquire(home.path()).unwrap();
+    let mut job = store
+        .load_jobs()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|job| job.id == id)
+        .unwrap();
+    // Synthetic already-claimed owner state. Actual scheduler fixture tests
+    // verify the real pre-dispatch path; this checks HTTP boundary no writes.
+    job.status = JobStatus::Running;
+    store.save_job(&job).await.unwrap();
+    let path = cron.join(format!("{id}.json"));
+    let before = std::fs::read(&path).unwrap();
+    let (status, body) = get_json(app.clone(), "/api/cron/jobs").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body[0]["state"], "running");
+    for action in ["pause", "resume"] {
+        let (status, _) = post_json(app.clone(), &format!("/api/cron/jobs/{id}/{action}")).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+    }
+    let trigger = post_json(app.clone(), &format!("/api/cron/jobs/{id}/trigger")).await;
+    assert_eq!(trigger.0, StatusCode::SERVICE_UNAVAILABLE);
+    let deleted = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/api/cron/jobs/{id}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(deleted.status(), StatusCode::CONFLICT);
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    drop(owner);
+    // A read-only snapshot does not convert the durable claim into recovery;
+    // idle independent trigger never invokes the minimal stub runner.
+    let (status, body) = get_json(app.clone(), "/api/cron/jobs").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body[0]["state"], "running");
+    assert_eq!(
+        post_json(app.clone(), &format!("/api/cron/jobs/{id}/trigger"))
+            .await
+            .0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(
+        post_json(app, &format!("/api/cron/jobs/{id}/pause"))
+            .await
+            .0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(std::fs::read(path).unwrap(), before);
 }
 
 // ── /api/skills ─────────────────────────────────────────────────────

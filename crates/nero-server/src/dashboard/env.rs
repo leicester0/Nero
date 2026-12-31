@@ -134,12 +134,9 @@ fn known_env_vars() -> Vec<(&'static str, EnvVarMeta)> {
     ]
 }
 
-fn redact(value: &str) -> String {
-    if value.len() <= 8 {
-        "****".to_string()
-    } else {
-        format!("{}...{}", &value[..4], &value[value.len() - 4..])
-    }
+fn redact(_value: &str) -> String {
+    // No recognizable prefix/suffix, including non-ASCII values.
+    "****".to_string()
 }
 
 fn parse_env(content: &str) -> HashMap<String, String> {
@@ -254,16 +251,28 @@ pub async fn reveal_env_var(
     State(state): State<HttpServerState>,
     Json(body): Json<EnvVarReveal>,
 ) -> Result<Json<serde_json::Value>, HttpError> {
-    let file_vars = read_env_file(&state.nero_home);
-    let value = std::env::var(&body.key)
-        .ok()
-        .or_else(|| file_vars.get(&body.key).cloned())
+    if !known_env_vars().iter().any(|(key, _)| *key == body.key) {
+        return Err(HttpError {
+            status: axum::http::StatusCode::BAD_REQUEST,
+            message: "Unsupported credential reveal key".into(),
+        });
+    }
+    // No ambient process environment lookup, including service bearer keys.
+    // Decode only the selected profile's private regular .env; no raw errors.
+    let unavailable = || HttpError {
+        status: axum::http::StatusCode::SERVICE_UNAVAILABLE,
+        message: "Private selected-profile credential file unavailable".into(),
+    };
+    let bytes = nero_config::private_file::read_private_file(&state.nero_home.join(".env"))
+        .map_err(|_| unavailable())?
         .unwrap_or_default();
-
-    Ok(Json(serde_json::json!({
-        "key": body.key,
-        "value": value,
-    })))
+    let text = String::from_utf8(bytes).map_err(|_| unavailable())?;
+    let mut vars = parse_env(&text);
+    let value = vars.remove(&body.key).ok_or_else(|| HttpError {
+        status: axum::http::StatusCode::NOT_FOUND,
+        message: "Credential is not stored in the selected profile".into(),
+    })?;
+    Ok(Json(serde_json::json!({"key":body.key,"value":value})))
 }
 
 #[cfg(all(test, unix))]

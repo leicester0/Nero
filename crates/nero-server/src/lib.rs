@@ -14,6 +14,7 @@ mod native_web;
 mod native_files;
 pub mod native_tasks;
 pub mod native_settings;
+pub mod native_skill_compat;
 pub mod native_search;
 pub mod native_rename;
 mod security;
@@ -66,6 +67,7 @@ pub struct HttpServerState {
     pub(crate) native_files: Arc<std::sync::Mutex<native_files::Flow>>,
     pub(crate) native_tasks: Arc<std::sync::Mutex<native_tasks::Flow>>,
     pub(crate) native_rename: Arc<std::sync::Mutex<native_rename::Flow>>,
+    pub(crate) native_skill_compat: Arc<std::sync::Mutex<native_skill_compat::Flow>>,
     pub(crate) native_approvals: Arc<nero_agent::approval_broker::ApprovalBroker>,
 }
 
@@ -130,6 +132,7 @@ impl HttpServerState {
             native_files: Arc::new(std::sync::Mutex::new(native_files::Flow::default())),
             native_tasks: Arc::new(std::sync::Mutex::new(native_tasks::Flow::default())),
             native_rename: Arc::new(std::sync::Mutex::new(native_rename::Flow::default())),
+            native_skill_compat: Arc::new(std::sync::Mutex::new(native_skill_compat::Flow::default())),
             native_approvals: Arc::new(nero_agent::approval_broker::ApprovalBroker::default()),
         })
     }
@@ -177,6 +180,7 @@ impl HttpServerState {
             native_files: Arc::new(std::sync::Mutex::new(native_files::Flow::default())),
             native_tasks: Arc::new(std::sync::Mutex::new(native_tasks::Flow::default())),
             native_rename: Arc::new(std::sync::Mutex::new(native_rename::Flow::default())),
+            native_skill_compat: Arc::new(std::sync::Mutex::new(native_skill_compat::Flow::default())),
             native_approvals: Arc::new(nero_agent::approval_broker::ApprovalBroker::default()),
         })
     }
@@ -1016,8 +1020,9 @@ mod boundary_tests {
         };
         let local=Some("127.0.0.1:54321");
         let valid=app.clone().oneshot(request("/api/config/raw","localhost:8080",None,local,false,Method::GET)).await.unwrap();
-        assert_eq!(valid.status(),StatusCode::OK);
-        assert!(String::from_utf8_lossy(&valid.into_body().collect().await.unwrap().to_bytes()).contains("synthetic owner data fixture"));
+        assert_eq!(valid.status(),StatusCode::UNAUTHORIZED);
+        assert!(!String::from_utf8_lossy(&valid.into_body().collect().await.unwrap().to_bytes()).contains("synthetic owner data fixture"));
+        assert_eq!(app.clone().oneshot(request("/api/config/defaults","localhost:8080",None,local,false,Method::GET)).await.unwrap().status(),StatusCode::OK);
         for (host,origin,peer) in [
             ("attacker.invalid",Some("http://attacker.invalid"),local),
             ("localhost:8080",Some("https://attacker.invalid"),local),
@@ -1041,7 +1046,7 @@ mod boundary_tests {
         forwarded.headers_mut().insert("x-forwarded-host",HeaderValue::from_static("localhost:8080"));
         assert_eq!(app.clone().oneshot(forwarded).await.unwrap().status(),StatusCode::FORBIDDEN);
         // Valid local CLI and canonical IPv6 browser remain allowed.
-        assert_eq!(app.clone().oneshot(request("/api/config/raw","[::1]:8080",Some("http://[::1]:8080"),Some("[::1]:54321"),false,Method::GET)).await.unwrap().status(),StatusCode::OK);
+        assert_eq!(app.clone().oneshot(request("/api/config/defaults","[::1]:8080",Some("http://[::1]:8080"),Some("[::1]:54321"),false,Method::GET)).await.unwrap().status(),StatusCode::OK);
         // Even a configured key cannot authorize query-token REST or a
         // cross-origin WS request. A valid socket URL token reaches the WS
         // extractor; the in-process HTTP fixture has no real upgrade stream.
@@ -1060,6 +1065,71 @@ mod boundary_tests {
             assert!(!String::from_utf8_lossy(&response.into_body().collect().await.unwrap().to_bytes()).contains("synthetic-fixture-key"));
             let response=keyed.clone().oneshot(request(path,"localhost:8080",None,local,false,Method::GET)).await.unwrap();
             assert_eq!(response.status(),StatusCode::UNAUTHORIZED);
+        }
+    }
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn raw_owner_projections_require_key_and_selected_private_values_only() {
+        use http_body_util::BodyExt;
+        use std::os::unix::fs::PermissionsExt;
+        let root=tempfile::Builder::new().permissions(std::fs::Permissions::from_mode(0o700)).tempdir().unwrap();
+        let home=root.path().join("profile");
+        let state=HttpServerState::build_with_nero_home(GatewayConfig::default(),home.clone()).await.unwrap();
+        let secret="synthetic-selected-config-value";
+        let env_value="synthetic-selected-env-value";
+        nero_config::private_file::write_private_file(&home.join("config.yaml"),format!("llm_providers:\n  fixture:\n    api_key: {secret}\n").as_bytes()).unwrap();
+        nero_config::private_file::write_private_file(&home.join(".env"), format!("OPENAI_API_KEY={env_value}\nNERO_HTTP_API_KEY=synthetic-hidden-server-key\n").as_bytes()).unwrap();
+        let app=|key|router_with_security(state.clone(),Arc::new(test_security(key)),http_cors_layer(vec![]));
+        let request=|path:&str,method:Method,key:Option<&str>,body:Option<&str>| {
+            let mut req=axum::http::Request::builder().uri(path).method(method).header(header::CONTENT_TYPE,"application/json");
+            if let Some(key)=key {req=req.header(header::AUTHORIZATION,format!("Bearer {key}"));}
+            req.body(Body::from(body.unwrap_or("").to_owned())).unwrap()
+        };
+        let unkeyed=app(None);
+        for (path,method,body) in [("/api/config",Method::GET,None),("/api/config/raw",Method::GET,None),("/api/config/raw",Method::HEAD,None),("/api/env/reveal",Method::POST,Some(r#"{"key":"OPENAI_API_KEY"}"#))] {
+            let reply=unkeyed.clone().oneshot(request(path,method,None,body)).await.unwrap();
+            assert_eq!(reply.status(),StatusCode::UNAUTHORIZED);
+            let text=reply.into_body().collect().await.unwrap().to_bytes();
+            assert!(!String::from_utf8_lossy(&text).contains(secret));
+            assert!(!String::from_utf8_lossy(&text).contains(env_value));
+        }
+        for path in ["/api/config/defaults","/api/config/schema","/api/env","/api/status"] {
+            let reply=unkeyed.clone().oneshot(request(path,Method::GET,None,None)).await.unwrap();
+            assert_eq!(reply.status(),StatusCode::OK);
+            let text=reply.into_body().collect().await.unwrap().to_bytes();
+            assert!(!String::from_utf8_lossy(&text).contains(env_value));
+            assert!(!String::from_utf8_lossy(&text).contains(secret));
+        }
+        let key="synthetic-local-header-key";
+        let keyed=app(Some(key));
+        for path in ["/api/config","/api/config/raw"] {
+            let denied=keyed.clone().oneshot(request(&format!("{path}?token={key}"),Method::GET,None,None)).await.unwrap();
+            assert_eq!(denied.status(),StatusCode::UNAUTHORIZED);
+            let reply=keyed.clone().oneshot(request(path,Method::GET,Some(key),None)).await.unwrap();
+            assert_eq!(reply.status(),StatusCode::OK);
+            assert_eq!(reply.headers()[header::CACHE_CONTROL],"no-store");
+            assert!(String::from_utf8_lossy(&reply.into_body().collect().await.unwrap().to_bytes()).contains(secret));
+        }
+        let reply=keyed.clone().oneshot(request("/api/env/reveal",Method::POST,Some(key),Some(r#"{"key":"OPENAI_API_KEY"}"#))).await.unwrap();
+        assert_eq!(reply.status(),StatusCode::OK);
+        assert_eq!(reply.headers()[header::CACHE_CONTROL],"no-store");
+        let text=reply.into_body().collect().await.unwrap().to_bytes();
+        assert!(String::from_utf8_lossy(&text).contains(env_value));
+        let reply=keyed.clone().oneshot(request("/api/env/reveal",Method::POST,Some(key),Some(r#"{"key":"NERO_HTTP_API_KEY"}"#))).await.unwrap();
+        assert_eq!(reply.status(),StatusCode::BAD_REQUEST);
+        assert!(!String::from_utf8_lossy(&reply.into_body().collect().await.unwrap().to_bytes()).contains("synthetic-hidden-server-key"));
+        let reply=keyed.clone().oneshot(request("/api/env/reveal",Method::POST,Some(key),Some(r#"{"key":"ANTHROPIC_API_KEY"}"#))).await.unwrap();
+        assert_eq!(reply.status(),StatusCode::NOT_FOUND);
+        // No-key remains refused after any file changes. Keyed reads fail
+        // closed if the selected credential/config file is symlinked.
+        std::fs::remove_file(home.join("config.yaml")).unwrap();
+        let outside=root.path().join("unrelated.yaml");
+        nero_config::private_file::write_private_file(&outside,b"# synthetic unrelated fixture").unwrap();
+        std::os::unix::fs::symlink(&outside,home.join("config.yaml")).unwrap();
+        for path in ["/api/config","/api/config/raw"] {
+            let reply=keyed.clone().oneshot(request(path,Method::GET,Some(key),None)).await.unwrap();
+            assert_eq!(reply.status(),StatusCode::SERVICE_UNAVAILABLE);
+            assert!(!String::from_utf8_lossy(&reply.into_body().collect().await.unwrap().to_bytes()).contains("synthetic unrelated fixture"));
         }
     }
 }

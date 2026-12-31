@@ -9,9 +9,9 @@ use std::os::unix::fs::MetadataExt;
 // separate crate cannot access its crate-private ProfileLock. One immediate
 // nonblocking acquisition (no retry loop), explicit unlock on all exits.
 #[cfg(any(target_os="linux",target_os="macos"))]
-struct QuarantineLock(File);
+struct ScopedPrivateLock(File);
 #[cfg(any(target_os="linux",target_os="macos"))]
-impl Drop for QuarantineLock {
+impl Drop for ScopedPrivateLock {
     fn drop(&mut self) {
         let _=rfs::flock(&self.0,rfs::FlockOperation::NonBlockingUnlock);
     }
@@ -178,6 +178,104 @@ impl FileSkillStore {
         }
         Ok((parent, name.to_owned()))
     }
+    #[cfg(any(target_os="linux",target_os="macos"))]
+    async fn import_destination(
+        &self,skill:&Skill,raw:&str,
+    )->Result<(PathBuf,File,File,u64,String),SkillError>{
+        if crate::text_import::candidate(&skill.name,raw).as_ref()!=Some(skill){return Err(refusal());}
+        self.private_review_root()?;
+        let relative=self.skill_dir(&skill.name,skill.category.as_deref())?;
+        // Never adopt an existing name, even under another category.
+        if self.resolve_dir(&skill.name).await?.is_some(){return Err(refusal());}
+        let root=File::from(self.open_relative_directory(Path::new(""),false)?);
+        let device=root.metadata()?.dev();
+        directory_ok(&root,device)?;
+        let parent=match &skill.category{
+            Some(category)=>child_dir(&root,category,device)?.ok_or_else(refusal)?,
+            None=>root.try_clone()?,
+        };
+        // A skill directory isn't a category. No new category directories.
+        if !matches!(rfs::statat(&parent,"SKILL.md",AtFlags::SYMLINK_NOFOLLOW),Err(rustix::io::Errno::NOENT)){
+            return Err(refusal());
+        }
+        refuse_catalog(&parent)?;
+        if !matches!(rfs::statat(&parent,skill.name.as_str(),AtFlags::SYMLINK_NOFOLLOW),Err(rustix::io::Errno::NOENT)){
+            return Err(refusal());
+        }
+        let a=root.metadata()?;let b=parent.metadata()?;
+        let bind=self.reviewed_revision(&relative,raw.as_bytes())?;
+        let stamp=format!("import-v1/{}/{}/{}/{}/{}/{}",a.dev(),a.ino(),b.dev(),b.ino(),b.ctime(),b.ctime_nsec());
+        let proof=revision(&bind,"new-skill",stamp.as_bytes());
+        Ok((relative,root,parent,device,proof))
+    }
+    #[cfg(any(target_os="linux",target_os="macos"))]
+    pub(super) async fn review_import_destination(&self,skill:&Skill,raw:&str)->Result<String,SkillError>{
+        let (_,_,_,_,proof)=self.import_destination(skill,raw).await?;
+        Ok(proof)
+    }
+    #[cfg(any(target_os="linux",target_os="macos"))]
+    pub(super) async fn publish_text_import(&self,skill:&Skill,raw:&str,snapshot:&str)->Result<(),SkillError>{
+        use std::io::Write;
+        let (_,root,parent,device,proof)=self.import_destination(skill,raw).await?;
+        if proof!=snapshot{return Err(refusal());}
+        let a=root.metadata()?;let b=parent.metadata()?;
+        // Serialize cooperating imports across categories. The distinct
+        // profile-root lock may change root ctime when first created, so
+        // verify the reviewed absent-path snapshot before lock creation and
+        // then recheck namespace/root/parent identities under the lock.
+        let lock=File::from(rfs::openat(&root,".text-import.lock",
+            OFlags::RDWR|OFlags::CREATE|OFlags::NOFOLLOW|OFlags::NONBLOCK|OFlags::CLOEXEC,
+            Mode::RUSR|Mode::WUSR).map_err(|_|refusal())?);
+        let m=lock.metadata()?;
+        if !m.is_file() || m.nlink()!=1 || m.uid()!=rustix::process::geteuid().as_raw() ||
+            m.dev()!=device || m.mode()&0o077!=0{return Err(refusal());}
+        rfs::flock(&lock,rfs::FlockOperation::NonBlockingLockExclusive).map_err(|_|refusal())?;
+        let _lock=ScopedPrivateLock(lock);
+        let (_,current_root,current_parent,_,_)=self.import_destination(skill,raw).await?;
+        let c=current_root.metadata()?;let d=current_parent.metadata()?;
+        if (a.dev(),a.ino(),b.dev(),b.ino())!=(c.dev(),c.ino(),d.dev(),d.ino()){return Err(refusal());}
+        let temp=format!(".text-import-{}",uuid::Uuid::new_v4());
+        // New sibling staging dir; never create/adopt the destination until
+        // atomic publication. No open with truncation or overwrite.
+        rfs::mkdirat(&parent,temp.as_str(),Mode::RUSR|Mode::WUSR|Mode::XUSR).map_err(|_|refusal())?;
+        let stage=child_dir(&parent,&temp,device)?.ok_or_else(refusal)?;
+        let staged_identity=stage.metadata()?;
+        let result=async{
+            let mut file=File::from(rfs::openat(&stage,"SKILL.md",
+                OFlags::WRONLY|OFlags::CREATE|OFlags::EXCL|OFlags::NOFOLLOW|OFlags::CLOEXEC,
+                Mode::RUSR|Mode::WUSR).map_err(|_|refusal())?);
+            let m=file.metadata()?;
+            if !m.is_file() || m.nlink()!=1 || m.mode()&0o777!=0o600{return Err(refusal());}
+            file.write_all(raw.as_bytes())?;
+            file.sync_all()?;
+            stage.sync_all()?;
+            // Recheck selected namespace and identities immediately before
+            // moving the complete directory. Staging changed parent ctime
+            // itself, so compare identity and actual absence at this step.
+            let (_,fresh_root,fresh_parent,_,_)=self.import_destination(skill,raw).await?;
+            let c=fresh_root.metadata()?;let d=fresh_parent.metadata()?;
+            if (a.dev(),a.ino(),b.dev(),b.ino())!=(c.dev(),c.ino(),d.dev(),d.ino()){return Err(refusal());}
+            let check=child_dir(&fresh_parent,&temp,device)?.ok_or_else(refusal)?;
+            let m=check.metadata()?;
+            if (m.dev(),m.ino())!=(staged_identity.dev(),staged_identity.ino()) ||
+                read_text(&check,"SKILL.md",device)?!=raw.as_bytes(){return Err(refusal());}
+            rfs::renameat_with(&parent,temp.as_str(),&parent,skill.name.as_str(),rfs::RenameFlags::NOREPLACE).map_err(|_|refusal())?;
+            parent.sync_all()?;
+            Ok(())
+        }.await;
+        // Clean only our private scratch inode if still present. Never
+        // touch the published destination, including if a sync reports error.
+        if result.is_err(){
+            if let Ok(Some(current))=child_dir(&parent,&temp,device){
+                if current.metadata().is_ok_and(|m|(m.dev(),m.ino())==(staged_identity.dev(),staged_identity.ino())){
+                    let _=rfs::unlinkat(&current,"SKILL.md",AtFlags::empty());
+                    let _=rfs::unlinkat(&parent,temp.as_str(),AtFlags::REMOVEDIR);
+                }
+            }
+        }
+        result
+    }
+
     /// Metadata-only portability report. Does not read any linked file or
     /// emit raw metadata values, filenames, environment names, or host paths.
     pub(super) async fn supporting_compatibility(
@@ -204,7 +302,7 @@ impl FileSkillStore {
                 let Ok(name)=row.file_name().to_str() else {counts.unreviewed_entries+=1;continue;};
                 if name=="." || name==".." || (prefix.is_empty() && name=="SKILL.md") {continue;}
                 // Known internal lock isn't part of a portable skill.
-                if name==".credential-write.lock"{continue;}
+                if name==".credential-write.lock" || name==".text-import.lock"{continue;}
                 if !safe_component(name){counts.unreviewed_entries+=1;continue;}
                 let path=if prefix.is_empty(){name.to_owned()}else{format!("{prefix}/{name}")};
                 if path.len()>256{counts.unreviewed_entries+=1;continue;}
@@ -459,7 +557,7 @@ impl FileSkillStore {
         let lm=lock.metadata()?;
         if !lm.is_file() || lm.nlink()!=1 || lm.dev()!=device || lm.uid()!=rustix::process::geteuid().as_raw() || lm.mode()&0o077!=0{return Err(refusal());}
         rfs::flock(&lock,rfs::FlockOperation::NonBlockingLockExclusive).map_err(|_|refusal())?;
-        let _lock=QuarantineLock(lock);
+        let _lock=ScopedPrivateLock(lock);
         // No waiting on locks or external calls; never weaken the lock on retry.
         let source=rfs::statat(&parent,name.as_str(),AtFlags::SYMLINK_NOFOLLOW).map_err(|_|refusal())?;
         let bytes=read_text(&parent,&name,device)?;

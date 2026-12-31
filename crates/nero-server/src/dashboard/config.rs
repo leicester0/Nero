@@ -6,12 +6,38 @@ use axum::Json;
 use super::types::*;
 use crate::{HttpError, HttpServerState};
 
-/// GET /api/config — return current config as JSON.
-pub async fn get_config(State(state): State<HttpServerState>) -> Json<serde_json::Value> {
-    let config = nero_config::load_config(Some(state.nero_home.to_str().unwrap_or_default()))
-        .map(|c| serde_json::to_value(c).unwrap_or_default())
-        .unwrap_or_default();
-    Json(config)
+fn private_unavailable() -> HttpError {
+    HttpError {
+        status: axum::http::StatusCode::SERVICE_UNAVAILABLE,
+        message: "Private selected-profile configuration unavailable".into(),
+    }
+}
+
+/// GET /api/config — owner-authenticated saved configuration layers only.
+/// Avoid reloading ambient .env/process values or reading arbitrary linked
+/// files during a request. The active runtime can differ until reloaded.
+pub async fn get_config(
+    State(state): State<HttpServerState>,
+) -> Result<Json<serde_json::Value>, HttpError> {
+    let mut config = nero_config::GatewayConfig::default();
+    for name in ["gateway.json", "config.yaml", "cli-config.yaml"] {
+        let Some(bytes) = nero_config::private_file::read_private_file(&state.nero_home.join(name))
+            .map_err(|_| private_unavailable())?
+        else {
+            continue;
+        };
+        let value: serde_yaml::Value =
+            serde_yaml::from_slice(&bytes).map_err(|_| private_unavailable())?;
+        if value.is_null() {
+            continue;
+        }
+        let layer: nero_config::GatewayConfig =
+            serde_yaml::from_value(value).map_err(|_| private_unavailable())?;
+        config = nero_config::merge::merge_configs(&layer, &config);
+    }
+    Ok(Json(
+        serde_json::to_value(config).map_err(|_| private_unavailable())?,
+    ))
 }
 
 /// GET /api/config/defaults — return default config values.
@@ -56,7 +82,10 @@ pub async fn get_config_raw(
     State(state): State<HttpServerState>,
 ) -> Result<Json<serde_json::Value>, HttpError> {
     let config_path = state.nero_home.join("config.yaml");
-    let yaml = std::fs::read_to_string(&config_path).unwrap_or_default();
+    let bytes = nero_config::private_file::read_private_file(&config_path)
+        .map_err(|_| private_unavailable())?
+        .unwrap_or_default();
+    let yaml = String::from_utf8(bytes).map_err(|_| private_unavailable())?;
     Ok(Json(serde_json::json!({ "yaml": yaml })))
 }
 

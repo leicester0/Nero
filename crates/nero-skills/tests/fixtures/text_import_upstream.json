@@ -1,0 +1,223 @@
+{
+  "upstream_commit": "fc21b1988dfb20325014cc473c25430d595da5c1",
+  "source_sha256": "45f62e0e8260577f2f31da91ad661ba0cdb15c3361d3b2a2a913c57819e222b2",
+  "cases": [
+    {
+      "name": "candidate",
+      "raw": "---\nname: 'candidate'\ndescription: 'Synthetic guide.'\n---\n# Guide\n- Text.",
+      "category": null,
+      "upstream_accept": true,
+      "native_expected": true
+    },
+    {
+      "name": "ops-guide",
+      "raw": "---\nname: 'ops-guide'\ndescription: 'Synthetic guide.'\n---\n# Guide\n- Text.",
+      "category": null,
+      "upstream_accept": true,
+      "native_expected": true
+    },
+    {
+      "name": "local_guide",
+      "raw": "---\nname: 'local_guide'\ndescription: 'Synthetic guide.'\n---\n# Guide\n- Text.",
+      "category": null,
+      "upstream_accept": true,
+      "native_expected": true
+    },
+    {
+      "name": "v1.guide",
+      "raw": "---\nname: 'v1.guide'\ndescription: 'Synthetic guide.'\n---\n# Guide\n- Text.",
+      "category": null,
+      "upstream_accept": true,
+      "native_expected": true
+    },
+    {
+      "name": "1guide",
+      "raw": "---\nname: '1guide'\ndescription: 'Synthetic guide.'\n---\n# Guide\n- Text.",
+      "category": null,
+      "upstream_accept": true,
+      "native_expected": true
+    },
+    {
+      "name": "Upper",
+      "raw": "---\nname: 'Upper'\ndescription: 'Synthetic guide.'\n---\n# Guide\n- Text.",
+      "category": null,
+      "upstream_accept": false,
+      "native_expected": false
+    },
+    {
+      "name": "../bad",
+      "raw": "---\nname: '../bad'\ndescription: 'Synthetic guide.'\n---\n# Guide\n- Text.",
+      "category": null,
+      "upstream_accept": false,
+      "native_expected": false
+    },
+    {
+      "name": "bad/name",
+      "raw": "---\nname: 'bad/name'\ndescription: 'Synthetic guide.'\n---\n# Guide\n- Text.",
+      "category": null,
+      "upstream_accept": false,
+      "native_expected": false
+    },
+    {
+      "name": "auth-guide",
+      "raw": "---\nname: 'auth-guide'\ndescription: 'Synthetic guide.'\n---\n# Guide\n- Text.",
+      "category": null,
+      "upstream_accept": true,
+      "native_expected": false
+    },
+    {
+      "name": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "raw": "---\nname: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'\ndescription: 'Synthetic guide.'\n---\n# Guide\n- Text.",
+      "category": null,
+      "upstream_accept": false,
+      "native_expected": false
+    },
+    {
+      "name": "a..b",
+      "raw": "---\nname: 'a..b'\ndescription: 'Synthetic guide.'\n---\n# Guide\n- Text.",
+      "category": null,
+      "upstream_accept": true,
+      "native_expected": false
+    },
+    {
+      "name": ".hidden",
+      "raw": "---\nname: '.hidden'\ndescription: 'Synthetic guide.'\n---\n# Guide\n- Text.",
+      "category": null,
+      "upstream_accept": false,
+      "native_expected": false
+    },
+    {
+      "name": "candidate",
+      "raw": "---\nname: candidate\ndescription: 'Synthetic guide.'\ncategory: ops\n---\n# Guide\n- Text.",
+      "category": "ops",
+      "upstream_accept": true,
+      "native_expected": true
+    },
+    {
+      "name": "candidate",
+      "raw": "---\nname: candidate\ndescription: 'Synthetic guide.'\ncategory: ../bad\n---\n# Guide\n- Text.",
+      "category": "../bad",
+      "upstream_accept": false,
+      "native_expected": false
+    },
+    {
+      "name": "candidate",
+      "raw": "---\nname: candidate\ndescription: 'Synthetic guide.'\ndeps: [synthetic-tool]\n---\n# Guide\n- Text.",
+      "category": null,
+      "upstream_accept": true,
+      "native_expected": false
+    },
+    {
+      "name": "candidate",
+      "raw": "---\nname: candidate\ndescription: 'Synthetic guide.'\nmetadata: {legacy: true}\n---\n# Guide\n- Text.",
+      "category": null,
+      "upstream_accept": true,
+      "native_expected": false
+    },
+    {
+      "name": "candidate",
+      "raw": "---\nname: candidate\ndescription: 'Synthetic guide.'\nplatforms: [linux]\n---\n# Guide\n- Text.",
+      "category": null,
+      "upstream_accept": true,
+      "native_expected": false
+    },
+    {
+      "name": "candidate",
+      "raw": "---\nname: candidate\ndescription: 'Synthetic guide.'\nrequired_environment_variables: [SYNTHETIC]\n---\n# Guide\n- Text.",
+      "category": null,
+      "upstream_accept": true,
+      "native_expected": false
+    },
+    {
+      "name": "candidate",
+      "raw": "---\nname: candidate\ndescription: 'Synthetic guide.'\nrequired_credential_files: [synthetic]\n---\n# Guide\n- Text.",
+      "category": null,
+      "upstream_accept": true,
+      "native_expected": false
+    },
+    {
+      "name": "candidate",
+      "raw": "---\nname: candidate\ndescription: 'Synthetic guide.'\nversion: '1.0'\nlicense: MIT\ntags: [local]\n---\n# Guide\n- Text.",
+      "category": null,
+      "upstream_accept": true,
+      "native_expected": true
+    },
+    {
+      "name": "candidate",
+      "raw": "---\nname: candidate\ndescription: 'Synthetic guide.'\ntags: [true]\n---\n# Guide\n- Text.",
+      "category": null,
+      "upstream_accept": true,
+      "native_expected": false
+    },
+    {
+      "name": "candidate",
+      "raw": "---\nname: candidate\ndescription: 'Synthetic guide.'\ncategory: ops/nested\n---\n# Guide\n- Text.",
+      "category": "ops/nested",
+      "upstream_accept": false,
+      "native_expected": false
+    },
+    {
+      "name": "candidate",
+      "raw": "---\nname: candidate\ndescription: 'Synthetic guide.'\n---\n# Guide\n- Tēnā koe.",
+      "category": null,
+      "upstream_accept": true,
+      "native_expected": true
+    },
+    {
+      "name": "candidate",
+      "raw": "---\nname: candidate\ndescription: 'Synthetic guide.'\n---\n# Guide\nSee scripts/run.sh",
+      "category": null,
+      "upstream_accept": true,
+      "native_expected": false
+    },
+    {
+      "name": "candidate",
+      "raw": "---\nname: candidate\ndescription: 'Synthetic guide.'\n---\n# Guide\n```sh\necho synthetic\n```",
+      "category": null,
+      "upstream_accept": true,
+      "native_expected": false
+    },
+    {
+      "name": "candidate",
+      "raw": "---\nname: candidate\ndescription: 'Synthetic guide.'\n---\n# Guide\n{{ template }}",
+      "category": null,
+      "upstream_accept": true,
+      "native_expected": false
+    },
+    {
+      "name": "candidate",
+      "raw": "---\nname: candidate\ndescription: 'Synthetic guide.'\n---\n# Guide\npassword: synthetic",
+      "category": null,
+      "upstream_accept": true,
+      "native_expected": false
+    },
+    {
+      "name": "candidate",
+      "raw": "---\nname: candidate\ndescription: 'Synthetic guide.'\n---\n",
+      "category": null,
+      "upstream_accept": false,
+      "native_expected": false
+    },
+    {
+      "name": "candidate",
+      "raw": "---\nname: different\ndescription: 'Synthetic.'\n---\n# Guide\n- Text.",
+      "category": null,
+      "upstream_accept": true,
+      "native_expected": false
+    },
+    {
+      "name": "candidate",
+      "raw": "---\nname: candidate\n---\n# Guide\n- Text.",
+      "category": null,
+      "upstream_accept": false,
+      "native_expected": false
+    },
+    {
+      "name": "candidate",
+      "raw": "---\r\nname: candidate\r\ndescription: 'Synthetic.'\r\n---\r\n# Guide\r\n",
+      "category": null,
+      "upstream_accept": true,
+      "native_expected": false
+    }
+  ]
+}

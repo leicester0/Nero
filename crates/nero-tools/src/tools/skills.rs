@@ -160,6 +160,24 @@ impl ToolHandler for SkillManageHandler {
             .ok_or_else(|| ToolError::InvalidParams("Missing 'action' parameter".into()))?;
 
         match action {
+            "review_import" | "import_text" => {
+                let fields=params.as_object().ok_or_else(||ToolError::InvalidParams("Text import arguments must be an object".into()))?;
+                let commit=action=="import_text";
+                if fields.keys().any(|k|!matches!(k.as_str(),"action"|"name"|"content"|"review_token")) ||
+                    fields.contains_key("review_token")!=commit{
+                    return Err(ToolError::InvalidParams("Only supplied text and exact reviewed import token are supported; no paths or supporting files".into()));
+                }
+                let name=params.get("name").and_then(Value::as_str).ok_or_else(||ToolError::InvalidParams("Missing exact frontmatter name".into()))?;
+                let raw=params.get("content").and_then(Value::as_str).ok_or_else(||ToolError::InvalidParams("Missing supplied complete SKILL.md text".into()))?;
+                if commit{
+                    let token=params.get("review_token").and_then(Value::as_str).ok_or_else(||ToolError::InvalidParams("Review candidate first".into()))?;
+                    self.provider.import_text_skill(name,raw,token).await.map_err(|_|ToolError::ExecutionFailed("Reviewed text import refused or incomplete; check selected profile before retry".into()))?;
+                    Ok(json!({"success":true,"message":"Reviewed text-only skill imported. Supporting files, dependencies, and runtime compatibility were not imported or verified."}).to_string())
+                }else{
+                    let summary=self.provider.review_text_skill_import(name,raw).await.map_err(|_|ToolError::ExecutionFailed("Reviewed text import proposal refused".into()))?;
+                    Ok(summary.to_string())
+                }
+            }
             "create" => {
                 let name = params.get("name")
                     .and_then(|v| v.as_str())
@@ -309,7 +327,7 @@ impl ToolHandler for SkillManageHandler {
                 }
                 Ok(format!("Installed {} built-in skills", created))
             }
-            other => Err(ToolError::InvalidParams(format!("Unknown action: '{}'. Use create/update/patch/write_file/create_file/quarantine_file/delete/auto_create/self_improve/sync/install_builtins.", other))),
+            other => Err(ToolError::InvalidParams(format!("Unknown action: '{}'. Use review_import/import_text/create/update/patch/write_file/create_file/quarantine_file/delete/auto_create/self_improve/sync/install_builtins.", other))),
         }
     }
 
@@ -318,7 +336,7 @@ impl ToolHandler for SkillManageHandler {
         props.insert("action".into(), json!({
             "type": "string",
             "description": "Action to perform",
-            "enum": ["create", "update", "patch", "write_file", "create_file", "quarantine_file", "delete", "auto_create", "self_improve", "sync", "install_builtins"]
+            "enum": ["review_import", "import_text", "create", "update", "patch", "write_file", "create_file", "quarantine_file", "delete", "auto_create", "self_improve", "sync", "install_builtins"]
         }));
         props.insert(
             "name".into(),
@@ -343,7 +361,7 @@ impl ToolHandler for SkillManageHandler {
         );
         props.insert("file_path".into(),json!({"type":"string","description":"Reviewed relative references/templates text file; write_file, create_file or quarantine_file"}));
         props.insert("file_content".into(),json!({"type":"string","description":"Complete reviewed supporting text for replacement or creation"}));
-        props.insert("review_token".into(),json!({"type":"string","description":"Fresh one-use absent-path token returned by reviewed skill_view; create_file only"}));
+        props.insert("review_token".into(),json!({"type":"string","description":"Fresh one-use token from reviewed skill_view create_file proposal or skill_manage review_import"}));
         props.insert("expected_revision".into(),json!({"type":"string","description":"Exact revision from skill_view for patch/write_file; quarantine_file requires quarantine_revision from review_quarantine"}));
         props.insert("old_string".into(),json!({"type":"string","description":"Unique exact existing body text; required for patch"}));
         props.insert("new_string".into(),json!({"type":"string","description":"Replacement body text; required for patch, may be empty"}));
@@ -372,7 +390,7 @@ impl ToolHandler for SkillManageHandler {
 
         tool_schema(
             "skill_manage",
-            "Create, update, delete, or host-reviewed exact body patch; replace one existing reviewed supporting text with a revision from skill_view.",
+            "Review/import supplied pure skill text, create, update, delete, or host-reviewed exact body patch and supporting text changes.",
             JsonSchema::object(props, vec!["action".into(), "name".into()]),
         )
     }

@@ -98,6 +98,94 @@ mod unix {
         }
         Ok(bytes)
     }
+    // Strict scheduler data root. The selected profile itself must be
+    // private, as well as its cron child. Never chmod an existing path.
+    pub fn ensure_private_state_directory(path: &Path) -> io::Result<()> {
+        let profile = path.parent().ok_or_else(unsafe_path)?;
+        let root = directory(profile, true)?;
+        if root.metadata()?.mode() & 0o777 != 0o700 {
+            return Err(unsafe_path());
+        }
+        let dir = directory(path, true)?;
+        if dir.metadata()?.mode() & 0o777 != 0o700 {
+            return Err(unsafe_path());
+        }
+        // Publish the child directory durably before any file claim.
+        root.sync_all()?;
+        Ok(())
+    }
+
+    fn strict_state_dir(path: &Path) -> io::Result<File> {
+        let profile = directory(path.parent().ok_or_else(unsafe_path)?, false)?;
+        let dir = directory(path, false)?;
+        if profile.metadata()?.mode() & 0o777 != 0o700
+            || dir.metadata()?.mode() & 0o777 != 0o700 {
+            return Err(unsafe_path());
+        }
+        Ok(dir)
+    }
+    fn strict_state_file(file: &File, limit: usize) -> io::Result<std::fs::Metadata> {
+        let meta = checked(file)?;
+        if meta.mode() & 0o777 != 0o600 || meta.len() > limit as u64 {
+            return Err(unsafe_path());
+        }
+        Ok(meta)
+    }
+    pub fn list_private_state_names(path: &Path, limit: usize) -> io::Result<Vec<String>> {
+        let dir = strict_state_dir(path)?;
+        let mut entries = fs::Dir::read_from(&dir)?;
+        let mut names = Vec::new();
+        let mut seen = 0usize;
+        while let Some(entry) = entries.next() {
+            let entry = entry?;
+            let name = entry.file_name().to_str().map_err(|_| unsafe_path())?;
+            if name == "." || name == ".." { continue; }
+            seen += 1;
+            if seen > limit { return Err(unsafe_path()); }
+            if name.ends_with(".json") { names.push(name.to_owned()); }
+        }
+        Ok(names)
+    }
+    pub fn read_private_state_file(path: &Path, limit: usize) -> io::Result<Option<Vec<u8>>> {
+        let dir = strict_state_dir(path.parent().ok_or_else(unsafe_path)?)?;
+        let name = path.file_name().ok_or_else(unsafe_path)?;
+        let Some(file) = open_owned(&dir, name)? else { return Ok(None); };
+        strict_state_file(&file, limit)?;
+        let mut bytes = Vec::new();
+        (&file).take(limit as u64 + 1).read_to_end(&mut bytes)?;
+        if bytes.len() > limit { return Err(unsafe_path()); }
+        Ok(Some(bytes))
+    }
+    pub fn write_private_state_file(path: &Path, bytes: &[u8], limit: usize) -> io::Result<()> {
+        if bytes.len() > limit { return Err(unsafe_path()); }
+        // Reuse the private lock, exclusive temporary inode, sync and
+        // atomic checked publication implementation. Refuse unsafe legacy
+        // file modes/types before entering the cooperating-writer protocol.
+        read_private_state_file(path, limit)?;
+        update_private_file(path, |_| Ok((Some(bytes.to_vec()), ())))
+    }
+    pub fn delete_private_state_file(path: &Path, limit: usize) -> io::Result<()> {
+        let dir = strict_state_dir(path.parent().ok_or_else(unsafe_path)?)?;
+        let name = path.file_name().ok_or_else(unsafe_path)?;
+        let lock = File::from(fs::openat(
+            &dir, ".credential-write.lock",
+            OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::RUSR | Mode::WUSR,
+        )?);
+        checked(&lock)?;
+        let _guard = crate::profile_lock::ProfileLock::acquire(lock)?;
+        let Some(file) = open_owned(&dir, name)? else { return Ok(()); };
+        let original = strict_state_file(&file, limit)?;
+        let current = open_owned(&dir, name)?.ok_or_else(unsafe_path)?;
+        let current = strict_state_file(&current, limit)?;
+        if (original.dev(), original.ino()) != (current.dev(), current.ino()) {
+            return Err(unsafe_path());
+        }
+        fs::unlinkat(&dir, name, AtFlags::empty())?;
+        dir.sync_all()?;
+        Ok(())
+    }
+
     pub fn ensure_private_directory(path: &Path) -> io::Result<()> {
         directory(path, true).map(drop)
     }
@@ -181,7 +269,7 @@ mod unix {
     }
 }
 #[cfg(unix)]
-pub use unix::{ensure_private_directory, read_private_file, update_private_file};
+pub use unix::{ensure_private_directory, read_private_file, update_private_file, ensure_private_state_directory, list_private_state_names, read_private_state_file, write_private_state_file, delete_private_state_file};
 #[cfg(not(unix))]
 pub fn ensure_private_directory(_path: &Path) -> io::Result<()> {
     Err(unsafe_path())
@@ -197,6 +285,17 @@ pub fn update_private_file<T>(
 ) -> io::Result<T> {
     Err(unsafe_path())
 }
+#[cfg(not(unix))]
+pub fn ensure_private_state_directory(_: &Path) -> io::Result<()> { Err(unsafe_path()) }
+#[cfg(not(unix))]
+pub fn list_private_state_names(_: &Path, _: usize) -> io::Result<Vec<String>> { Err(unsafe_path()) }
+#[cfg(not(unix))]
+pub fn read_private_state_file(_: &Path, _: usize) -> io::Result<Option<Vec<u8>>> { Err(unsafe_path()) }
+#[cfg(not(unix))]
+pub fn write_private_state_file(_: &Path, _: &[u8], _: usize) -> io::Result<()> { Err(unsafe_path()) }
+#[cfg(not(unix))]
+pub fn delete_private_state_file(_: &Path, _: usize) -> io::Result<()> { Err(unsafe_path()) }
+
 pub fn write_private_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
     update_private_file(path, |_| Ok((Some(bytes.to_vec()), ())))
 }

@@ -163,6 +163,13 @@ export interface Translations {
     noJobs: string;
     last: string;
     next: string;
+    readOnlyNotice: string;
+    loadingSnapshot: string;
+    loadSnapshot: string;
+    unavailable: string;
+    unnamed: string;
+    states: Record<"active" | "paused" | "completed" | "failed" | "running" | "interrupted" | "unknown", string>;
+    stateNotes: Record<"active" | "paused" | "completed" | "failed" | "running" | "interrupted" | "unknown", string>;
     pause: string;
     resume: string;
     triggerNow: string;

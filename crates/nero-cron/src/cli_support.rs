@@ -73,8 +73,13 @@ impl LlmProvider for MinimalCronLlm {
 
 /// Build a scheduler that persists jobs under `data_dir` (e.g. `$NERO_HOME/cron`).
 pub fn cron_scheduler_for_data_dir(data_dir: PathBuf) -> CronScheduler {
-    let persistence = Arc::new(FileJobPersistence::with_dir(data_dir));
     let llm: Arc<dyn LlmProvider> = Arc::new(MinimalCronLlm);
     let runner = Arc::new(CronRunner::new(llm, Arc::new(ToolRegistry::new())));
-    CronScheduler::new(persistence, runner)
+    if data_dir.file_name().is_some_and(|name| name == "cron") {
+        if let Some(home) = data_dir.parent() {
+            return CronScheduler::for_independent_profile(home.to_path_buf(), runner);
+        }
+    }
+    // Compatibility reader only: an arbitrary directory is not a profile.
+    CronScheduler::new(Arc::new(FileJobPersistence::with_dir(data_dir)), runner)
 }
