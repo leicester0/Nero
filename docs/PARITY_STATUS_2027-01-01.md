@@ -192,3 +192,24 @@ Local acceptance = actual isolated Mac/platform testing still required.
 **Conclusion:** substantial native reconstruction and specific verified local
 behaviors; full upstream parity, real isolated employee workers, Mac visual
 and installer acceptance, and production readiness remain unproven.
+
+### Current reviewed reply and memory work
+
+The eighteenth verified development checkpoint ran 1,808 passing tests, zero
+failed and five ignored. The native web optional UTC reply was exercised with
+an actual local listener and a synthetic model: both configuration flags must
+be explicitly enabled; two distinct approvals admit the fixed clock read and
+then the exact clock result to the same local provider. Nothing is saved to
+conversation history, and no generic tool is enabled. The portable memory
+preview validates supplied text only; a separately reviewed batch is required
+to save entries. Native desktop continuation is now also covered by focused
+wrapper and egui interaction fixtures, with ordinary capture-only mode retained.
+No real provider or actual Mac graphical acceptance has been completed.
+
+The cloud worker environment has no verified container engine, usable engine
+socket, KVM, or writable cgroup hierarchy. It cannot attest the required
+per-worker scratch/resource limits. The reviewed candidate planning and staged
+source remain useful, but independent employee-bot runtime is not verified and
+must not silently fall back to shared host execution. Text-only delegate
+orchestration is not an independent worker engine; dispatch is currently
+sequential. The separate Mac acceptance plan remains the next environment gate.

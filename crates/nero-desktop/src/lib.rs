@@ -12,7 +12,7 @@ use nero_agent::approval_broker::{ApprovalBroker, ReviewDecision};
 use nero_agent::project_files::{FilesReview, ProjectFilesPanel};
 use nero_config::project_registry::{ProjectEntry, ProjectEntryKind, ProjectStatus, ProjectStore, ProjectSummary};
 use nero_server::native_settings::NativeSettings;
-use nero_server::desktop_utc::{DesktopUtcDecision,DesktopUtcOutcome,DesktopUtcPilot,DesktopUtcReview};
+use nero_server::desktop_utc::{DesktopUtcDecision,DesktopUtcOutcome,DesktopUtcPilot,DesktopUtcReview,DesktopUtcReplyReadDecision,DesktopUtcForwardReview,DesktopUtcForwardDecision,DesktopUtcReplyOutcome};
 use nero_server::native_skill_compat::{DescriptionReport,DescriptionSelection,SkillSelection,SkillReport,SkillReview};
 use nero_server::native_rename::{self,RenameReview,MAX_TITLE_CHARS};
 use nero_server::native_search::{self,SearchHit,MAX_QUERY_CHARS};
@@ -63,6 +63,11 @@ pub struct LayoutProof {
     pub utc_cancel: Option<Rect>,
     pub utc_review_pending: bool,
     pub utc_captured: bool,
+    pub utc_reply_start: Option<Rect>,
+    pub utc_forward_pending: bool,
+    pub utc_forward_approve: Option<Rect>,
+    pub utc_forward_deny: Option<Rect>,
+    pub utc_reply_answer: bool,
     pub send_button: Option<Rect>,
     pub sending: bool,
     pub review_visible: bool,
@@ -148,6 +153,9 @@ struct UtcTurn {
     view_generation: u64,
     worker: utc_worker::Worker,
     review: Option<DesktopUtcReview>,
+    mode: utc_worker::Mode,
+    forward: Option<DesktopUtcForwardReview>,
+    forward_approved: bool,
     decision_sent: bool,
     cancelling: bool,
     terminal: Option<utc_worker::Terminal>,
@@ -156,10 +164,19 @@ impl UtcTurn {
     fn cancel(&mut self) {
         if !self.cancelling {
             self.cancelling=true;
-            self.review=None;
+            self.review=None;self.forward=None;
             self.worker.cancel();
         }
     }
+}
+
+struct UtcReplyReceipt {
+    session: String,
+    identity: nero_agent::session_scope::SessionDbIdentity,
+    revision: [u8;32],
+    timestamp: String,
+    destination: String,
+    outcome: DesktopUtcReplyOutcome,
 }
 
 enum SkillWorkerResult {
@@ -209,6 +226,7 @@ pub struct Desktop {
     utc_pilot: Option<Arc<DesktopUtcPilot>>,
     utc_turn: Option<UtcTurn>,
     utc_outcome: Option<DesktopUtcOutcome>,
+    utc_reply_receipt: Option<UtcReplyReceipt>,
     utc_notice: Option<&'static str>,
     approvals: Arc<ApprovalBroker>,
     review_open: bool,
@@ -274,6 +292,7 @@ impl Desktop {
             utc_pilot: None,
             utc_turn: None,
             utc_outcome: None,
+            utc_reply_receipt: None,
             utc_notice: None,
             approvals: Arc::new(ApprovalBroker::default()),
             review_open: false,
@@ -586,7 +605,7 @@ impl Desktop {
     fn leave_utc_view(&mut self) {
         if let Some(turn)=&mut self.utc_turn{turn.cancel();}
         if let Some(pilot)=&self.utc_pilot{pilot.leave_view();}
-        self.utc_outcome=None;self.utc_notice=None;
+        self.utc_outcome=None;self.utc_reply_receipt=None;self.utc_notice=None;
     }
     fn close_utc_profile(&mut self) {
         self.leave_utc_view();
@@ -607,22 +626,23 @@ impl Desktop {
             &&self.store.as_ref().zip(self.selected.as_ref()).is_some_and(|(store,session)|
                 self.approvals.review(store.home(),&session.id).is_none())
     }
-    fn start_utc(&mut self,ctx:&Context) {
+    fn start_utc(&mut self,ctx:&Context,mode:utc_worker::Mode) {
         self.refresh_utc_availability();
         if !self.can_start_utc(){return;}
         let Some(pilot)=self.utc_pilot.clone()else{return;};
+        if mode==utc_worker::Mode::Reply&&!pilot.reply_available(){return;}
         let Some(session)=self.selected.as_ref().map(|s|s.id.clone())else{return;};
         let Some(store)=self.store.as_ref()else{return;};
-        self.utc_outcome=None;self.utc_notice=None;
+        self.utc_outcome=None;self.utc_reply_receipt=None;self.utc_notice=None;
         // Only identities/revisions are retained, never session messages.
         let Ok(snapshot)=nero_agent::session_scope::snapshot_http_session(store.home(),&session)else{
             self.utc_notice=Some("Selected conversation unavailable. Refresh before trying again.");return;
         };
         let identity=snapshot.identity;let revision=snapshot.revision;
-        match utc_worker::Worker::start(pilot,session.clone(),ctx.clone()){
+        match utc_worker::Worker::start(pilot,session.clone(),ctx.clone(),mode){
             Ok(worker)=>{
                 self.utc_turn=Some(UtcTurn{session,identity,revision,profile_generation:self.profile_generation,
-                    view_generation:self.view_generation,worker,review:None,decision_sent:false,cancelling:false,terminal:None});
+                    view_generation:self.view_generation,worker,review:None,mode,forward:None,forward_approved:false,decision_sent:false,cancelling:false,terminal:None});
                 ctx.request_repaint_after(Duration::from_millis(100));
             }
             Err(_)=>self.utc_notice=Some("Local UTC pilot unavailable. Reload the selected private profile before trying again."),
@@ -636,22 +656,43 @@ impl Desktop {
     // Revalidate exact scope before showing a worker's safe review/result or
     // sending an owner decision. Not an automatic model or history operation.
     fn utc_scope_current(&self,turn:&UtcTurn)->bool {
-        self.utc_matches(turn) && self.utc_pilot.as_ref().is_some_and(|pilot|pilot.available())
+        self.utc_matches(turn) && self.utc_pilot.as_ref().is_some_and(|pilot|pilot.available()&&(turn.mode==utc_worker::Mode::Capture||pilot.reply_available()))
             && self.store.as_ref().and_then(|store|
                 nero_agent::session_scope::snapshot_http_session(store.home(),&turn.session).ok())
                 .is_some_and(|snapshot|snapshot.identity==turn.identity&&snapshot.revision==turn.revision)
     }
     fn decide_utc(&mut self,decision:DesktopUtcDecision) {
         let valid=self.utc_turn.as_ref().is_some_and(|turn|self.utc_scope_current(turn)
-            &&turn.review.is_some()&&!turn.decision_sent&&!turn.cancelling);
+            &&turn.mode==utc_worker::Mode::Capture&&turn.review.is_some()&&!turn.decision_sent&&!turn.cancelling);
         if !valid{self.cancel_utc();return;}
         if let Some(turn)=&mut self.utc_turn {
             if turn.worker.decision(decision){turn.decision_sent=true;turn.review=None;}
         }
     }
+    fn decide_utc_reply_read(&mut self,decision:DesktopUtcReplyReadDecision) {
+        let valid=self.utc_turn.as_ref().is_some_and(|turn|self.utc_scope_current(turn)
+            &&turn.mode==utc_worker::Mode::Reply&&turn.review.is_some()&&turn.forward.is_none()
+            &&!turn.decision_sent&&!turn.cancelling);
+        if !valid{self.cancel_utc();return;}
+        if let Some(turn)=&mut self.utc_turn {
+            if turn.worker.reply_read(decision){turn.decision_sent=true;turn.review=None;}
+        }
+    }
+    fn decide_utc_forward(&mut self,decision:DesktopUtcForwardDecision) {
+        let valid=self.utc_turn.as_ref().is_some_and(|turn|self.utc_scope_current(turn)
+            &&turn.mode==utc_worker::Mode::Reply&&turn.review.is_none()&&!turn.decision_sent&&!turn.cancelling
+            &&turn.forward.as_ref().is_some_and(|shown|self.utc_pilot.as_ref().and_then(|p|p.review_forward(&turn.session))
+                .is_some_and(|live|live.start_id==shown.start_id&&live.forward_id==shown.forward_id
+                    &&live.timestamp_utc==shown.timestamp_utc&&live.destination==shown.destination)));
+        if !valid{self.cancel_utc();return;}
+        if let Some(turn)=&mut self.utc_turn {
+            let approved=matches!(decision,DesktopUtcForwardDecision::ApproveForward);
+            if turn.worker.forward(decision){turn.decision_sent=true;turn.forward=None;turn.forward_approved=approved;}
+        }
+    }
     fn cancel_utc(&mut self) {
         if let Some(turn)=&mut self.utc_turn{turn.cancel();}
-        self.utc_outcome=None;
+        self.utc_outcome=None;self.utc_reply_receipt=None;
     }
     fn poll_utc(&mut self,ctx:&Context) {
         let Some(mut turn)=self.utc_turn.take()else{return;};
@@ -660,11 +701,18 @@ impl Desktop {
         while let Some(event)=turn.worker.event(){
             match event{
                 utc_worker::Event::Review(review)=>{
-                    if current&&!turn.cancelling&&!turn.decision_sent&&self.utc_scope_current(&turn){
+                    if current&&!turn.cancelling&&!turn.decision_sent&&turn.forward.is_none()&&self.utc_scope_current(&turn){
                         turn.review=Some(review);
                     }else{turn.cancel();}
                 }
-                utc_worker::Event::Finished(terminal)=>{turn.review=None;turn.terminal=Some(terminal);}
+                utc_worker::Event::Forward(forward)=>{
+                    if current&&!turn.cancelling&&turn.mode==utc_worker::Mode::Reply
+                        &&turn.decision_sent&&turn.review.is_none()&&turn.forward.is_none()&&!turn.forward_approved
+                        &&self.utc_scope_current(&turn){
+                        turn.forward=Some(forward);turn.decision_sent=false;
+                    }else{turn.cancel();}
+                }
+                utc_worker::Event::Finished(terminal)=>{turn.review=None;turn.forward=None;turn.terminal=Some(terminal);}
             }
         }
         if turn.worker.is_finished(){
@@ -676,13 +724,17 @@ impl Desktop {
             }
             if current {
                 if turn.cancelling || !self.utc_scope_current(&turn) {
-                    self.utc_notice=Some("UTC pilot closed or selected scope changed. No result forwarded or conversation history saved.");
+                    self.utc_notice=Some(if turn.forward_approved{"UTC reply closed or scope changed. The approved local forward may already have been attempted. No conversation history saved."}else{"UTC pilot closed or selected scope changed. No result forwarded or conversation history saved."});
                     self.utc_outcome=None;
                 }else{
                     match turn.terminal.take(){
                         Some(utc_worker::Terminal::Outcome(outcome))=>self.utc_outcome=Some(outcome),
-                        Some(utc_worker::Terminal::Closed)=>self.utc_notice=Some("UTC pilot expired, changed or closed. No result forwarded or conversation history saved."),
-                        _=>self.utc_notice=Some("Local UTC proposal or review unavailable. No result forwarded or conversation history saved."),
+                        Some(utc_worker::Terminal::ReplyDenied)=>self.utc_notice=Some("UTC read denied. No result forwarded or conversation history saved."),
+                        Some(utc_worker::Terminal::Reply{outcome,timestamp,destination})=>{
+                            self.utc_reply_receipt=Some(UtcReplyReceipt{session:turn.session.clone(),identity:turn.identity.clone(),revision:turn.revision,timestamp,destination,outcome});
+                        }
+                        Some(utc_worker::Terminal::Closed)=>self.utc_notice=Some(if turn.forward_approved{"UTC reply expired, changed or closed. The approved local forward may already have been attempted. No conversation history saved."}else{"UTC pilot expired, changed or closed. No result forwarded or conversation history saved."}),
+                        _=>self.utc_notice=Some(if turn.forward_approved{"Local UTC reply unavailable. The approved local forward may already have been attempted. No conversation history saved."}else{"Local UTC proposal or review unavailable. No result forwarded or conversation history saved."}),
                     }
                 }
             }
@@ -693,6 +745,13 @@ impl Desktop {
     }
     fn utc_pilot_ui(&mut self,ui:&mut Ui,p:Palette) {
         self.refresh_utc_availability();
+        if self.utc_reply_receipt.as_ref().is_some_and(|r|
+            !self.utc_pilot.as_ref().is_some_and(|p|p.reply_available())
+            ||!self.selected.as_ref().is_some_and(|s|s.id==r.session)
+            ||!self.store.as_ref().and_then(|store|nero_agent::session_scope::snapshot_http_session(store.home(),&r.session).ok())
+                .is_some_and(|snapshot|snapshot.identity==r.identity&&snapshot.revision==r.revision)){
+            self.utc_reply_receipt=None;
+        }
         if self.utc_pilot.is_none(){return;}
         self.last_layout.utc_visible=true;
         Frame::new().fill(p.panel).stroke(egui::Stroke::new(1_f32,p.line))
@@ -701,19 +760,39 @@ impl Desktop {
             ui.label(RichText::new("Separate opt-in utility · fixed local question only. No history, files, memory, browser, shell or other tools.").small().color(p.muted));
             if let Some(turn)=self.utc_turn.as_ref().filter(|turn|self.utc_matches(turn)){
                 if turn.cancelling{ui.label("Closing UTC pilot…");}
-                else if turn.decision_sent{ui.label("Applying exact owner decision…");}
+                else if turn.decision_sent{ui.label(if turn.forward_approved{"Waiting for separately approved local reply…"}else{"Applying exact owner decision…"});}
+                else if let Some(forward)=&turn.forward{
+                    self.last_layout.utc_forward_pending=true;
+                    ui.label(RichText::new("Second review · forward exact captured UTC").strong());
+                    ui.add(egui::Label::new(RichText::new(&forward.timestamp_utc).monospace()).wrap().selectable(true));
+                    ui.add(egui::Label::new(RichText::new(&forward.destination).monospace()).wrap().selectable(true));
+                    ui.label(forward.meaning);
+                    ui.label(RichText::new("Nero cannot verify whether this local endpoint relays requests elsewhere.").small().color(p.muted));
+                    let mut choice=None;
+                    ui.horizontal_wrapped(|ui|{
+                        let approve=ui.button("Approve forwarding to this local endpoint");self.last_layout.utc_forward_approve=Some(approve.rect);
+                        if approve.clicked(){choice=Some(DesktopUtcForwardDecision::ApproveForward);}
+                        let deny=ui.button("Deny forwarding");self.last_layout.utc_forward_deny=Some(deny.rect);
+                        if deny.clicked(){choice=Some(DesktopUtcForwardDecision::Deny);}
+                    });
+                    if let Some(choice)=choice{self.decide_utc_forward(choice);}
+                }
                 else if let Some(review)=&turn.review{
                     self.last_layout.utc_review_pending=true;
                     ui.label(RichText::new(review.title).strong());ui.label(review.scope);
                     ui.label(RichText::new("One-use owner review, at most 60 seconds. No clock has been read yet.").small().color(p.muted));
                     let mut choice=None;
                     ui.horizontal_wrapped(|ui|{
-                        let approve=ui.button("Approve UTC read");self.last_layout.utc_approve=Some(approve.rect);
+                        let approve=ui.button(if turn.mode==utc_worker::Mode::Reply{"Approve UTC read for review"}else{"Approve UTC read"});self.last_layout.utc_approve=Some(approve.rect);
                         if approve.clicked(){choice=Some(DesktopUtcDecision::ApproveUtcRead);}
                         let deny=ui.button("Deny");self.last_layout.utc_deny=Some(deny.rect);
                         if deny.clicked(){choice=Some(DesktopUtcDecision::Deny);}
                     });
-                    if let Some(choice)=choice{self.decide_utc(choice);}
+                    if let Some(choice)=choice{
+                        if turn.mode==utc_worker::Mode::Reply{
+                            self.decide_utc_reply_read(match choice{DesktopUtcDecision::ApproveUtcRead=>DesktopUtcReplyReadDecision::CaptureForOptionalReply,DesktopUtcDecision::Deny=>DesktopUtcReplyReadDecision::Deny});
+                        }else{self.decide_utc(choice);}
+                    }
                 }else{ui.label("Requesting the fixed UTC proposal…");}
                 if !self.utc_turn.as_ref().is_some_and(|turn|turn.cancelling){
                     let cancel=ui.button("Cancel UTC pilot");self.last_layout.utc_cancel=Some(cancel.rect);
@@ -731,11 +810,31 @@ impl Desktop {
                         }
                     }
                 }
+                if let Some(receipt)=&self.utc_reply_receipt{
+                    ui.label(RichText::new("Captured UTC · local reply pilot").strong());
+                    ui.add(egui::Label::new(RichText::new(&receipt.timestamp).monospace()).wrap().selectable(true));
+                    ui.add(egui::Label::new(RichText::new(&receipt.destination).monospace()).wrap().selectable(true));
+                    match &receipt.outcome{
+                        DesktopUtcReplyOutcome::Denied=>{ui.label("Forwarding denied. No result forwarded or conversation history saved.");}
+                        DesktopUtcReplyOutcome::TextProposal{text,meaning}=>{
+                            self.last_layout.utc_reply_answer=true;
+                            ui.label(RichText::new("Local model reply proposal").strong());
+                            ui.add(egui::Label::new(text.as_str()).wrap().selectable(true));
+                            ui.label(*meaning);
+                        }
+                    }
+                }
                 if let Some(notice)=self.utc_notice{ui.label(RichText::new(notice).small().color(p.muted));}
                 ui.label("What is the current UTC date and time? Request the defined UTC time function exactly once.");
                 let start=ui.add_enabled(self.can_start_utc(),egui::Button::new("Request UTC time proposal"));
                 self.last_layout.utc_start=Some(start.rect);
-                if start.clicked(){self.start_utc(ui.ctx());}
+                if start.clicked(){self.start_utc(ui.ctx(),utc_worker::Mode::Capture);}
+                if self.utc_pilot.as_ref().is_some_and(|p|p.reply_available()){
+                    ui.label(RichText::new("Optional reply: two distinct owner approvals. A separate second approval is required to forward captured UTC to the shown local endpoint. Nero cannot verify whether that endpoint relays requests elsewhere. No history is saved.").small().color(p.muted));
+                    let reply=ui.add_enabled(self.can_start_utc(),egui::Button::new("Request UTC reply pilot (two approvals)"));
+                    self.last_layout.utc_reply_start=Some(reply.rect);
+                    if reply.clicked(){self.start_utc(ui.ctx(),utc_worker::Mode::Reply);}
+                }
             }
         });
         ui.add_space(8.);
@@ -2637,6 +2736,8 @@ mod native_desktop_text_tests {
         Failure,
         UtcProposal,
         UtcBlocked,
+        UtcReply,
+        UtcReplyBlocked,
     }
 
     struct Endpoint {
@@ -2678,8 +2779,9 @@ mod native_desktop_text_tests {
                                 continue;
                             };
                             model_headers.lock().unwrap().push(header);
+                            let is_forward=value.get("messages").and_then(Value::as_array).is_some_and(|v|v.len()==3);
                             model_requests.lock().unwrap().push(value);
-                            if matches!(mode, Mode::Blocked|Mode::UtcBlocked) {
+                            if matches!(mode, Mode::Blocked|Mode::UtcBlocked) || (matches!(mode,Mode::UtcReplyBlocked)&&is_forward) {
                                 let (ready, cv) = &*model_release;
                                 let guard = ready.lock().unwrap();
                                 let _guard = cv
@@ -2690,7 +2792,9 @@ mod native_desktop_text_tests {
                             }
                             let (status, body) = if matches!(mode, Mode::Failure) {
                                 ("502 Bad Gateway", "SYNTHETIC_PRIVATE_PROVIDER_FAILURE")
-                            } else if matches!(mode,Mode::UtcProposal|Mode::UtcBlocked){
+                            } else if matches!(mode,Mode::UtcReply|Mode::UtcReplyBlocked)&&is_forward{
+                                ("200 OK",r#"{"choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"Synthetic <b>literal</b> [link](https://invalid.example)"}}]}"#)
+                            } else if matches!(mode,Mode::UtcProposal|Mode::UtcBlocked|Mode::UtcReply|Mode::UtcReplyBlocked){
                                 ("200 OK",r#"{"choices":[{"index":0,"finish_reason":"tool_calls","message":{"role":"assistant","content":null,"tool_calls":[{"id":"PRIVATE_UTC_MODEL_CALL","type":"function","function":{"name":"native_utc_time","arguments":"{}"}}]}}]}"#)
                             } else {
                                 (
@@ -2860,6 +2964,20 @@ mod native_desktop_text_tests {
         nero_config::private_file::write_private_file(&home.path().join("config.yaml"),config.as_bytes()).unwrap();
         home
     }
+    fn utc_reply_home(endpoint:&Endpoint)->tempfile::TempDir {
+        let home=utc_home(endpoint);
+        let path=home.path().join("config.yaml");
+        let config=std::fs::read_to_string(&path).unwrap()+"native_utc_reply_pilot: true\n";
+        nero_config::private_file::write_private_file(&path,config.as_bytes()).unwrap();
+        home
+    }
+    fn await_utc_forward(app:&mut Desktop,ctx:&Context) {
+        let deadline=Instant::now()+Duration::from_secs(6);
+        while !app.last_layout.utc_forward_pending&&app.utc_turn.is_some()&&Instant::now()<deadline{
+            paint(app,ctx,vec![]);thread::sleep(Duration::from_millis(10));
+        }
+        assert!(app.last_layout.utc_forward_pending,"expected second exact owner review");
+    }
     fn click(app:&mut Desktop,ctx:&Context,rect:Rect) {
         let pos=rect.center();
         paint(app,ctx,vec![egui::Event::PointerMoved(pos)]);
@@ -2902,6 +3020,7 @@ mod native_desktop_text_tests {
             assert!(edges.iter().all(|d|d.abs()<=1.0),"panel shifted: {actual:?} vs {expected:?}");
         }
         assert!(app.last_layout.utc_visible&&app.last_layout.utc_start.is_some());
+        assert!(app.last_layout.utc_reply_start.is_none());
         assert!(app.can_send()&&app.can_rename());
         assert_eq!(ep.count(),0);
         let layout=app.last_layout.clone();
@@ -2943,6 +3062,117 @@ mod native_desktop_text_tests {
         assert_eq!(request["tools"][0]["function"]["name"],"native_utc_time");
         assert!(!request.to_string().contains("Keep this draft")&&!request.to_string().contains("PRIVATE_TOOL_FIXTURE"));
         assert!(!ep.headers.lock().unwrap()[0].to_ascii_lowercase().contains("authorization:"));
+    }
+
+    #[test]
+    fn desktop_utc_reply_two_exact_clicks_literal_text_no_history_and_independent_geometry(){
+        let ep=Endpoint::new(Mode::UtcReply);let home=utc_reply_home(&ep);
+        let before=rows(&home,"native-one");
+        let mut app=Desktop::from_store(Store::new(home.path().to_path_buf()));app.select("native-one");
+        let preview=app.messages.iter().find(|m|m.assistant).unwrap().id;
+        app.open_preview(preview);app.draft="Keep private unsent draft".into();
+        let ctx=Context::default();paint(&mut app,&ctx,vec![]);paint(&mut app,&ctx,vec![]);
+        let geometry=app.last_layout.clone();
+        assert_eq!(ep.count(),0);assert!(geometry.utc_start.is_some()&&geometry.utc_reply_start.is_some());
+        click(&mut app,&ctx,geometry.utc_reply_start.unwrap());
+        await_utc_review(&mut app,&ctx);
+        assert_eq!(ep.count(),1);assert!(!app.can_send()&&!app.can_rename());
+        assert!(app.last_layout.utc_forward_approve.is_none());
+        let approve=app.last_layout.utc_approve.unwrap();click(&mut app,&ctx,approve);
+        await_utc_forward(&mut app,&ctx);
+        assert_eq!(ep.count(),1,"clock capture alone must not forward");
+        assert!(!app.can_send()&&!app.can_rename());
+        assert!(app.last_layout.utc_approve.is_none());
+        let forward=app.utc_turn.as_ref().unwrap().forward.as_ref().unwrap();
+        let timestamp=forward.timestamp_utc.clone();let destination=forward.destination.clone();
+        assert!(chrono::DateTime::parse_from_rfc3339(&timestamp).is_ok());
+        assert!(destination.contains(&ep.addr.to_string()));
+        for _ in 0..3{thread::sleep(Duration::from_millis(100));paint(&mut app,&ctx,vec![]);}
+        assert_eq!(ep.count(),1);assert!(app.last_layout.utc_forward_pending);
+        for (actual,expected) in [(app.last_layout.chat,geometry.chat),(app.last_layout.dock,geometry.dock)]{
+            let a=actual.unwrap();let e=expected.unwrap();
+            assert!([a.left()-e.left(),a.right()-e.right(),a.top()-e.top(),a.bottom()-e.bottom()].iter().all(|x|x.abs()<=1.0));
+        }
+        app.overlay_open=true;paint(&mut app,&ctx,vec![]);
+        let chat=app.last_layout.chat.unwrap();let dock=app.last_layout.dock.unwrap();let overlay=app.last_layout.overlay.unwrap();
+        assert!(chat.intersects(overlay)&&overlay.right()<=dock.left()+1.0&&chat.right()<=dock.left()+1.0);
+        app.close_workspace();paint(&mut app,&ctx,vec![]);
+        let approve=app.last_layout.utc_forward_approve.unwrap();click(&mut app,&ctx,approve);
+        await_utc_close(&mut app,&ctx);
+        assert!(app.last_layout.utc_reply_answer&&app.can_send()&&app.can_rename());
+        let receipt=app.utc_reply_receipt.as_ref().unwrap();
+        assert_eq!(receipt.timestamp,timestamp);assert_eq!(receipt.destination,destination);
+        let DesktopUtcReplyOutcome::TextProposal{text,meaning}=&receipt.outcome else{panic!("expected literal text proposal");};
+        assert_eq!(text,"Synthetic <b>literal</b> [link](https://invalid.example)");assert!(meaning.contains("no additional tool call"));
+        assert_eq!(app.draft,"Keep private unsent draft");assert_eq!(app.tabs.active,Some(preview));
+        assert_eq!(rows(&home,"native-one"),before);assert_eq!(ep.count(),2);
+        {
+            let requests=ep.requests.lock().unwrap();let initial=&requests[0];let second=&requests[1];
+            assert_eq!(initial["messages"].as_array().unwrap().len(),1);
+            assert_eq!(second["messages"][0],initial["messages"][0]);
+            assert_eq!(second["messages"][1]["tool_calls"][0]["id"],"PRIVATE_UTC_MODEL_CALL");
+            assert_eq!(second["messages"][1]["tool_calls"][0]["function"]["arguments"],"{}");
+            assert_eq!(second["messages"][2],serde_json::json!({"role":"tool","tool_call_id":"PRIVATE_UTC_MODEL_CALL","content":timestamp}));
+            assert_eq!(second["messages"].as_array().unwrap().len(),3);assert!(second.get("tools").is_none());
+            assert!(!second.to_string().contains("Keep private unsent draft")&&!second.to_string().contains("PRIVATE_TOOL_FIXTURE"));
+        }
+        assert!(ep.headers.lock().unwrap().iter().all(|h|!h.to_ascii_lowercase().contains("authorization:")));
+        let conn=rusqlite::Connection::open(home.path().join("sessions.db")).unwrap();
+        assert_eq!(conn.query_row("SELECT COUNT(*) FROM nero_native_turn_claims",[],|row|row.get::<_,i64>(0)).unwrap(),0);
+        conn.execute("UPDATE sessions SET title='Synthetic changed title' WHERE id='native-one'",[]).unwrap();
+        paint(&mut app,&ctx,vec![]);
+        assert!(!app.last_layout.utc_reply_answer&&app.utc_reply_receipt.is_none());
+    }
+
+    #[test]
+    fn desktop_utc_reply_denial_expiry_switch_and_approved_cancel(){
+        for action in ["deny_read","deny_forward","cancel","expire","switch","profile","stale","revision","forward_cancel","forward_close"]{
+            let blocked=matches!(action,"forward_cancel"|"forward_close");
+            let ep=Endpoint::new(if blocked{Mode::UtcReplyBlocked}else{Mode::UtcReply});
+            let home=utc_reply_home(&ep);let before=rows(&home,"native-one");
+            let mut app=Desktop::from_store(Store::new(home.path().to_path_buf()));app.select("native-one");
+            let ctx=Context::default();paint(&mut app,&ctx,vec![]);paint(&mut app,&ctx,vec![]);
+            let launch=app.last_layout.utc_reply_start.unwrap();click(&mut app,&ctx,launch);
+            await_utc_review(&mut app,&ctx);
+            let other=if action=="profile"{Some(utc_reply_home(&ep))}else{None};
+            if action=="deny_read"{
+                let deny=app.last_layout.utc_deny.unwrap();click(&mut app,&ctx,deny);
+            }else{
+                let approve=app.last_layout.utc_approve.unwrap();click(&mut app,&ctx,approve);
+                await_utc_forward(&mut app,&ctx);assert_eq!(ep.count(),1);
+                match action{
+                    "deny_forward"=>{let deny=app.last_layout.utc_forward_deny.unwrap();click(&mut app,&ctx,deny);}
+                    "cancel"=>{let cancel=app.last_layout.utc_cancel.unwrap();click(&mut app,&ctx,cancel);}
+                    "expire"=>{let conn=rusqlite::Connection::open(home.path().join("sessions.db")).unwrap();conn.execute("UPDATE nero_native_turn_claims SET expires_at=0 WHERE session_id='native-one'",[]).unwrap();}
+                    "switch"=>app.select("native-two"),
+                    "profile"=>app.set_store(Store::new(other.as_ref().unwrap().path().to_path_buf())),
+                    "stale"=>{let path=home.path().join("config.yaml");let changed=std::fs::read_to_string(&path).unwrap()+"\n";nero_config::private_file::write_private_file(&path,changed.as_bytes()).unwrap();}
+                    "revision"=>{let conn=rusqlite::Connection::open(home.path().join("sessions.db")).unwrap();conn.execute("UPDATE sessions SET title='Synthetic changed title' WHERE id='native-one'",[]).unwrap();}
+                    "forward_cancel"|"forward_close"=>{
+                        let approve=app.last_layout.utc_forward_approve.unwrap();click(&mut app,&ctx,approve);
+                        let deadline=Instant::now()+Duration::from_secs(5);
+                        while ep.count()<2&&Instant::now()<deadline{thread::sleep(Duration::from_millis(10));}
+                        assert_eq!(ep.count(),2);assert!(!app.can_send()&&!app.can_rename());
+                        if action=="forward_close"{
+                            drop(app);ep.finish();
+                            let conn=rusqlite::Connection::open(home.path().join("sessions.db")).unwrap();
+                            assert_eq!(conn.query_row("SELECT COUNT(*) FROM nero_native_turn_claims",[],|row|row.get::<_,i64>(0)).unwrap(),0);
+                            assert_eq!(rows(&home,"native-one"),before);continue;
+                        }
+                        app.cancel_utc();ep.finish();
+                    }
+                    _=>unreachable!(),
+                }
+            }
+            await_utc_close(&mut app,&ctx);
+            assert!(!app.last_layout.utc_reply_answer&&!app.last_layout.utc_forward_pending);
+            if action=="deny_forward"{assert!(matches!(&app.utc_reply_receipt.as_ref().unwrap().outcome,DesktopUtcReplyOutcome::Denied));}
+            else{assert!(app.utc_reply_receipt.is_none());}
+            if action=="forward_cancel"{assert!(app.utc_notice.is_some_and(|n|n.contains("may already have been attempted")));}
+            assert_eq!(ep.count(),if blocked{2}else{1});assert_eq!(rows(&home,"native-one"),before);
+            let conn=rusqlite::Connection::open(home.path().join("sessions.db")).unwrap();
+            assert_eq!(conn.query_row("SELECT COUNT(*) FROM nero_native_turn_claims",[],|row|row.get::<_,i64>(0)).unwrap(),0);
+        }
     }
     #[test]
     fn desktop_utc_owner_deny_cancel_expire_and_stale_view(){
@@ -3027,7 +3257,7 @@ mod native_desktop_text_tests {
         paint(&mut app,&ctx,vec![]);
         assert!(!app.last_layout.utc_visible&&app.last_layout.utc_start.is_none()&&!app.last_layout.utc_captured);
         assert!(app.utc_pilot.is_none()&&app.utc_outcome.is_none()&&!app.can_start_utc());
-        app.start_utc(&ctx);paint(&mut app,&ctx,vec![]);
+        app.start_utc(&ctx,utc_worker::Mode::Capture);paint(&mut app,&ctx,vec![]);
         assert_eq!(ep.count(),1);assert_eq!(rows(&home,"native-one"),before);
         // Even an eligible profile that has never clicked Start is hidden
         // immediately on a stale metadata stamp, without calling a provider.

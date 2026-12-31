@@ -61,15 +61,18 @@ review runtime active until the decision/cancellation completes, and blocks
 ordinary send/rename while it owns the turn. This is not general native
 agent tools, a live provider acceptance result, or a Mac visual acceptance.
 
-The web listener also offers a separate experimental `native_utc_reply_pilot:
-true` opt-in in the selected private configuration (restart required). This
-uses the same strict local provider eligibility. The first owner decision
+The web listener and native desktop also offer a separate experimental reply
+pilot. It requires both `native_utc_pilot: true` and
+`native_utc_reply_pilot: true` in the selected private configuration, followed
+by listener restart or explicit desktop profile refresh. This uses the same
+strict local provider eligibility. The first owner decision
 captures a timestamp, and a distinct second decision can forward that exact
 timestamp and the fixed question to the same local endpoint for one reply.
 The endpoint and timestamp are shown before forwarding. The reply is displayed
 as escaped literal text with no additional tools or conversation history. Nero
 cannot verify whether the configured local endpoint relays requests elsewhere.
-This optional reply is web-only; the desktop still supports capture-only UTC.
+The original capture-only workflow remains separate. Desktop keeps the owned
+review runtime active through both decisions.
 
 Portable memory import preview validates only explicitly supplied text and
 returns entry and budget counts without reading or modifying saved notes.
