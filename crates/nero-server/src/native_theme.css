@@ -312,3 +312,8 @@ nav .disabled-nav{display:flex;align-items:center;gap:8px;padding:5px 8px;min-he
 .task-candidate-evidence{display:grid;gap:6px;margin-top:8px;padding:8px;border:1px solid var(--line);border-radius:8px;font-size:12px;min-width:0}
 .task-candidate-evidence h4,.task-candidate-evidence p{margin:0;overflow-wrap:anywhere}
 .task-role-evidence{padding-top:7px;border-top:1px solid var(--line);display:grid;gap:3px;min-width:0}
+
+.skill-description{margin-top:8px;padding:8px;border:1px solid var(--line);border-radius:8px;overflow-wrap:anywhere;min-width:0}
+.skill-description p{margin:4px 0}
+
+.description-active > summary,.description-active .workspace-tabbar{display:none}

@@ -53,6 +53,11 @@ pub struct GatewayConfig {
     #[serde(default)]
     pub streaming: StreamingConfig,
 
+    /// Explicit selected-private-profile opt-in for the separate local-only
+    /// native UTC read pilot. Off by default; never enables ordinary tools.
+    #[serde(default)]
+    pub native_utc_pilot: bool,
+
     /// Terminal / command-execution backend settings.
     #[serde(default)]
     pub terminal: TerminalConfig,
@@ -126,6 +131,7 @@ impl Default for GatewayConfig {
             platforms: HashMap::new(),
             session: SessionConfig::default(),
             streaming: StreamingConfig::default(),
+            native_utc_pilot: false,
             terminal: TerminalConfig::default(),
             web: ToolCapabilityConfig::default(),
             image_gen: ToolCapabilityConfig::default(),

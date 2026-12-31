@@ -1359,16 +1359,19 @@ async fn explicit_skill_compatibility_owner_local_counts_only_and_stale_selectio
     use std::os::unix::fs::PermissionsExt;
     use nero_config::private_file::write_private_file;
     let home=tempfile::Builder::new().permissions(std::fs::Permissions::from_mode(0o700)).tempdir().unwrap();
-    let config="skills:\n  enabled: [plain, blocked, /private/path]\n  disabled: [blocked]\n";
+    let config="skills:\n  enabled: [plain, blocked, unsafe, /private/path]\n  disabled: [blocked]\n";
     write_private_file(&home.path().join("config.yaml"),config.as_bytes()).unwrap();
-    for name in ["plain","blocked"]{
+    for name in ["plain","blocked","unsafe"]{
         let root=home.path().join("skills").join(name);
-        let markdown=format!("---\nname: {name}\ndescription: SECRET_SKILL_DESCRIPTION\ndeps: [SECRET_DEPENDENCY]\nrequired_environment_variables: [SECRET_ENV_NAME]\n---\n# SECRET_SKILL_BODY\nUse `cat` with `grep` and PRIVATE_LINT_SOURCE.");
+        let description=if name=="unsafe"{"password: DO_NOT_SHOW_DESCRIPTION"}else{"Fixture guide & notes."};
+        let markdown=format!("---\nname: {name}\ndescription: '{description}'\ndeps: [SECRET_DEPENDENCY]\nrequired_environment_variables: [SECRET_ENV_NAME]\n---\n# SECRET_SKILL_BODY\nUse `cat` with `grep` and PRIVATE_LINT_SOURCE.");
         write_private_file(&root.join("SKILL.md"),markdown.as_bytes()).unwrap();
         write_private_file(&root.join("references/reference-note.md"),b"SECRET_LINKED_CONTENT").unwrap();
         write_private_file(&root.join("scripts/helper.py"),b"SECRET_SCRIPT_NEVER_RUN").unwrap();
         write_private_file(&root.join("references/credentials.md"),b"SECRET_REFUSED_CONTENT").unwrap();
     }
+    let before=std::fs::read(home.path().join("skills/plain/SKILL.md")).unwrap();
+    let unsafe_before=std::fs::read(home.path().join("skills/unsafe/SKILL.md")).unwrap();
     let cfg:nero_config::GatewayConfig=serde_yaml::from_str(config).unwrap();
     let state=HttpServerState::build_with_nero_home(cfg,home.path().to_path_buf()).await.unwrap();
     state.session_persistence.persist_session("native-one",&[Message::assistant("Saved preview")],None,Some("http"),None,None).unwrap();
@@ -1381,6 +1384,14 @@ async fn explicit_skill_compatibility_owner_local_counts_only_and_stale_selectio
     fn token(html:&str,step:&str)->String{
         let marker=format!("/skills/{step}\"><input type=\"hidden\" name=\"skill_token\" value=\"");
         let start=html.find(&marker).unwrap()+marker.len();html[start..].split('"').next().unwrap().into()
+    }
+    let desc_form=|base:&str,token:&str,origin:&str,extra:&str|Request::builder().method("POST").uri(format!("{base}/skills/description"))
+        .header(header::HOST,"127.0.0.1:8080").header(header::ORIGIN,origin).header(header::CONTENT_TYPE,"application/x-www-form-urlencoded")
+        .extension(ConnectInfo("127.0.0.1:54321".parse::<SocketAddr>().unwrap()))
+        .body(Body::from(format!("description_token={token}{extra}"))).unwrap();
+    fn desc_token(html:&str)->String{
+        let marker="/skills/description\"><input type=\"hidden\" name=\"description_token\" value=\"";
+        let start=html.find(marker).unwrap()+marker.len();html[start..].split('"').next().unwrap().into()
     }
     const ORIGIN:&str="http://127.0.0.1:8080";
     let (_,html)=body(&app,get("/native/settings")).await;
@@ -1396,18 +1407,84 @@ async fn explicit_skill_compatibility_owner_local_counts_only_and_stale_selectio
     let (_,html)=body(&app,form("/native/settings","load",&start,"",ORIGIN)).await;let choose=token(&html,"select");
     let(status,html)=body(&app,form("/native/settings","select",&choose,"plain",ORIGIN)).await;assert_eq!(status,StatusCode::OK);
     for label in ["Needs owner review","Declared requirement categories: 2","Reference text candidates: 1","Script / executable artifacts: 1","Unreviewed entries: 1","not a compatibility verdict","Advisory source lint","Advisory findings: 6","Warning · Missing metadata fields: 3","Warning · Missing usage section: 1","Warning · Shell utility references: 2","not a safety verdict or compatibility guarantee"]{assert!(html.contains(label),"{label}");}
-    for hidden in ["SECRET_SKILL_DESCRIPTION","SECRET_DEPENDENCY","SECRET_ENV_NAME","SECRET_SKILL_BODY","SECRET_LINKED_CONTENT","SECRET_SCRIPT_NEVER_RUN","reference-note.md","helper.py","credentials.md","SECRET_REFUSED_CONTENT","required_environment_variables","PRIVATE_LINT_SOURCE","`cat`","`grep`","missing-metadata","shell-utility-reference"]{assert!(!html.contains(hidden),"{hidden}");}
+    for hidden in ["Fixture guide &amp; notes.","SECRET_DEPENDENCY","SECRET_ENV_NAME","SECRET_SKILL_BODY","SECRET_LINKED_CONTENT","SECRET_SCRIPT_NEVER_RUN","reference-note.md","helper.py","credentials.md","SECRET_REFUSED_CONTENT","required_environment_variables","PRIVATE_LINT_SOURCE","`cat`","`grep`","missing-metadata","shell-utility-reference"]{assert!(!html.contains(hidden),"{hidden}");}
+    assert!(html.contains("Review description (read only)")&&!html.contains("Reviewed description (read only)"));
+    let description=desc_token(&html);
+    assert_eq!(body(&app,desc_form("/native/settings",&description,"https://wrong.invalid","")).await.0,StatusCode::FORBIDDEN);
+    assert!(body(&app,desc_form("/native/settings",&description,ORIGIN,"&name=unsafe")).await.0.is_client_error());
+    let(status,html)=body(&app,desc_form("/native/settings",&description,ORIGIN,"")).await;
+    assert_eq!(status,StatusCode::OK);
+    assert!(html.contains("Reviewed description (read only)")&&html.contains("Fixture guide &amp; notes."));
+    assert!(html.contains("Description characters: 22 · Suggested budget: 60"));
+    for hidden in ["SECRET_SKILL_BODY","SECRET_DEPENDENCY","SECRET_ENV_NAME","sha256:","DO_NOT_SHOW_DESCRIPTION","description_token"]{assert!(!html.contains(hidden),"{hidden}");}
+    assert_eq!(body(&app,desc_form("/native/settings",&description,ORIGIN,"")).await.0,StatusCode::CONFLICT);
     assert_eq!(body(&app,form("/native/settings","select",&choose,"plain",ORIGIN)).await.0,StatusCode::CONFLICT);
+    // The separate explicit description read refuses guarded text, not just
+    // arbitrary content in the original compatibility report.
+    let (_,html)=body(&app,get("/native/settings")).await;let start=token(&html,"load");
+    let (_,html)=body(&app,form("/native/settings","load",&start,"",ORIGIN)).await;let choose=token(&html,"select");
+    let(status,html)=body(&app,form("/native/settings","select",&choose,"unsafe",ORIGIN)).await;
+    assert_eq!(status,StatusCode::OK);assert!(!html.contains("DO_NOT_SHOW_DESCRIPTION"));
+    let (status,html)=body(&app,desc_form("/native/settings",&desc_token(&html),ORIGIN,"")).await;
+    assert!(status.is_client_error()||status.is_server_error());assert!(!html.contains("DO_NOT_SHOW_DESCRIPTION"));
     let base="/native/chat/native-one/settings";let url=format!("{base}?tabs={first}&active={first}");
     let (_,html)=body(&app,get(&url)).await;let start=token(&html,"load");
     let (_,html)=body(&app,form(base,"load",&start,"",ORIGIN)).await;let choose=token(&html,"select");
     let(status,html)=body(&app,form(base,"select",&choose,"plain",ORIGIN)).await;assert_eq!(status,StatusCode::OK);
     assert!(html.contains("artifact-dock")&&html.contains("value=\"customize\" checked")&&html.contains("Needs owner review")&&html.contains("Advisory findings: 6"));
+    let (status,html)=body(&app,desc_form(base,&desc_token(&html),ORIGIN,"")).await;
+    assert_eq!(status,StatusCode::OK);
+    assert!(html.contains("artifact-dock")&&html.contains("value=\"customize\" checked")&&html.contains("Fixture guide &amp; notes."));
+    let (_,html)=body(&app,get(&url)).await;let start=token(&html,"load");
+    let (_,html)=body(&app,form(base,"load",&start,"",ORIGIN)).await;let choose=token(&html,"select");
+    let(_,html)=body(&app,form(base,"select",&choose,"plain",ORIGIN)).await;let description=desc_token(&html);
+    assert!(html.contains("description-active")&&html.contains("Close workspace or clear the review before changing sections."));
+    let marker="class=\"workspace-close\" href=\"";let start=html.find(marker).unwrap()+marker.len();
+    let close=html[start..].split('"').next().unwrap().replace("&amp;","&");
+    let(status,closed)=body(&app,get(&close)).await;
+    assert_eq!(status,StatusCode::OK);assert!(closed.contains("artifact-dock")&&!closed.contains("Fixture guide &amp; notes.")&&!closed.contains("description_token"));
+    assert_eq!(body(&app,desc_form(base,&description,ORIGIN,"")).await.0,StatusCode::CONFLICT);
+    let (_,html)=body(&app,get(&url)).await;let start=token(&html,"load");
+    let (_,html)=body(&app,form(base,"load",&start,"",ORIGIN)).await;let choose=token(&html,"select");
+    let(_,html)=body(&app,form(base,"select",&choose,"plain",ORIGIN)).await;let description=desc_token(&html);
+    let (_,other)=body(&app,get("/native/chat/native-two")).await;
+    assert!(!other.contains("Fixture guide &amp; notes."));
+    assert_eq!(body(&app,desc_form(base,&description,ORIGIN,"")).await.0,StatusCode::CONFLICT);
     let (_,html)=body(&app,get(&url)).await;let start=token(&html,"load");
     let (_,html)=body(&app,form(base,"load",&start,"",ORIGIN)).await;let choose=token(&html,"select");
     let (_,other)=body(&app,get("/native/chat/native-two")).await;
     assert!(!other.contains("Advisory findings:"));
     assert_eq!(body(&app,form(base,"select",&choose,"plain",ORIGIN)).await.0,StatusCode::CONFLICT);
+    // A same-description body change invalidates the full raw stamp.
+    let (_,html)=body(&app,get("/native/settings")).await;let start=token(&html,"load");
+    let (_,html)=body(&app,form("/native/settings","load",&start,"",ORIGIN)).await;let choose=token(&html,"select");
+    let (_,html)=body(&app,form("/native/settings","select",&choose,"plain",ORIGIN)).await;let description=desc_token(&html);
+    let plain=home.path().join("skills/plain");let file=plain.join("SKILL.md");
+    let mut changed=before.clone();changed.extend_from_slice(b"\nChanged synthetic body.");write_private_file(&file,&changed).unwrap();
+    let(status,html)=body(&app,desc_form("/native/settings",&description,ORIGIN,"")).await;
+    assert_eq!(status,StatusCode::CONFLICT);assert!(!html.contains("Fixture guide")&&!html.contains("Changed synthetic body"));
+    write_private_file(&file,&before).unwrap();
+    // Resolving the same bare name at a moved alias/stored path cannot reuse
+    // the metadata review, even when every raw file byte is unchanged.
+    let (_,html)=body(&app,get("/native/settings")).await;let start=token(&html,"load");
+    let (_,html)=body(&app,form("/native/settings","load",&start,"",ORIGIN)).await;let choose=token(&html,"select");
+    let (_,html)=body(&app,form("/native/settings","select",&choose,"plain",ORIGIN)).await;let description=desc_token(&html);
+    let alias=home.path().join("skills/moved");std::fs::create_dir(&alias).unwrap();
+    std::fs::set_permissions(&alias,std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::rename(&plain,alias.join("plain")).unwrap();
+    let(status,html)=body(&app,desc_form("/native/settings",&description,ORIGIN,"")).await;
+    assert!(status.is_client_error()||status.is_server_error());assert!(!html.contains("Fixture guide")&&!html.contains("skills/moved"));
+    std::fs::rename(alias.join("plain"),&plain).unwrap();std::fs::remove_dir(alias).unwrap();
+    // Profile change after selection but before the extra read fails closed.
+    let (_,html)=body(&app,get("/native/settings")).await;let start=token(&html,"load");
+    let (_,html)=body(&app,form("/native/settings","load",&start,"",ORIGIN)).await;let choose=token(&html,"select");
+    let (_,html)=body(&app,form("/native/settings","select",&choose,"plain",ORIGIN)).await;let description=desc_token(&html);
+    write_private_file(&home.path().join("config.yaml"),format!("{config}\n").as_bytes()).unwrap();
+    let(status,html)=body(&app,desc_form("/native/settings",&description,ORIGIN,"")).await;
+    assert!(status.is_client_error()||status.is_server_error());assert!(!html.contains("Fixture guide"));
+    write_private_file(&home.path().join("config.yaml"),config.as_bytes()).unwrap();
+    assert_eq!(std::fs::read(home.path().join("skills/plain/SKILL.md")).unwrap(),before);
+    assert_eq!(std::fs::read(home.path().join("skills/unsafe/SKILL.md")).unwrap(),unsafe_before);
     assert_eq!(std::fs::read_to_string(home.path().join("config.yaml")).unwrap(),config);
     assert_eq!(std::fs::read_to_string(home.path().join("skills/plain/scripts/helper.py")).unwrap(),"SECRET_SCRIPT_NEVER_RUN");
 }

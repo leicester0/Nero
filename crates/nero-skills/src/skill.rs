@@ -169,6 +169,15 @@ impl SkillManager {
         let revision=revision.ok_or_else(||AgentError::Config("Private reviewed skill revision unavailable".into()))?;
         Ok((skill,revision))
     }
+    /// Host-only reviewed metadata paired with its exact private raw revision.
+    /// The model-facing SkillProvider report deliberately discards this
+    /// revision; native owners use it only to bind a further explicit review.
+    pub async fn reviewed_compatibility_with_revision(&self,name:&str)->Result<(serde_json::Value,String),AgentError>{
+        let (skill,revision)=self.supporting_scope(name).await?;
+        let report=self.store.skill_compatibility_summary(&skill,&revision).await.map_err(AgentError::from)?;
+        Ok((report,revision))
+    }
+
     fn guard_supporting(&self,skill:&Skill,content:&str)->Result<(),AgentError>{
         if !crate::support_path::safe_text(content)||!nero_config::curated_memory::safe_prompt_entry(content){
             return Err(AgentError::Config("Supporting text refused by content guard".into()));
@@ -296,6 +305,40 @@ impl SkillProvider for SkillManager {
         self.store.commit_text_import(&skill,raw,&review.snapshot).await.map_err(AgentError::from)
     }
 
+    async fn review_skill_bundle_import(&self,name:&str,raw:&str,refs:&[(String,String)])->Result<serde_json::Value,AgentError>{
+        let refuse=||AgentError::Config("Reviewed text bundle unavailable or unsafe".into());
+        self.import_review.lock().map_err(|_|refuse())?.take();
+        let skill=crate::text_import::bundle_candidate(name,raw,refs).ok_or_else(refuse)?;
+        self.enforce(name,skill.category.as_deref())?;
+        if self.platform.as_deref()==Some("mcp"){return Err(refuse());}
+        self.guard.validate_skill(&skill)?;
+        let mut full=skill.clone();full.content=raw.to_owned();
+        self.guard.validate_skill(&full)?;
+        for (_,text) in refs{self.guard_supporting(&skill,text)?;}
+        let snapshot=self.store.review_bundle_import(&skill,raw,refs).await.map_err(AgentError::from)?;
+        let token=uuid::Uuid::new_v4().to_string();
+        *self.import_review.lock().map_err(|_|refuse())?=Some(ImportReview{
+            token:token.clone(),snapshot,expires:std::time::Instant::now()+std::time::Duration::from_secs(120),
+        });
+        Ok(serde_json::json!({"name":name,"category":skill.category,"review_token":token,
+            "expires_in_seconds":120,"status":"proposal_only","reference_count":refs.len(),
+            "limitations":"Supplied text-only bundle; no scripts, dependencies, runtime verification, activation or hub upload."}))
+    }
+    async fn import_skill_bundle(&self,name:&str,raw:&str,refs:&[(String,String)],token:&str)->Result<(),AgentError>{
+        let refuse=||AgentError::Config("Reviewed text bundle unavailable or stale".into());
+        let review=self.import_review.lock().map_err(|_|refuse())?.take().ok_or_else(refuse)?;
+        if review.token!=token || std::time::Instant::now()>=review.expires{return Err(refuse());}
+        let skill=crate::text_import::bundle_candidate(name,raw,refs).ok_or_else(refuse)?;
+        self.enforce(name,skill.category.as_deref())?;
+        if self.platform.as_deref()==Some("mcp"){return Err(refuse());}
+        self.guard.validate_skill(&skill)?;
+        let mut full=skill.clone();full.content=raw.to_owned();
+        self.guard.validate_skill(&full)?;
+        for (_,text) in refs{self.guard_supporting(&skill,text)?;}
+        if std::time::Instant::now()>=review.expires{return Err(refuse());}
+        self.store.commit_bundle_import(&skill,raw,refs,&review.snapshot).await.map_err(AgentError::from)
+    }
+
     #[instrument(skip(self, content), fields(name = %name))]
     async fn create_skill(
         &self,
@@ -404,8 +447,7 @@ impl SkillProvider for SkillManager {
     }
 
     async fn skill_compatibility_summary(&self,name:&str)->Result<serde_json::Value,AgentError>{
-        let (skill,revision)=self.supporting_scope(name).await?;
-        self.store.skill_compatibility_summary(&skill,&revision).await.map_err(AgentError::from)
+        self.reviewed_compatibility_with_revision(name).await.map(|(report,_)|report)
     }
 
     async fn list_supporting_text(&self,name:&str)->Result<Vec<String>,AgentError>{
@@ -763,6 +805,57 @@ mod reviewed_supporting_text_tests {
     use super::*;
     use crate::store::FileSkillStore;
     use std::os::unix::fs::{symlink,PermissionsExt};
+    #[cfg(any(target_os="linux",target_os="macos"))]
+    #[tokio::test]
+    async fn reviewed_text_bundle_import_exact_and_no_clobber(){
+        let home=tempfile::tempdir().unwrap();
+        let root=home.path().canonicalize().unwrap().join("skills");
+        nero_config::private_file::ensure_private_directory(&root).unwrap();
+        let store=Arc::new(FileSkillStore::new(root.clone()));
+        let mgr=SkillManager::new(store.clone()).with_policy(nero_config::SkillsSettings::default(),Some("cli"));
+        let raw="---\nname: bundle\ndescription: Local guide.\nversion: '1'\n---\n# Guide\nSee [first](references/one.md) and `references/two.txt`.";
+        let refs=vec![("references/one.md".into(),"# Guide\n- Tēnā koe.".into()),("references/two.txt".into(),"Second text".into())];
+        let bundle=root.join("bundle");
+        let proposal=mgr.review_skill_bundle_import("bundle",raw,&refs).await.unwrap();
+        assert_eq!(proposal["reference_count"],2);
+        assert!(!proposal.to_string().contains("Tēnā koe"));
+        assert!(!bundle.exists());
+        let token=proposal["review_token"].as_str().unwrap();
+        let mut modified=refs.clone();modified[1].1="Different text".into();
+        assert!(mgr.import_skill_bundle("bundle",raw,&modified,token).await.is_err());
+        assert!(mgr.import_skill_bundle("bundle",raw,&refs,token).await.is_err());
+        assert!(!bundle.exists());
+        for path in ["references/../bad.md","references/nested/one.md","references/One.md","scripts/run.sh","references/credential.md","references/.hidden.md","templates/file.md","references/run.py"]{
+            let changed_raw=raw.replace("references/one.md",path);
+            let mut invalid=refs.clone();invalid[0].0=path.into();
+            assert!(mgr.review_skill_bundle_import("bundle",&changed_raw,&invalid).await.is_err(),"{path}");
+            assert!(!bundle.exists());
+        }
+        let mut invalid=refs.clone();invalid[0].1="password: synthetic".into();
+        assert!(mgr.review_skill_bundle_import("bundle",raw,&invalid).await.is_err());
+        invalid[0].1="x".repeat(64*1024+1);
+        assert!(mgr.review_skill_bundle_import("bundle",raw,&invalid).await.is_err());
+        assert!(mgr.review_skill_bundle_import("bundle",raw,&[refs[0].clone(),refs[0].clone()]).await.is_err());
+        assert!(mgr.review_skill_bundle_import("bundle",&raw.replace("references/two.txt","references/missing.txt"),&refs).await.is_err());
+        assert!(mgr.review_skill_bundle_import("bundle",&raw.replace("references/one.md","references/one.md#fragment"),&refs).await.is_err());
+        assert!(!root.read_dir().unwrap().any(|e|e.unwrap().file_name().to_string_lossy().starts_with(".text-import-")));
+        let proposal=mgr.review_skill_bundle_import("bundle",raw,&refs).await.unwrap();
+        assert!(SkillManager::new(store.clone()).import_skill_bundle("bundle",raw,&refs,proposal["review_token"].as_str().unwrap()).await.is_err());
+        mgr.import_skill_bundle("bundle",raw,&refs,proposal["review_token"].as_str().unwrap()).await.unwrap();
+        assert_eq!(std::fs::read(bundle.join("SKILL.md")).unwrap(),raw.as_bytes());
+        for (path,text) in &refs{
+            assert_eq!(std::fs::read(bundle.join(path)).unwrap(),text.as_bytes());
+            assert_eq!(std::fs::metadata(bundle.join(path)).unwrap().permissions().mode()&0o777,0o600);
+        }
+        assert_eq!(std::fs::metadata(bundle.join("references")).unwrap().permissions().mode()&0o777,0o700);
+        assert!(mgr.review_skill_bundle_import("bundle",raw,&refs).await.is_err());
+        assert_eq!(mgr.list_supporting_text("bundle").await.unwrap(),["references/one.md","references/two.txt"]);
+        let new_raw=raw.replace("name: bundle","name: other");
+        let mut disabled=nero_config::SkillsSettings::default();disabled.disabled=vec!["other".into()];
+        assert!(SkillManager::new(store.clone()).with_policy(disabled,Some("cli")).review_skill_bundle_import("other",&new_raw,&refs).await.is_err());
+        assert!(SkillManager::new(store).with_policy(nero_config::SkillsSettings::default(),Some("mcp")).review_skill_bundle_import("other",&new_raw,&refs).await.is_err());
+        assert!(!root.join("other").exists());
+    }
     #[cfg(any(target_os="linux",target_os="macos"))]
     #[tokio::test]
     async fn reviewed_text_skill_import_exact_owner_scope_and_no_clobber(){

@@ -1,6 +1,8 @@
 //! Held host-only reviewed-turn protocol primitive, NOT an enabled tool mode.
 //! No renderer or HTTP route calls this module. It does not request a model,
-//! execute a tool, append a message, persist a grant, or authorize any action.
+//! invoke arbitrary tools, append a message, or persist a grant. The only
+//! actual utility is an argument-free UTC clock read after its distinct
+//! exact owner decision. The result stays in host memory, never forwarded.
 //! Future integration must retain the owned turn in an async task, bind a
 //! trusted owner decision to this object, and re-check scope before any
 //! continuation. The normal text-only transport remains independent.
@@ -11,7 +13,7 @@ use std::sync::atomic::AtomicBool;
 
 const REVIEW_WINDOW: Duration = Duration::from_secs(60);
 const MAX_PROPOSAL: usize = 16 * 1024;
-const FIXED_TOOL: &str = "native_reference_check";
+const FIXED_TOOL: &str = "native_utc_time";
 
 /// Separate explicit trusted-host turn intent. Not serializable, not cloneable,
 /// not obtainable from a model payload or the native text composer ticket.
@@ -153,7 +155,8 @@ fn parse_proposal(bytes: &[u8]) -> Result<ExactProposal, ChatFailure> {
 }
 
 /// Safe presentation only. No raw model text, tool arguments, call IDs,
-/// provider secrets, or grant material. Approval reviews a plan, not execution.
+/// provider secrets, or grant material. Generic plan review alone does
+/// not permit the separately typed read-only UTC utility decision.
 pub(crate) struct PilotReview {
     pub id: String,
     pub title: &'static str,
@@ -162,6 +165,9 @@ pub(crate) struct PilotReview {
 }
 
 pub(crate) enum PilotDecision { ApprovePlan, Deny }
+
+/// Separate host decision, not a generic plan approval or AgentLoop grant.
+pub(crate) enum UtcReadDecision { ApproveUtcRead, Deny }
 
 /// Opaque and one-use; all exits release the owned claim unless the valid
 /// reviewed plan takes over the exact same claim. There is no queue or detached
@@ -181,8 +187,8 @@ impl PendingPilotReview {
         self.turn.verify(context, session)?;
         Ok(PilotReview {
             id: self.review_id.clone(),
-            title: "Reference check proposal",
-            scope: "Review a fixed, argument-free reference check plan. No tool is executed.",
+            title: "Current UTC date/time",
+            scope: "A separate explicit read approval permits only reading the current UTC clock. No files, network, credentials, persistence, or automatic forwarding.",
             execution_authorized: false,
         })
     }
@@ -204,6 +210,24 @@ impl PendingPilotReview {
         self.turn.verify(context, session)?;
         Ok(ReviewedPilotPlan { turn: self.turn, exact_call: self.exact_call })
     }
+
+    /// Consume the exact pending proposal after the trusted owner explicitly
+    /// approves this UTC read. An ordinary ApprovePlan decision cannot take
+    /// this path and there is no conversion from ReviewedPilotPlan.
+    pub(crate) fn approve_utc_read(
+        self,
+        context: &NativeTextContext,
+        session: &str,
+        review_id: &str,
+        decision: UtcReadDecision,
+    ) -> Result<ApprovedUtcRead, ChatFailure> {
+        self.turn.verify(context, session)?;
+        if review_id != self.review_id || !matches!(decision, UtcReadDecision::ApproveUtcRead) {
+            return Err(ChatFailure::conflict());
+        }
+        self.turn.verify(context, session)?;
+        Ok(ApprovedUtcRead { turn: self.turn, exact_call: self.exact_call })
+    }
 }
 
 /// Not serializable, clonable, executable, or convertible to an AgentLoop
@@ -222,6 +246,55 @@ impl ReviewedPilotPlan {
     }
 }
 
+/// Unserializable one-use capability for exactly one host clock read. Not a
+/// general tool grant; no caller-supplied path, function or arguments.
+pub(crate) struct ApprovedUtcRead {
+    turn: PilotTurn,
+    exact_call: ExactProposal,
+}
+impl ApprovedUtcRead {
+    /// Consumes this typed owner-approved read and returns the actual current
+    /// UTC time only after exact profile/session/cancellation/TTL checks
+    /// before and after the clock operation. No provider dispatch.
+    pub(crate) fn read(
+        self,
+        context: &NativeTextContext,
+        session: &str,
+    ) -> Result<UtcReadResult, ChatFailure> {
+        self.turn.verify(context, session)?;
+        let timestamp = chrono::Utc::now();
+        self.turn.verify(context, session)?;
+        Ok(UtcReadResult { turn: self.turn, exact_call: self.exact_call, timestamp })
+    }
+}
+
+/// Host-only clock result. Retains the exact original claim and model call
+/// identity, not a tool message or permission to send one. Dropping releases
+/// the claim; stale/cancelled/expired results cannot be read.
+pub(crate) struct UtcReadResult {
+    turn: PilotTurn,
+    exact_call: ExactProposal,
+    timestamp: chrono::DateTime<chrono::Utc>,
+}
+impl UtcReadResult {
+    pub(crate) fn timestamp_utc(
+        &self,
+        context: &NativeTextContext,
+        session: &str,
+    ) -> Result<String, ChatFailure> {
+        self.turn.verify(context, session)?;
+        Ok(self.timestamp.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true))
+    }
+}
+
+// Staged opt-in manager is production-compiled but has no active caller or
+// route until its independent review and a separate owner UI integration.
+pub(crate) mod manager;
+
+// The network fixture is not linked into any release binary. The held
+// primitive above still has no provider request capability.
+#[cfg(all(test, unix))]
+mod loopback_fixture;
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
@@ -305,6 +378,104 @@ mod tests {
         assert!(fresh.decide(&f.context, "one", &review.id, PilotDecision::ApprovePlan).is_err());
         assert_eq!(f.claims(), 0);
         assert_eq!(f.snapshot().revision, before.revision);
+    }
+
+    #[test]
+    fn explicit_utc_read_returns_real_clock_once_and_keeps_history_unchanged() {
+        let f = Fixture::new();
+        let before = f.snapshot();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let pending = f.begin(cancelled.clone()).ok().unwrap()
+            .prepare_review(&f.context, "one", &proposal()).ok().unwrap();
+        let review = pending.preview(&f.context, "one").ok().unwrap();
+        assert_eq!(review.title, "Current UTC date/time");
+        assert!(!review.execution_authorized);
+        let approved = pending.approve_utc_read(
+            &f.context, "one", &review.id, UtcReadDecision::ApproveUtcRead
+        ).ok().unwrap();
+        assert_eq!(f.claims(), 1);
+        let lower = chrono::Utc::now();
+        let reading = approved.read(&f.context, "one").ok().unwrap();
+        let upper = chrono::Utc::now();
+        assert!(reading.timestamp >= lower && reading.timestamp <= upper);
+        let rendered = reading.timestamp_utc(&f.context, "one").ok().unwrap();
+        let parsed = chrono::DateTime::parse_from_rfc3339(&rendered).unwrap().with_timezone(&chrono::Utc);
+        assert!(parsed >= lower && parsed <= upper);
+        assert!(rendered.ends_with('Z'));
+        assert_eq!(reading.exact_call.call_id, "fixture-private-call");
+        assert!(reading.timestamp_utc(&f.context, "two").is_err());
+        assert!(f.begin(Arc::new(AtomicBool::new(false))).is_err());
+        assert_eq!(f.snapshot().revision, before.revision);
+        assert!(f.snapshot().messages.is_empty());
+        cancelled.store(true, Ordering::Release);
+        assert!(reading.timestamp_utc(&f.context, "one").is_err());
+        drop(reading);
+        assert_eq!(f.claims(), 0);
+        let fresh = f.pending();
+        assert!(fresh.approve_utc_read(&f.context, "one", &review.id, UtcReadDecision::ApproveUtcRead).is_err());
+        assert_eq!(f.claims(), 0);
+        assert_eq!(f.snapshot().revision, before.revision);
+        assert!(f.snapshot().messages.is_empty());
+    }
+
+    #[test]
+    fn utc_read_requires_distinct_exact_decision_and_current_scope_until_consumed() {
+        let f = Fixture::new();
+        let other = Fixture::new();
+        let before = f.snapshot();
+        // Generic plan review still produces only an unexecutable plan type.
+        let pending = f.pending();
+        let review = pending.preview(&f.context, "one").ok().unwrap();
+        let plan = pending.decide(&f.context, "one", &review.id, PilotDecision::ApprovePlan).ok().unwrap();
+        assert!(plan.still_reviewed(&f.context, "one").is_ok());
+        drop(plan);
+        let pending = f.pending();
+        let review = pending.preview(&f.context, "one").ok().unwrap();
+        assert!(pending.approve_utc_read(&f.context, "one", &review.id, UtcReadDecision::Deny).is_err());
+        assert_eq!(f.claims(), 0);
+
+        let pending = f.pending();
+        let review = pending.preview(&f.context, "one").ok().unwrap();
+        assert!(pending.approve_utc_read(&other.context, "one", &review.id, UtcReadDecision::ApproveUtcRead).is_err());
+        let pending = f.pending();
+        let review = pending.preview(&f.context, "one").ok().unwrap();
+        let approved = pending.approve_utc_read(&f.context, "one", &review.id, UtcReadDecision::ApproveUtcRead).ok().unwrap();
+        assert!(approved.read(&f.context, "two").is_err());
+        assert_eq!(f.claims(), 0);
+
+        let pending = f.pending();
+        let review = pending.preview(&f.context, "one").ok().unwrap();
+        let mut approved = pending.approve_utc_read(&f.context, "one", &review.id, UtcReadDecision::ApproveUtcRead).ok().unwrap();
+        approved.turn.ticket.expires = Instant::now() - Duration::from_millis(1);
+        assert!(approved.read(&f.context, "one").is_err());
+        assert_eq!(f.claims(), 0);
+
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let pending = f.begin(cancelled.clone()).ok().unwrap()
+            .prepare_review(&f.context, "one", &proposal()).ok().unwrap();
+        let review = pending.preview(&f.context, "one").ok().unwrap();
+        let approved = pending.approve_utc_read(&f.context, "one", &review.id, UtcReadDecision::ApproveUtcRead).ok().unwrap();
+        cancelled.store(true, Ordering::Release);
+        assert!(approved.read(&f.context, "one").is_err());
+        assert_eq!(f.claims(), 0);
+        assert_eq!(f.snapshot().revision, before.revision);
+
+        let pending = f.pending();
+        let review = pending.preview(&f.context, "one").ok().unwrap();
+        let approved = pending.approve_utc_read(&f.context, "one", &review.id, UtcReadDecision::ApproveUtcRead).ok().unwrap();
+        let conn = rusqlite::Connection::open(f.context.home.join("sessions.db")).unwrap();
+        conn.execute("UPDATE sessions SET title='External UTC fixture revision' WHERE id='one'", []).unwrap();
+        drop(conn);
+        assert!(approved.read(&f.context, "one").is_err());
+        assert_eq!(f.claims(), 0);
+
+        let pending = f.pending();
+        let review = pending.preview(&f.context, "one").ok().unwrap();
+        let approved = pending.approve_utc_read(&f.context, "one", &review.id, UtcReadDecision::ApproveUtcRead).ok().unwrap();
+        nero_config::private_file::write_private_file(&f.context.home.join("config.yaml"), b"synthetic changed profile").unwrap();
+        assert!(approved.read(&f.context, "one").is_err());
+        assert_eq!(f.claims(), 0);
+        assert!(f.snapshot().messages.is_empty());
     }
 
     #[test]

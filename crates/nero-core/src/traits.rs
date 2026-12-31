@@ -186,6 +186,15 @@ pub trait SkillProvider: Send + Sync {
         Err(AgentError::Config("Reviewed text skill import unavailable".into()))
     }
 
+    /// Explicit bounded supplied reference-only bundle import; unsupported
+    /// or direct dispatch providers must refuse.
+    async fn review_skill_bundle_import(&self,_name:&str,_raw:&str,_refs:&[(String,String)])->Result<serde_json::Value,AgentError>{
+        Err(AgentError::Config("Reviewed text bundle unavailable".into()))
+    }
+    async fn import_skill_bundle(&self,_name:&str,_raw:&str,_refs:&[(String,String)],_token:&str)->Result<(),AgentError>{
+        Err(AgentError::Config("Reviewed text bundle unavailable".into()))
+    }
+
     /// Get a skill by name.
     async fn get_skill(&self, name: &str) -> Result<Option<Skill>, AgentError>;
 

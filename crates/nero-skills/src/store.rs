@@ -33,6 +33,13 @@ pub trait SkillStore: Send + Sync {
         Err(SkillError::GuardViolation("Reviewed text skill import unavailable".into()))
     }
 
+    async fn review_bundle_import(&self,_skill:&Skill,_raw:&str,_refs:&[(String,String)])->Result<String,SkillError>{
+        Err(SkillError::GuardViolation("Reviewed text bundle unavailable".into()))
+    }
+    async fn commit_bundle_import(&self,_skill:&Skill,_raw:&str,_refs:&[(String,String)],_snapshot:&str)->Result<(),SkillError>{
+        Err(SkillError::GuardViolation("Reviewed text bundle unavailable".into()))
+    }
+
     /// Load a skill by name. Returns `None` if not found.
     async fn load(&self, name: &str) -> Result<Option<Skill>, SkillError>;
 
@@ -359,6 +366,15 @@ impl SkillStore for FileSkillStore {
     async fn commit_text_import(&self,skill:&Skill,raw:&str,snapshot:&str)->Result<(),SkillError>{
         #[cfg(any(target_os="linux",target_os="macos"))] {self.publish_text_import(skill,raw,snapshot).await}
         #[cfg(not(any(target_os="linux",target_os="macos")))] {let _=(skill,raw,snapshot);Err(SkillError::GuardViolation("Atomic reviewed text import unavailable".into()))}
+    }
+
+    async fn review_bundle_import(&self,skill:&Skill,raw:&str,refs:&[(String,String)])->Result<String,SkillError>{
+        #[cfg(any(target_os="linux",target_os="macos"))] {self.review_bundle_destination(skill,raw,refs).await}
+        #[cfg(not(any(target_os="linux",target_os="macos")))] {let _=(skill,raw,refs);Err(SkillError::GuardViolation("Atomic reviewed bundle unavailable".into()))}
+    }
+    async fn commit_bundle_import(&self,skill:&Skill,raw:&str,refs:&[(String,String)],snapshot:&str)->Result<(),SkillError>{
+        #[cfg(any(target_os="linux",target_os="macos"))] {self.publish_bundle_import(skill,raw,refs,snapshot).await}
+        #[cfg(not(any(target_os="linux",target_os="macos")))] {let _=(skill,raw,refs,snapshot);Err(SkillError::GuardViolation("Atomic reviewed bundle unavailable".into()))}
     }
 
     #[instrument(skip(self, skill), fields(name = %skill.name))]

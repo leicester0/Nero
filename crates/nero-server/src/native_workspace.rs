@@ -6,7 +6,7 @@ use nero_config::project_registry::{ProjectEntry,ProjectEntryKind};
 use crate::native_tasks::TaskView;
 use crate::native_settings::NativeSettings;
 use crate::native_rename::RenameFormView;
-use crate::native_skill_compat::SkillView;
+use crate::native_skill_compat::{DescriptionView, SkillView};
 use std::fmt::Write;
 
 pub const THEME: &str = include_str!("native_theme.css");
@@ -364,7 +364,7 @@ fn effective_settings(data:&NativeSettings)->String {
 }
 
 fn skill_compatibility(view:&SkillView,base:&str,clear:&str)->String{
-    let mut out=String::from(r#"<section class="skill-compat"><h3>Skill compatibility</h3><p class="muted">Selected local metadata only. No install, activation, content display or execution.</p>"#);
+    let mut out=String::from(r#"<section class="skill-compat"><h3>Skill compatibility</h3><p class="muted">Selected local metadata only. Description is a separate explicit read-only review. No body display, install, activation or execution.</p>"#);
     match view{
         SkillView::Start{token}=>{
             let _=write!(out,r#"<form method="post" action="{}/skills/load"><input type="hidden" name="skill_token" value="{}"><button type="submit">Load skill compatibility</button></form>"#,escape(base),escape(token));
@@ -375,7 +375,7 @@ fn skill_compatibility(view:&SkillView,base:&str,clear:&str)->String{
             out.push_str(r#"</datalist><button type="submit">Review selected metadata</button></form>"#);
             if choices.is_empty(){out.push_str("<p>No safe configured names displayed. A known bare local name may be entered if permitted by policy.</p>");}
         }
-        SkillView::Report(report)=>{
+        SkillView::Report{report,description}=>{
             let _=write!(out,r#"<p>Skill: <strong>{}</strong></p><p><strong>{}</strong></p><p>Declared requirement categories: {}</p><ul class="compat-counts">"#,escape(&report.name),escape(report.status),report.declarations);
             for (label,count) in &report.counts{let _=write!(out,r#"<li>{}: {count}</li>"#,escape(label));}
             out.push_str(r#"</ul><p class="muted">Metadata snapshot only, not a compatibility verdict or installed/active claim. No linked file content, environment, installed commands, plugins or execution inspected.</p><h4>Advisory source lint</h4>"#);
@@ -389,6 +389,14 @@ fn skill_compatibility(view:&SkillView,base:&str,clear:&str)->String{
                 out.push_str("</ul>");
             }
             out.push_str(r#"<p class="muted">Advisory source checks only, not a safety verdict or compatibility guarantee. No linked file review, installation, execution or automatic edits.</p>"#);
+            match description{
+                DescriptionView::Choice{token}=>{
+                    let _=write!(out,r#"<form method="post" action="{}/skills/description"><input type="hidden" name="description_token" value="{}"><button type="submit">Review description (read only)</button></form>"#,escape(base),escape(token));
+                }
+                DescriptionView::Reviewed(description)=>{
+                    let _=write!(out,r#"<section class="skill-description"><h4>Reviewed description (read only)</h4><p>{}</p><p class="muted">Description characters: {} · Suggested budget: {}</p><p class="muted">Separate saved-description snapshot, not an edit or activation. No skill body or raw revision displayed.</p></section>"#,escape(&description.text),description.characters,description.suggested_budget);
+                }
+            }
         }
     }
     if !matches!(view,SkillView::Start{..}){let _=write!(out,r#"<p><a href="{}">Clear skill review</a></p>"#,escape(clear));}
@@ -489,9 +497,12 @@ fn overlay(summary_data: &ProfileSummary,selected: &str,tabs:&PreviewTabs,files:
     let files_active=files.is_some_and(|f|!matches!(f,FilesView::Start{..}));
     let tasks_active=tasks.is_some_and(|t|!matches!(t,TaskView::Start{..}));
     let settings_active=summary_data.effective.is_some();
+    // While a separate description read is pending/displayed, force explicit
+    // close/clear navigation instead of CSS-only hiding of sensitive text.
+    let description_active=matches!(summary_data.skill_compat.as_ref(),Some(SkillView::Report{..}));
     let mut out = format!(
         r#"<details class="workspace-drawer agent-popover{}"{}><summary aria-label="Toggle agent Activity, Files and Customize" title="Agent workspace">{}</summary><aside class="agent-flyout" aria-label="Agent workspace"><div class="workspace-panel-header"><a class="workspace-close" href="{}" aria-label="Close workspace and clear loaded views" aria-describedby="workspace-close-note">{}<span>Close workspace</span></a><small id="workspace-close-note">Reloads chat; unsent text is not saved.</small></div><div class="workspace-body workspace-tabs"><div class="agent-identity"><span class="agent-avatar" aria-hidden="true">N</span><strong>Nero</strong><p class="muted">Selected agent workspace</p></div><div class="workspace-tabbar" role="group" aria-label="Workspace sections">"#,
-        if files_active {" files-active"} else {""}, if files_active || tasks_active || settings_active {" open"} else {""}, icon("activity"), escape(&tabs.href(selected)), icon("close")
+        if files_active {" files-active"} else if description_active {" description-active"} else {""}, if files_active || tasks_active || settings_active {" open"} else {""}, icon("activity"), escape(&tabs.href(selected)), icon("close")
     );
     for (value, label, name) in [
         ("activity", "Activity", "activity"),
@@ -505,7 +516,9 @@ fn overlay(summary_data: &ProfileSummary,selected: &str,tabs:&PreviewTabs,files:
             icon(name)
         );
     }
-    out.push_str(r#"</div><section class="workspace-tab activity-tab">"#);
+    out.push_str("</div>");
+    if description_active {out.push_str(r#"<p class="muted">Close workspace or clear the review before changing sections.</p>"#);}
+    out.push_str(r#"<section class="workspace-tab activity-tab">"#);
     out.push_str(&activity_card(selected,tabs,tasks));
     out.push_str(r#"</section><section class="workspace-tab files-tab">"#);
     out.push_str(&files_card(selected,tabs,files));

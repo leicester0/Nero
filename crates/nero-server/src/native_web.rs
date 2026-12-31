@@ -40,8 +40,10 @@ pub fn router() -> Router<HttpServerState> {
         .route("/native/settings", get(settings))
         .route("/native/settings/skills/load",post(settings_skill_load))
         .route("/native/settings/skills/select",post(settings_skill_select))
+        .route("/native/settings/skills/description",post(settings_skill_description))
         .route("/native/chat/{session_id}/settings/skills/load",post(chat_skill_load))
         .route("/native/chat/{session_id}/settings/skills/select",post(chat_skill_select))
+        .route("/native/chat/{session_id}/settings/skills/description",post(chat_skill_description))
         .layer(DefaultBodyLimit::max(32 * 1024))
         .layer(middleware::from_fn(local_guard))
 }
@@ -353,6 +355,9 @@ struct SkillLoadForm{skill_token:String}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SkillSelectForm{skill_token:String,name:String}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SkillDescriptionForm{description_token:String}
 fn clear_other_panels(state:&HttpServerState){
     clear_files(state);clear_tasks(state);if let Ok(mut flow)=state.native_rename.lock(){flow.clear();}
 }
@@ -372,19 +377,39 @@ async fn skill_select(state:&HttpServerState,session:Option<String>,form:SkillSe
     clear_other_panels(state);
     let result=state.native_skill_compat.lock().map_err(|_|ScopeError::Unavailable).and_then(|mut flow|flow.take_selection(&state.nero_home,session.as_deref(),&form.skill_token));
     let (selection,tabs,active,generation)=match result{Ok(value)=>value,Err(err)=>return(scope_status(err),"Skill selection unavailable or expired.").into_response()};
-    let report=native_skill_compat::review_web(selection,&state.nero_home,session.as_deref(),&form.name,&state.config).await;
+    let reviewed=native_skill_compat::review_web(selection,&state.nero_home,session.as_deref(),&form.name,&state.config).await;
+    let result=reviewed.and_then(|reviewed|state.native_skill_compat.lock().map_err(|_|ScopeError::Unavailable)?
+        .finish_selection(generation,tabs.clone(),active,reviewed));
+    match result{
+        Ok(view)=>render_skill_page(state,session,tabs,active,view),
+        Err(err)=>(scope_status(err),"Selected local skill metadata unavailable or not permitted.").into_response()
+    }
+}
+async fn skill_description(state:&HttpServerState,session:Option<String>,form:SkillDescriptionForm)->Response{
+    clear_other_panels(state);
+    let result=state.native_skill_compat.lock().map_err(|_|ScopeError::Unavailable)
+        .and_then(|mut flow|flow.take_description(&state.nero_home,session.as_deref(),&form.description_token));
+    let (selection,report,tabs,active,generation)=match result{
+        Ok(value)=>value,
+        Err(err)=>return (scope_status(err),"Selected description review unavailable or expired.").into_response(),
+    };
+    let description=native_skill_compat::review_description_web(selection,&state.nero_home,session.as_deref(),&state.config).await;
     if !state.native_skill_compat.lock().is_ok_and(|flow|flow.current(generation)){
         return (StatusCode::CONFLICT,"Selected settings view changed.").into_response();
     }
-    match report{
-        Ok(report)=>render_skill_page(state,session,tabs,active,native_skill_compat::SkillView::Report(report)),
-        Err(err)=>(scope_status(err),"Selected local skill metadata unavailable or not permitted.").into_response()
+    match description{
+        Ok(description)=>render_skill_page(state,session,tabs,active,native_skill_compat::SkillView::Report{
+            report,description:native_skill_compat::DescriptionView::Reviewed(description),
+        }),
+        Err(err)=>(scope_status(err),"Selected description unavailable or not permitted.").into_response(),
     }
 }
 async fn settings_skill_load(State(state):State<HttpServerState>,Form(form):Form<SkillLoadForm>)->Response{skill_load(&state,None,form)}
 async fn settings_skill_select(State(state):State<HttpServerState>,Form(form):Form<SkillSelectForm>)->Response{skill_select(&state,None,form).await}
 async fn chat_skill_load(State(state):State<HttpServerState>,Path(id):Path<String>,Form(form):Form<SkillLoadForm>)->Response{skill_load(&state,Some(id),form)}
 async fn chat_skill_select(State(state):State<HttpServerState>,Path(id):Path<String>,Form(form):Form<SkillSelectForm>)->Response{skill_select(&state,Some(id),form).await}
+async fn settings_skill_description(State(state):State<HttpServerState>,Form(form):Form<SkillDescriptionForm>)->Response{skill_description(&state,None,form).await}
+async fn chat_skill_description(State(state):State<HttpServerState>,Path(id):Path<String>,Form(form):Form<SkillDescriptionForm>)->Response{skill_description(&state,Some(id),form).await}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

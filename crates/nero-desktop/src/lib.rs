@@ -11,7 +11,7 @@ use nero_agent::approval_broker::{ApprovalBroker, ReviewDecision};
 use nero_agent::project_files::{FilesReview, ProjectFilesPanel};
 use nero_config::project_registry::{ProjectEntry, ProjectEntryKind, ProjectStatus, ProjectStore, ProjectSummary};
 use nero_server::native_settings::NativeSettings;
-use nero_server::native_skill_compat::{SkillSelection,SkillReport};
+use nero_server::native_skill_compat::{DescriptionReport,DescriptionSelection,SkillSelection,SkillReport,SkillReview};
 use nero_server::native_rename::{self,RenameReview,MAX_TITLE_CHARS};
 use nero_server::native_search::{self,SearchHit,MAX_QUERY_CHARS};
 use nero_server::native_tasks::{TaskSelection,TaskSnapshot,SNAPSHOT_TTL};
@@ -71,6 +71,8 @@ pub struct LayoutProof {
     pub skill_compat_choices:usize,
     pub skill_compat_report:bool,
     pub skill_lint_count:Option<usize>,
+    pub skill_description_characters:Option<usize>,
+    pub skill_description_button:Option<Rect>,
     pub skill_compat_load:Option<Rect>,
     pub skill_compat_select:Option<Rect>,
 }
@@ -129,6 +131,11 @@ struct PendingTurn {
     result: Receiver<Result<(), &'static str>>,
 }
 
+enum SkillWorkerResult {
+    Compatibility(SkillReview),
+    Description(DescriptionReport),
+}
+
 pub struct Desktop {
     store: Option<Store>,
     sessions: Vec<Session>,
@@ -144,9 +151,11 @@ pub struct Desktop {
     skill_selection:Option<SkillSelection>,
     skill_name:String,
     skill_report:Option<SkillReport>,
+    skill_description_selection:Option<DescriptionSelection>,
+    skill_description:Option<DescriptionReport>,
     skill_until:Option<std::time::Instant>,
     skill_notice:Option<String>,
-    skill_pending:Option<(Arc<AtomicBool>,Receiver<Result<SkillReport,nero_agent::session_scope::ScopeError>>)>,
+    skill_pending:Option<(Arc<AtomicBool>,Receiver<Result<SkillWorkerResult,nero_agent::session_scope::ScopeError>>)>,
     rename_review:Option<RenameReview>,
     rename_draft:String,
     rename_notice:Option<String>,
@@ -203,6 +212,8 @@ impl Desktop {
             skill_selection:None,
             skill_name:String::new(),
             skill_report:None,
+            skill_description_selection:None,
+            skill_description:None,
             skill_until:None,
             skill_notice:None,
             skill_pending:None,
@@ -1192,7 +1203,7 @@ impl Desktop {
 
     fn clear_skill_compat(&mut self){
         if let Some((cancel,_))=self.skill_pending.take(){cancel.store(true,Ordering::Release);}
-        self.skill_selection=None;self.skill_name.clear();self.skill_report=None;self.skill_until=None;self.skill_notice=None;
+        self.skill_selection=None;self.skill_name.clear();self.skill_report=None;self.skill_description_selection=None;self.skill_description=None;self.skill_until=None;self.skill_notice=None;
     }
     fn skill_session(&self)->Option<&str>{
         if self.show_settings{None}else{self.selected.as_ref().map(|s|s.id.as_str())}
@@ -1214,7 +1225,7 @@ impl Desktop {
         let worker=std::thread::Builder::new().name("nero-skill-compat".into()).spawn(move||{
             let outcome=if flag.load(Ordering::Acquire){Err(nero_agent::session_scope::ScopeError::Conflict)}
             else{match tokio::runtime::Builder::new_current_thread().enable_all().build(){
-                Ok(rt)=>rt.block_on(selection.review(&home,session.as_deref(),&name)),
+                Ok(rt)=>rt.block_on(selection.review(&home,session.as_deref(),&name)).map(SkillWorkerResult::Compatibility),
                 Err(_)=>Err(nero_agent::session_scope::ScopeError::Unavailable),
             }};
             if !flag.load(Ordering::Acquire){let _=tx.send(outcome);}
@@ -1222,6 +1233,25 @@ impl Desktop {
         });
         if worker.is_ok(){self.skill_pending=Some((cancel,rx));ctx.request_repaint_after(Duration::from_millis(100));}
         else{self.skill_notice=Some("Unable to start selected metadata review.".into());}
+    }
+    fn review_skill_description(&mut self,ctx:&Context){
+        if self.skill_pending.is_some(){return;}
+        let Some(selection)=self.skill_description_selection.take()else{return;};
+        let Some(store)=self.store.as_ref()else{return;};
+        let home=store.home().to_path_buf();let session=self.skill_session().map(str::to_owned);
+        self.skill_description=None;self.skill_notice=None;
+        let cancel=Arc::new(AtomicBool::new(false));let flag=cancel.clone();let (tx,rx)=mpsc::channel();let repaint=ctx.clone();
+        let worker=std::thread::Builder::new().name("nero-skill-description".into()).spawn(move||{
+            let outcome=if flag.load(Ordering::Acquire){Err(nero_agent::session_scope::ScopeError::Conflict)}
+            else{match tokio::runtime::Builder::new_current_thread().enable_all().build(){
+                Ok(rt)=>rt.block_on(selection.review(&home,session.as_deref())).map(SkillWorkerResult::Description),
+                Err(_)=>Err(nero_agent::session_scope::ScopeError::Unavailable),
+            }};
+            if !flag.load(Ordering::Acquire){let _=tx.send(outcome);}
+            repaint.request_repaint();
+        });
+        if worker.is_ok(){self.skill_pending=Some((cancel,rx));ctx.request_repaint_after(Duration::from_millis(100));}
+        else{self.skill_notice=Some("Unable to start selected description review.".into());}
     }
     fn poll_skill_compat(&mut self,ctx:&Context){
         let outcome=match self.skill_pending.as_ref().map(|(_,rx)|rx.try_recv()){
@@ -1232,13 +1262,24 @@ impl Desktop {
         };
         self.skill_pending=None;
         match outcome{
-            Ok(report)=>{self.skill_report=Some(report);self.skill_until=Some(std::time::Instant::now()+Duration::from_secs(60));}
-            Err(_)=>self.skill_notice=Some("Selected local skill metadata unavailable or not permitted.".into()),
+            Ok(SkillWorkerResult::Compatibility(reviewed))=>{
+                self.skill_until=Some(reviewed.description_selection.expires());
+                self.skill_report=Some(reviewed.report);
+                self.skill_description_selection=Some(reviewed.description_selection);
+            }
+            Ok(SkillWorkerResult::Description(description))=>{
+                self.skill_description=Some(description);
+                // Do not extend the original selected scope's expiry.
+            }
+            Err(_)=>{
+                self.clear_skill_compat();
+                self.skill_notice=Some("Selected local skill review unavailable or not permitted.".into());
+            },
         }
     }
     fn skill_compat_ui(&mut self,ui:&mut Ui,p:Palette){
         self.last_layout.skill_compat_visible=true;
-        ui.separator();ui.heading("Skill compatibility");ui.label(RichText::new("Selected local metadata only. No install, activation, content display or execution.").color(p.muted));
+        ui.separator();ui.heading("Skill compatibility");ui.label(RichText::new("Selected local metadata only. Description is a separate explicit read-only review. No body display, install, activation or execution.").color(p.muted));
         if self.skill_until.is_some_and(|end|end<=std::time::Instant::now()){self.clear_skill_compat();self.skill_notice=Some("Skill review expired. Load again.".into());}
         if let Some(end)=self.skill_until{ui.ctx().request_repaint_after(end.saturating_duration_since(std::time::Instant::now()));}
         if let Some(report)=&self.skill_report{
@@ -1255,6 +1296,19 @@ impl Desktop {
                 ui.label(format!("{} · {}: {}",finding.severity,finding.label,finding.count));
             }
             ui.label(RichText::new("Advisory source checks only, not a safety verdict or compatibility guarantee. No linked file review, installation, execution or automatic edits.").color(p.muted));
+            if let Some(description)=&self.skill_description{
+                self.last_layout.skill_description_characters=Some(description.characters);
+                ui.group(|ui|{
+                    ui.heading("Reviewed description (read only)");
+                    ui.add(egui::Label::new(&description.text).wrap().selectable(true));
+                    ui.label(format!("Description characters: {} · Suggested budget: {}",description.characters,description.suggested_budget));
+                    ui.label(RichText::new("Separate saved-description snapshot, not an edit or activation. No skill body or raw revision displayed.").color(p.muted));
+                });
+            }else if self.skill_description_selection.is_some(){
+                let button=ui.button("Review description (read only)");
+                self.last_layout.skill_description_button=Some(button.rect);
+                if button.clicked(){self.review_skill_description(ui.ctx());}
+            }else if self.skill_pending.is_some(){ui.label("Reviewing selected description…");}
         }else if let Some(selection)=&self.skill_selection{
             self.last_layout.skill_compat_choices=selection.choices().len();
             ui.label("Configured names allowed by saved local policy (not installed inventory). Select or enter an exact bare local skill name.");
@@ -2080,9 +2134,10 @@ skills:
         let config="skills:\n  enabled: [plain, blocked]\n  disabled: [blocked]\n";
         write_private_file(&home.path().join("config.yaml"),config.as_bytes()).unwrap();
         let root=home.path().join("skills/plain");
-        write_private_file(&root.join("SKILL.md"),b"---\nname: plain\ndeps: [PRIVATE_DEP]\n---\n# PRIVATE_BODY\nUse `cat` with `grep` and PRIVATE_LINT_SOURCE.").unwrap();
+        write_private_file(&root.join("SKILL.md"),b"---\nname: plain\ndescription: 'Fixture guide & notes.'\ndeps: [PRIVATE_DEP]\n---\n# PRIVATE_BODY\nUse `cat` with `grep` and PRIVATE_LINT_SOURCE.").unwrap();
         write_private_file(&root.join("references/reference-note.md"),b"PRIVATE_CONTENT").unwrap();
         write_private_file(&root.join("references/credentials.md"),b"PRIVATE_REFUSED_CONTENT").unwrap();
+        let before=std::fs::read(root.join("SKILL.md")).unwrap();
         let mut app=Desktop::from_store(store);app.open_settings();
         let ctx=Context::default();
         let frame=|app:&mut Desktop|ctx.run(egui::RawInput{screen_rect:Some(Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(1440.,900.))),..Default::default()},|ctx|app.paint(ctx));
@@ -2102,10 +2157,24 @@ skills:
         assert!(report.advisory_lint.findings.iter().any(|r|r.label=="Shell utility references"&&r.count==2));
         assert!(!frame(&mut app).shapes.is_empty());assert!(app.last_layout.skill_compat_report);
         assert_eq!(app.last_layout.skill_lint_count,Some(6));
+        assert!(app.skill_description.is_none());assert!(app.last_layout.skill_description_characters.is_none());
+        assert!(app.last_layout.skill_description_button.is_some());
+        app.review_skill_description(&ctx);
+        let until=std::time::Instant::now()+Duration::from_secs(5);
+        while app.skill_pending.is_some(){frame(&mut app);assert!(std::time::Instant::now()<until);std::thread::sleep(Duration::from_millis(10));}
+        let description=app.skill_description.as_ref().unwrap();
+        assert_eq!(description.text,"Fixture guide & notes.");assert_eq!(description.characters,22);assert_eq!(description.suggested_budget,60);
+        assert!(!frame(&mut app).shapes.is_empty());assert_eq!(app.last_layout.skill_description_characters,Some(22));
+        assert!(app.skill_description_selection.is_none()&&app.last_layout.skill_description_button.is_none());
+        app.review_skill_description(&ctx);assert!(app.skill_pending.is_none());
         assert_eq!(std::fs::read_to_string(root.join("references/reference-note.md")).unwrap(),"PRIVATE_CONTENT");
         app.load_skill_compat();app.skill_name="plain".into();app.select_skill_compat(&ctx);
+        let until=std::time::Instant::now()+Duration::from_secs(5);
+        while app.skill_pending.is_some(){frame(&mut app);assert!(std::time::Instant::now()<until);std::thread::sleep(Duration::from_millis(10));}
+        app.review_skill_description(&ctx);
         let other=tempfile::tempdir().unwrap();let other_store=Store::new(other.path().to_path_buf());other_store.create_empty().unwrap();
-        app.set_store(other_store);assert!(app.skill_selection.is_none()&&app.skill_report.is_none()&&app.skill_pending.is_none()&&app.skill_name.is_empty());frame(&mut app);assert!(app.last_layout.skill_lint_count.is_none());
+        app.set_store(other_store);assert!(app.skill_selection.is_none()&&app.skill_report.is_none()&&app.skill_pending.is_none()&&app.skill_name.is_empty());frame(&mut app);assert!(app.last_layout.skill_lint_count.is_none());assert!(app.skill_description.is_none()&&app.skill_description_selection.is_none()&&app.last_layout.skill_description_characters.is_none());
+        assert_eq!(std::fs::read(root.join("SKILL.md")).unwrap(),before);
         assert_eq!(std::fs::read_to_string(home.path().join("config.yaml")).unwrap(),config);
     }
 

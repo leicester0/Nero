@@ -484,6 +484,29 @@ async fn reviewed_supporting_text_actual_host_grant_read_list_replace() {
         let result=run("skill_manage",args.clone(),Some(approved_scope("skill_manage",args))).await;
         assert!(tool_output(&result).contains("Reviewed text import refused"));
     }
+    #[cfg(any(target_os="linux",target_os="macos"))]
+    {
+        let raw="---\nname: bundled\ndescription: Synthetic portable guide.\n---\n# Local guide\nSee `references/guide.md`.";
+        let refs=json!([{"file_path":"references/guide.md","file_content":"# Synthetic supporting guide"}]);
+        let proposal=json!({"action":"review_bundle_import","name":"bundled","content":raw,"references":refs});
+        let result=run("skill_manage",proposal.clone(),None).await;
+        assert!(tool_output(&result).contains("Approval required"));
+        let result=run("skill_manage",proposal.clone(),Some(approved_scope("skill_manage",proposal))).await;
+        let report:Value=serde_json::from_str(&tool_output(&result)).unwrap();
+        assert_eq!(report["reference_count"],1);
+        let imported=root.join("bundled");
+        assert!(!imported.exists());
+        let args=json!({"action":"import_bundle","name":"bundled","content":raw,"references":refs,"review_token":report["review_token"]});
+        let result=run("skill_manage",args.clone(),None).await;
+        assert!(tool_output(&result).contains("Approval required"));
+        assert!(!imported.exists());
+        let result=run("skill_manage",args.clone(),Some(approved_scope("skill_manage",args.clone()))).await;
+        assert!(tool_output(&result).contains("Reviewed supplied text bundle imported atomically"));
+        assert_eq!(std::fs::read(imported.join("SKILL.md")).unwrap(),raw.as_bytes());
+        assert_eq!(std::fs::read(imported.join("references/guide.md")).unwrap(),b"# Synthetic supporting guide");
+        let result=run("skill_manage",args.clone(),Some(approved_scope("skill_manage",args))).await;
+        assert!(tool_output(&result).contains("Reviewed text bundle refused"));
+    }
     let compatibility=json!({"name":"workflow","compatibility_summary":true});
     let result=run("skill_view",compatibility.clone(),None).await;
     assert!(tool_output(&result).contains("Approval required"));

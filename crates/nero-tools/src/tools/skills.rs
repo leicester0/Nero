@@ -166,6 +166,36 @@ impl ToolHandler for SkillManageHandler {
             .ok_or_else(|| ToolError::InvalidParams("Missing 'action' parameter".into()))?;
 
         match action {
+            "review_bundle_import" | "import_bundle" => {
+                let fields=params.as_object().ok_or_else(||ToolError::InvalidParams("Text bundle arguments must be an object".into()))?;
+                let commit=action=="import_bundle";
+                if fields.keys().any(|k|!matches!(k.as_str(),"action"|"name"|"content"|"references"|"review_token")) ||
+                    fields.contains_key("review_token")!=commit{
+                    return Err(ToolError::InvalidParams("Only supplied skill text, explicit reference text and reviewed token; no source paths".into()));
+                }
+                let name=params.get("name").and_then(Value::as_str).ok_or_else(||ToolError::InvalidParams("Missing exact frontmatter name".into()))?;
+                let raw=params.get("content").and_then(Value::as_str).ok_or_else(||ToolError::InvalidParams("Missing supplied SKILL.md text".into()))?;
+                let rows=params.get("references").and_then(Value::as_array).ok_or_else(||ToolError::InvalidParams("Explicit references required".into()))?;
+                if !(1..=8).contains(&rows.len()) || raw.len()>64*1024{return Err(ToolError::InvalidParams("Bundle exceeds supplied text limits".into()));}
+                let mut refs=Vec::with_capacity(rows.len());let mut total=0usize;
+                for row in rows{
+                    let row=row.as_object().ok_or_else(||ToolError::InvalidParams("Reference must be an object".into()))?;
+                    if row.len()!=2{return Err(ToolError::InvalidParams("Reference requires file_path and file_content only".into()));}
+                    let path=row.get("file_path").and_then(Value::as_str).ok_or_else(||ToolError::InvalidParams("Missing reference path".into()))?;
+                    let text=row.get("file_content").and_then(Value::as_str).ok_or_else(||ToolError::InvalidParams("Missing reference text".into()))?;
+                    total=total.checked_add(text.len()).ok_or_else(||ToolError::InvalidParams("Bundle exceeds text limits".into()))?;
+                    if total>64*1024 || path.len()>256{return Err(ToolError::InvalidParams("Bundle exceeds text limits".into()));}
+                    refs.push((path.to_owned(),text.to_owned()));
+                }
+                if commit{
+                    let token=params.get("review_token").and_then(Value::as_str).ok_or_else(||ToolError::InvalidParams("Review supplied bundle first".into()))?;
+                    self.provider.import_skill_bundle(name,raw,&refs,token).await.map_err(|_|ToolError::ExecutionFailed("Reviewed text bundle refused or incomplete; check selected profile before retry".into()))?;
+                    Ok(json!({"success":true,"message":"Reviewed supplied text bundle imported atomically. No executable files, dependencies, runtime verification or activation."}).to_string())
+                }else{
+                    let summary=self.provider.review_skill_bundle_import(name,raw,&refs).await.map_err(|_|ToolError::ExecutionFailed("Reviewed text bundle proposal refused".into()))?;
+                    Ok(summary.to_string())
+                }
+            }
             "review_import" | "import_text" => {
                 let fields=params.as_object().ok_or_else(||ToolError::InvalidParams("Text import arguments must be an object".into()))?;
                 let commit=action=="import_text";
@@ -345,7 +375,7 @@ impl ToolHandler for SkillManageHandler {
                 }
                 Ok(format!("Installed {} built-in skills", created))
             }
-            other => Err(ToolError::InvalidParams(format!("Unknown action: '{}'. Use review_import/import_text/create/update/patch/patch_description/write_file/create_file/quarantine_file/delete/auto_create/self_improve/sync/install_builtins.", other))),
+            other => Err(ToolError::InvalidParams(format!("Unknown action: '{}'. Use review_bundle_import/import_bundle/review_import/import_text/create/update/patch/patch_description/write_file/create_file/quarantine_file/delete/auto_create/self_improve/sync/install_builtins.", other))),
         }
     }
 
@@ -354,7 +384,7 @@ impl ToolHandler for SkillManageHandler {
         props.insert("action".into(), json!({
             "type": "string",
             "description": "Action to perform",
-            "enum": ["review_import", "import_text", "create", "update", "patch", "patch_description", "write_file", "create_file", "quarantine_file", "delete", "auto_create", "self_improve", "sync", "install_builtins"]
+            "enum": ["review_bundle_import", "import_bundle", "review_import", "import_text", "create", "update", "patch", "patch_description", "write_file", "create_file", "quarantine_file", "delete", "auto_create", "self_improve", "sync", "install_builtins"]
         }));
         props.insert(
             "name".into(),
@@ -379,7 +409,8 @@ impl ToolHandler for SkillManageHandler {
         );
         props.insert("file_path".into(),json!({"type":"string","description":"Reviewed relative references/templates text file; write_file, create_file or quarantine_file"}));
         props.insert("file_content".into(),json!({"type":"string","description":"Complete reviewed supporting text for replacement or creation"}));
-        props.insert("review_token".into(),json!({"type":"string","description":"Fresh one-use token from reviewed skill_view create_file proposal or skill_manage review_import"}));
+        props.insert("references".into(),json!({"type":"array","minItems":1,"maxItems":8,"description":"Explicit supplied direct lowercase references/*.md or *.txt text files cited in SKILL.md; no source paths, scripts or nested directories","items":{"type":"object","properties":{"file_path":{"type":"string"},"file_content":{"type":"string"}},"required":["file_path","file_content"],"additionalProperties":false}}));
+        props.insert("review_token".into(),json!({"type":"string","description":"Fresh one-use token from reviewed skill_view create_file proposal or skill_manage review_import/review_bundle_import"}));
         props.insert("expected_revision".into(),json!({"type":"string","description":"Exact revision from skill_view for patch/write_file; quarantine_file requires quarantine_revision from review_quarantine"}));
         props.insert("old_description".into(),json!({"type":"string","description":"Exact current reviewed description; patch_description only"}));
         props.insert("new_description".into(),json!({"type":"string","description":"New safe description, 1–60 characters; patch_description only"}));

@@ -158,6 +158,9 @@ pub struct NativeTextContext {
     // Captured once at trusted context construction, never resolved from
     // mutable process environment at send time. No Debug or serialization.
     credential: Option<Arc<str>>,
+    // Only actual strict listener construction can admit the separate UTC
+    // pilot; programmatic contexts and desktop text mode cannot opt in.
+    utc_pilot_listener: bool,
 }
 impl NativeTextContext {
     /// Capture the profile identity once when immutable server config is
@@ -168,7 +171,7 @@ impl NativeTextContext {
         if profile_stamp(&home)? != loaded_stamp {
             return Err(ChatFailure::reload_required());
         }
-        Ok(Self { home, config, loaded_stamp, credential })
+        Ok(Self { home, config, loaded_stamp, credential, utc_pilot_listener: false })
     }
 
     /// Selected-profile config only. Do not invoke ambient .env discovery or
@@ -232,6 +235,7 @@ impl NativeTextContext {
             config: Arc::new(config),
             loaded_stamp: before,
             credential,
+            utc_pilot_listener: false,
         })
     }
     #[cfg(not(unix))]
@@ -243,13 +247,16 @@ impl NativeTextContext {
     /// loaded route and strict selected-file route disagree, disable native
     /// sends until the operator restarts with matching configuration.
     pub(crate) fn for_listener(home: PathBuf, loaded: &GatewayConfig) -> Result<Self, ChatFailure> {
-        let context = Self::from_explicit_profile(home)?;
+        let mut context = Self::from_explicit_profile(home)?;
         let current = provider(&context.config).ok_or_else(ChatFailure::unavailable)?;
         let earlier = provider(loaded).ok_or_else(ChatFailure::unavailable)?;
         if !current.same_destination(&earlier) {
             return Err(ChatFailure::reload_required());
         }
         context.stamp()?;
+        // Mismatch only disables the separate pilot; ordinary text behavior
+        // is unaffected. No ambient/programmatic flag can enable this mode.
+        context.utc_pilot_listener = context.config.native_utc_pilot && loaded.native_utc_pilot;
         Ok(context)
     }
     fn stamp(&self) -> Result<ProfileStamp, ChatFailure> {
