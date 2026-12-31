@@ -471,6 +471,7 @@ fn run_project(cli: &Cli, action: nero_cli::cli::ProjectAction) -> Result<(), Ag
         }
         action @ (ProjectAction::TaskList { .. } | ProjectAction::TaskPropose { .. }
             | ProjectAction::TaskReview { .. } | ProjectAction::TaskComplete { .. }
+            | ProjectAction::TaskCandidateReview { .. } | ProjectAction::TaskCandidateComplete { .. }
             | ProjectAction::TaskCancel { .. }) => {
             #[cfg(unix)]
             { return run_project_task(&store, action); }
@@ -558,6 +559,10 @@ fn run_project_task(
                 title, description, worker_directory: directory, commit, dependencies }),
         ProjectAction::TaskReview { project_id, id, revision } =>
             store.review_task_change(&project_id, &id, revision, TaskChange::ReviewPlan),
+        ProjectAction::TaskCandidateReview { project_id, id, revision, developer_task_id } =>
+            store.review_task_change(&project_id, &id, revision, TaskChange::ReviewCandidate { developer_task_id }),
+        ProjectAction::TaskCandidateComplete { project_id, id, revision, sha256, commit } =>
+            store.review_task_change(&project_id, &id, revision, TaskChange::RecordDeveloperCandidate { sha256, commit }),
         ProjectAction::TaskComplete { project_id, id, revision, sha256 } =>
             store.review_task_change(&project_id, &id, revision, TaskChange::RecordOwnerEvidence { sha256 }),
         ProjectAction::TaskCancel { project_id, id, revision } =>

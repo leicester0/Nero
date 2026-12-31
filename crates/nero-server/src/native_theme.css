@@ -303,3 +303,7 @@ nav .disabled-nav{display:flex;align-items:center;gap:8px;padding:5px 8px;min-he
 .workspace-close .workspace-icon{width:14px;height:14px;flex:0 0 14px}
 .agent-flyout .workspace-tabs{padding-top:3px}
 .workspace-panel-header small{font-size:10px;color:var(--muted);text-align:right}
+
+/* Full exact candidate hashes fit the independent narrow Activity panel. */
+.task-candidate{display:grid;gap:4px;margin-top:8px;padding:8px;border:1px solid var(--line);border-radius:8px;min-width:0;font-size:12px}
+.task-candidate code,.task-candidate p{overflow-wrap:anywhere;margin:0;min-width:0;white-space:normal}

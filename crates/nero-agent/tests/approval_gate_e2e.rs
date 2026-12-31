@@ -491,6 +491,8 @@ async fn reviewed_supporting_text_actual_host_grant_read_list_replace() {
     let summary:Value=serde_json::from_str(&tool_output(&result)).unwrap();
     assert_eq!(summary["status"],"text_candidate_unverified");
     assert_eq!(summary["artifact_counts"]["reference_text_candidates"],1);
+    assert_eq!(summary["advisory_lint"]["scope"],"advisory_source_only");
+    assert!(summary["advisory_lint"]["finding_count"].as_u64().unwrap()>0);
     assert!(!summary.to_string().contains("readme.md"));
     assert!(!summary.to_string().contains("synthetic supporting text"));
     let list=json!({"name":"workflow","list_files":true});

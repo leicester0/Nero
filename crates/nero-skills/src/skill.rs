@@ -832,6 +832,9 @@ mod reviewed_supporting_text_tests {
         let clean=manager.skill_compatibility_summary("plain").await.unwrap();
         assert_eq!(clean["status"],"text_candidate_unverified");
         assert_eq!(clean["declared_requirement_fields"],serde_json::json!([]));
+        assert_eq!(clean["advisory_lint"]["scope"],"advisory_source_only");
+        assert!(clean["advisory_lint"]["findings"].as_array().unwrap().iter().any(|r|r["rule"]=="missing-section"));
+
         manager.create_skill("workflow","# Synthetic workflow",Some("ops")).await.unwrap();
         let dir=root.join("ops/workflow");
         nero_config::private_file::write_private_file(&dir.join("SKILL.md"),b"---\nname: workflow\ncategory: ops\ndeps: [synthetic-package]
@@ -858,6 +861,9 @@ metadata:
         std::fs::hard_link(&outside,dir.join("references/hard.md")).unwrap();
         let report=manager.skill_compatibility_summary("ops/workflow").await.unwrap();
         assert_eq!(report["status"],"needs_owner_review");
+        assert_eq!(report["advisory_lint"]["scope"],"advisory_source_only");
+        assert!(report["advisory_lint"]["finding_count"].as_u64().unwrap()>0);
+
         assert_eq!(report["declared_requirement_fields"],serde_json::json!(["deps","required_credential_files","required_environment_variables","session_platforms","unreviewed_metadata"]));
         let counts=&report["artifact_counts"];
         assert_eq!(counts["reference_text_candidates"],1);

@@ -62,6 +62,10 @@ pub enum ProjectAction {
     },
     /// Review a plan once its dependencies have owner-recorded evidence.
     TaskReview { project_id: String, id: String, revision: u64 },
+    /// Review a tester/reviewer against the exact completed developer candidate.
+    TaskCandidateReview { project_id: String, id: String, revision: u64, developer_task_id: String },
+    /// Record the developer's exact clean detached candidate and owner evidence.
+    TaskCandidateComplete { project_id: String, id: String, revision: u64, sha256: String, commit: String },
     /// Record owner-attested evidence digest; this does not verify execution.
     TaskComplete { project_id: String, id: String, revision: u64, sha256: String },
     /// Cancel a pending planning task after explicit review.

@@ -1288,11 +1288,23 @@ impl Desktop {
             ui.label(format!("Project: {} ({})",data.project_name,data.project_id));
             ui.label(RichText::new("Snapshot of the owner-recorded planning board. Not a live status feed.").color(p.muted));
             if data.rows.is_empty(){ui.label("No planning records for this project.");}
+            if data.rows.iter().any(|row|row.candidate.is_some()){
+                ui.label(RichText::new("Candidate identities are saved owner records, not proof of worker execution, test results or merge approval. Current Git state has not been checked here.").color(p.muted));
+            }
             for row in &data.rows {
                 ui.separator();
                 ui.label(RichText::new(&row.title).strong());
                 ui.label(RichText::new(format!("{} · {} · {} dependencies",row.id,row.role,row.dependency_count)).small().color(p.muted));
                 ui.label(RichText::new(row.state).strong());
+                if let Some(candidate)=&row.candidate {
+                    ui.group(|ui|{
+                        ui.label(RichText::new(candidate.label).strong().size(12.));
+                        ui.add(egui::Label::new(RichText::new(&candidate.commit).monospace().small()).wrap().selectable(true));
+                        if let Some(source)=&candidate.source{
+                            ui.label(RichText::new(source).small().color(p.muted));
+                        }
+                    });
+                }
             }
             if ui.button("Clear / choose another project").clicked(){self.clear_tasks();}
         } else if let Some(selection)=&self.task_selection {
@@ -1829,7 +1841,7 @@ mod tests {
         let home=tempfile::tempdir().unwrap();
         let store=Store::new(home.path().to_path_buf());
         let id=store.create_empty().unwrap();let other=store.create_empty().unwrap();
-        let _fixture=super::native_task_fixture::create_board(store.home());
+        let (_fixture,base,candidate)=super::native_task_fixture::create_candidate_board(store.home());
         let board=store.home().join("project.tasks.json");let before=std::fs::read(&board).unwrap();
         let mut app=Desktop::from_store(store.clone());app.select(&id);
         app.overlay_open=true;app.overlay_tab=OverlayTab::Activity;
@@ -1839,10 +1851,16 @@ mod tests {
         app.choose_tasks();assert!(app.task_selection.is_some());assert!(app.task_snapshot.is_none());
         app.load_tasks("project-k");assert!(app.task_snapshot.is_some());
         let data=app.task_snapshot.as_ref().unwrap();
-        assert_eq!(data.rows.iter().map(|r|r.state).collect::<Vec<_>>(),vec!["Planned","Approved for planning","Owner-recorded evidence","Cancelled"]);
+        assert_eq!(data.rows.iter().map(|r|r.state).collect::<Vec<_>>(),vec!["Planned","Approved for planning","Owner-recorded evidence","Cancelled","Owner-recorded evidence","Owner-recorded evidence","Approved for planning","Cancelled","Planned"]);
         assert!(!data.rows.iter().any(|r|r.title.contains("PRIVATE")));
+        let candidates:Vec<_>=data.rows.iter().filter_map(|r|r.candidate.as_ref()).collect();
+        assert_eq!(candidates.len(),4);
+        assert!(candidates.iter().all(|c|c.commit==candidate&&c.commit!=base));
+        assert_eq!(candidates.iter().map(|c|c.label).collect::<Vec<_>>(),vec!["Owner-recorded developer candidate","Owner-reviewed candidate input","Owner-reviewed candidate input","Historical candidate input (cancelled)"]);
+        assert!(candidates[0].source.is_none());
+        assert!(candidates[1..].iter().all(|c|c.source.as_deref()==Some("Developer task candidate-dev · revision 3")));
         assert!(!frame(&mut app).shapes.is_empty());
-        assert_eq!(app.last_layout.tasks_count,4);assert_eq!(app.last_layout.tasks_project.as_deref(),Some("project-k"));
+        assert_eq!(app.last_layout.tasks_count,9);assert_eq!(app.last_layout.tasks_project.as_deref(),Some("project-k"));
         app.select(&other);assert!(app.task_snapshot.is_none());assert!(app.task_selection.is_none());
         app.overlay_open=true;app.choose_tasks();app.load_tasks("project-k");
         app.task_until=Some(std::time::Instant::now());frame(&mut app);

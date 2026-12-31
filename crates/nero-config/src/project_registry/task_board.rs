@@ -68,6 +68,19 @@ struct TaskRecord {
     state: TaskState,
     revision: u64,
     evidence_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    candidate_commit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    candidate_handoff: Option<CandidateHandoff>,
+}
+/// Exact owner-recorded input from a completed developer task. This binds
+/// commit identity, not code quality, ancestry, execution or approval to merge.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CandidateHandoff {
+    pub developer_task_id: String,
+    pub developer_revision: u64,
+    pub commit: String,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct TaskSummary {
@@ -75,6 +88,8 @@ pub struct TaskSummary {
     pub state: TaskState,
     pub revision: u64,
     pub evidence_sha256: Option<String>,
+    pub candidate_commit: Option<String>,
+    pub candidate_handoff: Option<CandidateHandoff>,
     /// These are intentionally false: status is owner-declared planning only.
     pub runtime_isolation_verified: bool,
     pub execution_authorized: bool,
@@ -86,6 +101,8 @@ impl TaskRecord {
             state: self.state,
             revision: self.revision,
             evidence_sha256: self.evidence_sha256.clone(),
+            candidate_commit: self.candidate_commit.clone(),
+            candidate_handoff: self.candidate_handoff.clone(),
             runtime_isolation_verified: false,
             execution_authorized: false,
         }
@@ -103,7 +120,9 @@ struct Board {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TaskChange {
     ReviewPlan,
+    ReviewCandidate { developer_task_id: String },
     RecordOwnerEvidence { sha256: String },
+    RecordDeveloperCandidate { sha256: String, commit: String },
     Cancel,
 }
 /// Opaque, scoped mutation proposal. Host CLI displays exact result and asks
@@ -157,6 +176,73 @@ fn dependencies_complete(board: &Board, record: &TaskRecord) -> bool {
                 && dep.state == TaskState::OwnerRecordedComplete
         })
     })
+}
+fn scoped_dependency<'a>(board: &'a Board, record: &TaskRecord, id: &str) -> Option<&'a TaskRecord> {
+    if !record.plan.dependencies.iter().any(|dep| dep == id) {
+        return None;
+    }
+    board.tasks.iter().find(|dep| {
+        dep.plan.id == id
+            && dep.plan.project_id == record.plan.project_id
+            && dep.project_identity == record.project_identity
+            && dep.state == TaskState::OwnerRecordedComplete
+    })
+}
+fn dependency_candidate(dep: &TaskRecord) -> Option<&str> {
+    dep.candidate_commit.as_deref().or_else(|| dep.candidate_handoff.as_ref().map(|h| h.commit.as_str()))
+}
+fn has_candidate_dependencies(board: &Board, record: &TaskRecord) -> bool {
+    record.plan.dependencies.iter().any(|id| {
+        scoped_dependency(board, record, id).and_then(dependency_candidate).is_some()
+    })
+}
+fn distinct_worker(a: &TaskRecord, b: &TaskRecord) -> bool {
+    a.worker_identity != b.worker_identity
+        && !overlaps(&a.plan.worker_directory, &b.plan.worker_directory)
+}
+/// Candidate independence is stricter than ordinary planning's active-worker
+/// reservation. Historical completed (or cancelled after review) participants
+/// keep their identity for this candidate. A new unrelated candidate may use
+/// an idle worktree again; a path alias or recycled directory is not a second
+/// independent participant for the same candidate.
+fn candidate_workers_distinct(board: &Board, record: &TaskRecord, handoff: &CandidateHandoff) -> bool {
+    board.tasks.iter().all(|other| {
+        if other.plan.id == record.plan.id
+            || other.plan.project_id != record.plan.project_id
+            || other.project_identity != record.project_identity
+        {
+            return true;
+        }
+        let candidate_participant =
+            (other.plan.role == TaskRole::Developer
+                && other.candidate_commit.as_deref() == Some(handoff.commit.as_str())
+                && record.plan.dependencies.iter().any(|id| id == &other.plan.id))
+            || other.candidate_handoff.as_ref().is_some_and(|other_handoff| {
+                other_handoff.commit == handoff.commit
+            });
+        !candidate_participant || distinct_worker(record, other)
+    })
+}
+fn handoff_matches(board: &Board, record: &TaskRecord, handoff: &CandidateHandoff) -> bool {
+    matches!(record.plan.role, TaskRole::Tester | TaskRole::Reviewer)
+        && handoff.commit == record.plan.commit
+        && scoped_dependency(board, record, &handoff.developer_task_id).is_some_and(|dep| {
+            dep.plan.role == TaskRole::Developer
+                && dep.revision == handoff.developer_revision
+                && dep.candidate_commit.as_deref() == Some(handoff.commit.as_str())
+                && distinct_worker(record, dep)
+        })
+        && candidate_workers_distinct(board, record, handoff)
+        && record.plan.dependencies.iter().all(|id| {
+            scoped_dependency(board, record, id).is_some_and(|dep| {
+                dependency_candidate(dep).is_none_or(|commit| commit == handoff.commit)
+            })
+        })
+}
+fn needs_worker_check(record: &TaskRecord) -> bool {
+    matches!(record.state, TaskState::Proposed | TaskState::PlanReviewed)
+        || (record.state == TaskState::OwnerRecordedComplete
+            && (record.candidate_commit.is_some() || record.candidate_handoff.is_some()))
 }
 fn terminal(state: TaskState) -> bool {
     matches!(
@@ -228,10 +314,22 @@ impl ProjectStore {
             {
                 return Err(ProjectError::Unavailable);
             }
+            if record.candidate_commit.as_ref().is_some_and(|commit| {
+                record.plan.role != TaskRole::Developer
+                    || record.state != TaskState::OwnerRecordedComplete
+                    || !valid_hex(commit, &[40, 64])
+            }) || record.candidate_handoff.as_ref().is_some_and(|handoff| {
+                record.state == TaskState::Proposed || !handoff_matches(&board, record, handoff)
+            }) {
+                return Err(ProjectError::Unavailable);
+            }
             if matches!(
                 record.state,
                 TaskState::PlanReviewed | TaskState::OwnerRecordedComplete
-            ) && !dependencies_complete(&board, record)
+            ) && (!dependencies_complete(&board, record)
+                || (matches!(record.plan.role, TaskRole::Tester | TaskRole::Reviewer)
+                    && has_candidate_dependencies(&board, record)
+                    && record.candidate_handoff.is_none()))
             {
                 return Err(ProjectError::Unavailable);
             }
@@ -259,7 +357,7 @@ impl ProjectStore {
             let report = self.verify_worker(
                 &record.plan.project_id,
                 &record.plan.worker_directory,
-                &record.plan.commit,
+                record.candidate_commit.as_deref().unwrap_or(&record.plan.commit),
             )?;
             if !report.detached_clean_linked_worktree || !report.storage_ready {
                 return Err(ProjectError::Conflict);
@@ -297,6 +395,8 @@ impl ProjectStore {
             state: TaskState::Proposed,
             revision: 1,
             evidence_sha256: None,
+            candidate_commit: None,
+            candidate_handoff: None,
         };
         if board.tasks.len() >= MAX_TASKS
             || board
@@ -340,9 +440,36 @@ impl ProjectStore {
         next.revision = old.revision.checked_add(1).ok_or(ProjectError::Conflict)?;
         next.state = match change {
             TaskChange::ReviewPlan
-                if old.state == TaskState::Proposed && dependencies_complete(&board, old) =>
+                if old.state == TaskState::Proposed && dependencies_complete(&board, old)
+                    && (old.plan.role == TaskRole::Developer || !has_candidate_dependencies(&board, old)) =>
             {
                 TaskState::PlanReviewed
+            }
+            TaskChange::ReviewCandidate { developer_task_id }
+                if old.state == TaskState::Proposed && dependencies_complete(&board, old) =>
+            {
+                let developer = scoped_dependency(&board, old, &developer_task_id)
+                    .ok_or(ProjectError::Conflict)?;
+                let handoff = CandidateHandoff {
+                    developer_task_id,
+                    developer_revision: developer.revision,
+                    commit: developer.candidate_commit.clone().ok_or(ProjectError::Conflict)?,
+                };
+                if !handoff_matches(&board, old, &handoff) {
+                    return Err(ProjectError::Conflict);
+                }
+                next.candidate_handoff = Some(handoff);
+                TaskState::PlanReviewed
+            }
+            TaskChange::RecordDeveloperCandidate { sha256, commit }
+                if old.state == TaskState::PlanReviewed
+                    && old.plan.role == TaskRole::Developer
+                    && valid_hex(&sha256, &[64]) && valid_hex(&commit, &[40, 64])
+                    && dependencies_complete(&board, old) =>
+            {
+                next.evidence_sha256 = Some(sha256);
+                next.candidate_commit = Some(commit);
+                TaskState::OwnerRecordedComplete
             }
             TaskChange::RecordOwnerEvidence { sha256 }
                 if old.state == TaskState::PlanReviewed
@@ -355,7 +482,7 @@ impl ProjectStore {
             TaskChange::Cancel => TaskState::Cancelled,
             _ => return Err(ProjectError::Conflict),
         };
-        self.validate_scope(&next, next.state == TaskState::PlanReviewed)?;
+        self.validate_scope(&next, needs_worker_check(&next))?;
         Ok(self.proposal(&board, Some(old.clone()), next))
     }
     /// Consume only after an explicit trusted owner approves the exact preview.
@@ -383,10 +510,12 @@ impl ProjectStore {
             return Err(ProjectError::Conflict);
         }
         let next = proposal.next;
-        self.validate_scope(
-            &next,
-            matches!(next.state, TaskState::Proposed | TaskState::PlanReviewed),
-        )?;
+        if next.candidate_handoff.as_ref().is_some_and(|handoff| {
+            !handoff_matches(&board, &next, handoff)
+        }) {
+            return Err(ProjectError::Conflict);
+        }
+        self.validate_scope(&next, needs_worker_check(&next))?;
         match proposal.previous {
             None => {
                 if board.tasks.len() >= MAX_TASKS
@@ -434,7 +563,11 @@ impl ProjectStore {
                 .and_then(|_| file.sync_all())
                 .map_err(unavailable)?;
             self.directory()?;
-            self.validate_scope(&next, false)?;
+            // Recheck the exact candidate at publication, not only when
+            // producing the owner preview. External same-user Git activity
+            // is not locked, so this remains evidence, not a runtime grant.
+            self.validate_scope(&next, needs_worker_check(&next)
+                && (next.candidate_commit.is_some() || next.candidate_handoff.is_some()))?;
             fs::renameat(&dir, &temp, &dir, BOARD).map_err(unavailable)?;
             dir.sync_all().map_err(unavailable)
         })();
@@ -685,6 +818,163 @@ mod tests {
             0o600
         );
     }
+    #[test]
+    fn exact_candidate_handoff_verifies_distinct_workers_and_refuses_stale_input() {
+        let f = Fixture::new();
+        let store = f.store();
+        f.create(TaskRole::Developer, &[]);
+        f.change("dev", 1, TaskChange::ReviewPlan);
+        // Old tester plan intentionally points to the developer's original
+        // input rather than the result commit.
+        let mut stale_plan = f.plan(TaskRole::Tester, &["dev"]);
+        stale_plan.id = "stale-test".into();
+        store.apply_reviewed_task(store.review_task_proposal(stale_plan).unwrap()).unwrap();
+
+        stdfs::write(f.workers[0].join("fixture.txt"), "candidate").unwrap();
+        git(&f.workers[0], &["add", "fixture.txt"]);
+        git(&f.workers[0], &["commit", "-qm", "candidate"]);
+        let candidate = git(&f.workers[0], &["rev-parse", "HEAD"]);
+        assert_ne!(candidate, f.commit);
+        let change = || TaskChange::RecordDeveloperCandidate {
+            sha256: "a".repeat(64), commit: candidate.clone()
+        };
+        assert!(store.review_task_change("project", "dev", 1, change()).is_err());
+        assert!(store.review_task_change("project", "dev", 2, TaskChange::RecordDeveloperCandidate {
+            sha256: "a".repeat(64), commit: f.commit.clone()
+        }).is_err());
+        let candidate_review = store.review_task_change("project", "dev", 2, change()).unwrap();
+        stdfs::write(f.workers[0].join("dirty"), "fixture").unwrap();
+        assert!(store.apply_reviewed_task(candidate_review).is_err());
+        stdfs::remove_file(f.workers[0].join("dirty")).unwrap();
+        let completed = f.change("dev", 2, change());
+        assert_eq!(completed.plan.commit, f.commit);
+        assert_eq!(completed.candidate_commit.as_deref(), Some(candidate.as_str()));
+        assert!(!completed.execution_authorized && !completed.runtime_isolation_verified);
+        assert!(store.review_task_change("project", "dev", 3, change()).is_err());
+
+        let handoff = || TaskChange::ReviewCandidate { developer_task_id: "dev".into() };
+        assert!(store.review_task_change("project", "stale-test", 1, handoff()).is_err());
+        assert!(store.review_task_change("project", "stale-test", 1, TaskChange::ReviewPlan).is_err());
+        f.change("stale-test", 1, TaskChange::Cancel);
+        // The developer's exact candidate is checked out independently in
+        // each specialist's clean detached worktree; no worker has run.
+        for worker in &f.workers[1..] {
+            git(worker, &["checkout", "--detach", &candidate]);
+        }
+        for role in [TaskRole::Tester, TaskRole::Reviewer] {
+            let mut plan = f.plan(role, &["dev"]);
+            plan.commit = candidate.clone();
+            store.apply_reviewed_task(store.review_task_proposal(plan).unwrap()).unwrap();
+        }
+        assert!(store.review_task_change("project", "test", 1, TaskChange::ReviewPlan).is_err());
+        assert!(store.review_task_change("project", "test", 1, TaskChange::ReviewCandidate {
+            developer_task_id: "review".into()
+        }).is_err());
+        assert!(store.review_task_change("other", "test", 1, handoff()).is_err());
+        let stale = store.review_task_change("project", "review", 1, handoff()).unwrap();
+        let test = f.change("test", 1, handoff());
+        assert_eq!(test.candidate_handoff.as_ref().unwrap().commit, candidate);
+        assert_eq!(test.candidate_handoff.as_ref().unwrap().developer_revision, 3);
+        assert!(store.apply_reviewed_task(stale).is_err());
+
+        let review = store.review_task_change("project", "review", 1, handoff()).unwrap();
+        git(&f.workers[2], &["checkout", "--detach", &f.commit]);
+        assert!(store.apply_reviewed_task(review).is_err());
+        git(&f.workers[2], &["checkout", "--detach", &candidate]);
+        let reviewer = f.change("review", 1, handoff());
+        assert_eq!(reviewer.plan.commit, candidate);
+        assert_ne!(reviewer.plan.worker_directory, test.plan.worker_directory);
+        assert!(!reviewer.execution_authorized && !reviewer.runtime_isolation_verified);
+
+        let finish = || TaskChange::RecordOwnerEvidence { sha256: "b".repeat(64) };
+        let pending = store.review_task_change("project", "test", 2, finish()).unwrap();
+        stdfs::write(f.workers[1].join("dirty"), "fixture").unwrap();
+        assert!(store.apply_reviewed_task(pending).is_err());
+        stdfs::remove_file(f.workers[1].join("dirty")).unwrap();
+        let finished = f.change("test", 2, finish());
+        assert_eq!(finished.state, TaskState::OwnerRecordedComplete);
+        assert_eq!(finished.candidate_handoff, test.candidate_handoff);
+        let rows = f.store().list_project_tasks("project").unwrap();
+        assert!(rows.contains(&completed) && rows.contains(&finished));
+    }
+
+    #[test]
+    fn candidate_handoff_refuses_reused_completed_developer_or_specialist_workspace() {
+        let f = Fixture::new();
+        let store = f.store();
+        f.create(TaskRole::Developer, &[]);
+        f.change("dev", 1, TaskChange::ReviewPlan);
+        f.change("dev", 2, TaskChange::RecordDeveloperCandidate {
+            sha256: "a".repeat(64), commit: f.commit.clone()
+        });
+        let handoff = || TaskChange::ReviewCandidate { developer_task_id: "dev".into() };
+
+        // Ordinary planning may reuse an idle directory; exact candidate
+        // independence must not present the developer's own tree as a tester.
+        let mut reused = f.plan(TaskRole::Tester, &["dev"]);
+        reused.id = "reused-dev".into();
+        reused.worker_directory = f.workers[0].clone();
+        store.apply_reviewed_task(store.review_task_proposal(reused).unwrap()).unwrap();
+        assert!(store.review_task_change("project", "reused-dev", 1, handoff()).is_err());
+        assert!(store.review_task_change("project", "reused-dev", 1, TaskChange::ReviewPlan).is_err());
+        f.change("reused-dev", 1, TaskChange::Cancel);
+
+        f.create(TaskRole::Tester, &["dev"]);
+        f.change("test", 1, handoff());
+        f.change("test", 2, TaskChange::RecordOwnerEvidence { sha256: "b".repeat(64) });
+
+        // A completed tester's tree is idle too, but cannot be a purported
+        // independently reviewed instance of that same candidate.
+        let mut reused = f.plan(TaskRole::Reviewer, &["dev", "test"]);
+        reused.id = "reused-test".into();
+        reused.worker_directory = f.workers[1].clone();
+        store.apply_reviewed_task(store.review_task_proposal(reused).unwrap()).unwrap();
+        assert!(store.review_task_change("project", "reused-test", 1, handoff()).is_err());
+        f.change("reused-test", 1, TaskChange::Cancel);
+
+        f.create(TaskRole::Reviewer, &["dev", "test"]);
+        // Independently exercise recorded identity alias and overlapping
+        // paths even when a real Git worktree cannot be nested.
+        let board = store.read_board(&store.directory().unwrap()).unwrap();
+        let developer = board.tasks.iter().find(|t| t.plan.id == "dev").unwrap();
+        let tester = board.tasks.iter().find(|t| t.plan.id == "test").unwrap();
+        let reviewer = board.tasks.iter().find(|t| t.plan.id == "review").unwrap();
+        let binding = CandidateHandoff {
+            developer_task_id: "dev".into(), developer_revision: developer.revision,
+            commit: f.commit.clone()
+        };
+        assert!(handoff_matches(&board, reviewer, &binding));
+        for previous in [developer, tester] {
+            let mut alias = reviewer.clone();
+            alias.worker_identity = previous.worker_identity;
+            assert!(!handoff_matches(&board, &alias, &binding));
+            let mut nested = reviewer.clone();
+            nested.plan.worker_directory = previous.plan.worker_directory.join("nested");
+            assert!(!handoff_matches(&board, &nested, &binding));
+        }
+        let reviewed = f.change("review", 1, handoff());
+        assert_eq!(reviewed.candidate_handoff.as_ref().unwrap(), &binding);
+        assert!(!reviewed.runtime_isolation_verified && !reviewed.execution_authorized);
+        assert_eq!(f.store().list_project_tasks("project").unwrap().len(), 5);
+    }
+
+    #[test]
+    fn legacy_owner_evidence_does_not_satisfy_explicit_candidate_handoff() {
+        let f = Fixture::new();
+        let store = f.store();
+        f.create(TaskRole::Developer, &[]);
+        f.change("dev", 1, TaskChange::ReviewPlan);
+        let completed = f.change("dev", 2, TaskChange::RecordOwnerEvidence { sha256: "a".repeat(64) });
+        assert!(completed.candidate_commit.is_none());
+        f.create(TaskRole::Tester, &["dev"]);
+        assert!(store.review_task_change("project", "test", 1, TaskChange::ReviewCandidate {
+            developer_task_id: "dev".into()
+        }).is_err());
+        let ordinary = f.change("test", 1, TaskChange::ReviewPlan);
+        assert!(ordinary.candidate_handoff.is_none());
+        assert!(!ordinary.execution_authorized && !ordinary.runtime_isolation_verified);
+    }
+
     #[test]
     fn task_board_stale_cas_cancel_restart_and_expiry() {
         let f = Fixture::new();

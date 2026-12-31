@@ -123,3 +123,78 @@ pub fn create_board(home: &Path) -> tempfile::TempDir {
     }
     temp
 }
+
+/// Add one exact owner-recorded candidate and three specialist handoffs to the
+/// legacy planning fixture. Only local synthetic detached worktrees are used;
+/// none of the UI projection operations runs a developer, tester or reviewer.
+pub fn create_candidate_board(home: &Path) -> (tempfile::TempDir, String, String) {
+    let temp = create_board(home);
+    let root = temp.path().canonicalize().unwrap();
+    let project = root.join("project-k");
+    let base = git(&project, &["rev-parse", "HEAD"]);
+    let store = ProjectStore::open(home).unwrap();
+    let developer = root.join("worker-candidate-dev");
+    git(&project, &["worktree", "add", "--detach", developer.to_str().unwrap(), &base]);
+    store.apply_reviewed_task(store.review_task_proposal(TaskPlan {
+        id: "candidate-dev".into(),
+        project_id: "project-k".into(),
+        role: TaskRole::Developer,
+        title: "Developer candidate fixture".into(),
+        description: "PRIVATE_DESCRIPTION_NOT_DISPLAYED".into(),
+        worker_directory: developer.clone(),
+        commit: base.clone(),
+        dependencies: vec![],
+    }).unwrap()).unwrap();
+    store.apply_reviewed_task(store.review_task_change(
+        "project-k", "candidate-dev", 1, TaskChange::ReviewPlan,
+    ).unwrap()).unwrap();
+    std::fs::write(developer.join("candidate.txt"), "CANDIDATE_CONTENT_NOT_DISPLAYED").unwrap();
+    git(&developer, &["add", "candidate.txt"]);
+    git(&developer, &["commit", "-qm", "candidate fixture"]);
+    let candidate = git(&developer, &["rev-parse", "HEAD"]);
+    assert_ne!(candidate, base);
+    store.apply_reviewed_task(store.review_task_change(
+        "project-k", "candidate-dev", 2, TaskChange::RecordDeveloperCandidate {
+            sha256: "b".repeat(64),
+            commit: candidate.clone(),
+        },
+    ).unwrap()).unwrap();
+    for (id, role, state) in [
+        ("candidate-test", TaskRole::Tester, "evidence"),
+        ("candidate-review", TaskRole::Reviewer, "reviewed"),
+        ("candidate-cancelled", TaskRole::Reviewer, "cancelled"),
+        ("unreviewed-old-input", TaskRole::Tester, "planned"),
+    ] {
+        let input = if state == "planned" { &base } else { &candidate };
+        let worker = root.join(format!("worker-{id}"));
+        git(&project, &["worktree", "add", "--detach", worker.to_str().unwrap(), input]);
+        let mut dependencies = vec!["candidate-dev".into()];
+        if id == "candidate-review" { dependencies.push("candidate-test".into()); }
+        store.apply_reviewed_task(store.review_task_proposal(TaskPlan {
+            id: id.into(),
+            project_id: "project-k".into(),
+            role,
+            title: format!("{} fixture", id),
+            description: "PRIVATE_DESCRIPTION_NOT_DISPLAYED".into(),
+            worker_directory: worker,
+            commit: input.to_owned(),
+            dependencies,
+        }).unwrap()).unwrap();
+        if state == "planned" { continue; }
+        store.apply_reviewed_task(store.review_task_change(
+            "project-k", id, 1, TaskChange::ReviewCandidate {
+                developer_task_id: "candidate-dev".into(),
+            },
+        ).unwrap()).unwrap();
+        if state == "evidence" {
+            store.apply_reviewed_task(store.review_task_change(
+                "project-k", id, 2, TaskChange::RecordOwnerEvidence { sha256: "c".repeat(64) },
+            ).unwrap()).unwrap();
+        } else if state == "cancelled" {
+            store.apply_reviewed_task(store.review_task_change(
+                "project-k", id, 2, TaskChange::Cancel,
+            ).unwrap()).unwrap();
+        }
+    }
+    (temp, base, candidate)
+}

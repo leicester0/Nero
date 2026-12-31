@@ -22,6 +22,14 @@ pub struct TaskRow {
     pub role: &'static str,
     pub state: &'static str,
     pub dependency_count: usize,
+    pub candidate: Option<CandidateView>,
+}
+/// Fixed owner-recorded metadata only; never a worker status or approval.
+#[derive(Clone)]
+pub struct CandidateView {
+    pub label: &'static str,
+    pub commit: String,
+    pub source: Option<String>,
 }
 #[derive(Clone)]
 pub struct TaskSnapshot {
@@ -120,28 +128,10 @@ impl TaskSelection {
         let tasks = store
             .list_project_tasks(project)
             .map_err(|_| "Owner task board unavailable.")?;
-        // Only owner-approved planning metadata, never worker paths, raw
-        // description, commit IDs, evidence digests, or execution flags.
-        use nero_config::project_registry::{TaskRole, TaskState};
-        let rows = tasks
-            .into_iter()
-            .map(|task| TaskRow {
-                id: task.plan.id,
-                title: task.plan.title,
-                role: match task.plan.role {
-                    TaskRole::Developer => "Developer",
-                    TaskRole::Tester => "Tester",
-                    TaskRole::Reviewer => "Reviewer",
-                },
-                state: match task.state {
-                    TaskState::Proposed => "Planned",
-                    TaskState::PlanReviewed => "Approved for planning",
-                    TaskState::OwnerRecordedComplete => "Owner-recorded evidence",
-                    TaskState::Cancelled => "Cancelled",
-                },
-                dependency_count: task.plan.dependencies.len(),
-            })
-            .collect();
+        // Only owner-approved planning metadata and exact owner-recorded
+        // candidate identities. No planned commit, worker path, description,
+        // raw evidence digest, or runtime/execution flags.
+        let rows = project_rows(project, &tasks)?;
         if store
             .status(project)
             .map_err(|_| "Project selection unavailable.")?
@@ -168,6 +158,88 @@ impl TaskSelection {
     ) -> Result<TaskSnapshot, &'static str> {
         Err("Owner task board unavailable on this platform.")
     }
+}
+
+#[cfg(unix)]
+fn project_rows(
+    project: &str,
+    tasks: &[nero_config::project_registry::TaskSummary],
+) -> Result<Vec<TaskRow>, &'static str> {
+    use nero_config::project_registry::{TaskRole, TaskState};
+    let invalid = "Owner candidate metadata unavailable.";
+    fn commit_id(value: &str) -> bool {
+        matches!(value.len(), 40 | 64)
+            && value.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    }
+
+    tasks.iter().map(|task| {
+        if task.plan.project_id != project {
+            return Err(invalid);
+        }
+        let candidate = match (&task.candidate_commit, &task.candidate_handoff) {
+            (None, None) => None, // Legacy planning/evidence never implies a candidate.
+            (Some(commit), None) => {
+                if task.plan.role != TaskRole::Developer
+                    || task.state != TaskState::OwnerRecordedComplete
+                    || !commit_id(commit) {
+                    return Err(invalid);
+                }
+                Some(CandidateView {
+                    label: "Owner-recorded developer candidate",
+                    commit: commit.clone(),
+                    source: None,
+                })
+            }
+            (None, Some(handoff)) => {
+                if !matches!(task.plan.role, TaskRole::Tester | TaskRole::Reviewer)
+                    || task.state == TaskState::Proposed
+                    || task.plan.commit != handoff.commit
+                    || !commit_id(&handoff.commit)
+                    || !task.plan.dependencies.contains(&handoff.developer_task_id)
+                    || !tasks.iter().any(|developer| {
+                        developer.plan.project_id == project
+                            && developer.plan.id == handoff.developer_task_id
+                            && developer.plan.role == TaskRole::Developer
+                            && developer.state == TaskState::OwnerRecordedComplete
+                            && developer.revision == handoff.developer_revision
+                            && developer.candidate_commit.as_deref() == Some(handoff.commit.as_str())
+                    })
+                {
+                    return Err(invalid);
+                }
+                Some(CandidateView {
+                    label: if task.state == TaskState::Cancelled {
+                        "Historical candidate input (cancelled)"
+                    } else {
+                        "Owner-reviewed candidate input"
+                    },
+                    commit: handoff.commit.clone(),
+                    source: Some(format!(
+                        "Developer task {} · revision {}",
+                        handoff.developer_task_id, handoff.developer_revision
+                    )),
+                })
+            }
+            (Some(_), Some(_)) => return Err(invalid),
+        };
+        Ok(TaskRow {
+            id: task.plan.id.clone(),
+            title: task.plan.title.clone(),
+            role: match task.plan.role {
+                TaskRole::Developer => "Developer",
+                TaskRole::Tester => "Tester",
+                TaskRole::Reviewer => "Reviewer",
+            },
+            state: match task.state {
+                TaskState::Proposed => "Planned",
+                TaskState::PlanReviewed => "Approved for planning",
+                TaskState::OwnerRecordedComplete => "Owner-recorded evidence",
+                TaskState::Cancelled => "Cancelled",
+            },
+            dependency_count: task.plan.dependencies.len(),
+            candidate,
+        })
+    }).collect()
 }
 
 /// Web one-use in-memory flow; no paths, session/profile or project ID supplied

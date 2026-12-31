@@ -819,7 +819,7 @@ mod native_task_fixture;
 #[tokio::test]
 async fn owner_project_planning_activity_read_only_isolated_and_one_use() {
     let (_home,app,state,first,_,_)=fixture().await;
-    let project=native_task_fixture::create_board(&state.nero_home);
+    let (project,base,candidate)=native_task_fixture::create_candidate_board(&state.nero_home);
     let board=state.nero_home.join("project.tasks.json");
     let before=std::fs::read(&board).unwrap();
     let scope=state.nero_home.clone();
@@ -855,7 +855,14 @@ async fn owner_project_planning_activity_read_only_isolated_and_one_use() {
     for label in ["Planned &lt;fixture&gt;","Approved for planning","Owner-recorded evidence","Cancelled fixture","No worker execution or live run status","artifact-dock"]{assert!(html.contains(label),"{label}");}
     for hidden in ["FOREIGN_TASK_PRIVATE","PRIVATE_DESCRIPTION_NOT_DISPLAYED","PROJECT_FILE_CONTENT_PRIVATE","worker-planned","project-private.txt","<fixture>"]{assert!(!html.contains(hidden),"{hidden}");}
     assert!(!html.contains(project.path().to_string_lossy().as_ref()));
-    assert!(!html.contains(&"a".repeat(64)));
+    for digest in ["a","b","c"] {assert!(!html.contains(&digest.repeat(64)));}
+    assert!(!html.contains(&base)&&!html.contains("CANDIDATE_CONTENT_NOT_DISPLAYED"));
+    assert_eq!(html.matches(&format!("<code>{candidate}</code>")).count(),4);
+    assert_eq!(html.matches("Owner-recorded developer candidate").count(),1);
+    assert_eq!(html.matches("Owner-reviewed candidate input").count(),2);
+    assert_eq!(html.matches("Historical candidate input (cancelled)").count(),1);
+    assert_eq!(html.matches("Developer task candidate-dev · revision 3").count(),3);
+    assert!(html.contains("not proof of worker execution, test results or merge approval"));
     assert_eq!(std::fs::read(&board).unwrap(),before);
     assert_eq!(body(&app,form("native-one","select",&select,ORIGIN,"")).await.0,StatusCode::CONFLICT);
     let (_,html)=body(&app,get(&path)).await;let choose=token(&html,"choose");

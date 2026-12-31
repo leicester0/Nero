@@ -290,6 +290,7 @@ impl FileSkillStore {
         }
         let raw=std::str::from_utf8(&raw).map_err(|_|refusal())?;
         let fields=requirement_fields(raw).ok_or_else(refusal)?;
+        let lint=crate::skill_lint::lint_report(raw).ok_or_else(refusal)?;
         let mut counts=CompatibilityCounts::default();
         let mut pending=vec![(String::new(),root.try_clone()?,0usize)];
         let mut visits=0;
@@ -340,6 +341,7 @@ impl FileSkillStore {
             "status":status,"markdown":"local_private_skill_present",
             "declared_requirement_fields":fields,
             "artifact_counts":counts.report(),
+            "advisory_lint":lint,
             "limitations":["Metadata snapshot only, not a compatibility verdict",
                 "No linked file content, environment, installed commands, plugins or execution inspected",
                 "Text candidates require explicit reviewed content checks; unreviewed entries and declarations require owner review"],

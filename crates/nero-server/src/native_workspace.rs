@@ -447,8 +447,19 @@ fn activity_card(session:&str,tabs:&PreviewTabs,view:Option<&TaskView>) -> Strin
         Some(TaskView::Snapshot(data))=>{
             let _=write!(out,r#"<p>Project: <strong>{}</strong> ({})</p><p class="muted">Snapshot of the owner-recorded planning board. Not a live status feed.</p>"#,escape(&data.project_name),escape(&data.project_id));
             if data.rows.is_empty(){out.push_str("<p>No planning records for this project.</p>");}
+            if data.rows.iter().any(|row|row.candidate.is_some()){
+                out.push_str(r#"<p class="muted">Candidate identities are saved owner records, not proof of worker execution, test results or merge approval. Current Git state has not been checked here.</p>"#);
+            }
             for row in &data.rows{
-                let _=write!(out,r#"<article class="task-row"><strong>{}</strong><p class="muted">{} · {} · {} dependencies</p><p class="task-state">{}</p></article>"#,escape(&row.title),escape(&row.id),escape(row.role),row.dependency_count,escape(row.state));
+                let _=write!(out,r#"<article class="task-row"><strong>{}</strong><p class="muted">{} · {} · {} dependencies</p><p class="task-state">{}</p>"#,escape(&row.title),escape(&row.id),escape(row.role),row.dependency_count,escape(row.state));
+                if let Some(candidate)=&row.candidate{
+                    let _=write!(out,r#"<div class="task-candidate"><strong>{}</strong><code>{}</code>"#,escape(candidate.label),escape(&candidate.commit));
+                    if let Some(source)=&candidate.source{
+                        let _=write!(out,r#"<p class="muted">{}</p>"#,escape(source));
+                    }
+                    out.push_str("</div>");
+                }
+                out.push_str("</article>");
             }
             let _=write!(out,r#"<p><a href="{clear}">Clear / choose another project</a></p>"#);
         }

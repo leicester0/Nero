@@ -15,7 +15,7 @@ pub use container_plan::{ContainerExecutionPlan, ContainerPlanReview, SourceExpo
 #[cfg(unix)]
 mod task_board;
 #[cfg(unix)]
-pub use task_board::{TaskChange, TaskPlan, TaskProposal, TaskRole, TaskState, TaskSummary};
+pub use task_board::{CandidateHandoff, TaskChange, TaskPlan, TaskProposal, TaskRole, TaskState, TaskSummary};
 
 const FILE: &str = "projects.registry.json";
 const MAX_BYTES: u64 = 1024 * 1024;
