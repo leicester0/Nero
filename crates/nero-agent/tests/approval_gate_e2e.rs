@@ -463,6 +463,15 @@ async fn reviewed_supporting_text_actual_host_grant_read_list_replace() {
         if let Some(cb)=cb{agent=agent.with_approval_callback(cb);}
         async move{agent.run(vec![Message::user("synthetic supporting review")],None).await.unwrap()}
     };
+    let compatibility=json!({"name":"workflow","compatibility_summary":true});
+    let result=run("skill_view",compatibility.clone(),None).await;
+    assert!(tool_output(&result).contains("Approval required"));
+    let result=run("skill_view",compatibility.clone(),Some(approved_scope("skill_view",compatibility))).await;
+    let summary:Value=serde_json::from_str(&tool_output(&result)).unwrap();
+    assert_eq!(summary["status"],"text_candidate_unverified");
+    assert_eq!(summary["artifact_counts"]["reference_text_candidates"],1);
+    assert!(!summary.to_string().contains("readme.md"));
+    assert!(!summary.to_string().contains("synthetic supporting text"));
     let list=json!({"name":"workflow","list_files":true});
     let result=run("skill_view",list.clone(),None).await;
     assert!(tool_output(&result).contains("Approval required"));
@@ -502,6 +511,29 @@ async fn reviewed_supporting_text_actual_host_grant_read_list_replace() {
     assert_eq!(std::fs::read_to_string(&new_file).unwrap(),"# New synthetic reference");
     let result=run("skill_manage",create.clone(),Some(approved_scope("skill_manage",create))).await;
     assert!(tool_output(&result).contains("Reviewed supporting text creation refused"));
+    #[cfg(any(target_os="linux",target_os="macos"))]
+    {
+        let proposal=json!({"name":"workflow","file_path":"references/new.md","review_quarantine":true});
+        let result=run("skill_view",proposal.clone(),None).await;
+        assert!(tool_output(&result).contains("Approval required"));
+        let result=run("skill_view",proposal.clone(),Some(approved_scope("skill_view",proposal))).await;
+        let receipt:Value=serde_json::from_str(&tool_output(&result)).unwrap();
+        assert!(!receipt.to_string().contains("New synthetic reference"));
+        let args=json!({"action":"quarantine_file","name":"workflow","file_path":"references/new.md","expected_revision":receipt["quarantine_revision"]});
+        let result=run("skill_manage",args.clone(),None).await;
+        assert!(tool_output(&result).contains("Approval required"));
+        assert!(new_file.exists());
+        let result=run("skill_manage",args.clone(),Some(approved_scope("skill_manage",args.clone()))).await;
+        let report:Value=serde_json::from_str(&tool_output(&result)).unwrap();
+        assert_eq!(report["success"],true);
+        assert!(!new_file.exists());
+        assert!(!report.to_string().contains(&*root.to_string_lossy()));
+        let payload=root.join(".nero-supporting-quarantine").join(report["recovery_id"].as_str().unwrap()).join("payload");
+        assert_eq!(std::fs::read_to_string(payload).unwrap(),"# New synthetic reference");
+        let result=run("skill_manage",args.clone(),Some(approved_scope("skill_manage",args))).await;
+        assert!(tool_output(&result).contains("quarantine unavailable or incomplete"));
+    }
+
 
     // A trusted host grant authorizes the exact operation, never overriding
     // content refusal. Construct a synthetic bare token, no real credential.

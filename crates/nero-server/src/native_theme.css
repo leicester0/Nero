@@ -285,3 +285,10 @@ nav .disabled-nav{display:flex;align-items:center;gap:8px;padding:5px 8px;min-he
 .sidebar nav a,.sidebar nav .disabled-nav{box-sizing:border-box;width:100%;min-height:28px}
 .sidebar nav a:focus-visible{outline:2px solid var(--accent);outline-offset:-2px}
 @media(max-width:760px){.sidebar-nav:has(.compact-menu input:checked) nav{flex-direction:column;flex-wrap:nowrap;align-items:stretch}.sidebar nav a,.sidebar nav .disabled-nav{min-height:28px;flex-shrink:0}}
+
+.native-rename{align-self:center;width:min(100%,44rem);margin:4px auto 8px;font-size:13px}
+.native-rename summary{cursor:pointer;display:inline-block;padding:6px 10px;border-radius:8px;color:var(--text)}
+.native-rename summary:hover{background:var(--selection)}
+.native-rename summary:focus-visible,.native-rename button:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.native-rename form{display:flex;flex-wrap:wrap;align-items:center;gap:8px;padding:8px;border:1px solid var(--line);border-radius:10px}
+.native-rename form input:not([type=hidden]){min-width:120px;flex:1}

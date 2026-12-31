@@ -443,6 +443,22 @@ pub fn create_http_session(
     Ok(now)
 }
 
+// Both legacy and native title updates use the same claim check within their
+// IMMEDIATE transactions, after exact HTTP session ownership is established.
+fn refuse_active_native_turn(conn: &Connection, id: &str) -> Result<(), ScopeError> {
+    let claims: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='nero_native_turn_claims')",
+        [], |r| r.get(0),
+    )?;
+    if claims && conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM nero_native_turn_claims WHERE session_id=?1 AND expires_at>?2)",
+        params![id, Utc::now().timestamp()], |r| r.get::<_, bool>(0),
+    )? {
+        return Err(ScopeError::Conflict);
+    }
+    Ok(())
+}
+
 /// Title-only UPDATE: all original metadata, IDs, messages, and timestamps
 /// stay byte-for-byte unchanged, including updated_at.
 pub fn rename_http_session(home: &Path, id: &str, title: &str) -> Result<(), ScopeError> {
@@ -452,6 +468,7 @@ pub fn rename_http_session(home: &Path, id: &str, title: &str) -> Result<(), Sco
     let (mut conn, identity) = open_existing_http_db(home, true)?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     require_http_session(&tx, id)?;
+    refuse_active_native_turn(&tx, id)?;
     let changed = tx.execute(
         "UPDATE sessions SET title=?1 WHERE id=?2 AND platform=?3",
         params![title.trim(), id, HTTP_PLATFORM],
@@ -461,6 +478,30 @@ pub fn rename_http_session(home: &Path, id: &str, title: &str) -> Result<(), Sco
     }
     tx.commit()?;
     Ok(())
+}
+
+/// Explicit native title-only CAS. Verify the exact selected snapshot within
+/// the same IMMEDIATE transaction. Never rewrite messages, timestamps,
+/// system prompt, model, platform, or FTS content. Refuse a live native text
+/// claim so a rename cannot invalidate an already-started provider request.
+pub fn rename_http_session_cas(
+    home:&Path,id:&str,expected_identity:&SessionDbIdentity,expected_revision:&[u8;32],title:&str,
+)->Result<HttpSessionSnapshot,ScopeError>{
+    if title.trim().is_empty()||title.len()>400||title.chars().count()>100||title.chars().any(char::is_control){
+        return Err(ScopeError::Invalid);
+    }
+    let (mut conn,identity)=open_existing_http_db(home,true)?;
+    if &identity!=expected_identity{return Err(ScopeError::Conflict);}
+    let tx=conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let current=read_snapshot(&tx,identity.clone(),id)?;
+    if &current.revision!=expected_revision{return Err(ScopeError::Conflict);}
+    refuse_active_native_turn(&tx,id)?;
+    let changed=tx.execute("UPDATE sessions SET title=?1 WHERE id=?2 AND platform=?3",params![title.trim(),id,HTTP_PLATFORM])?;
+    if changed!=1||identify(home)?!=identity{return Err(ScopeError::Conflict);}
+    let updated=read_snapshot(&tx,identity.clone(),id)?;
+    if identify(home)?!=identity{return Err(ScopeError::Conflict);}
+    tx.commit()?;
+    Ok(updated)
 }
 
 fn rebuild_search_index_if_present(conn: &Connection) -> Result<(), ScopeError> {
@@ -698,6 +739,32 @@ mod tests {
             )
             .unwrap();
         }
+    }
+
+    #[test]
+    fn native_title_cas_preserves_all_non_title_data_and_refuses_stale_or_active_turn() {
+        let (_temp,home)=home();seed(&home);
+        let before=snapshot_http_session(&home,"owned").unwrap();
+        let (conn,_)=open_existing_http_db(&home,true).unwrap();
+        let metadata=||conn.query_row("SELECT model,platform,created_at,updated_at,message_count,system_prompt FROM sessions WHERE id='owned'",[],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,i64>(4)?,r.get::<_,String>(5)?))).unwrap();
+        let original_metadata=metadata();
+        conn.execute("CREATE TABLE nero_native_turn_claims(session_id TEXT PRIMARY KEY,claim_id TEXT NOT NULL,expires_at INTEGER NOT NULL)",[]).unwrap();
+        conn.execute("INSERT INTO nero_native_turn_claims VALUES ('owned','fixture',?1)",params![Utc::now().timestamp()+60]).unwrap();
+        assert!(matches!(rename_http_session_cas(&home,"owned",&before.identity,&before.revision,"New"),Err(ScopeError::Conflict)));
+        conn.execute("UPDATE nero_native_turn_claims SET expires_at=0 WHERE session_id='owned'",[]).unwrap();
+        for title in ["","  ","bad\nname",&"x".repeat(101)]{
+            assert!(matches!(rename_http_session_cas(&home,"owned",&before.identity,&before.revision,title),Err(ScopeError::Invalid)));
+        }
+        assert!(matches!(rename_http_session_cas(&home,"foreign",&before.identity,&before.revision,"Denied"),Err(ScopeError::NotFound)));
+        let after=rename_http_session_cas(&home,"owned",&before.identity,&before.revision,"New <title>").unwrap();
+        assert_eq!(after.title.as_deref(),Some("New <title>"));assert_ne!(before.revision,after.revision);
+        assert_eq!(metadata(),original_metadata);
+        assert_eq!(after.messages.len(),before.messages.len());
+        for (a,b) in after.messages.iter().zip(before.messages.iter()){
+            assert_eq!((&a.id,&a.role,&a.content,&a.tool_call_id,&a.tool_calls,&a.created_at),(&b.id,&b.role,&b.content,&b.tool_call_id,&b.tool_calls,&b.created_at));
+        }
+        assert!(matches!(rename_http_session_cas(&home,"owned",&before.identity,&before.revision,"Stale"),Err(ScopeError::Conflict)));
+        let foreign:String=conn.query_row("SELECT title FROM sessions WHERE id='foreign'",[],|r|r.get(0)).unwrap();assert_eq!(foreign,"Original");
     }
 
     #[test]

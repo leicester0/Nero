@@ -5,6 +5,17 @@ use sha2::{Digest, Sha256};
 use std::fs::File;
 use std::os::unix::fs::MetadataExt;
 
+// Same stable inode/operation as the private-file helper, but this
+// separate crate cannot access its crate-private ProfileLock. One immediate
+// nonblocking acquisition (no retry loop), explicit unlock on all exits.
+#[cfg(any(target_os="linux",target_os="macos"))]
+struct QuarantineLock(File);
+#[cfg(any(target_os="linux",target_os="macos"))]
+impl Drop for QuarantineLock {
+    fn drop(&mut self) {
+        let _=rfs::flock(&self.0,rfs::FlockOperation::NonBlockingUnlock);
+    }
+}
 fn refusal() -> SkillError {
     SkillError::GuardViolation("Supporting text scope unavailable, unsafe or changed".into())
 }
@@ -167,6 +178,76 @@ impl FileSkillStore {
         }
         Ok((parent, name.to_owned()))
     }
+    /// Metadata-only portability report. Does not read any linked file or
+    /// emit raw metadata values, filenames, environment names, or host paths.
+    pub(super) async fn supporting_compatibility(
+        &self,skill:&Skill,skill_revision:&str,
+    )->Result<serde_json::Value,SkillError>{
+        use crate::compatibility::{CompatibilityCounts, requirement_fields, artifact_kind, ArtifactKind};
+        let (relative,root,device)=self.support_root(skill,skill_revision).await?;
+        let raw=nero_config::private_file::read_private_file(&self.skills_dir.join(&relative).join("SKILL.md"))
+            .map_err(|_|refusal())?.ok_or_else(refusal)?;
+        if raw.len()>crate::patch::MAX_SKILL_BYTES || self.reviewed_revision(&relative,&raw)?!=skill_revision{
+            return Err(refusal());
+        }
+        let raw=std::str::from_utf8(&raw).map_err(|_|refusal())?;
+        let fields=requirement_fields(raw).ok_or_else(refusal)?;
+        let mut counts=CompatibilityCounts::default();
+        let mut pending=vec![(String::new(),root.try_clone()?,0usize)];
+        let mut visits=0;
+        while let Some((prefix,dir,depth))=pending.pop(){
+            let mut rows=rfs::Dir::read_from(&dir).map_err(|_|refusal())?;
+            while let Some(row)=rows.read(){
+                visits+=1;
+                if visits>MAX_VISITS{return Err(refusal());}
+                let row=row.map_err(|_|refusal())?;
+                let Ok(name)=row.file_name().to_str() else {counts.unreviewed_entries+=1;continue;};
+                if name=="." || name==".." || (prefix.is_empty() && name=="SKILL.md") {continue;}
+                // Known internal lock isn't part of a portable skill.
+                if name==".credential-write.lock"{continue;}
+                if !safe_component(name){counts.unreviewed_entries+=1;continue;}
+                let path=if prefix.is_empty(){name.to_owned()}else{format!("{prefix}/{name}")};
+                if path.len()>256{counts.unreviewed_entries+=1;continue;}
+                let meta=rfs::statat(&dir,name,AtFlags::SYMLINK_NOFOLLOW).map_err(|_|refusal())?;
+                #[allow(clippy::unnecessary_cast)]
+                if meta.st_uid!=rustix::process::geteuid().as_raw() || meta.st_dev as u64!=device || meta.st_mode&0o077!=0{
+                    counts.unreviewed_entries+=1;continue;
+                }
+                match FileType::from_raw_mode(meta.st_mode){
+                    FileType::Directory if depth+1<MAX_DEPTH && matches!(path.split('/').next(),Some("references"|"templates"|"scripts"|"assets")) => {
+                        if let Ok(Some(child))=child_dir(&dir,name,device){pending.push((path,child,depth+1));}
+                        else{counts.unreviewed_entries+=1;}
+                    }
+                    FileType::RegularFile if meta.st_nlink==1 && meta.st_size>=0=>{
+                        match artifact_kind(&path,meta.st_mode&0o111!=0,meta.st_size as u64){
+                            ArtifactKind::TextReference=>counts.reference_text_candidates+=1,
+                            ArtifactKind::TextTemplate=>counts.template_text_candidates+=1,
+                            ArtifactKind::Script=>counts.executable_or_script_artifacts+=1,
+                            ArtifactKind::DependencyManifest=>counts.dependency_manifests+=1,
+                            ArtifactKind::Asset=>counts.unsupported_assets+=1,
+                            ArtifactKind::Other=>counts.other_unsupported_files+=1,
+                        }
+                    }
+                    _=>counts.unreviewed_entries+=1,
+                }
+            }
+        }
+        self.verify_support_skill(&relative,skill_revision)?;
+        let fresh=File::from(self.open_relative_directory(&relative,false)?);
+        refuse_catalog(&fresh)?;
+        let a=root.metadata()?;let b=fresh.metadata()?;
+        if (a.dev(),a.ino())!=(b.dev(),b.ino()){return Err(refusal());}
+        let status=if counts.needs_review() || !fields.is_empty() {"needs_owner_review"}else{"text_candidate_unverified"};
+        Ok(serde_json::json!({
+            "status":status,"markdown":"local_private_skill_present",
+            "declared_requirement_fields":fields,
+            "artifact_counts":counts.report(),
+            "limitations":["Metadata snapshot only, not a compatibility verdict",
+                "No linked file content, environment, installed commands, plugins or execution inspected",
+                "Text candidates require explicit reviewed content checks; unreviewed entries and declarations require owner review"],
+        }))
+    }
+
     pub(super) async fn supporting_list(
         &self,
         skill: &Skill,
@@ -320,6 +401,137 @@ impl FileSkillStore {
         result?;
         parent.sync_all()?;
         Ok(())
+    }
+    #[cfg(any(target_os="linux",target_os="macos"))]
+    fn quarantine_snapshot(
+        profile:&File, root:&File, parent:&File, source:&rfs::Stat,
+        skill_revision:&str,path:&str,bytes:&[u8],
+    )->Result<String,SkillError>{
+        let profile=profile.metadata()?;let root=root.metadata()?;let parent=parent.metadata()?;
+        let stamp=format!("quarantine-v1/{}/{}/{}/{}/{}/{}/{}/{}/{}/{}/{}/{}/{:x}",
+            profile.dev(),profile.ino(),root.dev(),root.ino(),parent.dev(),parent.ino(),
+            source.st_dev,source.st_ino,source.st_mode,source.st_size,source.st_ctime,source.st_ctime_nsec,Sha256::digest(bytes));
+        Ok(revision(skill_revision,path,stamp.as_bytes()))
+    }
+
+    #[cfg(any(target_os="linux",target_os="macos"))]
+    fn same_source(a:&rfs::Stat,b:&rfs::Stat)->bool{
+        a.st_dev==b.st_dev && a.st_ino==b.st_ino && b.st_nlink==1 &&
+            a.st_mode==b.st_mode && a.st_uid==b.st_uid && a.st_size==b.st_size &&
+            a.st_ctime==b.st_ctime && a.st_ctime_nsec==b.st_ctime_nsec
+    }
+
+    #[cfg(any(target_os="linux",target_os="macos"))]
+    pub(super) async fn supporting_quarantine_review(
+        &self,skill:&Skill,skill_revision:&str,path:&str,content_revision:&str,
+    )->Result<String,SkillError>{
+        let (relative,root,device)=self.support_root(skill,skill_revision).await?;
+        let profile=File::from(self.open_relative_directory(Path::new(""),false)?);
+        directory_ok(&profile,device)?;
+        let (parent,name)=self.support_parent(root.try_clone()?,path,device)?;
+        let source=rfs::statat(&parent,name.as_str(),AtFlags::SYMLINK_NOFOLLOW).map_err(|_|refusal())?;
+        let bytes=read_text(&parent,&name,device)?;
+        if !content_ok(std::str::from_utf8(&bytes).map_err(|_|refusal())?) || revision(skill_revision,path,&bytes)!=content_revision{return Err(refusal());}
+        let current=rfs::statat(&parent,name.as_str(),AtFlags::SYMLINK_NOFOLLOW).map_err(|_|refusal())?;
+        if !Self::same_source(&source,&current){return Err(refusal());}
+        self.verify_support_skill(&relative,skill_revision)?;
+        Self::quarantine_snapshot(&profile,&root,&parent,&source,skill_revision,path,&bytes)
+    }
+
+    /// Atomic reversible move, not unlink. Only platforms offering native
+    /// no-clobber rename may perform the mutation. Same-UID hostile races
+    /// cannot be excluded by path-based filesystem APIs; cooperating
+    /// replacement writers hold the same stable lock.
+    #[cfg(any(target_os="linux",target_os="macos"))]
+    pub(super) async fn supporting_quarantine(
+        &self, skill:&Skill, skill_revision:&str, path:&str, expected:&str,content_revision:&str,
+    )->Result<String,SkillError>{
+        use std::io::Write;
+        if !safe_path(path) || expected.len()!=71 || !expected.starts_with("sha256:"){return Err(refusal());}
+        let (relative,root,device)=self.support_root(skill,skill_revision).await?;
+        let root_meta=root.metadata()?;
+        let (parent,name)=self.support_parent(root.try_clone()?,path,device)?;
+        let parent_meta=parent.metadata()?;
+        // Same stable lock as the private-file CAS helper, no deletion.
+        let lock=File::from(rfs::openat(&parent,".credential-write.lock",
+            OFlags::RDWR|OFlags::CREATE|OFlags::NOFOLLOW|OFlags::NONBLOCK|OFlags::CLOEXEC,
+            Mode::RUSR|Mode::WUSR).map_err(|_|refusal())?);
+        let lm=lock.metadata()?;
+        if !lm.is_file() || lm.nlink()!=1 || lm.dev()!=device || lm.uid()!=rustix::process::geteuid().as_raw() || lm.mode()&0o077!=0{return Err(refusal());}
+        rfs::flock(&lock,rfs::FlockOperation::NonBlockingLockExclusive).map_err(|_|refusal())?;
+        let _lock=QuarantineLock(lock);
+        // No waiting on locks or external calls; never weaken the lock on retry.
+        let source=rfs::statat(&parent,name.as_str(),AtFlags::SYMLINK_NOFOLLOW).map_err(|_|refusal())?;
+        let bytes=read_text(&parent,&name,device)?;
+        if !content_ok(std::str::from_utf8(&bytes).map_err(|_|refusal())?) || revision(skill_revision,path,&bytes)!=content_revision{return Err(refusal());}
+        // The archive is outside every skill body, so normal skill deletion
+        // or discovery cannot expose or erase these recovery records.
+        let archive_root=File::from(self.open_relative_directory(Path::new(""),false)?);
+        directory_ok(&archive_root,device)?;
+        let current=rfs::statat(&parent,name.as_str(),AtFlags::SYMLINK_NOFOLLOW).map_err(|_|refusal())?;
+        if !Self::same_source(&source,&current) ||
+            Self::quarantine_snapshot(&archive_root,&root,&parent,&source,skill_revision,path,&bytes)?!=expected{return Err(refusal());}
+        const ARCHIVE:&str=".nero-supporting-quarantine";
+        match rfs::mkdirat(&archive_root,ARCHIVE,Mode::RUSR|Mode::WUSR|Mode::XUSR){
+            Ok(())|Err(rustix::io::Errno::EXIST)=>{},
+            Err(_)=>return Err(refusal()),
+        }
+        let archive=child_dir(&archive_root,ARCHIVE,device)?.ok_or_else(refusal)?;
+        let mut entries=rfs::Dir::read_from(&archive).map_err(|_|refusal())?;
+        let mut count=0;
+        while let Some(entry)=entries.read(){
+            entry.map_err(|_|refusal())?;
+            count+=1;
+            if count>1024{return Err(refusal());}
+        }
+        let id=uuid::Uuid::new_v4().to_string();
+        rfs::mkdirat(&archive,id.as_str(),Mode::RUSR|Mode::WUSR|Mode::XUSR).map_err(|_|refusal())?;
+        let entry=child_dir(&archive,&id,device)?.ok_or_else(refusal)?;
+        let relative=relative.to_str().ok_or_else(refusal)?;
+        // Persist enough recovery evidence before touching the source. The
+        // receipt is a prepared intent; presence of payload proves the move.
+        // It never contains the file contents or an absolute host path.
+        let receipt=serde_json::to_vec(&serde_json::json!({
+            "format":1,"state":"prepared","id":id,"skill":relative,"file_path":path,
+            "expected_revision":expected,"skill_revision":skill_revision,
+            "content_sha256":format!("{:x}",Sha256::digest(&bytes)),
+            "source_device":device,"source_inode":source.st_ino,
+            "source_parent_inode":parent_meta.ino(),"created_at":chrono::Utc::now().to_rfc3339(),
+        })).map_err(|_|refusal())?;
+        let mut receipt_file=File::from(rfs::openat(&entry,"receipt.json",
+            OFlags::WRONLY|OFlags::CREATE|OFlags::EXCL|OFlags::NOFOLLOW|OFlags::CLOEXEC,
+            Mode::RUSR|Mode::WUSR).map_err(|_|refusal())?);
+        if receipt_file.metadata()?.mode()&0o777!=0o600{return Err(refusal());}
+        receipt_file.write_all(&receipt)?;
+        receipt_file.sync_all()?;
+        entry.sync_all()?;
+        archive.sync_all()?;
+        archive_root.sync_all()?;
+        self.verify_support_skill(Path::new(relative),skill_revision)?;
+        let fresh=File::from(self.open_relative_directory(Path::new(relative),false)?);
+        refuse_catalog(&fresh)?;
+        let m=fresh.metadata()?;
+        if (m.dev(),m.ino())!=(root_meta.dev(),root_meta.ino()){return Err(refusal());}
+        let (fresh_parent,fresh_name)=self.support_parent(fresh,path,device)?;
+        let m=fresh_parent.metadata()?;
+        if (m.dev(),m.ino())!=(parent_meta.dev(),parent_meta.ino()) || fresh_name!=name{return Err(refusal());}
+        if read_text(&fresh_parent,&name,device)?!=bytes{return Err(refusal());}
+        let current=rfs::statat(&fresh_parent,name.as_str(),AtFlags::SYMLINK_NOFOLLOW).map_err(|_|refusal())?;
+        if !Self::same_source(&source,&current){return Err(refusal());}
+        // Do not move into a detached/changed archive path.
+        let fresh_archive_root=File::from(self.open_relative_directory(Path::new(""),false)?);
+        let fresh_archive=child_dir(&fresh_archive_root,ARCHIVE,device)?.ok_or_else(refusal)?;
+        let fresh_entry=child_dir(&fresh_archive,&id,device)?.ok_or_else(refusal)?;
+        for (a,b) in [(&archive_root,&fresh_archive_root),(&archive,&fresh_archive),(&entry,&fresh_entry)] {
+            let a=a.metadata()?;let b=b.metadata()?;
+            if (a.dev(),a.ino())!=(b.dev(),b.ino()){return Err(refusal());}
+        }
+        rfs::renameat_with(&parent,name.as_str(),&entry,"payload",rfs::RenameFlags::NOREPLACE).map_err(|_|refusal())?;
+        // Even a crash/sync error leaves a prepared receipt and owned
+        // payload; never delete either automatically. No permanent removal.
+        entry.sync_all()?;
+        parent.sync_all()?;
+        Ok(id)
     }
     pub(super) async fn supporting_replace(
         &self,

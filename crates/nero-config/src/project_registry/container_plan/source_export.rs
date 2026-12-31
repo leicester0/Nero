@@ -3,7 +3,7 @@
 //! A second one-use trusted review approves this exact manifest and screening.
 //! Failures leave owner-private quarantine without a completed typed receipt;
 //! no recursive deletion, overwrite, or automatic restart/reuse.
-use super::{export_path_allowed, ContainerExecutionPlan, ManifestEntry};
+use super::{export_path_allowed, ContainerExecutionPlan, ManifestEntry, engine_preflight::PreflightSubject};
 use crate::project_registry::{
     unix::{directory_identity, open_dir, open_regular},
     Identity, ProjectError, ProjectStore, TaskSummary,
@@ -92,6 +92,11 @@ pub struct SourceStageReceipt {
     export_created: bool,
     runtime_isolation_verified: bool,
     execution_authorized: bool,
+    #[serde(skip)]
+    preflight_subject: PreflightSubject,
+}
+impl SourceStageReceipt {
+    pub(super) fn preflight_subject(&self) -> &PreflightSubject { &self.preflight_subject }
 }
 fn unavailable<T>(_: T) -> ProjectError {
     ProjectError::Unavailable
@@ -596,6 +601,7 @@ impl ProjectStore {
         {
             return Err(ProjectError::Conflict);
         }
+        let preflight_subject = PreflightSubject::from_plan(&plan);
         let receipt = SourceStageReceipt {
             plan_id: plan.plan_id.clone(),
             project_id: plan.project_id,
@@ -611,6 +617,7 @@ impl ProjectStore {
             export_created: true,
             runtime_isolation_verified: false,
             execution_authorized: false,
+            preflight_subject,
         };
         let body = serde_json::to_vec_pretty(&receipt).map_err(unavailable)?;
         let mut pending = File::from(

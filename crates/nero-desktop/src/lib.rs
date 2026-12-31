@@ -11,6 +11,7 @@ use nero_agent::approval_broker::{ApprovalBroker, ReviewDecision};
 use nero_agent::project_files::{FilesReview, ProjectFilesPanel};
 use nero_config::project_registry::{ProjectEntry, ProjectEntryKind, ProjectStatus, ProjectStore, ProjectSummary};
 use nero_server::native_settings::NativeSettings;
+use nero_server::native_rename::{self,RenameReview,MAX_TITLE_CHARS};
 use nero_server::native_search::{self,SearchHit,MAX_QUERY_CHARS};
 use nero_server::native_tasks::{TaskSelection,TaskSnapshot,SNAPSHOT_TTL};
 use nero_server::native_chat::{self, NativeTextContext, SendForm, MAX_PROMPT_BYTES};
@@ -40,6 +41,10 @@ pub struct LayoutProof {
     pub search_visible: bool,
     pub search_button: Option<Rect>,
     pub search_results: Vec<Rect>,
+    pub rename_button: Option<Rect>,
+    pub rename_visible:bool,
+    pub rename_input:Option<Rect>,
+    pub rename_save:Option<Rect>,
     pub chat: Option<Rect>,
     pub dock: Option<Rect>,
     pub overlay: Option<Rect>,
@@ -125,6 +130,10 @@ pub struct Desktop {
     sidebar_collapsed: bool,
     show_settings: bool,
     settings_summary: Option<NativeSettings>,
+    rename_review:Option<RenameReview>,
+    rename_draft:String,
+    rename_notice:Option<String>,
+    rename_focus:bool,
     search_open: bool,
     search: String,
     search_hits: Vec<SearchHit>,
@@ -174,6 +183,10 @@ impl Desktop {
             sidebar_collapsed: false,
             show_settings: false,
             settings_summary: None,
+            rename_review:None,
+            rename_draft:String::new(),
+            rename_notice:None,
+            rename_focus:false,
             search_open: false,
             search: String::new(),
             search_hits: vec![],
@@ -208,6 +221,7 @@ impl Desktop {
     /// cancelled before its next persistence check; its result cannot replace
     /// this profile's visible conversation or draft.
     pub fn set_store(&mut self, store: Store) {
+        self.clear_rename();
         self.clear_search();
         self.settings_summary=None;
         self.clear_tasks();
@@ -243,6 +257,7 @@ impl Desktop {
         }
     }
     fn leave_view(&mut self) {
+        self.clear_rename();
         self.clear_search();
         self.settings_summary=None;
         self.clear_tasks();
@@ -290,6 +305,81 @@ impl Desktop {
             }
         }
     }
+    fn clear_rename(&mut self){
+        self.rename_review=None;self.rename_draft.clear();self.rename_notice=None;self.rename_focus=false;
+    }
+    fn can_rename(&self)->bool{
+        self.pending.is_none()&&!self.show_settings&&!self.search_open&&self.store.as_ref().zip(self.selected.as_ref()).is_some_and(|(store,session)|
+            self.approvals.review(store.home(),&session.id).is_none())
+    }
+    fn open_rename(&mut self){
+        self.clear_rename();
+        if !self.can_rename(){return;}
+        let Some((store,session))=self.store.as_ref().zip(self.selected.as_ref())else{return;};
+        match RenameReview::prepare(store.home(),&session.id){
+            Ok(review)=>{self.rename_draft=review.initial_title();self.rename_review=Some(review);self.rename_focus=true;}
+            Err(_)=>self.rename_notice=Some("Selected conversation unavailable; reopen before renaming.".into()),
+        }
+    }
+    fn save_rename(&mut self){
+        if !self.can_rename()||!native_rename::valid_title(&self.rename_draft){return;}
+        let Some(review)=self.rename_review.take()else{return;};
+        let Some((store,session))=self.store.as_ref().zip(self.selected.as_ref())else{self.clear_rename();return;};
+        let id=session.id.clone();
+        let result=review.confirm(store.home(),&id,&self.rename_draft);
+        self.clear_rename();
+        match result{
+            Ok(snapshot)=>{
+                // A title-only CAS preserves all content/timestamps. Rebind
+                // the text composer to the new revision, preserving the
+                // user's unsent draft and the independent preview tabs.
+                let title=snapshot.title.as_deref().unwrap_or("New chat").chars().take(200).collect::<String>();
+                self.selected=Some(Session{id:id.clone(),title:title.clone()});
+                if let Some(item)=self.sessions.iter_mut().find(|s|s.id==id){item.title=title;}else{
+                    self.sessions.insert(0,Session{id:id.clone(),title});self.sessions.truncate(100);
+                }
+                self.messages=native_chat::visible(&snapshot);
+                self.composer=self.text_context.as_ref().and_then(|ctx|native_chat::composer(ctx,&id,&snapshot));
+                self.tabs_valid();
+                // Old independently reviewed metadata must not inherit a
+                // changed snapshot. Keep the overlay open, clear its data.
+                self.approvals.cancel_all();self.clear_tasks();self.clear_files();self.settings_summary=None;
+                self.rename_notice=Some("Conversation title saved.".into());
+            }
+            Err(_)=>self.rename_notice=Some("Rename expired, changed or was not accepted. Reopen the conversation.".into()),
+        }
+    }
+    fn rename_ui(&mut self,ui:&mut Ui,p:Palette){
+        if self.rename_review.as_ref().is_some_and(|r|r.expires()<=std::time::Instant::now()){
+            self.clear_rename();self.rename_notice=Some("Rename review expired. Open it again.".into());
+        }
+        if let Some(review)=&self.rename_review{
+            ui.ctx().request_repaint_after(review.expires().saturating_duration_since(std::time::Instant::now()));
+            self.last_layout.rename_visible=true;
+            // Keep label, editor and action controls in the same chat surface.
+            ui.label(RichText::new(format!("Rename conversation: {}",review.current_title())).color(p.muted));
+            let edit=ui.add(egui::TextEdit::singleline(&mut self.rename_draft).char_limit(MAX_TITLE_CHARS).hint_text("New title").desired_width((ui.available_width()-16.).max(60.)));
+            self.last_layout.rename_input=Some(edit.rect);
+            if self.rename_focus{edit.request_focus();self.rename_focus=false;}
+            let enabled=self.can_rename()&&native_rename::valid_title(&self.rename_draft);
+            let mut save=false;let mut cancel=false;
+            ui.horizontal(|ui|{
+                let button=ui.add_enabled(enabled,egui::Button::new("Save title"));
+                self.last_layout.rename_save=Some(button.rect);
+                save=button.clicked();cancel=ui.button("Cancel").clicked();
+            });
+            save|=enabled&&edit.lost_focus()&&ui.input(|i|i.key_pressed(egui::Key::Enter));
+            cancel|=ui.input(|i|i.key_pressed(egui::Key::Escape));
+            ui.label(RichText::new("Title only · messages and timestamps remain unchanged. Review expires in 2 minutes.").small().color(p.muted));
+            if cancel{self.clear_rename();}else if save{self.save_rename();}
+        }else{
+            let button=outline_button(ui,"new",Some("Rename conversation"),self.can_rename(),p);
+            self.last_layout.rename_button=Some(button.rect);
+            if button.clicked(){self.open_rename();}
+        }
+        if let Some(notice)=&self.rename_notice{ui.label(RichText::new(notice).small().color(p.muted));}
+    }
+
     fn clear_search(&mut self) {
         self.search_open=false;self.search.clear();self.search_hits.clear();self.search_submitted=false;self.search_error=None;
     }
@@ -424,6 +514,7 @@ impl Desktop {
             && self.composer.is_some()
             && self.selected.is_some()
             && !self.show_settings
+            && self.rename_review.is_none()
             && !self.draft.trim().is_empty()
             && self.draft.len() <= MAX_PROMPT_BYTES
             && !self
@@ -876,6 +967,7 @@ impl Desktop {
                 );
             }
         });
+        if self.selected.is_some(){self.rename_ui(ui,p);}
         if let Some(err) = &self.notice {
             ui.label(RichText::new(err).color(p.muted));
         }
@@ -1345,6 +1437,7 @@ impl Desktop {
 }
 impl Drop for Desktop {
     fn drop(&mut self) {
+        self.clear_rename();
         self.clear_search();
         self.approvals.cancel_all();
         if let Some(turn) = &self.pending {
@@ -1741,6 +1834,47 @@ skills:
         assert!(app.last_layout.search_visible);assert_eq!(app.last_layout.search_results.len(),1);
         let another=tempfile::tempdir().unwrap();initialize_http_db(another.path()).unwrap();create_http_session(another.path(),"native-hit","Other profile",None).unwrap();
         app.set_store(Store::new(another.path().to_path_buf()));assert!(!app.search_open);assert!(app.search_hits.is_empty()&&app.search.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn actual_native_rename_click_saves_title_and_keeps_draft_dock_overlay() {
+        use nero_agent::session_scope::snapshot_http_session;
+        let home=tempfile::tempdir().unwrap();let store=Store::new(home.path().to_path_buf());store.create_empty().unwrap();
+        let persistence=nero_agent::session_persistence::SessionPersistence::new(home.path());
+        persistence.persist_session("rename-owned",&[nero_core::Message::assistant("Saved answer")],None,Some("http"),Some("Original title"),None).unwrap();
+        let before=snapshot_http_session(home.path(),"rename-owned").unwrap();
+        let mut app=Desktop::from_store(store);app.select("rename-owned");let preview=app.messages[0].id;app.open_preview(preview);app.draft="Keep unsent draft".into();
+        let ctx=Context::default();
+        fn frame(ctx:&Context,app:&mut Desktop,events:Vec<egui::Event>){
+            let out=ctx.run(egui::RawInput{screen_rect:Some(Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(1600.,900.))),events,..Default::default()},|ctx|app.paint(ctx));
+            assert!(!out.shapes.is_empty());
+        }
+        fn click(ctx:&Context,app:&mut Desktop,pos:egui::Pos2){
+            frame(ctx,app,vec![egui::Event::PointerMoved(pos)]);
+            frame(ctx,app,vec![egui::Event::PointerButton{pos,button:egui::PointerButton::Primary,pressed:true,modifiers:egui::Modifiers::default()}]);
+            frame(ctx,app,vec![egui::Event::PointerButton{pos,button:egui::PointerButton::Primary,pressed:false,modifiers:egui::Modifiers::default()}]);
+        }
+        frame(&ctx,&mut app,vec![]);assert!(!app.last_layout.rename_visible);
+        let button=app.last_layout.rename_button.unwrap().center();click(&ctx,&mut app,button);
+        frame(&ctx,&mut app,vec![]);assert!(app.last_layout.rename_visible);assert_eq!(app.rename_draft,"Original title");
+        assert_eq!(snapshot_http_session(home.path(),"rename-owned").unwrap().revision,before.revision);
+        app.rename_draft="Renamed fixture".into();app.overlay_open=true;
+        frame(&ctx,&mut app,vec![]);let geometry=app.last_layout.clone();
+        let save=app.last_layout.rename_save.unwrap().center();click(&ctx,&mut app,save);
+        frame(&ctx,&mut app,vec![]);
+        assert_eq!(app.selected.as_ref().unwrap().title,"Renamed fixture");
+        assert_eq!(app.draft,"Keep unsent draft");assert_eq!(app.tabs.open,vec![preview]);assert!(app.overlay_open);
+        assert_eq!(app.last_layout.chat,geometry.chat);assert_eq!(app.last_layout.dock,geometry.dock);
+        let after=snapshot_http_session(home.path(),"rename-owned").unwrap();
+        assert_eq!(after.title.as_deref(),Some("Renamed fixture"));assert_eq!(after.messages[0].id,before.messages[0].id);assert_eq!(after.messages[0].created_at,before.messages[0].created_at);assert_eq!(after.messages[0].content,before.messages[0].content);
+        app.open_rename();app.rename_draft="Cancelled title".into();frame(&ctx,&mut app,vec![]);
+        frame(&ctx,&mut app,vec![egui::Event::Key{key:egui::Key::Escape,physical_key:None,pressed:true,repeat:false,modifiers:egui::Modifiers::default()}]);
+        assert!(app.rename_review.is_none());assert_eq!(snapshot_http_session(home.path(),"rename-owned").unwrap().title.as_deref(),Some("Renamed fixture"));
+        app.open_rename();app.rename_draft="Wrong profile".into();
+        let new_home=tempfile::tempdir().unwrap();let new_store=Store::new(new_home.path().to_path_buf());new_store.create_empty().unwrap();
+        app.set_store(new_store);assert!(app.rename_review.is_none()&&app.rename_draft.is_empty());
+        assert_eq!(snapshot_http_session(home.path(),"rename-owned").unwrap().title.as_deref(),Some("Renamed fixture"));
     }
 
     #[test]

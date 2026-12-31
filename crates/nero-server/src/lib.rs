@@ -15,6 +15,7 @@ mod native_files;
 pub mod native_tasks;
 pub mod native_settings;
 pub mod native_search;
+pub mod native_rename;
 mod security;
 
 pub use security::parse_allowed_ips;
@@ -64,6 +65,7 @@ pub struct HttpServerState {
     agent_service: Arc<dyn nero_core::traits::AgentService>,
     pub(crate) native_files: Arc<std::sync::Mutex<native_files::Flow>>,
     pub(crate) native_tasks: Arc<std::sync::Mutex<native_tasks::Flow>>,
+    pub(crate) native_rename: Arc<std::sync::Mutex<native_rename::Flow>>,
     pub(crate) native_approvals: Arc<nero_agent::approval_broker::ApprovalBroker>,
 }
 
@@ -127,6 +129,7 @@ impl HttpServerState {
             agent_service,
             native_files: Arc::new(std::sync::Mutex::new(native_files::Flow::default())),
             native_tasks: Arc::new(std::sync::Mutex::new(native_tasks::Flow::default())),
+            native_rename: Arc::new(std::sync::Mutex::new(native_rename::Flow::default())),
             native_approvals: Arc::new(nero_agent::approval_broker::ApprovalBroker::default()),
         })
     }
@@ -173,6 +176,7 @@ impl HttpServerState {
             agent_service,
             native_files: Arc::new(std::sync::Mutex::new(native_files::Flow::default())),
             native_tasks: Arc::new(std::sync::Mutex::new(native_tasks::Flow::default())),
+            native_rename: Arc::new(std::sync::Mutex::new(native_rename::Flow::default())),
             native_approvals: Arc::new(nero_agent::approval_broker::ApprovalBroker::default()),
         })
     }

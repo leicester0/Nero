@@ -36,6 +36,10 @@ pub trait SkillStore: Send + Sync {
         Err(SkillError::GuardViolation("Reviewed patch transaction unsupported".into()))
     }
 
+    /// Reviewed metadata-only local portability assessment. No activation, installation or runtime verification.
+    async fn skill_compatibility_summary(&self,_skill:&Skill,_skill_revision:&str)->Result<serde_json::Value,SkillError>{
+        Err(SkillError::GuardViolation("Reviewed skill compatibility summary unavailable".into()))
+    }
     async fn list_supporting_text(&self,_skill:&Skill,_skill_revision:&str)->Result<Vec<String>,SkillError>{
         Err(SkillError::GuardViolation("Reviewed skill supporting text unavailable".into()))
     }
@@ -47,6 +51,13 @@ pub trait SkillStore: Send + Sync {
     }
     async fn create_supporting_text(&self,_skill:&Skill,_skill_revision:&str,_file_path:&str,_snapshot:&str,_content:&str)->Result<(),SkillError>{
         Err(SkillError::GuardViolation("Reviewed supporting text creation unavailable".into()))
+    }
+    async fn review_supporting_quarantine(&self,_skill:&Skill,_skill_revision:&str,_file_path:&str,_content_revision:&str)->Result<String,SkillError>{
+        Err(SkillError::GuardViolation("Reviewed supporting text quarantine unavailable".into()))
+    }
+    /// Quarantine one exact reviewed text file without deleting its bytes.
+    async fn quarantine_supporting_text(&self,_skill:&Skill,_skill_revision:&str,_file_path:&str,_revision:&str,_content_revision:&str)->Result<String,SkillError>{
+        Err(SkillError::GuardViolation("Reviewed supporting text quarantine unavailable".into()))
     }
     async fn replace_supporting_text(&self,_skill:&Skill,_skill_revision:&str,_file_path:&str,_revision:&str,_content:&str)->Result<(),SkillError>{
         Err(SkillError::GuardViolation("Reviewed skill supporting text unavailable".into()))
@@ -471,6 +482,10 @@ impl SkillStore for FileSkillStore {
         {let _=(revision,body);Err(SkillError::GuardViolation("Reviewed skill patch unavailable on this platform".into()))}
     }
 
+    async fn skill_compatibility_summary(&self,skill:&Skill,revision:&str)->Result<serde_json::Value,SkillError>{
+        #[cfg(unix)] {self.supporting_compatibility(skill,revision).await}
+        #[cfg(not(unix))] {let _=(skill,revision);Err(SkillError::GuardViolation("Reviewed skill compatibility summary unavailable".into()))}
+    }
     async fn list_supporting_text(&self,skill:&Skill,revision:&str)->Result<Vec<String>,SkillError>{
         #[cfg(unix)] {self.supporting_list(skill,revision).await}
         #[cfg(not(unix))] {let _=(skill,revision);Err(SkillError::GuardViolation("Reviewed skill supporting text unavailable".into()))}
@@ -486,6 +501,14 @@ impl SkillStore for FileSkillStore {
     async fn create_supporting_text(&self,skill:&Skill,revision:&str,path:&str,snapshot:&str,content:&str)->Result<(),SkillError>{
         #[cfg(unix)] {self.supporting_create(skill,revision,path,snapshot,content).await}
         #[cfg(not(unix))] {let _=(skill,revision,path,snapshot,content);Err(SkillError::GuardViolation("Reviewed supporting text creation unavailable".into()))}
+    }
+    async fn review_supporting_quarantine(&self,skill:&Skill,skill_revision:&str,path:&str,content_revision:&str)->Result<String,SkillError>{
+        #[cfg(any(target_os="linux",target_os="macos"))] {self.supporting_quarantine_review(skill,skill_revision,path,content_revision).await}
+        #[cfg(not(any(target_os="linux",target_os="macos")))] {let _=(skill,skill_revision,path,content_revision);Err(SkillError::GuardViolation("Atomic no-clobber supporting quarantine unavailable".into()))}
+    }
+    async fn quarantine_supporting_text(&self,skill:&Skill,skill_revision:&str,path:&str,revision:&str,content_revision:&str)->Result<String,SkillError>{
+        #[cfg(any(target_os="linux",target_os="macos"))] {self.supporting_quarantine(skill,skill_revision,path,revision,content_revision).await}
+        #[cfg(not(any(target_os="linux",target_os="macos")))] {let _=(skill,skill_revision,path,revision,content_revision);Err(SkillError::GuardViolation("Atomic no-clobber supporting quarantine unavailable".into()))}
     }
     async fn replace_supporting_text(&self,skill:&Skill,skill_revision:&str,path:&str,revision:&str,content:&str)->Result<(),SkillError>{
         #[cfg(unix)] {self.supporting_replace(skill,skill_revision,path,revision,content).await}

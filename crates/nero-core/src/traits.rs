@@ -195,6 +195,10 @@ pub trait SkillProvider: Send + Sync {
 
     /// Explicit host-reviewed local text attachments. Unsupported providers
     /// refuse; do not emulate with arbitrary filesystem tools.
+    /// Reviewed metadata-only local portability assessment. No activation, installation or runtime verification.
+    async fn skill_compatibility_summary(&self,_name:&str)->Result<serde_json::Value,AgentError>{
+        Err(AgentError::Config("Reviewed skill compatibility summary unavailable".into()))
+    }
     async fn list_supporting_text(&self,_name:&str)->Result<Vec<String>,AgentError>{
         Err(AgentError::Config("Reviewed skill supporting text unavailable".into()))
     }
@@ -206,6 +210,13 @@ pub trait SkillProvider: Send + Sync {
     }
     async fn create_supporting_text(&self,_name:&str,_file_path:&str,_token:&str,_content:&str)->Result<(),AgentError>{
         Err(AgentError::Config("Reviewed supporting text creation unavailable".into()))
+    }
+    async fn review_supporting_quarantine(&self,_name:&str,_file_path:&str)->Result<String,AgentError>{
+        Err(AgentError::Config("Reviewed supporting text quarantine unavailable".into()))
+    }
+    /// Quarantine one exact reviewed text file without deleting its bytes.
+    async fn quarantine_supporting_text(&self,_name:&str,_file_path:&str,_revision:&str)->Result<String,AgentError>{
+        Err(AgentError::Config("Reviewed supporting text quarantine unavailable".into()))
     }
     async fn replace_supporting_text(&self,_name:&str,_file_path:&str,_revision:&str,_content:&str)->Result<(),AgentError>{
         Err(AgentError::Config("Reviewed skill supporting text unavailable".into()))

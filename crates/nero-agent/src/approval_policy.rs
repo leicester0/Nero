@@ -207,11 +207,12 @@ mod tests {
     fn reviewed_supporting_text_requires_host_grant_for_list_read_write() {
         let mut policy=ApprovalConfig::default();policy.tools.insert("*".into(),"allow".into());
         assert_eq!(decide(Some(&policy),"skill_view",&json!({"name":"allowed"})),Ok(PolicyVerb::Allow));
-        for args in [json!({"name":"allowed","list_files":true}),json!({"name":"allowed","file_path":"references/a.md"}),json!({"name":"allowed","file_path":"references/new.md","review_absent":true})]{
+        for args in [json!({"name":"allowed","list_files":true}),json!({"name":"allowed","file_path":"references/a.md"}),json!({"name":"allowed","file_path":"references/new.md","review_absent":true}),json!({"name":"allowed","file_path":"references/new.md","review_quarantine":true}),json!({"name":"allowed","compatibility_summary":true})]{
             assert_eq!(decide(Some(&policy),"skill_view",&args),Ok(PolicyVerb::Ask));
         }
         assert_eq!(decide(Some(&policy),"skill_manage",&json!({"action":"write_file","name":"allowed","file_path":"references/a.md"})),Ok(PolicyVerb::Ask));
         assert_eq!(decide(Some(&policy),"skill_manage",&json!({"action":"create_file","name":"allowed","file_path":"references/new.md","review_token":"fixture"})),Ok(PolicyVerb::Ask));
+        assert_eq!(decide(Some(&policy),"skill_manage",&json!({"action":"quarantine_file","name":"allowed","file_path":"references/new.md","expected_revision":"fixture"})),Ok(PolicyVerb::Ask));
     }
 
     #[test]

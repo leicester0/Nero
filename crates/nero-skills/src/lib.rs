@@ -8,6 +8,7 @@
 mod guard;
 mod patch;
 mod support_path;
+mod compatibility;
 mod hub;
 mod skill;
 mod store;

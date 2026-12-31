@@ -29,6 +29,7 @@ pub fn router() -> Router<HttpServerState> {
         .route("/native/chat/{session_id}", get(chat))
         .route("/native/chat/{session_id}/settings", get(chat_settings))
         .route("/native/chat/{session_id}/send", post(send_chat))
+        .route("/native/chat/{session_id}/rename", post(rename_chat))
         .route("/native/chat/{session_id}/approval", post(decide_approval))
         .route("/native/chat/{session_id}/files/choose", post(choose_files))
         .route("/native/chat/{session_id}/files/review", post(review_files))
@@ -157,6 +158,7 @@ fn summary(state: &HttpServerState) -> ProfileSummary {
             .is_some_and(|s| !s.trim().is_empty()),
         scheduler_connected: state.cron_scheduler.is_some(),
         effective: None,
+        rename: None,
     }
 }
 
@@ -169,6 +171,7 @@ fn clear_tasks(state:&HttpServerState) {
 fn clear_panels(state:&HttpServerState) {
     clear_files(state);
     clear_tasks(state);
+    if let Ok(mut flow)=state.native_rename.lock(){flow.clear();}
 }
 async fn overview(State(state): State<HttpServerState>) -> Result<Html<String>, StatusCode> {
     clear_panels(&state);
@@ -313,6 +316,7 @@ fn render_chat_page(
     let files = match files { Some(view)=>view, None=>state.native_files.lock().map_err(|_|StatusCode::SERVICE_UNAVAILABLE)?.begin(native_files::Scope::from_selected(state,session_id.clone(),requested.clone(),active).map_err(|_|StatusCode::CONFLICT)?), };
     let tasks=match tasks { Some(view)=>view,None=>state.native_tasks.lock().map_err(|_|StatusCode::SERVICE_UNAVAILABLE)?.begin(&state.nero_home,&session_id,requested.clone(),active).map_err(|_|StatusCode::CONFLICT)? };
     let mut data=summary(state);
+    if review.is_none(){data.rename=Some(state.native_rename.lock().map_err(|_|StatusCode::SERVICE_UNAVAILABLE)?.begin(&state.nero_home,&session_id,&snapshot).map_err(scope_status)?);}else if let Ok(mut flow)=state.native_rename.lock(){flow.clear();}
     if show_settings {
         data.effective=Some(NativeSettings::load_web(&state.nero_home,&state.config));
         let current=snapshot_http_session(&state.nero_home,&session_id).map_err(scope_status)?;
@@ -330,6 +334,25 @@ fn render_chat_page(
         Some(&files),
         Some(&tasks),
     )))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RenameForm{rename_ticket:String,title:String,tabs:Option<String>,active:Option<i64>}
+async fn rename_chat(State(state):State<HttpServerState>,Path(session):Path<String>,Form(form):Form<RenameForm>)->Response{
+    clear_files(&state);clear_tasks(&state);
+    if !view::valid_session_id(&session){clear_panels(&state);return (StatusCode::BAD_REQUEST,"Rename scope not accepted.").into_response();}
+    if state.native_approvals.review(&state.nero_home,&session).is_some(){clear_panels(&state);return (StatusCode::CONFLICT,"Resolve pending review before renaming.").into_response();}
+    let query=ChatQuery{tabs:form.tabs,active:form.active};
+    let requested=match requested_tabs(&query){Ok(ids)=>ids,Err(status)=>{clear_panels(&state);return(status,"Preview state was not accepted.").into_response();}};
+    let result=state.native_rename.lock().map_err(|_|ScopeError::Unavailable).and_then(|mut flow|flow.confirm(&state.nero_home,&session,&form.rename_ticket,&form.title));
+    match result{
+        Ok(snapshot)=>{
+            let href=view::PreviewTabs::resolve(&native_chat::visible(&snapshot),&requested,query.active).href(&session);
+            Redirect::to(&href).into_response()
+        }
+        Err(err)=>(scope_status(err),"Rename expired, changed or was not accepted. No title change was saved. Reopen the conversation.").into_response(),
+    }
 }
 
 #[derive(Deserialize)]

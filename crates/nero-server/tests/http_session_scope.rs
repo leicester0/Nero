@@ -217,6 +217,77 @@ async fn actual_rename_and_delete_are_scoped_and_transactional_and_preserve_hist
 }
 
 #[tokio::test]
+async fn legacy_rename_refuses_live_native_turn_and_preserves_exact_revision() {
+    let (_tmp, home, app) = app().await;
+    seed(&home);
+    let before = snapshot_http_session(&home, "owned").unwrap();
+    {
+        let (conn, _) = open_existing_http_db(&home, true).unwrap();
+        conn.execute("CREATE TABLE nero_native_turn_claims(session_id TEXT PRIMARY KEY,claim_id TEXT NOT NULL,expires_at INTEGER NOT NULL)", []).unwrap();
+        conn.execute(
+            "INSERT INTO nero_native_turn_claims VALUES ('owned','synthetic-active',?1)",
+            params![chrono::Utc::now().timestamp() + 60],
+        )
+        .unwrap();
+    }
+    let (status, body) = request(
+        &app,
+        "POST",
+        "/v1/sessions/owned",
+        Some(json!({"title":"must not change"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["error"], "Session changed; please retry");
+    let unchanged = snapshot_http_session(&home, "owned").unwrap();
+    // Revision covers original metadata, timestamps and all stored messages.
+    assert_eq!(unchanged.revision, before.revision);
+    assert_eq!(unchanged.title, before.title);
+    {
+        let (conn, _) = open_existing_http_db(&home, true).unwrap();
+        conn.execute(
+            "UPDATE nero_native_turn_claims SET expires_at=0 WHERE session_id='owned'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO nero_native_turn_claims VALUES ('foreign','synthetic-other',?1)",
+            params![chrono::Utc::now().timestamp() + 60],
+        )
+        .unwrap();
+    }
+    // Expired claim and another session's live claim do not block owner rename.
+    let (status, _) = request(
+        &app,
+        "POST",
+        "/v1/sessions/owned",
+        Some(json!({"title":"idle owner title"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let after = snapshot_http_session(&home, "owned").unwrap();
+    assert_eq!(after.title.as_deref(), Some("idle owner title"));
+    for (x, y) in before.messages.iter().zip(after.messages.iter()) {
+        assert_eq!(x.id, y.id);
+        assert_eq!(x.role, y.role);
+        assert_eq!(x.content, y.content);
+        assert_eq!(x.created_at, y.created_at);
+        assert_eq!(x.tool_call_id, y.tool_call_id);
+        assert_eq!(x.tool_calls, y.tool_calls);
+    }
+    assert_eq!(before.messages.len(), after.messages.len());
+    let (conn, _) = open_existing_http_db(&home, false).unwrap();
+    let updated: String = conn
+        .query_row(
+            "SELECT updated_at FROM sessions WHERE id='owned'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(updated, "2020-01-01T00:00:01Z");
+}
+
+#[tokio::test]
 async fn unavailable_or_symlink_db_returns_service_unavailable_and_does_not_recreate() {
     let (_tmp, home, app) = app().await;
     seed(&home);

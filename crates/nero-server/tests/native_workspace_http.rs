@@ -344,13 +344,13 @@ mod native_send {
         assert!(html.contains("Text-only mode"));
         assert!(html.contains("custom:local-fixture"));
         assert!(!html.contains("synthetic-not-a-secret"));
-        let token = html
-            .split("name=\"ticket\" value=\"")
-            .nth(1)
-            .unwrap()
-            .split('"')
-            .next()
-            .unwrap();
+        let marker=format!("/native/chat/{id}/send\"><input type=\"hidden\" name=\"ticket\" value=\"");
+        assert_eq!(html.matches(&marker).count(),1);
+        let token = html.split_once(&marker).unwrap().1.split('"').next().unwrap();
+        let rename_marker="/rename\"><input type=\"hidden\" name=\"rename_ticket\" value=\"";
+        let rename_token=html.split_once(rename_marker).unwrap().1.split('"').next().unwrap();
+        assert!(uuid::Uuid::parse_str(rename_token).is_ok());
+        assert_ne!(token,rename_token);
         assert!(uuid::Uuid::parse_str(token).is_ok());
         token.into()
     }
@@ -981,4 +981,51 @@ async fn native_search_explicit_bounded_title_only_results_and_old_session_navig
     let (status,html)=body(&app,get("/native/chat/old-target")).await;assert_eq!(status,StatusCode::OK);
     assert!(html.contains(r#"href="/native/chat/old-target" aria-label="Distinct old title" title="Distinct old title" aria-current="page""#));
     assert!(!html.contains("SECRET_SEARCH"));
+}
+
+#[tokio::test]
+async fn native_rename_title_only_explicit_scoped_and_preserves_preview(){
+    use nero_agent::session_scope::{snapshot_http_session,open_existing_http_db,rename_http_session};
+    let (_home,app,state,first,_,_)=fixture().await;
+    let before=snapshot_http_session(&state.nero_home,"native-one").unwrap();
+    let conn=open_existing_http_db(&state.nero_home,false).unwrap().0;
+    let metadata=||conn.query_row("SELECT model,platform,created_at,updated_at,message_count,system_prompt FROM sessions WHERE id='native-one'",[],|r|Ok((r.get::<_,Option<String>>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,i64>(4)?,r.get::<_,Option<String>>(5)?))).unwrap();
+    let original=metadata();let path=format!("/native/chat/native-one?tabs={first}&active={first}");
+    fn token(html:&str)->String{
+        let marker="/rename\"><input type=\"hidden\" name=\"rename_ticket\" value=\"";
+        let start=html.find(marker).unwrap()+marker.len();html[start..].split('"').next().unwrap().into()
+    }
+    let form=|id:&str,ticket:&str,title:&str,origin:&str,extra:&str|Request::builder().method("POST").uri(format!("/native/chat/{id}/rename"))
+        .header(header::HOST,"127.0.0.1:8080").header(header::ORIGIN,origin).header(header::CONTENT_TYPE,"application/x-www-form-urlencoded")
+        .extension(ConnectInfo("127.0.0.1:54321".parse::<SocketAddr>().unwrap()))
+        .body(Body::from(format!("rename_ticket={ticket}&title={title}&tabs={first}&active={first}{extra}"))).unwrap();
+    const ORIGIN:&str="http://127.0.0.1:8080";
+    let (_,html)=body(&app,get(&path)).await;let ticket=token(&html);
+    assert!(html.contains("<summary>Rename conversation</summary>")&&html.contains("value=\"Visible &lt;one&gt;\""));assert!(!html.contains("Delete conversation"));
+    assert_eq!(snapshot_http_session(&state.nero_home,"native-one").unwrap().revision,before.revision);
+    assert_eq!(body(&app,form("native-one",&ticket,"Rejected","https://other.invalid","")).await.0,StatusCode::FORBIDDEN);
+    assert!(body(&app,form("native-one",&ticket,"Rejected",ORIGIN,"&scope=forged")).await.0.is_client_error());
+    let wrong_field=Request::builder().method("POST").uri("/native/chat/native-one/rename")
+        .header(header::HOST,"127.0.0.1:8080").header(header::ORIGIN,ORIGIN).header(header::CONTENT_TYPE,"application/x-www-form-urlencoded")
+        .extension(ConnectInfo("127.0.0.1:54321".parse::<SocketAddr>().unwrap()))
+        .body(Body::from(format!("ticket={ticket}&title=Rejected"))).unwrap();
+    assert!(body(&app,wrong_field).await.0.is_client_error());
+    let r=app.clone().oneshot(form("native-one",&ticket,"New%20%3Ctitle%3E",ORIGIN,"")).await.unwrap();
+    assert_eq!(r.status(),StatusCode::SEE_OTHER);assert_eq!(r.headers()[header::LOCATION].to_str().unwrap(),path);
+    let after=snapshot_http_session(&state.nero_home,"native-one").unwrap();assert_eq!(after.title.as_deref(),Some("New <title>"));assert_eq!(metadata(),original);
+    assert_eq!(before.messages.len(),after.messages.len());for(a,b)in before.messages.iter().zip(after.messages.iter()){assert_eq!((&a.id,&a.role,&a.content,&a.tool_call_id,&a.tool_calls,&a.created_at),(&b.id,&b.role,&b.content,&b.tool_call_id,&b.tool_calls,&b.created_at));}
+    assert_eq!(body(&app,form("native-one",&ticket,"Replay",ORIGIN,"")).await.0,StatusCode::CONFLICT);
+    let (_,html)=body(&app,get(&path)).await;assert!(html.contains("New &lt;title&gt;")&&html.contains("artifact-dock"));let ticket=token(&html);
+    assert_eq!(body(&app,form("foreign-cli",&ticket,"Forbidden",ORIGIN,"")).await.0,StatusCode::CONFLICT);
+    let (_,html)=body(&app,get(&path)).await;let ticket=token(&html);
+    rename_http_session(&state.nero_home,"native-one","Concurrent rename").unwrap();
+    assert_eq!(body(&app,form("native-one",&ticket,"Stale",ORIGIN,"")).await.0,StatusCode::CONFLICT);
+    let (_,html)=body(&app,get(&path)).await;let ticket=token(&html);
+    assert_eq!(body(&app,form("native-one",&ticket,"bad%0Atitle",ORIGIN,"")).await.0,StatusCode::BAD_REQUEST);
+    let (_,html)=body(&app,get(&path)).await;let ticket=token(&html);
+    let _=body(&app,get("/native/chat/native-two")).await;
+    assert_eq!(body(&app,form("native-one",&ticket,"Wrong%20view",ORIGIN,"")).await.0,StatusCode::CONFLICT);
+    assert_eq!(snapshot_http_session(&state.nero_home,"native-one").unwrap().title.as_deref(),Some("Concurrent rename"));
+    assert_eq!(metadata(),original);
+    let foreign:String=conn.query_row("SELECT title FROM sessions WHERE id='foreign-cli'",[],|r|r.get(0)).unwrap();assert_eq!(foreign,"Not a native conversation");
 }

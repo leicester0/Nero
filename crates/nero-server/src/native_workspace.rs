@@ -5,6 +5,7 @@ use nero_agent::approval_broker::ApprovalReview;
 use nero_config::project_registry::{ProjectEntry,ProjectEntryKind};
 use crate::native_tasks::TaskView;
 use crate::native_settings::NativeSettings;
+use crate::native_rename::RenameFormView;
 use std::fmt::Write;
 
 pub const THEME: &str = include_str!("native_theme.css");
@@ -328,6 +329,7 @@ pub struct ProfileSummary {
     pub model_configured: bool,
     pub scheduler_connected: bool,
     pub effective: Option<NativeSettings>,
+    pub(crate) rename:Option<RenameFormView>,
 }
 
 fn summary(summary: &ProfileSummary) -> String {
@@ -588,11 +590,17 @@ pub(crate) fn render_chat_with_panels(
         r#"<main id="main-content" class="chat-view"><div class="topline chat-identity"><div class="chat-identity-center"><span class="chat-avatar" aria-hidden="true">N</span><strong>Nero</strong></div><span class="local-badge">Local profile</span></div>"#,
     );
     content.push_str(&overlay(data,&selected.id,&tabs,files,tasks));
-    let _ = write!(
-        content,
-        r#"<h1>{}</h1><p class="muted">Latest 50 visible messages</p><div class="chat-stream">"#,
-        escape(&selected.title)
-    );
+    let _=write!(content,r#"<h1>{}</h1>"#,escape(&selected.title));
+    if let Some(rename)=&data.rename{
+        let _=write!(content,r#"<details class="native-rename"><summary>Rename conversation</summary><form method="post" action="/native/chat/{}/rename"><input type="hidden" name="rename_ticket" value="{}"><label for="rename-title">New title</label><input id="rename-title" name="title" value="{}" maxlength="100" required>"#,escape(&selected.id),escape(&rename.ticket),escape(&rename.initial_title));
+        if !tabs.open.is_empty(){
+            let ids=tabs.open.iter().map(i64::to_string).collect::<Vec<_>>().join(",");
+            let _=write!(content,r#"<input type="hidden" name="tabs" value="{}">"#,escape(&ids));
+            if let Some(active)=tabs.active{let _=write!(content,r#"<input type="hidden" name="active" value="{active}">"#);}
+        }
+        let _=write!(content,r#"<button type="submit">Save title</button><a href="{}">Cancel</a></form><p class="muted">Title only · messages and timestamps remain unchanged. Review expires in 2 minutes.</p></details>"#,escape(&tabs.href(&selected.id)));
+    }
+    content.push_str(r#"<p class="muted">Latest 50 visible messages</p><div class="chat-stream">"#);
     for msg in messages.iter() {
         let role = if msg.assistant { "assistant" } else { "user" };
         let who = if msg.assistant { "Nero" } else { "You" };

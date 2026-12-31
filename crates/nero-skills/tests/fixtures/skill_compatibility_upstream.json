@@ -1,0 +1,368 @@
+{
+  "upstream_commit": "fc21b1988dfb20325014cc473c25430d595da5c1",
+  "skills_tool_sha256": "3422da1f0d0969fb376e30fda4b683b561e7de38e8bad735d8a52d01cf7b3efb",
+  "upstream_link_groups": [
+    [
+      "references",
+      [
+        "*.md"
+      ],
+      false,
+      false
+    ],
+    [
+      "templates",
+      [
+        "*.md",
+        "*.py",
+        "*.yaml",
+        "*.yml",
+        "*.json",
+        "*.tex",
+        "*.sh"
+      ],
+      true,
+      false
+    ],
+    [
+      "assets",
+      [
+        "*"
+      ],
+      true,
+      true
+    ],
+    [
+      "scripts",
+      [
+        "*.py",
+        "*.sh",
+        "*.bash",
+        "*.js",
+        "*.ts",
+        "*.rb"
+      ],
+      false,
+      false
+    ]
+  ],
+  "cases": [
+    {
+      "source_public_skill": "email/himalaya",
+      "source_sha256": "669c4fb04dde7b3a3a9313659f00ca81f423846088f02760dc96306c97ce04c2",
+      "sanitized_header": "---\nauthor: synthetic\ndescription: synthetic\nlicense: synthetic\nmetadata:\n  hermes:\n    homepage: synthetic\n    tags:\n    - synthetic\nname: synthetic\nplatforms:\n- synthetic\nprerequisites:\n  commands:\n  - synthetic\nversion: synthetic\n---\n",
+      "expected_fields": [
+        "platforms",
+        "prerequisites",
+        "unreviewed_metadata"
+      ],
+      "examples": [
+        {
+          "relative_example": "references/configuration.md",
+          "executable": false,
+          "bytes": 5906,
+          "expected": "TextReference"
+        },
+        {
+          "relative_example": "references/message-composition.md",
+          "executable": false,
+          "bytes": 3799,
+          "expected": "TextReference"
+        }
+      ]
+    },
+    {
+      "source_public_skill": "apple/apple-notes",
+      "source_sha256": "1ba042cb17e3aca06a68415526e926ada464bf873c8592c3326125cd72cb397f",
+      "sanitized_header": "---\nauthor: synthetic\ndescription: synthetic\nlicense: synthetic\nmetadata:\n  hermes:\n    related_skills:\n    - synthetic\n    tags:\n    - synthetic\nname: synthetic\nplatforms:\n- synthetic\nprerequisites:\n  commands:\n  - synthetic\nversion: synthetic\n---\n",
+      "expected_fields": [
+        "platforms",
+        "prerequisites",
+        "unreviewed_metadata"
+      ],
+      "examples": []
+    },
+    {
+      "source_public_skill": "productivity/teams-meeting-pipeline",
+      "source_sha256": "2bb51b45d68d81eac5f7f267d2d987d5210edf171da167e13f220d201c329a67",
+      "sanitized_header": "---\nauthor: synthetic\ndescription: synthetic\nlicense: synthetic\nmetadata:\n  hermes:\n    related_docs:\n    - synthetic\n    session_platforms:\n    - synthetic\n    tags:\n    - synthetic\nname: synthetic\nplatforms:\n- synthetic\nprerequisites:\n  commands:\n  - synthetic\n  env_vars:\n  - synthetic\nversion: synthetic\n---\n",
+      "expected_fields": [
+        "platforms",
+        "prerequisites",
+        "session_platforms",
+        "unreviewed_metadata"
+      ],
+      "examples": []
+    },
+    {
+      "source_public_skill": "software-development/github",
+      "source_sha256": "9d70e7c842fe7db75b5a50526552a69862f5bcfc1e59aa93785241649a09d5a3",
+      "sanitized_header": "---\nauthor: synthetic\ndescription: synthetic\nlicense: synthetic\nmetadata:\n  hermes:\n    category: synthetic\n    related_skills:\n    - synthetic\n    tags:\n    - synthetic\nname: synthetic\nplatforms:\n- synthetic\nversion: synthetic\n---\n",
+      "expected_fields": [
+        "platforms",
+        "unreviewed_metadata"
+      ],
+      "examples": [
+        {
+          "relative_example": "references/auth.md",
+          "executable": false,
+          "bytes": 11790,
+          "expected": "Other"
+        },
+        {
+          "relative_example": "references/ci-troubleshooting.md",
+          "executable": false,
+          "bytes": 4936,
+          "expected": "TextReference"
+        },
+        {
+          "relative_example": "references/code-review.md",
+          "executable": false,
+          "bytes": 13343,
+          "expected": "TextReference"
+        },
+        {
+          "relative_example": "references/conventional-commits.md",
+          "executable": false,
+          "bytes": 2417,
+          "expected": "TextReference"
+        },
+        {
+          "relative_example": "references/github-api-cheatsheet.md",
+          "executable": false,
+          "bytes": 6101,
+          "expected": "TextReference"
+        },
+        {
+          "relative_example": "references/issue-to-pr.md",
+          "executable": false,
+          "bytes": 5645,
+          "expected": "TextReference"
+        },
+        {
+          "relative_example": "references/issues.md",
+          "executable": false,
+          "bytes": 9020,
+          "expected": "TextReference"
+        },
+        {
+          "relative_example": "references/pr-workflow.md",
+          "executable": false,
+          "bytes": 9878,
+          "expected": "TextReference"
+        },
+        {
+          "relative_example": "references/repo-management.md",
+          "executable": false,
+          "bytes": 13455,
+          "expected": "TextReference"
+        },
+        {
+          "relative_example": "references/review-output-template.md",
+          "executable": false,
+          "bytes": 2465,
+          "expected": "TextReference"
+        },
+        {
+          "relative_example": "templates/bug-report.md",
+          "executable": false,
+          "bytes": 469,
+          "expected": "TextTemplate"
+        },
+        {
+          "relative_example": "templates/feature-request.md",
+          "executable": false,
+          "bytes": 598,
+          "expected": "TextTemplate"
+        }
+      ]
+    },
+    {
+      "source_public_skill": "creative/architecture-diagram",
+      "source_sha256": "0e7e2736aafe052e409c2ad27863d51ef3007c116711e584033787ccb5d99d3f",
+      "sanitized_header": "---\nauthor: synthetic\ndependencies: []\ndescription: synthetic\nlicense: synthetic\nmetadata:\n  hermes:\n    related_skills:\n    - synthetic\n    tags:\n    - synthetic\nname: synthetic\nplatforms:\n- synthetic\nversion: synthetic\n---\n",
+      "expected_fields": [
+        "dependencies",
+        "platforms",
+        "unreviewed_metadata"
+      ],
+      "examples": []
+    },
+    {
+      "source_public_skill": "productivity/microsoft-office",
+      "source_sha256": "aaee021de7fb0afc3601de90c48930aba2960b9a6f588f9efd71a9c8ed02e892",
+      "sanitized_header": "---\nauthor: synthetic\ndescription: synthetic\nlicense: synthetic\nmetadata:\n  hermes:\n    category: synthetic\n    related_skills:\n    - synthetic\n    tags:\n    - synthetic\nname: synthetic\nplatforms:\n- synthetic\nversion: synthetic\n---\n",
+      "expected_fields": [
+        "platforms",
+        "unreviewed_metadata"
+      ],
+      "examples": [
+        {
+          "relative_example": "references/excel.md",
+          "executable": false,
+          "bytes": 8818,
+          "expected": "TextReference"
+        },
+        {
+          "relative_example": "references/powerpoint.md",
+          "executable": false,
+          "bytes": 9569,
+          "expected": "TextReference"
+        },
+        {
+          "relative_example": "references/research-handoff.md",
+          "executable": false,
+          "bytes": 2604,
+          "expected": "TextReference"
+        },
+        {
+          "relative_example": "references/restructuring.md",
+          "executable": false,
+          "bytes": 3799,
+          "expected": "TextReference"
+        },
+        {
+          "relative_example": "references/revisions-and-comments.md",
+          "executable": false,
+          "bytes": 3997,
+          "expected": "TextReference"
+        },
+        {
+          "relative_example": "references/word.md",
+          "executable": false,
+          "bytes": 9404,
+          "expected": "TextReference"
+        },
+        {
+          "relative_example": "scripts/csv_to_xlsx.py",
+          "executable": false,
+          "bytes": 3658,
+          "expected": "Script"
+        },
+        {
+          "relative_example": "scripts/docx_comments.py",
+          "executable": false,
+          "bytes": 10640,
+          "expected": "Script"
+        },
+        {
+          "relative_example": "scripts/docx_common.py",
+          "executable": false,
+          "bytes": 3314,
+          "expected": "Script"
+        },
+        {
+          "relative_example": "scripts/docx_create.py",
+          "executable": false,
+          "bytes": 6387,
+          "expected": "Script"
+        },
+        {
+          "relative_example": "scripts/docx_edit.py",
+          "executable": false,
+          "bytes": 8619,
+          "expected": "Script"
+        },
+        {
+          "relative_example": "scripts/docx_read.py",
+          "executable": false,
+          "bytes": 6231,
+          "expected": "Script"
+        }
+      ]
+    },
+    {
+      "source_public_skill": "creative/p5js",
+      "source_sha256": "62e1b828ad77471f81560a0aef11247a4a581528112b9829edc71509783dc38e",
+      "sanitized_header": "---\nauthor: synthetic\ndescription: synthetic\nlicense: synthetic\nmetadata:\n  hermes:\n    related_skills:\n    - synthetic\n    tags:\n    - synthetic\nname: synthetic\nplatforms:\n- synthetic\nversion: synthetic\n---\n",
+      "expected_fields": [
+        "platforms",
+        "unreviewed_metadata"
+      ],
+      "examples": [
+        {
+          "relative_example": "references/animation.md",
+          "executable": false,
+          "bytes": 10456,
+          "expected": "TextReference"
+        },
+        {
+          "relative_example": "references/color-systems.md",
+          "executable": false,
+          "bytes": 8647,
+          "expected": "TextReference"
+        },
+        {
+          "relative_example": "references/core-api.md",
+          "executable": false,
+          "bytes": 9841,
+          "expected": "TextReference"
+        },
+        {
+          "relative_example": "references/export-pipeline.md",
+          "executable": false,
+          "bytes": 16681,
+          "expected": "TextReference"
+        },
+        {
+          "relative_example": "references/interaction.md",
+          "executable": false,
+          "bytes": 8345,
+          "expected": "TextReference"
+        },
+        {
+          "relative_example": "references/shapes-and-geometry.md",
+          "executable": false,
+          "bytes": 7213,
+          "expected": "TextReference"
+        },
+        {
+          "relative_example": "references/troubleshooting.md",
+          "executable": false,
+          "bytes": 13058,
+          "expected": "TextReference"
+        },
+        {
+          "relative_example": "references/typography.md",
+          "executable": false,
+          "bytes": 6779,
+          "expected": "TextReference"
+        },
+        {
+          "relative_example": "references/visual-effects.md",
+          "executable": false,
+          "bytes": 23456,
+          "expected": "TextReference"
+        },
+        {
+          "relative_example": "references/webgl-and-3d.md",
+          "executable": false,
+          "bytes": 8893,
+          "expected": "TextReference"
+        },
+        {
+          "relative_example": "scripts/render.sh",
+          "executable": true,
+          "bytes": 2919,
+          "expected": "Script"
+        },
+        {
+          "relative_example": "scripts/serve.sh",
+          "executable": true,
+          "bytes": 874,
+          "expected": "Script"
+        }
+      ]
+    },
+    {
+      "source_public_skill": "software-development/test-driven-development",
+      "source_sha256": "649e6ab89bd8aaad2f9b162c60321f227cff8a8cda56393f07a81d1c6825a692",
+      "sanitized_header": "---\nauthor: synthetic\ndescription: synthetic\nlicense: synthetic\nmetadata:\n  hermes:\n    related_skills:\n    - synthetic\n    tags:\n    - synthetic\nname: synthetic\nplatforms:\n- synthetic\nversion: synthetic\n---\n",
+      "expected_fields": [
+        "platforms",
+        "unreviewed_metadata"
+      ],
+      "examples": []
+    }
+  ]
+}

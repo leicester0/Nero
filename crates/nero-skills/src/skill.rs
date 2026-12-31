@@ -334,6 +334,11 @@ impl SkillProvider for SkillManager {
         Ok(edited)
     }
 
+    async fn skill_compatibility_summary(&self,name:&str)->Result<serde_json::Value,AgentError>{
+        let (skill,revision)=self.supporting_scope(name).await?;
+        self.store.skill_compatibility_summary(&skill,&revision).await.map_err(AgentError::from)
+    }
+
     async fn list_supporting_text(&self,name:&str)->Result<Vec<String>,AgentError>{
         let (skill,revision)=self.supporting_scope(name).await?;
         self.store.list_supporting_text(&skill,&revision).await.map_err(AgentError::from)
@@ -370,6 +375,20 @@ impl SkillProvider for SkillManager {
         if revision!=review.skill_revision || std::time::Instant::now()>=review.expires{return Err(refusal());}
         self.guard_supporting(&skill,content)?;
         self.store.create_supporting_text(&skill,&revision,path,&review.snapshot,content).await.map_err(AgentError::from)
+    }
+    async fn review_supporting_quarantine(&self,name:&str,path:&str)->Result<String,AgentError>{
+        if !crate::support_path::safe_path(path){return Err(AgentError::Config("Invalid supporting text path".into()));}
+        let (skill,revision)=self.supporting_scope(name).await?;
+        let viewed=self.store.read_supporting_text(&skill,&revision,path).await.map_err(AgentError::from)?;
+        self.guard_supporting(&skill,&viewed.content)?;
+        self.store.review_supporting_quarantine(&skill,&revision,path,&viewed.revision).await.map_err(AgentError::from)
+    }
+    async fn quarantine_supporting_text(&self,name:&str,path:&str,expected:&str)->Result<String,AgentError>{
+        if !crate::support_path::safe_path(path){return Err(AgentError::Config("Invalid supporting text path".into()));}
+        let (skill,revision)=self.supporting_scope(name).await?;
+        let viewed=self.store.read_supporting_text(&skill,&revision,path).await.map_err(AgentError::from)?;
+        self.guard_supporting(&skill,&viewed.content)?;
+        self.store.quarantine_supporting_text(&skill,&revision,path,expected,&viewed.revision).await.map_err(AgentError::from)
     }
     async fn replace_supporting_text(&self,name:&str,path:&str,revision:&str,content:&str)->Result<(),AgentError>{
         if !crate::support_path::safe_path(path){return Err(AgentError::Config("Invalid supporting text path".into()));}
@@ -676,6 +695,64 @@ mod reviewed_supporting_text_tests {
     use crate::store::FileSkillStore;
     use std::os::unix::fs::{symlink,PermissionsExt};
     #[tokio::test]
+    async fn reviewed_skill_compatibility_metadata_only_scope_and_artifacts() {
+        let home=tempfile::tempdir().unwrap();
+        std::fs::set_permissions(home.path(),std::fs::Permissions::from_mode(0o700)).unwrap();
+        let root=home.path().canonicalize().unwrap().join("skills");
+        let raw=Arc::new(FileSkillStore::new(root.clone()));
+        let manager=SkillManager::new(raw.clone()).with_policy(nero_config::SkillsSettings::default(),Some("cli"));
+        manager.create_skill("plain","# Synthetic text",None).await.unwrap();
+        let clean=manager.skill_compatibility_summary("plain").await.unwrap();
+        assert_eq!(clean["status"],"text_candidate_unverified");
+        assert_eq!(clean["declared_requirement_fields"],serde_json::json!([]));
+        manager.create_skill("workflow","# Synthetic workflow",Some("ops")).await.unwrap();
+        let dir=root.join("ops/workflow");
+        nero_config::private_file::write_private_file(&dir.join("SKILL.md"),b"---\nname: workflow\ncategory: ops\ndeps: [synthetic-package]
+required_environment_variables: [PRIVATE_SENTINEL]
+required_credential_files: [/synthetic/private/path]
+metadata:
+  foreign:
+    session_platforms: [cli]
+---\n# Body sentinels").unwrap();
+        for (file,data) in [
+            ("references/a.md",b"password: synthetic-content".as_slice()),
+            ("templates/sample.yaml",b"sample: true"),
+            ("scripts/run.py",b"synthetic script source; never run"),
+            ("assets/example.svg",b"synthetic asset"),
+            ("requirements.txt",b"private package name"),
+            ("references/credentials.md",b"private credential"),
+            ("unknown.bin",b"unsupported"),
+        ]{nero_config::private_file::write_private_file(&dir.join(file),data).unwrap();}
+        nero_config::private_file::write_private_file(&dir.join("references/executable.md"),b"synthetic executable metadata").unwrap();
+        std::fs::set_permissions(dir.join("references/executable.md"),std::fs::Permissions::from_mode(0o700)).unwrap();
+        let outside=home.path().join("foreign.md");
+        nero_config::private_file::write_private_file(&outside,b"outside sentinel").unwrap();
+        symlink(&outside,dir.join("references/link.md")).unwrap();
+        std::fs::hard_link(&outside,dir.join("references/hard.md")).unwrap();
+        let report=manager.skill_compatibility_summary("ops/workflow").await.unwrap();
+        assert_eq!(report["status"],"needs_owner_review");
+        assert_eq!(report["declared_requirement_fields"],serde_json::json!(["deps","required_credential_files","required_environment_variables","session_platforms","unreviewed_metadata"]));
+        let counts=&report["artifact_counts"];
+        assert_eq!(counts["reference_text_candidates"],1);
+        assert_eq!(counts["template_text_candidates"],1);
+        assert_eq!(counts["executable_or_script_artifacts"],2);
+        assert_eq!(counts["dependency_manifests"],1);
+        assert_eq!(counts["unsupported_assets"],1);
+        assert_eq!(counts["other_unsupported_files"],1);
+        assert_eq!(counts["unreviewed_entries"],3);
+        let output=report.to_string();
+        for sentinel in ["PRIVATE_SENTINEL","synthetic-package","/synthetic/private/path","synthetic-content","Body sentinels","run.py","example.svg","requirements.txt","credentials.md","outside sentinel",&*root.to_string_lossy()]{
+            assert!(!output.contains(sentinel),"{sentinel}");
+        }
+        assert_eq!(std::fs::read(&outside).unwrap(),b"outside sentinel");
+        assert!(manager.skill_compatibility_summary("../workflow").await.is_err());
+        let mut disabled=nero_config::SkillsSettings::default();disabled.disabled=vec!["ops/workflow".into()];
+        assert!(SkillManager::new(raw.clone()).with_policy(disabled,Some("cli")).skill_compatibility_summary("workflow").await.is_err());
+        assert!(SkillManager::new(raw).with_policy(nero_config::SkillsSettings::default(),Some("mcp")).skill_compatibility_summary("ops/workflow").await.is_err());
+        nero_config::private_file::write_private_file(&dir.join(".catalog.json"),b"fixture marker").unwrap();
+        assert!(manager.skill_compatibility_summary("ops/workflow").await.is_err());
+    }
+    #[tokio::test]
     async fn reviewed_supporting_text_list_read_existing_cas_and_scope() {
         let home=tempfile::tempdir().unwrap();
         let root=home.path().canonicalize().unwrap().join("skills");
@@ -716,6 +793,110 @@ mod reviewed_supporting_text_tests {
         assert!(mcp.list_supporting_text("ops/workflow").await.is_err());
         assert!(mcp.read_supporting_text("ops/workflow",&rev.path).await.is_err());
         assert!(mcp.replace_supporting_text("ops/workflow",&rev.path,&rev.revision,"new").await.is_err());
+    }
+    #[cfg(any(target_os="linux",target_os="macos"))]
+    #[tokio::test]
+    async fn reviewed_supporting_quarantine_identity_no_clobber_and_private_recovery() {
+        use std::os::unix::fs::MetadataExt;
+        let home=tempfile::tempdir().unwrap();
+        let root=home.path().canonicalize().unwrap().join("skills");
+        let raw=Arc::new(FileSkillStore::new(root.clone()));
+        let manager=SkillManager::new(raw.clone()).with_policy(nero_config::SkillsSettings::default(),Some("cli"));
+        manager.create_skill("workflow","# Workflow\n- local",None).await.unwrap();
+        let parent=root.join("workflow/references");
+        let path="references/guide.md";
+        let file=parent.join("guide.md");
+        nero_config::private_file::write_private_file(&file,b"# Reviewed guide").unwrap();
+        let normal=manager.read_supporting_text("workflow",path).await.unwrap();
+        let proof=manager.review_supporting_quarantine("workflow",path).await.unwrap();
+        assert_ne!(proof,normal.revision);
+        assert!(manager.quarantine_supporting_text("workflow",path,&normal.revision).await.is_err());
+        assert!(file.exists());
+        // Replacing with identical bytes yields a different source inode.
+        std::fs::rename(&file,parent.join("original.md")).unwrap();
+        nero_config::private_file::write_private_file(&file,b"# Reviewed guide").unwrap();
+        assert!(manager.quarantine_supporting_text("workflow",path,&proof).await.is_err());
+        let proof=manager.review_supporting_quarantine("workflow",path).await.unwrap();
+        // Replace whole parent under the same path. Neither file moves.
+        std::fs::rename(&parent,root.join("workflow/old")).unwrap();
+        nero_config::private_file::write_private_file(&file,b"# Reviewed guide").unwrap();
+        assert!(manager.quarantine_supporting_text("workflow",path,&proof).await.is_err());
+        let proof=manager.review_supporting_quarantine("workflow",path).await.unwrap();
+        let lock=std::fs::OpenOptions::new().read(true).write(true).open(parent.join(".credential-write.lock")).unwrap();
+        rustix::fs::flock(&lock,rustix::fs::FlockOperation::NonBlockingLockExclusive).unwrap();
+        assert!(manager.quarantine_supporting_text("workflow",path,&proof).await.is_err());
+        rustix::fs::flock(&lock,rustix::fs::FlockOperation::NonBlockingUnlock).unwrap();
+        // Foreign profile / disabled / MCP cannot use this scope.
+        let other=SkillManager::new(Arc::new(FileSkillStore::new(home.path().join("other"))));
+        other.create_skill("workflow","# Workflow\n- local",None).await.unwrap();
+        nero_config::private_file::write_private_file(&home.path().join("other/workflow/references/guide.md"),b"# Reviewed guide").unwrap();
+        assert!(other.quarantine_supporting_text("workflow",path,&proof).await.is_err());
+        let mut disabled=nero_config::SkillsSettings::default();disabled.disabled=vec!["workflow".into()];
+        assert!(SkillManager::new(raw.clone()).with_policy(disabled,Some("cli")).review_supporting_quarantine("workflow",path).await.is_err());
+        let mcp=SkillManager::new(raw).with_policy(nero_config::SkillsSettings::default(),Some("mcp"));
+        assert!(mcp.review_supporting_quarantine("workflow",path).await.is_err());
+        assert!(mcp.quarantine_supporting_text("workflow",path,&proof).await.is_err());
+        let original=std::fs::metadata(&file).unwrap();
+        let id=manager.quarantine_supporting_text("workflow",path,&proof).await.unwrap();
+        assert!(!file.exists());
+        assert!(manager.quarantine_supporting_text("workflow",path,&proof).await.is_err());
+        let entry=root.join(".nero-supporting-quarantine").join(&id);
+        let payload=entry.join("payload");
+        let receipt:serde_json::Value=serde_json::from_slice(&std::fs::read(entry.join("receipt.json")).unwrap()).unwrap();
+        assert_eq!(receipt["id"],id);
+        assert_eq!(receipt["file_path"],path);
+        assert_eq!(receipt["expected_revision"],proof);
+        assert_eq!(receipt["state"],"prepared");
+        assert!(!receipt.to_string().contains("# Reviewed guide"));
+        assert!(!receipt.to_string().contains(&*root.to_string_lossy()));
+        assert_eq!(std::fs::metadata(&entry).unwrap().mode()&0o777,0o700);
+        assert_eq!(std::fs::metadata(entry.join("receipt.json")).unwrap().mode()&0o777,0o600);
+        let moved=std::fs::metadata(&payload).unwrap();
+        assert_eq!((moved.dev(),moved.ino(),moved.nlink(),moved.mode()&0o777),(original.dev(),original.ino(),1,0o600));
+        assert_eq!(std::fs::read(&payload).unwrap(),b"# Reviewed guide");
+        assert!(manager.list_supporting_text("workflow").await.unwrap().is_empty());
+        assert_eq!(manager.list_skills().await.unwrap().len(),1);
+        assert!(manager.review_supporting_quarantine("workflow",".nero-supporting-quarantine/payload").await.is_err());
+        // Recovered bytes can be moved back by the owner, never clobbering
+        // a subsequently recreated path. No model recovery tool is exposed.
+        nero_config::private_file::write_private_file(&file,b"new sentinel").unwrap();
+        let entry_fd=std::fs::File::open(&entry).unwrap();
+        let parent_fd=std::fs::File::open(&parent).unwrap();
+        assert!(rustix::fs::renameat_with(&entry_fd,"payload",&parent_fd,"guide.md",rustix::fs::RenameFlags::NOREPLACE).is_err());
+        assert_eq!(std::fs::read(&file).unwrap(),b"new sentinel");
+        std::fs::remove_file(&file).unwrap();
+        rustix::fs::renameat_with(&entry_fd,"payload",&parent_fd,"guide.md",rustix::fs::RenameFlags::NOREPLACE).unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(),b"# Reviewed guide");
+    }
+    #[cfg(any(target_os="linux",target_os="macos"))]
+    #[tokio::test]
+    async fn reviewed_supporting_quarantine_rejects_unsafe_paths_and_archive() {
+        let home=tempfile::tempdir().unwrap();
+        std::fs::set_permissions(home.path(),std::fs::Permissions::from_mode(0o700)).unwrap();
+        let root=home.path().canonicalize().unwrap().join("skills");
+        let manager=SkillManager::new(Arc::new(FileSkillStore::new(root.clone())));
+        manager.create_skill("workflow","# Workflow\n- local",None).await.unwrap();
+        let parent=root.join("workflow/references");
+        let file=parent.join("guide.md");
+        nero_config::private_file::write_private_file(&file,b"# Safe guide").unwrap();
+        let outside=home.path().join("outside.md");
+        nero_config::private_file::write_private_file(&outside,b"sentinel").unwrap();
+        std::fs::hard_link(&outside,parent.join("hard.md")).unwrap();
+        symlink(&outside,parent.join("link.md")).unwrap();
+        nero_config::private_file::write_private_file(&parent.join("bad.md"),b"password: synthetic").unwrap();
+        for path in ["references/link.md","references/hard.md","references/bad.md","references/.hidden.md","references/credentials.md","scripts/run.sh","SKILL.md","../outside.md"]{
+            assert!(manager.review_supporting_quarantine("workflow",path).await.is_err(),"{path}");
+        }
+        let proof=manager.review_supporting_quarantine("workflow","references/guide.md").await.unwrap();
+        symlink(home.path(),root.join(".nero-supporting-quarantine")).unwrap();
+        assert!(manager.quarantine_supporting_text("workflow","references/guide.md",&proof).await.is_err());
+        assert_eq!(std::fs::read(&file).unwrap(),b"# Safe guide");
+        assert_eq!(std::fs::read(&outside).unwrap(),b"sentinel");
+        std::fs::remove_file(root.join(".nero-supporting-quarantine")).unwrap();
+        std::fs::create_dir(root.join(".nero-supporting-quarantine")).unwrap();
+        std::fs::set_permissions(root.join(".nero-supporting-quarantine"),std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(manager.quarantine_supporting_text("workflow","references/guide.md",&proof).await.is_err());
+        assert!(file.exists());
     }
     #[tokio::test]
     async fn reviewed_supporting_create_absent_token_single_use_and_nonclobber() {

@@ -13,6 +13,8 @@ use std::{
 };
 
 mod source_export;
+mod engine_preflight;
+pub use engine_preflight::{EngineSelection, KnownEnginePlatform, LocalEngineTransport, EnginePreflightEvidence, EnginePreflightError};
 use source_export::SourceBinding;
 pub use source_export::{SourceExportPreview, SourceExportReview, SourceStageReceipt};
 
@@ -79,7 +81,7 @@ impl ExportManifest {
     }
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 struct RuntimeRequirements {
     image_pull_policy: &'static str,
     network: &'static str,

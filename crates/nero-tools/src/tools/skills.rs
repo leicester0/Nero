@@ -79,14 +79,23 @@ impl ToolHandler for SkillViewHandler {
             .ok_or_else(|| ToolError::InvalidParams("Missing 'name' parameter".into()))?;
 
         let fields=params.as_object().ok_or_else(||ToolError::InvalidParams("Skill view arguments must be an object".into()))?;
-        if fields.keys().any(|k|!matches!(k.as_str(),"name"|"file_path"|"list_files"|"review_absent")) || (fields.contains_key("file_path")&&fields.contains_key("list_files")) || (fields.contains_key("review_absent")&&(!fields.contains_key("file_path")||fields.get("review_absent").and_then(Value::as_bool)!=Some(true))){
+        if fields.keys().any(|k|!matches!(k.as_str(),"name"|"file_path"|"list_files"|"review_absent"|"review_quarantine"|"compatibility_summary")) || (fields.contains_key("file_path")&&fields.contains_key("list_files")) || (fields.contains_key("review_absent")&&(!fields.contains_key("file_path")||fields.get("review_absent").and_then(Value::as_bool)!=Some(true))) || (fields.contains_key("review_quarantine")&&(!fields.contains_key("file_path")||fields.contains_key("review_absent")||fields.get("review_quarantine").and_then(Value::as_bool)!=Some(true))){
             return Err(ToolError::InvalidParams("Use one explicit skill supporting text selection".into()));
+        }
+        if let Some(summary)=fields.get("compatibility_summary"){
+            if fields.len()!=2 || summary.as_bool()!=Some(true){return Err(ToolError::InvalidParams("Use one explicit compatibility summary selection".into()));}
+            let report=self.provider.skill_compatibility_summary(name).await.map_err(|_|ToolError::ExecutionFailed("Reviewed skill compatibility summary refused".into()))?;
+            return Ok(report.to_string());
         }
         if let Some(path)=fields.get("file_path"){
             let path=path.as_str().ok_or_else(||ToolError::InvalidParams("file_path must be a safe relative text path".into()))?;
             if fields.contains_key("review_absent"){
                 let token=self.provider.review_absent_supporting_text(name,path).await.map_err(|_|ToolError::ExecutionFailed("Reviewed absent supporting text proposal refused".into()))?;
                 return Ok(json!({"file_path":path,"absent":true,"review_token":token,"expires_in_seconds":120}).to_string());
+            }
+            if fields.contains_key("review_quarantine"){
+                let revision=self.provider.review_supporting_quarantine(name,path).await.map_err(|_|ToolError::ExecutionFailed("Reviewed supporting quarantine proposal refused".into()))?;
+                return Ok(json!({"file_path":path,"quarantine_revision":revision,"message":"Identity-bound proposal only; no file has moved."}).to_string());
             }
             let text=self.provider.read_supporting_text(name,path).await.map_err(|_|ToolError::ExecutionFailed("Reviewed supporting text access refused".into()))?;
             return Ok(json!({"file_path":text.path,"content":text.content,"revision":text.revision}).to_string());
@@ -115,6 +124,8 @@ impl ToolHandler for SkillViewHandler {
         );
 
         props.insert("file_path".into(),json!({"type":"string","description":"Explicit reviewed relative text path under references/ or templates/"}));
+        props.insert("compatibility_summary".into(),json!({"type":"boolean","description":"Reviewed metadata-only portability summary: artifact counts/requirement types, no content, installation or runtime checks"}));
+        props.insert("review_quarantine".into(),json!({"type":"boolean","description":"With file_path only: review exact existing text identity for reversible quarantine; proposal only"}));
         props.insert("review_absent".into(),json!({"type":"boolean","description":"With file_path only, review currently absent safe text path in an existing private directory; one-use creation token, expires in 120 seconds"}));
         props.insert("list_files".into(),json!({"type":"boolean","description":"Explicit reviewed list of private supporting text names"}));
         tool_schema(
@@ -186,6 +197,17 @@ impl ToolHandler for SkillManageHandler {
                 let content=params.get("file_content").and_then(Value::as_str).ok_or_else(||ToolError::InvalidParams("Missing supporting text content".into()))?;
                 self.provider.create_supporting_text(name,path,token,content).await.map_err(|_|ToolError::ExecutionFailed("Reviewed supporting text creation refused".into()))?;
                 Ok(json!({"success":true,"message":"Reviewed supporting text created; view again for its exact revision."}).to_string())
+            }
+            "quarantine_file" => {
+                let fields=params.as_object().ok_or_else(||ToolError::InvalidParams("Supporting quarantine arguments must be an object".into()))?;
+                if fields.keys().any(|k|!matches!(k.as_str(),"action"|"name"|"file_path"|"expected_revision")){
+                    return Err(ToolError::InvalidParams("Only one exact reviewed supporting text quarantine is supported".into()));
+                }
+                let name=params.get("name").and_then(Value::as_str).ok_or_else(||ToolError::InvalidParams("Missing skill name".into()))?;
+                let path=params.get("file_path").and_then(Value::as_str).ok_or_else(||ToolError::InvalidParams("Missing supporting text path".into()))?;
+                let revision=params.get("expected_revision").and_then(Value::as_str).ok_or_else(||ToolError::InvalidParams("Review current exact supporting text revision before quarantine".into()))?;
+                let receipt=self.provider.quarantine_supporting_text(name,path,revision).await.map_err(|_|ToolError::ExecutionFailed("Reviewed supporting text quarantine unavailable or incomplete; check owner recovery records and view again before retry".into()))?;
+                Ok(json!({"success":true,"recovery_id":receipt,"message":"Reviewed supporting text quarantined; original bytes retained in owner-private recovery storage. No permanent deletion."}).to_string())
             }
             "write_file" => {
                 let fields=params.as_object().ok_or_else(||ToolError::InvalidParams("Supporting write arguments must be an object".into()))?;
@@ -287,7 +309,7 @@ impl ToolHandler for SkillManageHandler {
                 }
                 Ok(format!("Installed {} built-in skills", created))
             }
-            other => Err(ToolError::InvalidParams(format!("Unknown action: '{}'. Use create/update/patch/write_file/create_file/delete/auto_create/self_improve/sync/install_builtins.", other))),
+            other => Err(ToolError::InvalidParams(format!("Unknown action: '{}'. Use create/update/patch/write_file/create_file/quarantine_file/delete/auto_create/self_improve/sync/install_builtins.", other))),
         }
     }
 
@@ -296,7 +318,7 @@ impl ToolHandler for SkillManageHandler {
         props.insert("action".into(), json!({
             "type": "string",
             "description": "Action to perform",
-            "enum": ["create", "update", "patch", "write_file", "create_file", "delete", "auto_create", "self_improve", "sync", "install_builtins"]
+            "enum": ["create", "update", "patch", "write_file", "create_file", "quarantine_file", "delete", "auto_create", "self_improve", "sync", "install_builtins"]
         }));
         props.insert(
             "name".into(),
@@ -319,10 +341,10 @@ impl ToolHandler for SkillManageHandler {
                 "description": "Skill category (for create)"
             }),
         );
-        props.insert("file_path".into(),json!({"type":"string","description":"Reviewed relative references/templates text file; write_file or create_file"}));
+        props.insert("file_path".into(),json!({"type":"string","description":"Reviewed relative references/templates text file; write_file, create_file or quarantine_file"}));
         props.insert("file_content".into(),json!({"type":"string","description":"Complete reviewed supporting text for replacement or creation"}));
         props.insert("review_token".into(),json!({"type":"string","description":"Fresh one-use absent-path token returned by reviewed skill_view; create_file only"}));
-        props.insert("expected_revision".into(),json!({"type":"string","description":"Exact revision returned by skill_view; required for patch or write_file"}));
+        props.insert("expected_revision".into(),json!({"type":"string","description":"Exact revision from skill_view for patch/write_file; quarantine_file requires quarantine_revision from review_quarantine"}));
         props.insert("old_string".into(),json!({"type":"string","description":"Unique exact existing body text; required for patch"}));
         props.insert("new_string".into(),json!({"type":"string","description":"Replacement body text; required for patch, may be empty"}));
         props.insert(
