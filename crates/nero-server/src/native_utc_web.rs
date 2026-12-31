@@ -94,7 +94,7 @@ async fn page(State(state): State<HttpServerState>, Path(session): Path<String>)
     if nero_agent::session_scope::snapshot_http_session(&state.nero_home, &session).is_err() {
         return (StatusCode::NOT_FOUND, "UTC pilot conversation is unavailable.").into_response();
     }
-    manager.cancel_other_view(&session);
+    manager.enter_capture_view(&session);
     if let Some(review) = existing { return review_page(&session, &review).into_response(); }
     if let Some(id) = manager.in_flight(context, &session) { return in_flight_page(&session, &id).into_response(); }
     if !manager.available(context) {

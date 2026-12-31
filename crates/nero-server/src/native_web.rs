@@ -45,6 +45,7 @@ pub fn router() -> Router<HttpServerState> {
         .route("/native/chat/{session_id}/settings/skills/select",post(chat_skill_select))
         .route("/native/chat/{session_id}/settings/skills/description",post(chat_skill_description))
         .merge(crate::native_utc_web::router())
+        .merge(crate::native_utc_reply_web::router())
         .layer(DefaultBodyLimit::max(32 * 1024))
         .layer(middleware::from_fn(local_guard))
 }
@@ -165,6 +166,7 @@ fn summary(state: &HttpServerState) -> ProfileSummary {
             .is_some_and(|s| !s.trim().is_empty()),
         scheduler_connected: state.cron_scheduler.is_some(),
         utc_pilot_available: false,
+        utc_reply_available: false,
         effective: None,
         rename: None,
         skill_compat: None,
@@ -338,6 +340,7 @@ fn render_chat_page(
     // Only a strict, currently admitted listener context exposes the separate
     // owner pilot link. GET rendering neither issues an intent nor calls a model.
     data.utc_pilot_available=!show_settings && crate::native_utc_web::available(state);
+    data.utc_reply_available=!show_settings && crate::native_utc_reply_web::available(state);
     if review.is_none(){data.rename=Some(state.native_rename.lock().map_err(|_|StatusCode::SERVICE_UNAVAILABLE)?.begin(&state.nero_home,&session_id,&snapshot).map_err(scope_status)?);}else if let Ok(mut flow)=state.native_rename.lock(){flow.clear();}
     if show_settings {
         data.effective=Some(NativeSettings::load_web(&state.nero_home,&state.config));

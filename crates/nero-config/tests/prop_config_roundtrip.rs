@@ -106,9 +106,10 @@ fn arb_gateway_config() -> impl Strategy<Value = GatewayConfig> {
         arb_session_config(),
         arb_streaming_config(),
         any::<bool>(),
+        any::<bool>(),
     )
         .prop_map(
-            |(model, personality, max_turns, session, streaming, native_utc_pilot)| GatewayConfig {
+            |(model, personality, max_turns, session, streaming, native_utc_pilot, native_utc_reply_pilot)| GatewayConfig {
                 model,
                 personality,
                 max_turns,
@@ -119,6 +120,7 @@ fn arb_gateway_config() -> impl Strategy<Value = GatewayConfig> {
                 session,
                 streaming,
                 native_utc_pilot,
+                native_utc_reply_pilot,
                 terminal: TerminalConfig::default(),
                 web: ToolCapabilityConfig::default(),
                 image_gen: ToolCapabilityConfig::default(),

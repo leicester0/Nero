@@ -61,6 +61,20 @@ review runtime active until the decision/cancellation completes, and blocks
 ordinary send/rename while it owns the turn. This is not general native
 agent tools, a live provider acceptance result, or a Mac visual acceptance.
 
+The web listener also offers a separate experimental `native_utc_reply_pilot:
+true` opt-in in the selected private configuration (restart required). This
+uses the same strict local provider eligibility. The first owner decision
+captures a timestamp, and a distinct second decision can forward that exact
+timestamp and the fixed question to the same local endpoint for one reply.
+The endpoint and timestamp are shown before forwarding. The reply is displayed
+as escaped literal text with no additional tools or conversation history. Nero
+cannot verify whether the configured local endpoint relays requests elsewhere.
+This optional reply is web-only; the desktop still supports capture-only UTC.
+
+Portable memory import preview validates only explicitly supplied text and
+returns entry and budget counts without reading or modifying saved notes.
+Actual additions require a separate approval of the existing atomic batch.
+
 The retained JS/TS UI and SDK references are separate from the native Rust
 runtime.
 

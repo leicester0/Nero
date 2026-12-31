@@ -181,6 +181,33 @@ mod tests {
         assert_eq!(CuratedMemory::new(home).read_prompt(Target::Memory).unwrap(),["Second"]);
     }
     #[tokio::test]
+    async fn portable_memory_preview_adapter_never_reads_or_creates_selected_store(){
+        let tmp=tempfile::tempdir().unwrap();
+        let home=tmp.path().canonicalize().unwrap().join("owner");
+        let direct=MemoryHandler::new(std::sync::Arc::new(FileMemoryBackend::with_profile(home.clone())));
+        let approved=MemoryHandler::new(std::sync::Arc::new(FileMemoryBackend::with_profile(home.clone()).enable_reviewed_patch()));
+        let raw=format!("First private sentinel{ENTRY_DELIMITER}Second private sentinel{ENTRY_DELIMITER}First private sentinel");
+        let args=json!({"action":"preview_import","target":"memory","content":raw});
+        assert!(direct.execute(args.clone()).await.is_err());
+        let result:Value=serde_json::from_str(&approved.execute(args.clone()).await.unwrap()).unwrap();
+        assert_eq!(result["duplicate_entry_count"],1);
+        assert!(!result.to_string().contains("sentinel"));
+        assert!(!home.exists());
+        direct.execute(json!({"action":"add","target":"memory","content":"Existing note"})).await.unwrap();
+        direct.execute(json!({"action":"add","target":"user","content":"Other target"})).await.unwrap();
+        let memory=home.join("memories/MEMORY.md");let user=home.join("memories/USER.md");
+        let before=std::fs::read(&memory).unwrap();let user_before=std::fs::read(&user).unwrap();
+        assert!(approved.execute(args.clone()).await.is_ok());
+        assert_eq!(std::fs::read(&memory).unwrap(),before);
+        assert_eq!(std::fs::read(&user).unwrap(),user_before);
+        let mut invalid=args;invalid["operations"]=json!([]);
+        assert!(approved.execute(invalid).await.is_err());
+        let batch=json!({"action":"batch","target":"memory","operations":[{"action":"add","content":"First private sentinel"},{"action":"add","content":"Second private sentinel"}]});
+        assert!(approved.execute(batch).await.unwrap().contains("Atomic memory batch applied."));
+        assert_eq!(CuratedMemory::new(home).read_prompt(Target::Memory).unwrap(),["Existing note","First private sentinel","Second private sentinel"]);
+        assert_eq!(std::fs::read(&user).unwrap(),user_before);
+    }
+    #[tokio::test]
     async fn reviewed_memory_patch_adapter_requires_native_opt_in_and_exact_entry(){
         let tmp=tempfile::tempdir().unwrap();
         let home=tmp.path().canonicalize().unwrap().join("owner");

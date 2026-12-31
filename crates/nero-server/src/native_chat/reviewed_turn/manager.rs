@@ -1,9 +1,14 @@
 //! Staged owner-local UTC controller, not connected to any active route/UI.
 //! Default off; exact private listener provenance, fixed unauthenticated
 //! literal IPv4 loopback provider, one fixed question/tool, no history,
-//! no arbitrary tools, no continuation/persistence. Do not expose this
-//! controller without same-origin local owner admission and audited UI.
+//! no arbitrary tools or persistence. The optional reply protocol is a held,
+//! separate opt-in capability with no active route/UI. The existing capture-only
+//! mode never forwards. Do not expose held reply controls without audit.
 use super::*;
+mod continuation;
+// Held API types for an independently reviewed future host integration.
+#[allow(unused_imports)]
+pub(crate) use continuation::{ForwardDecision, ForwardReview, ReplyCaptureOutcome, ReplyReadDecision, ReplyOutcome, ReplyTextProposal};
 
 const START_WINDOW: Duration = Duration::from_secs(60);
 const FIXED_QUESTION: &str = "What is the current UTC date and time? Request the defined UTC time function exactly once.";
@@ -38,6 +43,8 @@ pub(in crate::native_chat) fn local_provider_config(config: &GatewayConfig) -> R
     Ok(configured)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IntentMode { CaptureOnly, ReplyOffer }
 #[derive(Clone)]
 struct Intent {
     id: String,
@@ -45,18 +52,22 @@ struct Intent {
     identity: SessionDbIdentity,
     revision: [u8; 32],
     expires: Instant,
+    mode: IntentMode,
 }
 #[derive(Clone)]
 struct Active {
     id: String,
     session: String,
     cancel: Arc<AtomicBool>,
+    mode: IntentMode,
 }
 enum Phase {
     Idle,
     Starting(Active),
     Pending(Active, PendingPilotReview),
     Finishing(Active),
+    Captured(Active, continuation::PendingForward),
+    Forwarding(Active),
 }
 struct State {
     closed: bool,
@@ -76,6 +87,14 @@ pub(crate) struct PendingView {
 pub(crate) enum UtcPilotOutcome {
     Denied,
     Captured { timestamp_utc: String, meaning: &'static str },
+}
+
+fn clock_review(mode: IntentMode, mut review: PilotReview) -> PilotReview {
+    if mode == IntentMode::ReplyOffer {
+        review.title = "Current UTC date/time for optional local reply";
+        review.scope = "Read the host UTC clock and retain it for a possible separately approved local-model reply. Nothing is forwarded now or saved.";
+    }
+    review
 }
 
 /// Bounded one intent/one active operation per selected listener profile.
@@ -108,13 +127,17 @@ impl UtcPilotManager {
     /// Safe exact in-flight start ID for the selected local owner pane.
     /// Exposes no model response or tool call and does not create a claim.
     pub(crate) fn in_flight(&self, context: &NativeTextContext, session: &str) -> Option<String> {
+        self.in_flight_mode(context, session, IntentMode::CaptureOnly)
+    }
+    fn in_flight_mode(&self, context: &NativeTextContext, session: &str, mode: IntentMode) -> Option<String> {
         if self.context.home != context.home || !Arc::ptr_eq(&self.context.config, &context.config) {
             return None;
         }
         let state = self.state.lock().ok()?;
         if state.closed { return None; }
         match &state.phase {
-            Phase::Starting(active) | Phase::Finishing(active) if active.session == session => Some(active.id.clone()),
+            Phase::Starting(active) | Phase::Finishing(active) | Phase::Forwarding(active)
+                if active.session == session && active.mode == mode => Some(active.id.clone()),
             _ => None,
         }
     }
@@ -124,7 +147,11 @@ impl UtcPilotManager {
     pub(crate) fn issue(
         &self, context: &NativeTextContext, session: &str,
     ) -> Result<String, ChatFailure> {
+        self.issue_mode(context, session, IntentMode::CaptureOnly)
+    }
+    fn issue_mode(&self, context: &NativeTextContext, session: &str, mode: IntentMode) -> Result<String, ChatFailure> {
         self.check_context(context)?;
+        if mode == IntentMode::ReplyOffer { self.check_reply_context(context)?; }
         let snapshot = snapshot_http_session(&self.context.home, session).map_err(scope_error)?;
         self.check_context(context)?;
         let mut state = self.state.lock().map_err(|_| ChatFailure::unavailable())?;
@@ -134,7 +161,7 @@ impl UtcPilotManager {
         let id = uuid::Uuid::new_v4().to_string();
         state.intent = Some(Intent {
             id: id.clone(), session: session.into(), identity: snapshot.identity,
-            revision: snapshot.revision, expires: Instant::now() + START_WINDOW,
+            revision: snapshot.revision, expires: Instant::now() + START_WINDOW, mode,
         });
         Ok(id)
     }
@@ -143,19 +170,25 @@ impl UtcPilotManager {
     pub(crate) async fn start(
         self: &Arc<Self>, context: &NativeTextContext, session: &str, id: &str,
     ) -> Result<PendingView, ChatFailure> {
+        self.start_mode(context, session, id, IntentMode::CaptureOnly).await
+    }
+    async fn start_mode(
+        self: &Arc<Self>, context: &NativeTextContext, session: &str, id: &str, mode: IntentMode,
+    ) -> Result<PendingView, ChatFailure> {
         self.check_context(context)?;
+        if mode == IntentMode::ReplyOffer { self.check_reply_context(context)?; }
         let (intent, active) = {
             let mut state = self.state.lock().map_err(|_| ChatFailure::unavailable())?;
             if state.closed || !matches!(&state.phase, Phase::Idle) {
                 return Err(ChatFailure::conflict());
             }
             let found = state.intent.as_ref().filter(|i| {
-                i.id == id && i.session == session && i.expires > Instant::now()
+                i.id == id && i.session == session && i.mode == mode && i.expires > Instant::now()
             }).ok_or_else(ChatFailure::conflict)?;
             let intent = found.clone();
             state.intent = None;
             let active = Active {
-                id: intent.id.clone(), session: session.into(), cancel: Arc::new(AtomicBool::new(false)),
+                id: intent.id.clone(), session: session.into(), cancel: Arc::new(AtomicBool::new(false)), mode,
             };
             state.phase = Phase::Starting(active.clone());
             (intent, active)
@@ -172,7 +205,7 @@ impl UtcPilotManager {
         let mut pending = request_proposal(turn, &self.context, session).await?;
         pending.turn.ticket.expires = pending.turn.ticket.expires.min(Instant::now() + self.pending_window);
         let expires = pending.turn.ticket.expires;
-        let review = pending.preview(&self.context, session)?;
+        let review = clock_review(mode, pending.preview(&self.context, session)?);
         {
             let mut state = self.state.lock().map_err(|_| ChatFailure::unavailable())?;
             if state.closed || active.cancel.load(Ordering::Acquire)
@@ -182,21 +215,24 @@ impl UtcPilotManager {
             }
             state.phase = Phase::Pending(active.clone(), pending);
         }
+        self.arm_expiry(active.id.clone(), expires);
+        Ok(PendingView { start_id: active.id, review })
+    }
+    fn arm_expiry(self: &Arc<Self>, id: String, expires: Instant) {
         let weak = Arc::downgrade(self);
-        let expire_id = active.id.clone();
         tokio::spawn(async move {
             tokio::time::sleep_until(tokio::time::Instant::from_std(expires)).await;
-            if let Some(manager) = weak.upgrade() {
-                manager.expire(&expire_id);
-            }
+            if let Some(manager) = weak.upgrade() { manager.expire(&id); }
         });
-        Ok(PendingView { start_id: active.id, review })
     }
     fn expire(&self, id: &str) {
         let dropped = self.state.lock().ok().and_then(|mut state| {
-            if matches!(&state.phase, Phase::Pending(active, pending)
-                if active.id == id && pending.turn.ticket.expires <= Instant::now())
-            {
+            let expired = match &state.phase {
+                Phase::Pending(active, pending) => active.id == id && pending.turn.ticket.expires <= Instant::now(),
+                Phase::Captured(active, captured) => active.id == id && captured.expired(),
+                _ => false,
+            };
+            if expired {
                 Some(std::mem::replace(&mut state.phase, Phase::Idle))
             } else { None }
         });
@@ -205,15 +241,22 @@ impl UtcPilotManager {
     /// Read only the selected pending safe projection. A stale matching
     /// pending is cancelled and released, not silently re-authorized.
     pub(crate) fn review(&self, context: &NativeTextContext, session: &str) -> Option<PendingView> {
+        self.review_mode(context, session, IntentMode::CaptureOnly)
+    }
+    fn review_mode(&self, context: &NativeTextContext, session: &str, mode: IntentMode) -> Option<PendingView> {
         if self.context.home != context.home || !Arc::ptr_eq(&self.context.config, &context.config) {
             return None;
         }
         let mut state = self.state.lock().ok()?;
         if state.closed { return None; }
         let Phase::Pending(active, pending) = &state.phase else { return None; };
-        if active.session != session { return None; }
-        match self.check_context(context).and_then(|_| pending.preview(&self.context, session)) {
-            Ok(review) => Some(PendingView { start_id: active.id.clone(), review }),
+        if active.session != session || active.mode != mode { return None; }
+        let scope = self.check_context(context).and_then(|_| {
+            if mode == IntentMode::ReplyOffer { self.check_reply_context(context)?; }
+            pending.preview(&self.context, session)
+        });
+        match scope {
+            Ok(review) => Some(PendingView { start_id: active.id.clone(), review: clock_review(mode, review) }),
             Err(_) => {
                 let old = std::mem::replace(&mut state.phase, Phase::Idle);
                 drop(state);
@@ -237,7 +280,7 @@ impl UtcPilotManager {
             if state.closed { return Err(ChatFailure::conflict()); }
             match &state.phase {
                 Phase::Pending(active, pending)
-                    if active.session == session && pending.review_id == review_id => {}
+                    if active.session == session && active.mode == IntentMode::CaptureOnly && pending.review_id == review_id => {}
                 _ => return Err(ChatFailure::conflict()),
             }
             let Phase::Pending(active, pending) = std::mem::replace(&mut state.phase, Phase::Idle)
@@ -262,17 +305,20 @@ impl UtcPilotManager {
     }
     /// Exact selected-start cancellation; no other session can remove it.
     pub(crate) fn cancel(&self, context: &NativeTextContext, session: &str, start_id: &str) -> bool {
+        self.cancel_mode(context, session, start_id, IntentMode::CaptureOnly)
+    }
+    fn cancel_mode(&self, context: &NativeTextContext, session: &str, start_id: &str, mode: IntentMode) -> bool {
         if self.context.home != context.home || !Arc::ptr_eq(&self.context.config, &context.config) {
             return false;
         }
         // Close an unconsumed start page as well as an active request.
         if let Ok(mut state) = self.state.lock() {
-            if state.intent.as_ref().is_some_and(|intent| intent.session == session && intent.id == start_id) {
+            if state.intent.as_ref().is_some_and(|intent| intent.session == session && intent.id == start_id && intent.mode == mode) {
                 state.intent = None;
                 return true;
             }
         }
-        self.cancel_if(|active| active.session == session && active.id == start_id, false, false)
+        self.cancel_if(|active| active.session == session && active.id == start_id && active.mode == mode, false, false)
     }
     /// Trusted host view switch, never model input. Preserve same-session pane.
     pub(crate) fn cancel_other_view(&self, session: &str) {
@@ -281,6 +327,20 @@ impl UtcPilotManager {
             if state.intent.as_ref().is_some_and(|intent| intent.session != session) { state.intent = None; }
         }
     }
+    /// Navigation into a capture-only or reply page cancels the other
+    /// mode/session, even when the conversation ID is the same. Host only.
+    pub(crate) fn enter_capture_view(&self, session: &str) {
+        self.enter_view(session, IntentMode::CaptureOnly);
+    }
+    fn enter_view(&self, session: &str, mode: IntentMode) {
+        self.cancel_if(|active| active.session != session || active.mode != mode, false, false);
+        if let Ok(mut state) = self.state.lock() {
+            if state.intent.as_ref().is_some_and(|intent| intent.session != session || intent.mode != mode) {
+                state.intent = None;
+            }
+        }
+    }
+
     /// Trusted host navigation leaves the dedicated pilot even when the
     /// destination is the ordinary chat for the same session.
     pub(crate) fn leave_view(&self) {
@@ -295,13 +355,14 @@ impl UtcPilotManager {
         if clear_intent { state.intent = None; }
         let active = match &state.phase {
             Phase::Idle => return false,
-            Phase::Starting(active) | Phase::Pending(active, _) | Phase::Finishing(active) => active,
+            Phase::Starting(active) | Phase::Pending(active, _) | Phase::Finishing(active)
+            | Phase::Captured(active, _) | Phase::Forwarding(active) => active,
         };
         if !matches_active(active) { return false; }
         let first_cancel = !active.cancel.swap(true, Ordering::AcqRel);
         // An in-flight future retains its own claim until it ends; never
         // clear its phase early and permit overlapping operations.
-        let dropped = if matches!(&state.phase, Phase::Pending(_, _)) {
+        let dropped = if matches!(&state.phase, Phase::Pending(_, _) | Phase::Captured(_, _)) {
             Some(std::mem::replace(&mut state.phase, Phase::Idle))
         } else { None };
         drop(state);
@@ -322,7 +383,7 @@ impl Drop for PhaseGuard {
     fn drop(&mut self) {
         let Some(manager) = self.manager.upgrade() else { return; };
         if let Ok(mut state) = manager.state.lock() {
-            if matches!(&state.phase, Phase::Starting(active) | Phase::Finishing(active) if active.id == self.id) {
+            if matches!(&state.phase, Phase::Starting(active) | Phase::Finishing(active) | Phase::Forwarding(active) if active.id == self.id) {
                 state.phase = Phase::Idle;
             }
         };

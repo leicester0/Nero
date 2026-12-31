@@ -58,6 +58,11 @@ pub struct GatewayConfig {
     #[serde(default)]
     pub native_utc_pilot: bool,
 
+    /// Separate selected-profile opt-in for an optional second, explicitly
+    /// reviewed local model response after the UTC read. Default off.
+    #[serde(default)]
+    pub native_utc_reply_pilot: bool,
+
     /// Terminal / command-execution backend settings.
     #[serde(default)]
     pub terminal: TerminalConfig,
@@ -132,6 +137,7 @@ impl Default for GatewayConfig {
             session: SessionConfig::default(),
             streaming: StreamingConfig::default(),
             native_utc_pilot: false,
+            native_utc_reply_pilot: false,
             terminal: TerminalConfig::default(),
             web: ToolCapabilityConfig::default(),
             image_gen: ToolCapabilityConfig::default(),

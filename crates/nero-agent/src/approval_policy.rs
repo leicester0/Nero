@@ -192,6 +192,7 @@ mod tests {
             ),
             ("memory", json!({"action":"replace"})),
             ("memory", json!({"action":"patch","target":"memory","matched_entry":"fixture","old_text":"fixture","content":"updated"})),
+            ("memory",json!({"action":"preview_import","target":"memory","content":"first\n§\nsecond"})),
             ("memory",json!({"action":"batch","target":"memory","operations":[{"action":"add","content":"fixture"},{"action":"remove","matched_entry":"old"}]})),
             ("skill_manage", json!({"action":"create"})),
             ("credential_files", json!({})),

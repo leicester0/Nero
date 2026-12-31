@@ -330,6 +330,7 @@ pub struct ProfileSummary {
     pub model_configured: bool,
     pub scheduler_connected: bool,
     pub(crate) utc_pilot_available: bool,
+    pub(crate) utc_reply_available: bool,
     pub effective: Option<NativeSettings>,
     pub(crate) rename:Option<RenameFormView>,
     pub(crate) skill_compat:Option<SkillView>,
@@ -682,6 +683,9 @@ pub(crate) fn render_chat_with_panels(
     let _=write!(content,r#"<h1>{}</h1>"#,escape(&selected.title));
     if data.utc_pilot_available && composer.is_some() && review.is_none(){
         let _=write!(content,r#"<div class="native-utc-entry"><a href="/native/chat/{}/utc" class="native-utc-link" aria-describedby="native-utc-note">{}<span>Local UTC pilot</span></a><small id="native-utc-note">Separate opt-in page for one fixed UTC question. Leaves this view; unsent text is not saved.</small></div>"#,escape(&selected.id),icon("schedule"));
+    }
+    if data.utc_reply_available && composer.is_some() && review.is_none(){
+        let _=write!(content,r#"<div class="native-utc-entry"><a href="/native/chat/{}/utc/reply" class="native-utc-link" aria-describedby="native-utc-reply-note">{}<span>Local UTC + reply pilot</span></a><small id="native-utc-reply-note">Separate opt-in page. A second explicit approval sends the captured time to the same local endpoint; no chat history saved. Leaves this view; unsent text is not saved.</small></div>"#,escape(&selected.id),icon("schedule"));
     }
     if let Some(rename)=&data.rename{
         let _=write!(content,r#"<details class="native-rename"><summary>Rename conversation</summary><form method="post" action="/native/chat/{}/rename"><input type="hidden" name="rename_ticket" value="{}"><label for="rename-title">New title</label><input id="rename-title" name="title" value="{}" maxlength="100" required>"#,escape(&selected.id),escape(&rename.ticket),escape(&rename.initial_title));

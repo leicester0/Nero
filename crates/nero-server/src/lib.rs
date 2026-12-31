@@ -13,6 +13,7 @@ pub mod native_chat;
 pub mod desktop_utc;
 mod native_web;
 mod native_utc_web;
+mod native_utc_reply_web;
 mod native_files;
 pub mod native_tasks;
 pub mod native_settings;

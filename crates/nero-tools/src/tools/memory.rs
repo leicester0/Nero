@@ -72,6 +72,15 @@ impl ToolHandler for MemoryHandler {
             ));
         }
 
+        if action=="preview_import"{
+            if !self.backend.supports_reviewed_patch() || fields.len()!=3{
+                return Err(ToolError::InvalidParams("Reviewed preview requires native approved surface, one target and supplied text only".into()));
+            }
+            let raw=fields.get("content").and_then(Value::as_str).ok_or_else(||ToolError::InvalidParams("Explicit supplied memory text required".into()))?;
+            let target=nero_config::curated_memory::Target::parse(target).ok_or_else(||ToolError::InvalidParams("Invalid memory target".into()))?;
+            let report=nero_config::curated_memory::preview_import(target,raw).map_err(|e|ToolError::ExecutionFailed(e.to_string()))?;
+            return Ok(report.to_string());
+        }
         if action=="batch" {
             use nero_config::curated_memory::BatchEdit;
             if !self.backend.supports_reviewed_patch() || fields.len()!=3{return Err(ToolError::InvalidParams("Reviewed batch requires one target and operations only on an approved native surface".into()));}
@@ -154,7 +163,7 @@ impl ToolHandler for MemoryHandler {
             json!({
                 "type": "string",
                 "description": "Action to perform.",
-                "enum": if self.backend.supports_reviewed_patch(){vec!["add","patch","replace","remove","batch"]}else{vec!["add","replace","remove"]}
+                "enum": if self.backend.supports_reviewed_patch(){vec!["add","patch","replace","remove","batch","preview_import"]}else{vec!["add","replace","remove"]}
             }),
         );
         props.insert(
@@ -169,7 +178,7 @@ impl ToolHandler for MemoryHandler {
             "content".into(),
             json!({
                 "type": "string",
-                "description": "Entry content (add/replace) or non-empty exact span replacement (patch)."
+                "description": "Entry content (add/replace), non-empty exact span replacement (patch), or explicitly supplied portable memory text (preview_import, no writes)."
             }),
         );
         props.insert(

@@ -162,6 +162,9 @@ pub struct NativeTextContext {
     // the UTC pilot. Programmatic contexts and ordinary desktop text stay off.
     utc_pilot_listener: bool,
     utc_pilot_desktop: bool,
+    // Separate strict selected-host opt-in for optional model continuation.
+    // Never enabled by programmatic or ordinary desktop text contexts.
+    utc_reply_pilot_host: bool,
 }
 impl NativeTextContext {
     /// Capture the profile identity once when immutable server config is
@@ -172,7 +175,7 @@ impl NativeTextContext {
         if profile_stamp(&home)? != loaded_stamp {
             return Err(ChatFailure::reload_required());
         }
-        Ok(Self { home, config, loaded_stamp, credential, utc_pilot_listener: false, utc_pilot_desktop: false })
+        Ok(Self { home, config, loaded_stamp, credential, utc_pilot_listener: false, utc_pilot_desktop: false, utc_reply_pilot_host: false })
     }
 
     /// Selected-profile config only. Do not invoke ambient .env discovery or
@@ -252,6 +255,7 @@ impl NativeTextContext {
         if current != identity || profile_stamp(&home)? != before {
             return Err(ChatFailure::conflict());
         }
+        let utc_reply_pilot_host = desktop_utc && config.native_utc_reply_pilot;
         Ok(Self {
             home,
             config: Arc::new(config),
@@ -259,6 +263,7 @@ impl NativeTextContext {
             credential,
             utc_pilot_listener: false,
             utc_pilot_desktop: desktop_utc,
+            utc_reply_pilot_host,
         })
     }
     #[cfg(not(unix))]
@@ -280,6 +285,8 @@ impl NativeTextContext {
         // Mismatch only disables the separate pilot; ordinary text behavior
         // is unaffected. No ambient/programmatic flag can enable this mode.
         context.utc_pilot_listener = context.config.native_utc_pilot && loaded.native_utc_pilot;
+        context.utc_reply_pilot_host = context.utc_pilot_listener
+            && context.config.native_utc_reply_pilot && loaded.native_utc_reply_pilot;
         Ok(context)
     }
     fn stamp(&self) -> Result<ProfileStamp, ChatFailure> {
