@@ -13,6 +13,7 @@ pub mod managed_gateway;
 pub mod merge;
 pub mod paths;
 pub mod project_registry;
+pub mod private_file;
 pub mod retired_provider;
 pub mod platform;
 mod python_platform_env;

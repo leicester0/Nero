@@ -7,6 +7,7 @@
 //! one-use in-process ticket + cross-process SQLite claim + atomic final CAS.
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -21,8 +22,6 @@ use reqwest::Url;
 use rusqlite::{params, TransactionBehavior};
 use serde::Deserialize;
 use serde_json::{json, Value};
-
-use super::HttpServerState;
 
 pub const MAX_PROMPT_BYTES: usize = 8 * 1024;
 const MAX_HISTORY_BYTES: usize = 48 * 1024;
@@ -51,6 +50,9 @@ impl ChatFailure {
     }
     fn unavailable() -> Self {
         Self { status: StatusCode::SERVICE_UNAVAILABLE, message: "The local native conversation store or explicitly configured text provider is unavailable." }
+    }
+    fn private_profile_required() -> Self {
+        Self { status: StatusCode::SERVICE_UNAVAILABLE, message: "Native text requires a private, owner-controlled profile. Review profile directory permissions (0700) and sensitive files (0600), then refresh. Nero will not change existing file permissions." }
     }
     fn upstream() -> Self {
         Self { status: StatusCode::BAD_GATEWAY, message: "The configured model did not return a verified text answer. No messages were saved. It may have received this request." }
@@ -82,33 +84,149 @@ struct FileStamp {
 struct ProfileStamp {
     config: Option<FileStamp>,
     env: Option<FileStamp>,
+    cli_config: Option<FileStamp>,
+    gateway: Option<FileStamp>,
 }
-fn file_stamp(path: &Path) -> Result<Option<FileStamp>, ChatFailure> {
+#[cfg(unix)]
+fn file_stamp(path: &Path, owner: u32) -> Result<Option<FileStamp>, ChatFailure> {
+    use std::os::unix::fs::MetadataExt;
     match std::fs::symlink_metadata(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(_) => Err(ChatFailure::unavailable()),
-        Ok(meta) if meta.file_type().is_file() => {
-            #[cfg(unix)]
-            use std::os::unix::fs::MetadataExt;
+        Ok(meta)
+            if meta.file_type().is_file()
+                && meta.nlink() == 1
+                && meta.uid() == owner
+                && meta.mode() & 0o077 == 0 =>
+        {
             Ok(Some(FileStamp {
                 len: meta.len(),
                 modified: meta.modified().ok(),
-                #[cfg(unix)]
                 dev: meta.dev(),
-                #[cfg(unix)]
                 ino: meta.ino(),
             }))
         }
-        Ok(_) => Err(ChatFailure::unavailable()),
+        Ok(_) => Err(ChatFailure::private_profile_required()),
     }
 }
+#[cfg(unix)]
 fn profile_stamp(home: &Path) -> Result<ProfileStamp, ChatFailure> {
+    use std::os::unix::fs::MetadataExt;
+    let root = std::fs::symlink_metadata(home).map_err(|_| ChatFailure::unavailable())?;
+    let owner = unsafe { libc::geteuid() };
+    if !root.is_dir()
+        || root.file_type().is_symlink()
+        || root.uid() != owner
+        || root.mode() & 0o077 != 0
+    {
+        return Err(ChatFailure::private_profile_required());
+    }
     Ok(ProfileStamp {
-        config: file_stamp(&home.join("config.yaml"))?,
-        env: file_stamp(&home.join(".env"))?,
+        config: file_stamp(&home.join("config.yaml"), owner)?,
+        env: file_stamp(&home.join(".env"), owner)?,
+        cli_config: file_stamp(&home.join("cli-config.yaml"), owner)?,
+        gateway: file_stamp(&home.join("gateway.json"), owner)?,
     })
 }
+#[cfg(not(unix))]
+fn profile_stamp(_home: &Path) -> Result<ProfileStamp, ChatFailure> {
+    Err(ChatFailure::private_profile_required())
+}
 
+/// Shared native web and desktop text-only context. No raw config output or
+/// public request override. The desktop binds the exact explicit profile file
+/// at load time; the web binds the already loaded immutable server config.
+#[derive(Clone)]
+pub struct NativeTextContext {
+    home: PathBuf,
+    config: Arc<GatewayConfig>,
+    loaded_stamp: Option<ProfileStamp>,
+}
+impl NativeTextContext {
+    pub(crate) fn from_loaded_server(home: PathBuf, config: Arc<GatewayConfig>) -> Self {
+        Self {
+            home,
+            config,
+            loaded_stamp: None,
+        }
+    }
+
+    /// Selected-profile config only. Do not invoke ambient .env discovery or
+    /// fall back to a hosted provider. Open no-follow, bound file size, and
+    /// verify file ownership/identity before parsing credentials in memory.
+    #[cfg(unix)]
+    pub fn from_explicit_profile(home: PathBuf) -> Result<Self, ChatFailure> {
+        use std::io::Read;
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        // Shared helper enforces regular owned profile/store, no symlink
+        // ancestors or unsafe sidecars. This also verifies an existing DB.
+        let before = profile_stamp(&home)?;
+        let (_, identity) = open_existing_http_db(&home, false).map_err(scope_error)?;
+        let expected = before
+            .config
+            .as_ref()
+            .ok_or_else(ChatFailure::unavailable)?;
+        if expected.len > 2 * 1024 * 1024 {
+            return Err(ChatFailure::unavailable());
+        }
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(home.join("config.yaml"))
+            .map_err(|_| ChatFailure::unavailable())?;
+        let meta = file.metadata().map_err(|_| ChatFailure::unavailable())?;
+        let owner = std::fs::symlink_metadata(&home)
+            .map_err(|_| ChatFailure::unavailable())?
+            .uid();
+        if !meta.file_type().is_file()
+            || meta.nlink() != 1
+            || meta.uid() != owner
+            || meta.mode() & 0o077 != 0
+        {
+            return Err(ChatFailure::private_profile_required());
+        }
+        if meta.dev() != expected.dev || meta.ino() != expected.ino || meta.len() != expected.len {
+            return Err(ChatFailure::unavailable());
+        }
+        let mut bytes = Vec::new();
+        file.take(2 * 1024 * 1024 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|_| ChatFailure::unavailable())?;
+        if bytes.len() > 2 * 1024 * 1024 {
+            return Err(ChatFailure::unavailable());
+        }
+        let config: GatewayConfig =
+            serde_yaml::from_slice(&bytes).map_err(|_| ChatFailure::unavailable())?;
+        nero_config::validate_config(&config).map_err(|_| ChatFailure::unavailable())?;
+        if provider(&config).is_none() {
+            return Err(ChatFailure::unavailable());
+        }
+        let (_, current) = open_existing_http_db(&home, false).map_err(scope_error)?;
+        if current != identity || profile_stamp(&home)? != before {
+            return Err(ChatFailure::conflict());
+        }
+        Ok(Self {
+            home,
+            config: Arc::new(config),
+            loaded_stamp: Some(before),
+        })
+    }
+    #[cfg(not(unix))]
+    pub fn from_explicit_profile(_home: PathBuf) -> Result<Self, ChatFailure> {
+        Err(ChatFailure::unavailable())
+    }
+    fn stamp(&self) -> Result<ProfileStamp, ChatFailure> {
+        let current = profile_stamp(&self.home)?;
+        if self
+            .loaded_stamp
+            .as_ref()
+            .is_some_and(|old| old != &current)
+        {
+            return Err(ChatFailure::conflict());
+        }
+        Ok(current)
+    }
+}
 /// No Debug or Serialize: may contain the explicitly configured credential.
 struct TextProvider<'a> {
     route: String,
@@ -243,12 +361,12 @@ fn book() -> &'static Mutex<HashMap<String, Ticket>> {
 }
 
 pub fn composer(
-    state: &HttpServerState,
+    context: &NativeTextContext,
     id: &str,
     snapshot: &HttpSessionSnapshot,
 ) -> Option<ChatComposer> {
-    let provider = provider(&state.config)?;
-    let profile = profile_stamp(&state.nero_home).ok()?;
+    let provider = provider(&context.config)?;
+    let profile = context.stamp().ok()?;
     let mut book = book().lock().ok()?;
     let now = Instant::now();
     book.retain(|_, ticket| ticket.expires > now);
@@ -265,11 +383,11 @@ pub fn composer(
     book.insert(
         token.clone(),
         Ticket {
-            home: state.nero_home.clone(),
+            home: context.home.clone(),
             profile,
             identity: snapshot.identity.clone(),
             revision: snapshot.revision,
-            owner: Arc::downgrade(&state.config),
+            owner: Arc::downgrade(&context.config),
             session: id.to_owned(),
             expires: now + TICKET_TTL,
         },
@@ -285,7 +403,7 @@ pub fn composer(
     })
 }
 
-fn take_ticket(state: &HttpServerState, id: &str, token: &str) -> Result<Ticket, ChatFailure> {
+fn take_ticket(context: &NativeTextContext, id: &str, token: &str) -> Result<Ticket, ChatFailure> {
     if token.len() != 36 || uuid::Uuid::parse_str(token).is_err() {
         return Err(ChatFailure::conflict());
     }
@@ -293,11 +411,11 @@ fn take_ticket(state: &HttpServerState, id: &str, token: &str) -> Result<Ticket,
     let ticket = book.get(token).ok_or_else(ChatFailure::conflict)?;
     if ticket.expires <= Instant::now()
         || ticket.session != id
-        || ticket.home != state.nero_home
+        || ticket.home != context.home
         || !ticket
             .owner
             .upgrade()
-            .is_some_and(|owner| Arc::ptr_eq(&owner, &state.config))
+            .is_some_and(|owner| Arc::ptr_eq(&owner, &context.config))
     {
         return Err(ChatFailure::conflict());
     }
@@ -524,14 +642,40 @@ fn verify_snapshot(ticket: &Ticket) -> Result<HttpSessionSnapshot, ChatFailure> 
     Ok(snapshot)
 }
 
-pub async fn submit(state: &HttpServerState, id: &str, form: &SendForm) -> Result<(), ChatFailure> {
+pub async fn submit(
+    context: &NativeTextContext,
+    id: &str,
+    form: &SendForm,
+) -> Result<(), ChatFailure> {
+    submit_with_cancel(context, id, form, None).await
+}
+
+/// Best-effort desktop cancellation: prevents a not-yet-issued request or
+/// not-yet-committed turn from proceeding after the owner closes/switches
+/// profile. A provider may already have received the request. Atomic CAS still
+/// protects the exact session if cancellation races a committed turn.
+pub async fn submit_with_cancel(
+    context: &NativeTextContext,
+    id: &str,
+    form: &SendForm,
+    cancel: Option<&AtomicBool>,
+) -> Result<(), ChatFailure> {
+    let check_cancel = || {
+        if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            Err(ChatFailure{status:StatusCode::CONFLICT,message:"Native text send was cancelled before saving. The provider may have received the request."})
+        } else {
+            Ok(())
+        }
+    };
+    check_cancel()?;
     if !valid_text(&form.text, MAX_PROMPT_BYTES) {
         return Err(ChatFailure::bad(
             "Enter a non-empty message of up to 8 KiB.",
         ));
     }
-    let ticket = take_ticket(state, id, &form.ticket)?;
-    let configured = provider(&state.config).ok_or_else(ChatFailure::unavailable)?;
+    context.stamp()?;
+    let ticket = take_ticket(context, id, &form.ticket)?;
+    let configured = provider(&context.config).ok_or_else(ChatFailure::unavailable)?;
     // Refuse stale ownership/revision before any provider request and again
     // after acquiring the exclusive per-session claim.
     drop(verify_snapshot(&ticket)?);
@@ -539,11 +683,23 @@ pub async fn submit(state: &HttpServerState, id: &str, form: &SendForm) -> Resul
     let snapshot = verify_snapshot(&ticket)?;
     let history = prompt_history(&snapshot, &form.text);
     drop(snapshot);
-    let answer = complete(&configured, history).await?;
+    check_cancel()?;
+    let answer = if let Some(flag) = cancel {
+        tokio::select! {
+            answer=complete(&configured,history)=>answer?,
+            _=async{
+                while !flag.load(Ordering::Acquire){tokio::time::sleep(Duration::from_millis(100)).await;}
+            }=>return Err(ChatFailure{status:StatusCode::CONFLICT,message:"Native text send was cancelled before saving. The provider may have received the request."}),
+        }
+    } else {
+        complete(&configured, history).await?
+    };
+    check_cancel()?;
     claim.still_owned()?;
     // A profile change or concurrent session write invalidates the answer.
     // The provider may have answered, but never append it to a wrong session.
     drop(verify_snapshot(&ticket)?);
+    check_cancel()?;
     append_http_turn(
         &ticket.home,
         id,

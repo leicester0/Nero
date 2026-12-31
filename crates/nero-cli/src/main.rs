@@ -2884,7 +2884,8 @@ async fn run_setup() -> Result<(), AgentError> {
     let config_dir = nero_config::nero_home();
     println!("Config directory: {}", config_dir.display());
 
-    // 1. Create directory structure
+    // 1. Create directory structure. Refuse existing public profile permissions.
+    nero_config::private_file::ensure_private_directory(&config_dir).map_err(|e| AgentError::Io(e.to_string()))?;
     let subdirs = ["profiles", "sessions", "logs", "skills"];
     for dir in [config_dir.clone()]
         .into_iter()
@@ -2964,7 +2965,7 @@ async fn run_setup() -> Result<(), AgentError> {
         config_content.push_str(&format!("    api_key: {}\n", api_key));
     }
 
-    std::fs::write(&config_path, &config_content)
+    nero_config::private_file::write_private_file(&config_path, config_content.as_bytes())
         .map_err(|e| AgentError::Io(format!("Failed to write config: {}", e)))?;
     println!("\n  ✓ Wrote config.yaml");
 

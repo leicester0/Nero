@@ -142,34 +142,54 @@ fn redact(value: &str) -> String {
     }
 }
 
-fn read_env_file(nero_home: &std::path::Path) -> HashMap<String, String> {
-    let env_path = nero_home.join(".env");
+fn parse_env(content: &str) -> HashMap<String, String> {
     let mut map = HashMap::new();
-    if let Ok(content) = std::fs::read_to_string(&env_path) {
-        for line in content.lines() {
-            let line = line.trim();
-            if line.starts_with('#') || !line.contains('=') {
-                continue;
-            }
-            if let Some((key, val)) = line.split_once('=') {
-                let val = val.trim().trim_matches('"').trim_matches('\'');
-                if !val.is_empty() {
-                    map.insert(key.trim().to_string(), val.to_string());
-                }
+    for line in content.lines() {
+        let line = line.trim();
+        if line.starts_with('#') || !line.contains('=') {
+            continue;
+        }
+        if let Some((key, val)) = line.split_once('=') {
+            let val = val.trim().trim_matches('"').trim_matches('\'');
+            if !val.is_empty() {
+                map.insert(key.trim().to_string(), val.to_string());
             }
         }
     }
     map
 }
-
-fn write_env_file(nero_home: &std::path::Path, vars: &HashMap<String, String>) {
-    let env_path = nero_home.join(".env");
-    let mut lines = Vec::new();
-    for (key, val) in vars {
-        lines.push(format!("{}=\"{}\"", key, val));
-    }
-    lines.sort();
-    let _ = std::fs::write(env_path, lines.join("\n") + "\n");
+fn read_env_file(nero_home: &std::path::Path) -> HashMap<String, String> {
+    nero_config::private_file::read_private_file(&nero_home.join(".env"))
+        .ok()
+        .flatten()
+        .and_then(|b| String::from_utf8(b).ok())
+        .map(|text| parse_env(&text))
+        .unwrap_or_default()
+}
+fn edit_env_file(
+    nero_home: &std::path::Path,
+    edit: impl FnOnce(&mut HashMap<String, String>),
+) -> Result<(), HttpError> {
+    nero_config::private_file::update_private_file(&nero_home.join(".env"), |old| {
+        let text = String::from_utf8(old.unwrap_or_default()).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "Invalid credential file text",
+            )
+        })?;
+        let mut vars = parse_env(&text);
+        edit(&mut vars);
+        let mut lines: Vec<_> = vars
+            .into_iter()
+            .map(|(key, val)| format!("{}=\"{}\"", key, val))
+            .collect();
+        lines.sort();
+        Ok((Some((lines.join("\n") + "\n").into_bytes()), ()))
+    })
+    .map_err(|e| HttpError {
+        status: axum::http::StatusCode::SERVICE_UNAVAILABLE,
+        message: format!("Could not update private .env: {e}"),
+    })
 }
 
 /// GET /api/env
@@ -209,9 +229,9 @@ pub async fn set_env_var(
     State(state): State<HttpServerState>,
     Json(body): Json<EnvVarUpdate>,
 ) -> Result<Json<OkResponse>, HttpError> {
-    let mut vars = read_env_file(&state.nero_home);
-    vars.insert(body.key.clone(), body.value.clone());
-    write_env_file(&state.nero_home, &vars);
+    edit_env_file(&state.nero_home, |vars| {
+        vars.insert(body.key.clone(), body.value.clone());
+    })?;
     // Also set in current process
     std::env::set_var(&body.key, &body.value);
     Ok(Json(OkResponse { ok: true }))
@@ -222,9 +242,9 @@ pub async fn delete_env_var(
     State(state): State<HttpServerState>,
     Json(body): Json<EnvVarDelete>,
 ) -> Result<Json<OkResponse>, HttpError> {
-    let mut vars = read_env_file(&state.nero_home);
-    vars.remove(&body.key);
-    write_env_file(&state.nero_home, &vars);
+    edit_env_file(&state.nero_home, |vars| {
+        vars.remove(&body.key);
+    })?;
     std::env::remove_var(&body.key);
     Ok(Json(OkResponse { ok: true }))
 }
@@ -244,4 +264,37 @@ pub async fn reveal_env_var(
         "key": body.key,
         "value": value,
     })))
+}
+
+#[cfg(all(test, unix))]
+mod private_writer_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    #[test]
+    fn edit_env_refuses_insecure_existing_without_loss_or_chmod() {
+        let home = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        let path = home.path().join(".env");
+        edit_env_file(home.path(), |map| {
+            map.insert("FIXTURE".into(), "synthetic".into());
+        })
+        .unwrap();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let before = std::fs::read(&path).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(edit_env_file(home.path(), |map| {
+            map.clear();
+        })
+        .is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+    }
 }

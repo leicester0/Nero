@@ -7,7 +7,15 @@ pub use store::Store;
 use eframe::egui::{
     self, Align, Color32, Context, Frame, Layout, Rect, RichText, ScrollArea, Ui, Vec2,
 };
-use nero_server::native_workspace::{title, PreviewTabs, Session, VisibleMessage};
+use nero_server::native_chat::{self, NativeTextContext, SendForm, MAX_PROMPT_BYTES};
+use nero_server::native_workspace::{title, ChatComposer, PreviewTabs, Session, VisibleMessage};
+use std::collections::HashMap;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    mpsc::{self, Receiver, TryRecvError},
+    Arc,
+};
+use std::time::Duration;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum OverlayTab {
@@ -24,6 +32,9 @@ pub struct LayoutProof {
     pub overlay: Option<Rect>,
     pub tab_rects: Vec<Rect>,
     pub visible_tab_titles: Vec<String>,
+    pub composer_enabled: bool,
+    pub send_button: Option<Rect>,
+    pub sending: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -71,6 +82,15 @@ impl Palette {
     }
 }
 
+struct PendingTurn {
+    session: String,
+    profile_generation: u64,
+    view_generation: u64,
+    text: String,
+    cancel: Arc<AtomicBool>,
+    result: Receiver<Result<(), &'static str>>,
+}
+
 pub struct Desktop {
     store: Option<Store>,
     sessions: Vec<Session>,
@@ -86,14 +106,21 @@ pub struct Desktop {
     search: String,
     dark: Option<bool>,
     notice: Option<String>,
+    background_notice: Option<String>,
+    text_context: Option<NativeTextContext>,
+    composer: Option<ChatComposer>,
+    draft: String,
+    drafts: HashMap<String, String>,
+    profile_generation: u64,
+    view_generation: u64,
+    pending: Option<PendingTurn>,
     pub last_layout: LayoutProof,
 }
 
 impl Desktop {
     pub fn from_store(store: Store) -> Self {
         let mut app = Self::empty();
-        app.store = Some(store);
-        app.refresh();
+        app.set_store(store);
         app
     }
     fn empty() -> Self {
@@ -112,35 +139,87 @@ impl Desktop {
             search: String::new(),
             dark: None,
             notice: None,
+            background_notice: None,
+            text_context: None,
+            composer: None,
+            draft: String::new(),
+            drafts: HashMap::new(),
+            profile_generation: 0,
+            view_generation: 0,
+            pending: None,
             last_layout: LayoutProof::default(),
         }
+    }
+    /// Explicit local profile selection. A pending old-profile turn is
+    /// cancelled before its next persistence check; its result cannot replace
+    /// this profile's visible conversation or draft.
+    pub fn set_store(&mut self, store: Store) {
+        if let Some(turn) = &self.pending {
+            turn.cancel.store(true, Ordering::Release);
+        }
+        self.profile_generation = self.profile_generation.wrapping_add(1);
+        self.view_generation = self.view_generation.wrapping_add(1);
+        self.drafts.clear();
+        self.draft.clear();
+        self.composer = None;
+        self.selected = None;
+        self.messages.clear();
+        self.clear_previews();
+        self.overlay_open = false;
+        self.show_settings = false;
+        self.background_notice = None;
+        self.notice = None;
+        self.store = Some(store);
+        self.refresh();
+    }
+    fn save_draft(&mut self, id: String, text: String) {
+        if text.trim().is_empty() {
+            return;
+        }
+        // In-memory only, bounded number of unrelated drafts; never reused for
+        // another profile. Do not replace a newer draft with a late failure.
+        if self.drafts.len() < 20 || self.drafts.contains_key(&id) {
+            self.drafts.entry(id).or_insert(text);
+        }
+    }
+    fn leave_view(&mut self) {
+        self.view_generation = self.view_generation.wrapping_add(1);
+        self.composer = None;
+        if let Some(id) = self.selected.as_ref().map(|s| s.id.clone()) {
+            let draft = std::mem::take(&mut self.draft);
+            if !draft.trim().is_empty() {
+                if self.drafts.len() < 20 || self.drafts.contains_key(&id) {
+                    self.drafts.insert(id, draft);
+                }
+            }
+        }
+        self.draft.clear();
     }
     fn refresh(&mut self) {
         let Some(store) = self.store.clone() else {
             return;
         };
+        let previous = self.selected.as_ref().map(|s| s.id.clone());
+        self.leave_view();
+        self.text_context = store.text_context();
         self.clear_previews();
+        self.overlay_open = false;
+        self.show_settings = false;
+        self.selected = None;
+        self.messages.clear();
         match store.recent() {
             Ok(sessions) => {
-                let next = self
-                    .selected
-                    .as_ref()
-                    .map(|s| s.id.as_str())
-                    .filter(|id| sessions.iter().any(|s| s.id == *id))
-                    .map(str::to_owned)
+                let next = previous
+                    .filter(|id| sessions.iter().any(|s| &s.id == id))
                     .or_else(|| sessions.first().map(|s| s.id.clone()));
                 self.sessions = sessions;
                 self.notice = None;
-                self.selected = None;
-                self.messages.clear();
                 if let Some(id) = next {
-                    self.select(&id);
+                    self.load_view(&id, false);
                 }
             }
             Err(err) => {
                 self.sessions.clear();
-                self.selected = None;
-                self.messages.clear();
                 self.notice = Some(err.into());
             }
         }
@@ -149,20 +228,178 @@ impl Desktop {
         self.tabs = PreviewTabs::default();
         self.picker_open = false;
     }
-    fn select(&mut self, id: &str) {
-        self.clear_previews();
-        self.overlay_open = false;
-        self.show_settings = false;
+    fn load_view(&mut self, id: &str, preserve: bool) {
         self.selected = None;
         self.messages.clear();
-        match self.store.as_ref().map(|s| s.load(id)) {
-            Some(Ok((session, msgs))) => {
+        self.composer = None;
+        match self.store.as_ref().map(|s| s.load_snapshot(id)) {
+            Some(Ok((session, msgs, snapshot))) => {
+                self.composer = self
+                    .text_context
+                    .as_ref()
+                    .and_then(|ctx| native_chat::composer(ctx, id, &snapshot));
                 self.selected = Some(session);
                 self.messages = msgs;
+                if preserve {
+                    self.tabs_valid();
+                } else {
+                    self.draft = self.drafts.remove(id).unwrap_or_default();
+                }
                 self.notice = None;
             }
             Some(Err(err)) => self.notice = Some(err.into()),
             None => self.notice = Some("Store not connected.".into()),
+        }
+    }
+    fn select(&mut self, id: &str) {
+        self.leave_view();
+        self.clear_previews();
+        self.overlay_open = false;
+        self.show_settings = false;
+        self.load_view(id, false);
+    }
+    fn go_overview(&mut self) {
+        self.leave_view();
+        self.selected = None;
+        self.messages.clear();
+        self.clear_previews();
+        self.overlay_open = false;
+        self.show_settings = false;
+    }
+    fn open_settings(&mut self) {
+        self.leave_view();
+        self.show_settings = true;
+        self.clear_previews();
+        self.overlay_open = false;
+    }
+
+    fn can_send(&self) -> bool {
+        self.pending.is_none()
+            && self.composer.is_some()
+            && self.selected.is_some()
+            && !self.show_settings
+            && !self.draft.trim().is_empty()
+            && self.draft.len() <= MAX_PROMPT_BYTES
+            && !self
+                .draft
+                .chars()
+                .any(|c| c.is_control() && c != '\n' && c != '\r' && c != '\t')
+    }
+
+    /// Called only by explicit Send button. Capture exact owner context, view,
+    /// snapshot ticket and user text before leaving the GUI event thread.
+    fn start_send(&mut self, ctx: &Context) {
+        if !self.can_send() {
+            return;
+        }
+        let Some(context) = self.text_context.clone() else {
+            return;
+        };
+        let Some(composer) = self.composer.take() else {
+            return;
+        };
+        let session = self.selected.as_ref().unwrap().id.clone();
+        let text = std::mem::take(&mut self.draft);
+        let form = SendForm {
+            ticket: composer.ticket,
+            text: text.clone(),
+            tabs: None,
+            active: None,
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = cancel.clone();
+        let worker_session = session.clone();
+        let (tx, rx) = mpsc::sync_channel(1);
+        let repaint = ctx.clone();
+        let spawn = std::thread::Builder::new()
+            .name("nero-native-text-turn".into())
+            .spawn(move || {
+                let result = match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(runtime) => runtime
+                        .block_on(native_chat::submit_with_cancel(
+                            &context,
+                            &worker_session,
+                            &form,
+                            Some(&worker_cancel),
+                        ))
+                        .map_err(|failure| failure.message),
+                    Err(_) => Err("Native model worker could not start. No request was sent."),
+                };
+                let _ = tx.send(result);
+                repaint.request_repaint();
+            });
+        if spawn.is_err() {
+            self.draft = text;
+            self.notice =
+                Some("Native model worker could not start. Refresh before retrying.".into());
+            return;
+        }
+        self.pending = Some(PendingTurn {
+            session,
+            profile_generation: self.profile_generation,
+            view_generation: self.view_generation,
+            text,
+            cancel,
+            result: rx,
+        });
+        self.notice = None;
+        self.background_notice = None;
+        ctx.request_repaint_after(Duration::from_millis(100));
+    }
+    fn poll_send(&mut self, ctx: &Context) {
+        let (outcome,uncertain)=match self.pending.as_ref().map(|turn|turn.result.try_recv()){
+            None=>return,
+            Some(Err(TryRecvError::Empty))=>{ctx.request_repaint_after(Duration::from_millis(100));return;}
+            Some(Err(TryRecvError::Disconnected))=>(Err("Native model worker disconnected; refresh the original conversation to check whether a turn was saved."),true),
+            Some(Ok(outcome))=>(outcome,false),
+        };
+        let turn = self.pending.take().unwrap();
+        let same_profile = turn.profile_generation == self.profile_generation;
+        let same_view = same_profile
+            && turn.view_generation == self.view_generation
+            && !self.show_settings
+            && self
+                .selected
+                .as_ref()
+                .is_some_and(|session| session.id == turn.session);
+        if same_view {
+            // Reload exact selected snapshot only, never insert speculative
+            // assistant messages or alter tab IDs. Failed sends keep draft.
+            if outcome.is_err() {
+                self.draft = turn.text;
+            }
+            // If the worker disappeared before returning a result, append may
+            // have committed. Do not silently issue a fresh send ticket;
+            // require explicit refresh and inspection before any retry.
+            if uncertain {
+                self.composer = None;
+                self.notice=Some("Native text outcome is uncertain. Refresh and inspect the original conversation before retrying.".into());
+                return;
+            }
+            self.load_view(&turn.session, true);
+            if let Some(store) = &self.store {
+                if let Ok(sessions) = store.recent() {
+                    self.sessions = sessions;
+                }
+            }
+            match outcome{
+                Ok(()) if self.selected.is_some()=>self.notice=Some("Text response saved.".into()),
+                Ok(())=>self.notice=Some("Response saved in the requested conversation, but its view is unavailable. Refresh.".into()),
+                Err(message)=>self.notice=Some(message.into()),
+            }
+        } else {
+            if same_profile && outcome.is_err() {
+                self.save_draft(turn.session, turn.text);
+            }
+            // Status only: never apply old content, focus, draft, or previews
+            // to a different visible conversation/profile.
+            self.background_notice=Some(match outcome{
+                Ok(())=>"A prior text turn was saved in its original conversation. Refresh that conversation to view it.",
+                Err(_)=>"A prior text turn did not finish normally. Refresh its original conversation before retrying.",
+            }.into());
         }
     }
     fn create(&mut self) {
@@ -271,11 +508,7 @@ impl Desktop {
             outline_button(ui, name, Some(label), false, p).on_hover_text("Not connected yet");
         }
         if outline_button(ui, "overview", Some("Overview"), true, p).clicked() {
-            self.selected = None;
-            self.messages.clear();
-            self.clear_previews();
-            self.overlay_open = false;
-            self.show_settings = false;
+            self.go_overview();
         }
         outline_button(ui, "document", Some("Tickets"), false, p)
             .on_hover_text("Task board not connected");
@@ -295,9 +528,7 @@ impl Desktop {
         ui.label(RichText::new("Configuration").size(11.).color(p.muted));
         outline_button(ui, "skills", Some("Skills"), false, p).on_hover_text("Not connected yet");
         if outline_button(ui, "settings", Some("Settings"), true, p).clicked() {
-            self.show_settings = true;
-            self.clear_previews();
-            self.overlay_open = false;
+            self.open_settings();
         }
         ui.separator();
         ui.horizontal(|ui| {
@@ -404,7 +635,7 @@ impl Desktop {
             let mut choice = None;
             Frame::new()
                 .fill(p.panel)
-                .stroke(egui::Stroke::new(1., p.line))
+                .stroke(egui::Stroke::new(1_f32, p.line))
                 .corner_radius(egui::CornerRadius::same(10))
                 .inner_margin(egui::Margin::same(8))
                 .show(ui, |ui| {
@@ -469,7 +700,7 @@ impl Desktop {
                 "Recent native conversations: {}",
                 self.sessions.len()
             ));
-            ui.label("Model and tool controls are not connected yet.");
+            ui.label("Text mode uses the explicit compatible model in this profile config.yaml. Tools and model-management controls are not connected.");
             ui.horizontal(|ui| {
                 if ui.button("System theme").clicked() {
                     self.dark = None;
@@ -482,7 +713,11 @@ impl Desktop {
                 }
             });
             if ui.button("Back to conversation").clicked() {
-                self.show_settings = false;
+                if let Some(id) = self.selected.as_ref().map(|s| s.id.clone()) {
+                    self.select(&id);
+                } else {
+                    self.show_settings = false;
+                }
             }
             return;
         }
@@ -578,29 +813,61 @@ impl Desktop {
         if let Some(id) = preview {
             self.open_preview(id);
         }
+        let destination = self.composer.as_ref().map(|c| c.destination.clone());
+        let pending = self.pending.is_some();
+        let editor_enabled = destination.is_some() && !pending;
+        self.last_layout.composer_enabled = editor_enabled;
+        self.last_layout.sending = pending;
+        let mut clicked = false;
         Frame::new()
             .fill(p.composer)
             .corner_radius(egui::CornerRadius::same(25))
             .inner_margin(egui::Margin::same(8))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
+                    let hint = if pending {
+                        "Text request in progress…"
+                    } else if destination.is_some() {
+                        "Message Nero (text only)"
+                    } else {
+                        "Configure a supported text-only model"
+                    };
                     ui.add_enabled(
-                        false,
-                        egui::TextEdit::singleline(&mut String::new())
-                            .hint_text("Interactive sending is not connected yet")
-                            .desired_width(ui.available_width().max(40.) - 44.),
+                        editor_enabled,
+                        egui::TextEdit::multiline(&mut self.draft)
+                            .desired_rows(2)
+                            .char_limit(MAX_PROMPT_BYTES)
+                            .hint_text(hint)
+                            .desired_width((ui.available_width() - 44.).max(40.)),
                     );
-                    outline_button(ui, "send", None, false, p)
-                        .on_hover_text("Trusted approval bridge not connected");
+                    let send = outline_button(ui, "send", None, self.can_send(), p)
+                        .on_hover_text("Send text message");
+                    self.last_layout.send_button = Some(send.rect);
+                    clicked = send.clicked();
                 });
             });
-        ui.label(
-            RichText::new(
-                "Read-only restoration mode. Sending requires the trusted approval bridge.",
-            )
-            .size(11.)
-            .color(p.muted),
-        );
+        if clicked {
+            self.start_send(ui.ctx());
+        }
+        if pending {
+            ui.label(
+                RichText::new(
+                    "Sending to the configured model. The original conversation is kept in scope.",
+                )
+                .size(11.)
+                .color(p.muted),
+            );
+        } else if let Some(destination) = destination {
+            ui.label(RichText::new(format!("Text-only mode · {destination}. Sending shares this message and up to 50 recent visible text messages (48 KiB prior context). Tools, files, browser, memory and system prompts are not connected.")).size(11.).color(p.muted));
+            if self.draft.len() > MAX_PROMPT_BYTES {
+                ui.label("Message exceeds 8 KiB.");
+            }
+        } else {
+            ui.label(RichText::new("Read-only restoration mode. Configure an explicit compatible model in the selected private profile config.yaml (directory 0700, sensitive files 0600) and refresh. Tool execution remains disabled.").size(11.).color(p.muted));
+        }
+        if let Some(message) = &self.background_notice {
+            ui.label(RichText::new(message).size(11.).color(p.muted));
+        }
     }
 
     fn overlay(&mut self, ctx: &Context, chat: Rect, p: Palette) {
@@ -611,7 +878,7 @@ impl Desktop {
         let height = (chat.height() - 65.).max(100.);
         let pos = egui::pos2(chat.right() - width - 8., chat.top() + 45.);
         let area=egui::Area::new(egui::Id::new("nero-agent-overlay")).fixed_pos(pos).order(egui::Order::Foreground).show(ctx,|ui|{
-            Frame::new().fill(p.panel).stroke(egui::Stroke::new(1.,p.line)).corner_radius(egui::CornerRadius::same(17)).inner_margin(egui::Margin::same(12)).show(ui,|ui|{
+            Frame::new().fill(p.panel).stroke(egui::Stroke::new(1_f32,p.line)).corner_radius(egui::CornerRadius::same(17)).inner_margin(egui::Margin::same(12)).show(ui,|ui|{
                 ui.set_min_width(width-24.);ui.set_max_width(width-24.);ui.set_min_height(height-24.);ui.set_max_height(height-24.);
                 ui.vertical_centered(|ui|{Self::paint_avatar(ui,52.,p);ui.label(RichText::new("Nero").size(20.).strong());ui.label(RichText::new("Selected agent workspace").color(p.muted).size(12.));});
                 ui.horizontal(|ui|{
@@ -624,7 +891,7 @@ impl Desktop {
                     match self.overlay_tab{
                         OverlayTab::Activity=>{ui.label(RichText::new("In progress").strong().color(p.muted));ui.label("Task board integration is not yet restored.");ui.add_space(12.);ui.label(RichText::new("Completed").strong().color(p.muted));ui.label("No task history loaded.");}
                         OverlayTab::Files=>{ui.heading("Project files");ui.label("No reviewed project folder loaded. File access requires a separately reviewed scope.");}
-                        OverlayTab::Customize=>{ui.heading("Agent settings");ui.label("Read-only loaded profile");ui.label(format!("Recent conversations: {}",self.sessions.len()));if ui.button("Open settings").clicked(){self.show_settings=true;self.clear_previews();self.overlay_open=false;}}
+                        OverlayTab::Customize=>{ui.heading("Agent settings");ui.label("Read-only loaded profile");ui.label(format!("Recent conversations: {}",self.sessions.len()));if ui.button("Open settings").clicked(){self.open_settings();}}
                     }
                 });
             });
@@ -634,6 +901,7 @@ impl Desktop {
 
     /// Paint the actual widget layout, also callable in non-GPU regression tests.
     pub fn paint(&mut self, ctx: &Context) {
+        self.poll_send(ctx);
         self.tabs_valid();
         self.last_layout = LayoutProof::default();
         let dark = self.dark.unwrap_or_else(|| ctx.style().visuals.dark_mode);
@@ -736,6 +1004,13 @@ impl Desktop {
         self.last_layout.chat = Some(chat);
         if !self.show_settings {
             self.overlay(ctx, chat, p);
+        }
+    }
+}
+impl Drop for Desktop {
+    fn drop(&mut self) {
+        if let Some(turn) = &self.pending {
+            turn.cancel.store(true, Ordering::Release);
         }
     }
 }
@@ -956,7 +1231,7 @@ fn draw_icon(ui: &Ui, rect: Rect, name: &str, color: Color32) {
             .map(|&(x, y)| rect.min + egui::vec2(x * scale, y * scale))
             .collect();
         ui.painter()
-            .add(egui::Shape::line(pts, egui::Stroke::new(1.4, color)));
+            .add(egui::Shape::line(pts, egui::Stroke::new(1.4_f32, color)));
     }
 }
 
@@ -1057,5 +1332,482 @@ mod tests {
         desktop.open_preview(2);
         assert!(frame(&Context::default(), &mut desktop, 420.) > 0);
         assert!(desktop.last_layout.dock.is_some());
+    }
+}
+
+#[cfg(all(test, unix))]
+mod native_desktop_text_tests {
+    use super::*;
+    use nero_agent::session_scope::snapshot_http_session;
+    use serde_json::Value;
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::{Condvar, Mutex};
+    use std::thread;
+    use std::time::Instant;
+
+    #[derive(Clone, Copy)]
+    enum Mode {
+        Success,
+        Blocked,
+        Failure,
+    }
+
+    struct Endpoint {
+        addr: std::net::SocketAddr,
+        requests: Arc<Mutex<Vec<Value>>>,
+        headers: Arc<Mutex<Vec<String>>>,
+        release: Arc<(Mutex<bool>, Condvar)>,
+        stop: Arc<AtomicBool>,
+        thread: Option<thread::JoinHandle<()>>,
+    }
+    impl Endpoint {
+        fn new(mode: Mode) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let requests = Arc::new(Mutex::new(vec![]));
+            let headers = Arc::new(Mutex::new(vec![]));
+            let release = Arc::new((Mutex::new(false), Condvar::new()));
+            let stop = Arc::new(AtomicBool::new(false));
+            let model_requests = requests.clone();
+            let model_headers = headers.clone();
+            let model_release = release.clone();
+            let model_stop = stop.clone();
+            let thread = thread::spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(15);
+                while Instant::now() < deadline && !model_stop.load(Ordering::Acquire) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            stream
+                                .set_read_timeout(Some(Duration::from_secs(3)))
+                                .unwrap();
+                            stream
+                                .set_write_timeout(Some(Duration::from_secs(3)))
+                                .unwrap();
+                            let Some((header, body)) = read_request(&mut stream) else {
+                                continue;
+                            };
+                            let Ok(value) = serde_json::from_slice::<Value>(&body) else {
+                                continue;
+                            };
+                            model_headers.lock().unwrap().push(header);
+                            model_requests.lock().unwrap().push(value);
+                            if matches!(mode, Mode::Blocked) {
+                                let (ready, cv) = &*model_release;
+                                let guard = ready.lock().unwrap();
+                                let _guard = cv
+                                    .wait_timeout_while(guard, Duration::from_secs(10), |ready| {
+                                        !*ready
+                                    })
+                                    .unwrap();
+                            }
+                            let (status, body) = if matches!(mode, Mode::Failure) {
+                                ("502 Bad Gateway", "SYNTHETIC_PRIVATE_PROVIDER_FAILURE")
+                            } else {
+                                (
+                                    "200 OK",
+                                    r#"{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"Synthetic desktop reply"}}]}"#,
+                                )
+                            };
+                            let response=format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len());
+                            let _ = stream.write_all(response.as_bytes());
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(10))
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            Self {
+                addr,
+                requests,
+                headers,
+                release,
+                stop,
+                thread: Some(thread),
+            }
+        }
+        fn count(&self) -> usize {
+            self.requests.lock().unwrap().len()
+        }
+        fn wait_for_request(&self) {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while self.count() == 0 && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(self.count(), 1, "expected one synthetic loopback request");
+        }
+        fn finish(&self) {
+            let (ready, cv) = &*self.release;
+            *ready.lock().unwrap() = true;
+            cv.notify_all();
+        }
+    }
+    impl Drop for Endpoint {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Release);
+            self.finish();
+            if let Some(thread) = self.thread.take() {
+                thread.join().unwrap();
+            }
+        }
+    }
+    fn read_request(stream: &mut TcpStream) -> Option<(String, Vec<u8>)> {
+        let mut data = Vec::new();
+        let mut buf = [0u8; 4096];
+        let header_end = loop {
+            if let Some(i) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+                break i + 4;
+            }
+            let n = stream.read(&mut buf).ok()?;
+            if n == 0 || data.len() + n > 128 * 1024 {
+                return None;
+            }
+            data.extend_from_slice(&buf[..n]);
+        };
+        let header = std::str::from_utf8(&data[..header_end]).ok()?.to_owned();
+        let len = header.lines().find_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            if k.eq_ignore_ascii_case("content-length") {
+                v.trim().parse::<usize>().ok()
+            } else {
+                None
+            }
+        })?;
+        if len > 128 * 1024 {
+            return None;
+        }
+        while data.len() - header_end < len {
+            let n = stream.read(&mut buf).ok()?;
+            if n == 0 || data.len() + n > 256 * 1024 {
+                return None;
+            }
+            data.extend_from_slice(&buf[..n]);
+        }
+        Some((header, data[header_end..header_end + len].to_vec()))
+    }
+    fn home(endpoint: &Endpoint, label: &str) -> tempfile::TempDir {
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        let config=format!("model: 'fixture:local-desktop'\nllm_providers:\n  fixture:\n    api_key: 'synthetic-not-a-real-key'\n    base_url: 'http://{}/v1'\n",endpoint.addr);
+        let path = home.path().join("config.yaml");
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+            .unwrap()
+            .write_all(config.as_bytes())
+            .unwrap();
+        let p = nero_agent::session_persistence::SessionPersistence::new(home.path());
+        for (id, platform) in [
+            ("native-one", "http"),
+            ("native-two", "http"),
+            ("foreign", "cli"),
+        ] {
+            p.persist_session(
+                id,
+                &[
+                    nero_core::Message::user(format!("{label} question {id}")),
+                    nero_core::Message::assistant(format!("{label} answer {id}")),
+                ],
+                None,
+                Some(platform),
+                Some(id),
+                None,
+            )
+            .unwrap();
+        }
+        let conn = rusqlite::Connection::open(home.path().join("sessions.db")).unwrap();
+        for (role, text) in [
+            ("system", "PRIVATE_SYSTEM_FIXTURE"),
+            ("tool", "PRIVATE_TOOL_FIXTURE"),
+        ] {
+            conn.execute("INSERT INTO messages(session_id,role,content,created_at) VALUES('native-one',?1,?2,'fixture')",rusqlite::params![role,text]).unwrap();
+        }
+        home
+    }
+    fn rows(home: &tempfile::TempDir, id: &str) -> Vec<(i64, String, Option<String>, String)> {
+        snapshot_http_session(home.path(), id)
+            .unwrap()
+            .messages
+            .into_iter()
+            .map(|m| (m.id, m.role, m.content, m.created_at))
+            .collect()
+    }
+    fn paint(app: &mut Desktop, ctx: &Context, events: Vec<egui::Event>) {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1440., 900.),
+            )),
+            events,
+            ..Default::default()
+        };
+        let output = ctx.run(input, |ctx| app.paint(ctx));
+        assert!(!output.shapes.is_empty());
+    }
+    fn await_turn(app: &mut Desktop, ctx: &Context) {
+        let deadline = Instant::now() + Duration::from_secs(6);
+        while app.pending.is_some() && Instant::now() < deadline {
+            paint(app, ctx, vec![]);
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            app.pending.is_none(),
+            "synthetic desktop worker must finish"
+        );
+    }
+
+    #[test]
+    fn actual_painted_send_button_and_synthetic_text_model_persist_same_session() {
+        let ep = Endpoint::new(Mode::Success);
+        let home = home(&ep, "first");
+        let mut app = Desktop::from_store(Store::new(home.path().to_path_buf()));
+        app.select("native-one");
+        let before = rows(&home, "native-one");
+        let preview_id = before.iter().find(|m| m.1 == "assistant").unwrap().0;
+        app.open_preview(preview_id);
+        app.draft = "Explicit desktop question".into();
+        let ctx = Context::default();
+        paint(&mut app, &ctx, vec![]);
+        assert!(app.last_layout.composer_enabled);
+        assert!(app.last_layout.dock.is_some());
+        assert_eq!(ep.count(), 0, "paint/selection must never call the model");
+        let click_pos = app.last_layout.send_button.unwrap().center();
+        // Explicit interaction with painted icon, not a direct test-only send.
+        paint(
+            &mut app,
+            &ctx,
+            vec![
+                egui::Event::PointerMoved(click_pos),
+                egui::Event::PointerButton {
+                    pos: click_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        paint(
+            &mut app,
+            &ctx,
+            vec![egui::Event::PointerButton {
+                pos: click_pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        ep.wait_for_request();
+        await_turn(&mut app, &ctx);
+        let after = rows(&home, "native-one");
+        assert_eq!(&after[..before.len()], &before);
+        assert_eq!(after.len(), before.len() + 2);
+        assert_eq!(
+            after[before.len()].2.as_deref(),
+            Some("Explicit desktop question")
+        );
+        assert_eq!(
+            after.last().unwrap().2.as_deref(),
+            Some("Synthetic desktop reply")
+        );
+        assert!(app
+            .messages
+            .iter()
+            .any(|m| m.assistant && m.text == "Synthetic desktop reply"));
+        assert!(app.draft.is_empty());
+        assert_eq!(app.tabs.open, vec![preview_id]);
+        assert!(app.last_layout.dock.is_some());
+        let req = ep.requests.lock().unwrap()[0].clone();
+        let headers = ep.headers.lock().unwrap()[0].to_lowercase();
+        assert!(headers.starts_with("post /v1/chat/completions "));
+        assert!(headers.contains("authorization: bearer synthetic-not-a-real-key"));
+        assert_eq!(req["model"], "local-desktop");
+        assert!(req.get("tools").is_none());
+        assert_eq!(req["messages"].as_array().unwrap().len(), 3);
+        let serialized = req.to_string();
+        assert!(
+            !serialized.contains("PRIVATE_TOOL_FIXTURE")
+                && !serialized.contains("PRIVATE_SYSTEM_FIXTURE")
+        );
+        assert_eq!(ep.count(), 1);
+    }
+
+    #[test]
+    fn late_result_after_sidebar_switch_stays_in_original_session() {
+        let ep = Endpoint::new(Mode::Blocked);
+        let home = home(&ep, "first");
+        let mut app = Desktop::from_store(Store::new(home.path().to_path_buf()));
+        app.select("native-one");
+        app.draft = "Send to first".into();
+        let a = rows(&home, "native-one");
+        let b = rows(&home, "native-two");
+        let ctx = Context::default();
+        app.start_send(&ctx);
+        ep.wait_for_request();
+        paint(&mut app, &ctx, vec![]);
+        assert!(app.last_layout.sending);
+        app.select("native-two");
+        app.draft = "New conversation draft".into();
+        let before_preview = app.messages.iter().find(|m| m.assistant).unwrap().id;
+        app.open_preview(before_preview);
+        ep.finish();
+        await_turn(&mut app, &ctx);
+        assert_eq!(app.selected.as_ref().unwrap().id, "native-two");
+        assert_eq!(app.draft, "New conversation draft");
+        assert_eq!(app.tabs.open, vec![before_preview]);
+        assert!(!app
+            .messages
+            .iter()
+            .any(|m| m.text == "Synthetic desktop reply"));
+        assert_eq!(rows(&home, "native-two"), b);
+        assert_eq!(rows(&home, "native-one").len(), a.len() + 2);
+        assert!(app.background_notice.is_some());
+        assert_eq!(ep.count(), 1);
+    }
+
+    #[test]
+    fn profile_switch_cancels_old_turn_without_touching_new_profile() {
+        let ep = Endpoint::new(Mode::Blocked);
+        let old = home(&ep, "old profile");
+        let other = home(&ep, "new profile");
+        let mut app = Desktop::from_store(Store::new(old.path().to_path_buf()));
+        app.select("native-one");
+        app.draft = "Do not move my turn across profiles".into();
+        let old_before = rows(&old, "native-one");
+        let new_before = rows(&other, "native-one");
+        let ctx = Context::default();
+        app.start_send(&ctx);
+        ep.wait_for_request();
+        app.set_store(Store::new(other.path().to_path_buf()));
+        app.select("native-one");
+        let new_preview = app.messages.iter().find(|m| m.assistant).unwrap().id;
+        app.open_preview(new_preview);
+        ep.finish();
+        await_turn(&mut app, &ctx);
+        assert_eq!(rows(&old, "native-one"), old_before);
+        assert_eq!(rows(&other, "native-one"), new_before);
+        assert!(app.messages.iter().all(|m| m.text.contains("new profile")));
+        assert_eq!(app.tabs.open, vec![new_preview]);
+        assert!(app.draft.is_empty());
+        assert_eq!(ep.count(), 1);
+    }
+
+    #[test]
+    fn failure_restores_draft_without_model_error_or_false_success() {
+        let ep = Endpoint::new(Mode::Failure);
+        let home = home(&ep, "failure");
+        let before = rows(&home, "native-one");
+        let mut app = Desktop::from_store(Store::new(home.path().to_path_buf()));
+        app.select("native-one");
+        app.draft = "My recoverable draft".into();
+        let ctx = Context::default();
+        app.start_send(&ctx);
+        ep.wait_for_request();
+        await_turn(&mut app, &ctx);
+        assert_eq!(rows(&home, "native-one"), before);
+        assert_eq!(app.draft, "My recoverable draft");
+        assert!(app
+            .notice
+            .as_deref()
+            .unwrap()
+            .contains("No messages were saved"));
+        assert!(!app
+            .notice
+            .as_deref()
+            .unwrap()
+            .contains("SYNTHETIC_PRIVATE_PROVIDER_FAILURE"));
+        assert!(
+            app.can_send(),
+            "retry requires fresh explicit user interaction"
+        );
+        assert_eq!(ep.count(), 1, "no automatic retry");
+    }
+    #[test]
+    fn desktop_private_configuration_required_without_changing_file_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let ep = Endpoint::new(Mode::Success);
+        let home = home(&ep, "private profile");
+        let config = home.path().join("config.yaml");
+        std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let store = Store::new(home.path().to_path_buf());
+        let failure = match NativeTextContext::from_explicit_profile(home.path().to_path_buf()) {
+            Ok(_) => panic!("public config accepted"),
+            Err(failure) => failure,
+        };
+        assert!(failure
+            .message
+            .contains("private, owner-controlled profile"));
+        assert!(store.text_context().is_none());
+        assert_eq!(
+            std::fs::metadata(&config).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+        assert_eq!(ep.count(), 0);
+        std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(store.text_context().is_some());
+    }
+
+    #[test]
+    fn stale_profile_file_refuses_before_provider_call() {
+        let ep = Endpoint::new(Mode::Success);
+        let home = home(&ep, "stale");
+        let before = rows(&home, "native-one");
+        let mut app = Desktop::from_store(Store::new(home.path().to_path_buf()));
+        app.select("native-one");
+        app.draft = "Do not send after config change".into();
+        assert!(app.can_send());
+        // New config file contents invalidate the exact loaded context/ticket.
+        std::fs::write(home.path().join("config.yaml"), "model: changed:other").unwrap();
+        let ctx = Context::default();
+        app.start_send(&ctx);
+        await_turn(&mut app, &ctx);
+        assert_eq!(ep.count(), 0);
+        assert_eq!(rows(&home, "native-one"), before);
+        assert_eq!(app.draft, "Do not send after config change");
+        assert!(!app.can_send());
+    }
+
+    #[test]
+    fn closing_desktop_cancels_not_yet_persisted_turn() {
+        let ep = Endpoint::new(Mode::Blocked);
+        let home = home(&ep, "close");
+        let before = rows(&home, "native-one");
+        let mut app = Desktop::from_store(Store::new(home.path().to_path_buf()));
+        app.select("native-one");
+        app.draft = "Cancel on close".into();
+        app.start_send(&Context::default());
+        ep.wait_for_request();
+        let cancel = app.pending.as_ref().unwrap().cancel.clone();
+        drop(app);
+        assert!(cancel.load(Ordering::Acquire));
+        ep.finish();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let conn = rusqlite::Connection::open(home.path().join("sessions.db")).unwrap();
+            let claims: i64 = conn
+                .query_row("SELECT COUNT(*) FROM nero_native_turn_claims", [], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            if claims == 0 {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "cancelled turn claim must be released"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(rows(&home, "native-one"), before);
+        assert_eq!(ep.count(), 1);
     }
 }

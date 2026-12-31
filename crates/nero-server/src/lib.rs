@@ -9,6 +9,7 @@
 
 pub mod dashboard;
 pub mod native_workspace;
+pub mod native_chat;
 mod native_web;
 mod security;
 

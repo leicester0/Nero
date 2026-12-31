@@ -3,6 +3,7 @@
 //! provisioning, arbitrary file reads, tool execution, or hidden model requests.
 use std::net::SocketAddr;
 
+use crate::native_chat::{self, NativeTextContext};
 use axum::body::Body;
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Form, Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, Request, StatusCode};
@@ -14,8 +15,6 @@ use nero_agent::session_scope::{
     create_http_session, open_existing_http_db, snapshot_http_session, ScopeError,
 };
 use rusqlite::{params, Connection};
-#[path = "native_chat.rs"]
-mod native_chat;
 use serde::Deserialize;
 
 use crate::native_workspace::{
@@ -262,7 +261,9 @@ async fn chat(
             .collect(),
     };
     let messages = native_chat::visible(&snapshot);
-    let composer = native_chat::composer(&state, &session_id, &snapshot);
+    let context =
+        NativeTextContext::from_loaded_server(state.nero_home.clone(), state.config.clone());
+    let composer = native_chat::composer(&context, &session_id, &snapshot);
     Ok(Html(view::render_chat_with_composer(
         &sessions,
         &selected,
@@ -296,7 +297,9 @@ async fn send_chat(
         Ok(ids) => ids,
         Err(status) => return (status, "Preview state was not accepted.").into_response(),
     };
-    match native_chat::submit(&state, &session_id, &form).await {
+    let context =
+        NativeTextContext::from_loaded_server(state.nero_home.clone(), state.config.clone());
+    match native_chat::submit(&context, &session_id, &form).await {
         Ok(()) => {
             let href = snapshot_http_session(&state.nero_home, &session_id)
                 .ok()

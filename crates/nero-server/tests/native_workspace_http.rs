@@ -269,7 +269,11 @@ mod native_send {
     }
 
     async fn setup() -> Fixture {
-        let home = tempfile::tempdir().unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
         let model = Model {
             requests: Arc::new(Mutex::new(vec![])),
             started: Arc::new(Notify::new()),
@@ -495,7 +499,16 @@ mod native_send {
         assert_eq!(another.model.count(), 0);
         // A profile config file appearing/changing invalidates the old form
         // before inference; the loaded provider is not silently switched.
-        std::fs::write(f.state.nero_home.join("config.yaml"), "synthetic: fixture").unwrap();
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(f.state.nero_home.join("config.yaml"))
+            .unwrap()
+            .write_all(b"synthetic: fixture")
+            .unwrap();
         assert_eq!(
             body(
                 &f.app,
@@ -548,6 +561,62 @@ mod native_send {
             2,
             "failure releases the claim; no automatic retry"
         );
+    }
+
+    #[tokio::test]
+    async fn private_profile_permissions_fail_before_request_and_are_not_changed() {
+        use std::os::unix::fs::PermissionsExt;
+        let f = setup().await;
+        let before = rows(&f, "native-one");
+        let root = &f.state.nero_home;
+        let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        for (name, unsafe_mode) in [
+            ("", 0o755),
+            ("config.yaml", 0o644),
+            (".env", 0o640),
+            ("cli-config.yaml", 0o644),
+            ("gateway.json", 0o644),
+        ] {
+            let path = if name.is_empty() {
+                root.clone()
+            } else {
+                root.join(name)
+            };
+            if !name.is_empty() {
+                use std::io::Write;
+                use std::os::unix::fs::OpenOptionsExt;
+                std::fs::OpenOptions::new()
+                    .create_new(true)
+                    .write(true)
+                    .mode(0o600)
+                    .open(&path)
+                    .unwrap()
+                    .write_all(b"synthetic fixture, no real credential")
+                    .unwrap();
+            }
+            let token = ticket(&f, "native-one").await;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(unsafe_mode)).unwrap();
+            let (status, response) =
+                body(&f.app, post_text("native-one", &token, ORIGIN, "refused")).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+            assert!(response.contains("private, owner-controlled profile"));
+            assert_eq!(mode(&path), unsafe_mode);
+            assert_eq!(f.model.count(), 0);
+            assert_eq!(rows(&f, "native-one"), before);
+            std::fs::set_permissions(
+                &path,
+                std::fs::Permissions::from_mode(if name.is_empty() { 0o700 } else { 0o600 }),
+            )
+            .unwrap();
+        }
+        let token = ticket(&f, "native-one").await;
+        let (status, _) = body(
+            &f.app,
+            post_text("native-one", &token, ORIGIN, "private mode works"),
+        )
+        .await;
+        assert!(status.is_redirection());
+        assert_eq!(f.model.count(), 1);
     }
 
     #[tokio::test]

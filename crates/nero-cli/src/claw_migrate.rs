@@ -124,7 +124,16 @@ pub fn run_migration(options: &MigrateOptions) -> MigrationResult {
 
     // Ensure nero home exists
     if !options.dry_run {
-        let _ = std::fs::create_dir_all(&nero_home);
+        if let Err(e) = nero_config::private_file::ensure_private_directory(&nero_home) {
+            result.errors.push(MigrationItem {
+                kind: "target".into(),
+                source: None,
+                destination: Some(nero_home),
+                status: MigrationStatus::Error,
+                reason: Some(e.to_string()),
+            });
+            return result;
+        }
     }
 
     // Migrate personality files (SOUL.md, MEMORY.md, USER.md)
@@ -344,50 +353,55 @@ fn migrate_skills_dir(
 /// Merge environment variables from source .env into destination .env.
 /// Returns the number of keys imported.
 fn merge_env_files(src: &Path, dst: &Path) -> Result<usize, String> {
+    let src_content = nero_config::private_file::read_private_file(src)
+        .map_err(|e| format!("Could not read private source .env: {e}"))?
+        .ok_or_else(|| "Source .env does not exist".to_string())?;
     let src_content =
-        std::fs::read_to_string(src).map_err(|e| format!("Failed to read source .env: {}", e))?;
+        String::from_utf8(src_content).map_err(|_| "Invalid source .env text".to_string())?;
+    nero_config::private_file::update_private_file(dst, |existing| {
+        let existing = String::from_utf8(existing.unwrap_or_default()).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "Invalid destination .env text",
+            )
+        })?;
+        let existing_keys: std::collections::HashSet<String> = existing
+            .lines()
+            .filter(|l| !l.starts_with('#') && l.contains('='))
+            .filter_map(|l| l.split('=').next().map(|k| k.trim().to_string()))
+            .collect();
 
-    let existing = if dst.exists() {
-        std::fs::read_to_string(dst).unwrap_or_default()
-    } else {
-        String::new()
-    };
+        let mut new_lines = Vec::new();
+        let mut count = 0;
 
-    let existing_keys: std::collections::HashSet<String> = existing
-        .lines()
-        .filter(|l| !l.starts_with('#') && l.contains('='))
-        .filter_map(|l| l.split('=').next().map(|k| k.trim().to_string()))
-        .collect();
-
-    let mut new_lines = Vec::new();
-    let mut count = 0;
-
-    for line in src_content.lines() {
-        if line.starts_with('#') || !line.contains('=') {
-            continue;
-        }
-        if let Some(key) = line.split('=').next() {
-            let key = key.trim();
-            if !existing_keys.contains(key) {
-                new_lines.push(line.to_string());
-                count += 1;
+        for line in src_content.lines() {
+            if line.starts_with('#') || !line.contains('=') {
+                continue;
+            }
+            if let Some(key) = line.split('=').next() {
+                let key = key.trim();
+                if !existing_keys.contains(key) {
+                    new_lines.push(line.to_string());
+                    count += 1;
+                }
             }
         }
-    }
 
-    if !new_lines.is_empty() {
-        let mut content = existing;
-        if !content.is_empty() && !content.ends_with('\n') {
+        if !new_lines.is_empty() {
+            let mut content = existing;
+            if !content.is_empty() && !content.ends_with('\n') {
+                content.push('\n');
+            }
+            content.push_str(&format!("# Imported from OpenClaw\n"));
+            content.push_str(&new_lines.join("\n"));
             content.push('\n');
+
+            Ok((Some(content.into_bytes()), count))
+        } else {
+            Ok((None, count))
         }
-        content.push_str(&format!("# Imported from OpenClaw\n"));
-        content.push_str(&new_lines.join("\n"));
-        content.push('\n');
-
-        std::fs::write(dst, content).map_err(|e| format!("Failed to write .env: {}", e))?;
-    }
-
-    Ok(count)
+    })
+    .map_err(|e| format!("Could not update private .env: {e}"))
 }
 
 #[cfg(test)]
@@ -446,8 +460,13 @@ mod tests {
         let src = tmp.path().join("src.env");
         let dst = tmp.path().join("dst.env");
 
-        std::fs::write(&src, "KEY1=value1\nKEY2=value2\n").unwrap();
-        std::fs::write(&dst, "KEY1=existing\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        nero_config::private_file::write_private_file(&src, b"KEY1=value1\nKEY2=value2\n").unwrap();
+        nero_config::private_file::write_private_file(&dst, b"KEY1=existing\n").unwrap();
 
         let count = merge_env_files(&src, &dst).unwrap();
         assert_eq!(count, 1); // Only KEY2 should be imported

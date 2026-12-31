@@ -522,13 +522,10 @@ pub fn user_config_field_display(config: &GatewayConfig, key: &str) -> Result<St
 
 /// Serialize `GatewayConfig` to YAML. Creates parent directories. Omits `home_dir` from output.
 pub fn save_config_yaml(path: &Path, config: &GatewayConfig) -> Result<(), ConfigError> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(io_to_config_error)?;
-    }
     let mut to_save = config.clone();
     to_save.home_dir = None;
     let yaml = serde_yaml::to_string(&to_save).map_err(yaml_to_config_error)?;
-    std::fs::write(path, yaml).map_err(io_to_config_error)?;
+    crate::private_file::write_private_file(path, yaml.as_bytes()).map_err(io_to_config_error)?;
     Ok(())
 }
 
@@ -776,6 +773,10 @@ mod tests {
         use tempfile::tempdir;
 
         let dir = tempdir().unwrap();
+        #[cfg(unix)] {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
         let path = dir.path().join("config.yaml");
         let mut c = GatewayConfig::default();
         apply_user_config_patch(&mut c, "model", "openai:gpt-4o-mini").unwrap();

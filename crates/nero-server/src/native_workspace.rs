@@ -500,7 +500,7 @@ pub fn render_chat_with_composer(
     } else {
         content.push_str(r#"<div class="chat-composer"><label for="unavailable-composer">Message Nero</label><textarea id="unavailable-composer" disabled placeholder="Configure a supported text-only model"></textarea><button disabled aria-label="Send (not connected)">"#);
         content.push_str(&icon("send"));
-        content.push_str(r#"<span>Send</span></button></div><p class="composer-note">Read-only restoration mode. Configure an explicit supported OpenAI-compatible provider and model to enable text sending. Tool execution remains disabled.</p>"#);
+        content.push_str(r#"<span>Send</span></button></div><p class="composer-note">Read-only restoration mode. Configure an explicit supported OpenAI-compatible provider and model in a private profile (directory 0700, sensitive files 0600) to enable text sending. Tool execution remains disabled.</p>"#);
     }
     content.push_str("</div></main>");
     let dock = if tabs.open.is_empty() {

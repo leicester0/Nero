@@ -17,8 +17,7 @@ pub async fn get_config(State(state): State<HttpServerState>) -> Json<serde_json
 /// GET /api/config/defaults — return default config values.
 pub async fn get_defaults(State(state): State<HttpServerState>) -> Json<serde_json::Value> {
     let _ = &state;
-    let defaults =
-        serde_json::to_value(nero_config::GatewayConfig::default()).unwrap_or_default();
+    let defaults = serde_json::to_value(nero_config::GatewayConfig::default()).unwrap_or_default();
     Json(defaults)
 }
 
@@ -43,9 +42,11 @@ pub async fn update_config(
         status: axum::http::StatusCode::BAD_REQUEST,
         message: format!("invalid config: {}", e),
     })?;
-    std::fs::write(&config_path, yaml).map_err(|e| HttpError {
-        status: axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-        message: format!("failed to write config: {}", e),
+    nero_config::private_file::write_private_file(&config_path, yaml.as_bytes()).map_err(|e| {
+        HttpError {
+            status: axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            message: format!("failed to write config: {}", e),
+        }
     })?;
     Ok(Json(OkResponse { ok: true }))
 }
@@ -71,10 +72,11 @@ pub async fn update_config_raw(
     })?;
 
     let config_path = state.nero_home.join("config.yaml");
-    std::fs::write(&config_path, &body.yaml_text).map_err(|e| HttpError {
-        status: axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-        message: format!("failed to write config: {}", e),
-    })?;
+    nero_config::private_file::write_private_file(&config_path, body.yaml_text.as_bytes())
+        .map_err(|e| HttpError {
+            status: axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            message: format!("failed to write config: {}", e),
+        })?;
     Ok(Json(OkResponse { ok: true }))
 }
 

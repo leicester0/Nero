@@ -2533,7 +2533,9 @@ dependencies = [
  "nero-core",
  "nero-server",
  "rusqlite",
+ "serde_json",
  "tempfile",
+ "tokio",
  "uuid",
 ]
 

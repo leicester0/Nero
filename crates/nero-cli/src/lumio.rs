@@ -59,10 +59,6 @@ pub struct LumioToken {
 /// Persist Lumio token to ~/.nero/lumio.json.
 pub fn save_token(token: &str, username: &str) -> Result<(), AgentError> {
     let path = token_path();
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| AgentError::Io(format!("Failed to create dir: {e}")))?;
-    }
     let data = LumioToken {
         token: token.to_string(),
         username: username.to_string(),
@@ -74,14 +70,8 @@ pub fn save_token(token: &str, username: &str) -> Result<(), AgentError> {
     };
     let json = serde_json::to_string_pretty(&data)
         .map_err(|e| AgentError::Config(format!("JSON serialize: {e}")))?;
-    std::fs::write(&path, &json)
-        .map_err(|e| AgentError::Io(format!("Failed to write {}: {e}", path.display())))?;
-    // Restrict permissions on Unix
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-    }
+    nero_config::private_file::write_private_file(&path, json.as_bytes())
+        .map_err(|e| AgentError::Io(format!("Could not save private token: {e}")))?;
     Ok(())
 }
 
@@ -372,55 +362,64 @@ pub async fn setup(model: Option<&str>, open_browser: bool) -> Result<bool, Agen
 fn configure_provider(token: &str, model: &str) -> Result<(), AgentError> {
     // Save to .env file
     let env_path = nero_config::paths::nero_home().join(".env");
-    let mut env_content = std::fs::read_to_string(&env_path).unwrap_or_default();
-    // Update or append LUMIO_API_KEY
-    if env_content.contains("LUMIO_API_KEY=") {
-        let lines: Vec<String> = env_content
-            .lines()
-            .map(|l| {
-                if l.starts_with("LUMIO_API_KEY=") {
-                    format!("LUMIO_API_KEY={token}")
-                } else {
-                    l.to_string()
-                }
-            })
-            .collect();
-        env_content = lines.join("\n");
-    } else {
-        if !env_content.is_empty() && !env_content.ends_with('\n') {
-            env_content.push('\n');
+    nero_config::private_file::update_private_file(&env_path, |existing| {
+        let mut env_content = String::from_utf8(existing.unwrap_or_default()).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "Invalid credential file text",
+            )
+        })?;
+        // Update or append LUMIO_API_KEY
+        if env_content.contains("LUMIO_API_KEY=") {
+            let lines: Vec<String> = env_content
+                .lines()
+                .map(|l| {
+                    if l.starts_with("LUMIO_API_KEY=") {
+                        format!("LUMIO_API_KEY={token}")
+                    } else {
+                        l.to_string()
+                    }
+                })
+                .collect();
+            env_content = lines.join("\n");
+        } else {
+            if !env_content.is_empty() && !env_content.ends_with('\n') {
+                env_content.push('\n');
+            }
+            env_content.push_str(&format!("LUMIO_API_KEY={token}\n"));
         }
-        env_content.push_str(&format!("LUMIO_API_KEY={token}\n"));
-    }
-    std::fs::write(&env_path, &env_content)
-        .map_err(|e| AgentError::Io(format!("Failed to write .env: {e}")))?;
-
+        Ok((Some(env_content.into_bytes()), ()))
+    })
+    .map_err(|e| AgentError::Io(format!("Could not update private .env: {e}")))?;
     // Update config.yaml
     let config_path = nero_config::paths::config_path();
-    let mut config_content = std::fs::read_to_string(&config_path).unwrap_or_default();
-    // Simple YAML update — set provider and model
-    if config_content.is_empty() {
-        config_content = format!(
-            "model:\n  provider: lumio\n  base_url: {}\n  default: {}\n",
-            lumio_api_url(),
-            model,
-        );
-    } else {
-        // Append or update model section
-        if !config_content.contains("provider: lumio") {
-            config_content.push_str(&format!(
-                "\nmodel:\n  provider: lumio\n  base_url: {}\n  default: {}\n",
+    nero_config::private_file::update_private_file(&config_path, |existing| {
+        let mut config_content = String::from_utf8(existing.unwrap_or_default()).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "Invalid credential file text",
+            )
+        })?;
+        // Simple YAML update — set provider and model
+        if config_content.is_empty() {
+            config_content = format!(
+                "model:\n  provider: lumio\n  base_url: {}\n  default: {}\n",
                 lumio_api_url(),
                 model,
-            ));
+            );
+        } else {
+            // Append or update model section
+            if !config_content.contains("provider: lumio") {
+                config_content.push_str(&format!(
+                    "\nmodel:\n  provider: lumio\n  base_url: {}\n  default: {}\n",
+                    lumio_api_url(),
+                    model,
+                ));
+            }
         }
-    }
-    if let Some(parent) = config_path.parent() {
-        std::fs::create_dir_all(parent).ok();
-    }
-    std::fs::write(&config_path, &config_content)
-        .map_err(|e| AgentError::Io(format!("Failed to write config: {e}")))?;
-
+        Ok((Some(config_content.into_bytes()), ()))
+    })
+    .map_err(|e| AgentError::Io(format!("Could not update private config: {e}")))?;
     Ok(())
 }
 

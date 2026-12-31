@@ -3158,12 +3158,12 @@ async fn whatsapp_setup() -> Result<(), nero_core::AgentError> {
     }
 
     let config_path = nero_config::nero_home().join("config.yaml");
-    let mut config: serde_yaml::Value = if config_path.exists() {
-        let content = std::fs::read_to_string(&config_path)
-            .map_err(|e| nero_core::AgentError::Io(format!("Read error: {}", e)))?;
-        serde_yaml::from_str(&content).unwrap_or(serde_yaml::Value::Mapping(Default::default()))
-    } else {
-        serde_yaml::Value::Mapping(Default::default())
+    nero_config::private_file::ensure_private_directory(&nero_config::nero_home())
+        .map_err(|e| nero_core::AgentError::Io(e.to_string()))?;
+    let mut config: serde_yaml::Value = match nero_config::private_file::read_private_file(&config_path)
+        .map_err(|e| nero_core::AgentError::Io(e.to_string()))? {
+        Some(content) => serde_yaml::from_slice(&content).map_err(|_| nero_core::AgentError::Config("Invalid existing config".into()))?,
+        None => serde_yaml::Value::Mapping(Default::default()),
     };
 
     let platforms = config
@@ -3198,9 +3198,7 @@ async fn whatsapp_setup() -> Result<(), nero_core::AgentError> {
 
     let yaml_str = serde_yaml::to_string(&config)
         .map_err(|e| nero_core::AgentError::Config(e.to_string()))?;
-    std::fs::create_dir_all(nero_config::nero_home())
-        .map_err(|e| nero_core::AgentError::Io(e.to_string()))?;
-    std::fs::write(&config_path, &yaml_str)
+    nero_config::private_file::write_private_file(&config_path, yaml_str.as_bytes())
         .map_err(|e| nero_core::AgentError::Io(e.to_string()))?;
 
     println!(
