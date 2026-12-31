@@ -49,6 +49,7 @@ pub struct LayoutProof {
     pub chat: Option<Rect>,
     pub dock: Option<Rect>,
     pub overlay: Option<Rect>,
+    pub overlay_close: Option<Rect>,
     pub tab_rects: Vec<Rect>,
     pub visible_tab_titles: Vec<String>,
     pub composer_enabled: bool,
@@ -970,8 +971,11 @@ impl Desktop {
                     .on_hover_text("Activity, Files and Customize")
                     .clicked()
                 {
-                    self.overlay_open = !self.overlay_open;
-                    if !self.overlay_open { self.clear_files(); self.clear_tasks(); self.settings_summary=None;self.clear_skill_compat(); }
+                    if self.overlay_open {
+                        self.close_workspace();
+                    } else {
+                        self.overlay_open = true;
+                    }
                 }
             });
         });
@@ -1396,6 +1400,17 @@ impl Desktop {
         if let Some(notice) = &self.files_notice {ui.label(RichText::new(notice).color(p.muted));}
     }
 
+    // Do not leave the conversation, clear the draft/preview dock, or cancel
+    // its independent tool review when closing only this floating workspace.
+    fn close_workspace(&mut self) {
+        self.overlay_open = false;
+        self.overlay_tab = OverlayTab::Activity;
+        self.clear_files();
+        self.clear_tasks();
+        self.settings_summary = None;
+        self.clear_skill_compat();
+    }
+
     fn overlay(&mut self, ctx: &Context, chat: Rect, p: Palette) {
         if !self.overlay_open {
             return;
@@ -1406,6 +1421,12 @@ impl Desktop {
         let area=egui::Area::new(egui::Id::new("nero-agent-overlay")).fixed_pos(pos).order(egui::Order::Foreground).show(ctx,|ui|{
             Frame::new().fill(p.panel).stroke(egui::Stroke::new(1_f32,p.line)).corner_radius(egui::CornerRadius::same(17)).inner_margin(egui::Margin::same(12)).show(ui,|ui|{
                 ui.set_min_width(width-24.);ui.set_max_width(width-24.);ui.set_min_height(height-24.);ui.set_max_height(height-24.);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let button=ui.button("Close workspace").on_hover_text("Close workspace and clear loaded views");
+                    self.last_layout.overlay_close=Some(button.rect);
+                    if button.clicked() { self.close_workspace(); }
+                });
+                if !self.overlay_open { return; }
                 ui.vertical_centered(|ui|{Self::paint_avatar(ui,52.,p);ui.label(RichText::new("Nero").size(20.).strong());ui.label(RichText::new("Selected agent workspace").color(p.muted).size(12.));});
                 ui.horizontal(|ui|{
                     for (tab,label) in [(OverlayTab::Activity,"Activity"),(OverlayTab::Files,"Files"),(OverlayTab::Customize,"Customize")]{
@@ -1413,7 +1434,7 @@ impl Desktop {
                     }
                 });
                 ui.separator();
-                ScrollArea::vertical().id_salt("overlay-body").max_height((height-130.).max(50.)).show(ui,|ui|{
+                ScrollArea::vertical().id_salt("overlay-body").max_height((height-160.).max(50.)).show(ui,|ui|{
                     match self.overlay_tab{
                         OverlayTab::Activity=>{self.tasks_ui(ui,p);}
                         OverlayTab::Files=>{self.files_ui(ui,p);}
@@ -1422,7 +1443,7 @@ impl Desktop {
                 });
             });
         });
-        self.last_layout.overlay = Some(area.response.rect);
+        self.last_layout.overlay = self.overlay_open.then_some(area.response.rect);
     }
 
     /// Paint the actual widget layout, also callable in non-GPU regression tests.
@@ -2076,10 +2097,16 @@ skills:
         let store=Store::new(home.path().to_path_buf());
         let id=store.create_empty().unwrap();
         let other=store.create_empty().unwrap();
+        let persistence=nero_agent::session_persistence::SessionPersistence::new(home.path());
+        persistence.persist_session(&id,&[nero_core::Message::assistant("Saved answer")],None,Some("http"),None,None).unwrap();
         let registry=ProjectStore::open(store.home()).unwrap();
         registry.register_reviewed(registry.review("project-k","Project K",&path).unwrap()).unwrap();
         let mut app=Desktop::from_store(store);
         app.select(&id);
+        let preview=app.messages.iter().find(|m|m.assistant).unwrap().id;
+        app.open_preview(preview);
+        app.draft="Unsent fixture draft".into();
+        app.review_open=true;
         app.overlay_open=true;
         app.overlay_tab=OverlayTab::Files;
         let ctx=Context::default();
@@ -2099,6 +2126,30 @@ skills:
         frame(&mut app);
         assert_eq!(app.last_layout.files_entries_count,1);
         assert_eq!(app.files_entries[0].name,"readme.txt");
+        let before=app.last_layout.clone();
+        let close=before.overlay_close.unwrap();
+        assert!(before.overlay.unwrap().contains_rect(close));
+        assert!(before.dock.is_some());
+        let pos=close.center();
+        for event in [
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton{pos,button:egui::PointerButton::Primary,pressed:true,modifiers:egui::Modifiers::default()},
+            egui::Event::PointerButton{pos,button:egui::PointerButton::Primary,pressed:false,modifiers:egui::Modifiers::default()},
+        ] {
+            let _=ctx.run(egui::RawInput{screen_rect:Some(Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(1440.,900.))),events:vec![event],..Default::default()},|ctx|app.paint(ctx));
+        }
+        frame(&mut app);
+        assert!(!app.overlay_open&&app.overlay_tab==OverlayTab::Activity);
+        assert!(app.last_layout.overlay.is_none());
+        assert!(app.files_entries.is_empty()&&app.files_review.is_none()&&app.files_choices.is_empty());
+        assert_eq!(app.last_layout.dock,before.dock);
+        assert_eq!(app.last_layout.chat,before.chat);
+        assert_eq!(app.tabs.open,vec![preview]);assert_eq!(app.tabs.active,Some(preview));
+        assert_eq!(app.draft,"Unsent fixture draft");assert!(app.review_open);
+        app.overlay_open=true;app.overlay_tab=OverlayTab::Files;
+        frame(&mut app);assert_eq!(app.last_layout.files_entries_count,0);
+        app.choose_files();app.prepare_files("project-k");app.confirm_files();frame(&mut app);
+        assert_eq!(app.last_layout.files_entries_count,1);
         app.files_until=Some(std::time::Instant::now()-Duration::from_secs(1));
         frame(&mut app);
         assert_eq!(app.last_layout.files_entries_count,0);

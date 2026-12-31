@@ -31,6 +31,12 @@ pub trait JobPersistence: Send + Sync {
     /// Load all persisted jobs.
     async fn load_jobs(&self) -> Result<Vec<CronJob>, CronPersistenceError>;
 
+    /// A noncreating read-only snapshot. Legacy/custom backends must opt in
+    /// explicitly; their ordinary load may create a database or schema.
+    async fn read_jobs(&self) -> Result<Vec<CronJob>, CronPersistenceError> {
+        Err(unavailable().into())
+    }
+
     /// Save or update a single job.
     async fn save_job(&self, job: &CronJob) -> Result<(), CronPersistenceError>;
 
@@ -138,7 +144,10 @@ impl JobPersistence for FileJobPersistence {
     }
 
     async fn load_jobs(&self) -> Result<Vec<CronJob>, CronPersistenceError> {
-        self.ensure_dir().await?;
+        self.read_jobs().await
+    }
+
+    async fn read_jobs(&self) -> Result<Vec<CronJob>, CronPersistenceError> {
         let names = private_file::list_private_state_names(&self.data_dir, MAX_CRON_ENTRIES)
             .map_err(|_| unavailable())?;
         let mut jobs = Vec::new();

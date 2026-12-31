@@ -1,0 +1,1399 @@
+{
+  "upstream_commit": "fc21b1988dfb20325014cc473c25430d595da5c1",
+  "source_sha256": "3c1ab5be7bdecb46a9305a7b1f3d2a95c6866aa575119278258d7cc9c8a1a38e",
+  "functions": [
+    "_disk_text",
+    "_patch_entry",
+    "_repeated_span_message",
+    "_span_occurrences"
+  ],
+  "scan": "stubbed only for safe synthetic pure splice inputs",
+  "cases": [
+    {
+      "entry": "Use tea daily; keep café notes.",
+      "old": "tea ",
+      "new": "coffee ",
+      "patched": "Use coffee daily; keep café notes.",
+      "status": "none"
+    },
+    {
+      "entry": "Use “quotes” — daily",
+      "old": "\"quotes\"",
+      "new": "citations",
+      "patched": null,
+      "status": "no_match"
+    },
+    {
+      "entry": "Use tea tea daily",
+      "old": "tea",
+      "new": "coffee",
+      "patched": null,
+      "status": "ambiguous"
+    },
+    {
+      "entry": "number 1000",
+      "old": "00",
+      "new": "22",
+      "patched": null,
+      "status": "ambiguous"
+    },
+    {
+      "entry": "alpha",
+      "old": "alpha",
+      "new": "alpha",
+      "patched": null,
+      "status": "invalid_args"
+    },
+    {
+      "entry": "alpha",
+      "old": "alpha",
+      "new": " alpha ",
+      "patched": null,
+      "status": "invalid_args"
+    },
+    {
+      "entry": "alpha",
+      "old": "alpha",
+      "new": "β",
+      "patched": "β",
+      "status": "none"
+    },
+    {
+      "entry": "Tēnā koe",
+      "old": "Tēnā",
+      "new": "Kia ora",
+      "patched": "Kia ora koe",
+      "status": "none"
+    },
+    {
+      "entry": "日本語—試験",
+      "old": "—",
+      "new": "-",
+      "patched": "日本語-試験",
+      "status": "none"
+    },
+    {
+      "entry": "🙂🙂🙂",
+      "old": "🙂🙂",
+      "new": "😀",
+      "patched": null,
+      "status": "ambiguous"
+    },
+    {
+      "entry": "a\nb",
+      "old": "a\n",
+      "new": "first\n",
+      "patched": "first\nb",
+      "status": "none"
+    },
+    {
+      "entry": "a\nb",
+      "old": "b",
+      "new": "c\r\nd",
+      "patched": "a\nc\nd",
+      "status": "none"
+    },
+    {
+      "entry": "a\nb",
+      "old": "a",
+      "new": "a ",
+      "patched": "a \nb",
+      "status": "none"
+    },
+    {
+      "entry": "alpha",
+      "old": "missing",
+      "new": "new",
+      "patched": null,
+      "status": "no_match"
+    },
+    {
+      "entry": "alpha",
+      "old": " ",
+      "new": "new",
+      "patched": null,
+      "status": "invalid_args"
+    },
+    {
+      "entry": "alpha",
+      "old": "alpha",
+      "new": " ",
+      "patched": null,
+      "status": "invalid_args"
+    },
+    {
+      "entry": "line x",
+      "old": "x",
+      "new": "\r\nend",
+      "patched": "line \nend",
+      "status": "none"
+    },
+    {
+      "entry": "é vs é",
+      "old": "é",
+      "new": "é",
+      "patched": "é vs é",
+      "status": "none"
+    },
+    {
+      "entry": "b\né😀—\nbaéb",
+      "old": "—\nbaéb",
+      "new": "😀b—béa中 ",
+      "patched": "b\né😀😀b—béa中",
+      "status": "none"
+    },
+    {
+      "entry": "é béaé",
+      "old": " b",
+      "new": "b  中ba a",
+      "patched": "éb  中ba aéaé",
+      "status": "none"
+    },
+    {
+      "entry": "中— b😀😀中 \n😀a",
+      "old": "not found",
+      "new": " a😀a ",
+      "patched": null,
+      "status": "no_match"
+    },
+    {
+      "entry": "中—\n\n\n😀b😀😀—",
+      "old": "😀",
+      "new": " —",
+      "patched": null,
+      "status": "ambiguous"
+    },
+    {
+      "entry": "a——中a\n\n😀a—",
+      "old": "a\n\n😀a",
+      "new": "b中中\na 中\n",
+      "patched": "a——中b中中\na 中\n—",
+      "status": "none"
+    },
+    {
+      "entry": "—é—😀a😀😀éé",
+      "old": "a😀😀éé",
+      "new": " é é ",
+      "patched": "—é—😀 é é",
+      "status": "none"
+    },
+    {
+      "entry": "é—bb中—b \n中é😀\né\n😀😀\né",
+      "old": "not found",
+      "new": " b中\n—",
+      "patched": null,
+      "status": "no_match"
+    },
+    {
+      "entry": "a\nb😀\n😀 中😀😀😀",
+      "old": "😀😀",
+      "new": "中——\n",
+      "patched": null,
+      "status": "ambiguous"
+    },
+    {
+      "entry": "b——中ééa😀 a",
+      "old": "—中",
+      "new": "b ",
+      "patched": "b—b ééa😀 a",
+      "status": "none"
+    },
+    {
+      "entry": "b😀😀😀b\nbé中é—a😀a😀é😀b é",
+      "old": "é中é—a😀a😀é😀b é",
+      "new": "bb —😀ééé—",
+      "patched": "b😀😀😀b\nbbb —😀ééé—",
+      "status": "none"
+    },
+    {
+      "entry": "— 中中b\n  é\naabé\nbé",
+      "old": "b",
+      "new": "—  ",
+      "patched": null,
+      "status": "ambiguous"
+    },
+    {
+      "entry": "b \nb\naa —é\nb😀abb😀a",
+      "old": "ab",
+      "new": "ééa",
+      "patched": "b \nb\naa —é\nb😀ééab😀a",
+      "status": "none"
+    },
+    {
+      "entry": "—éa— éb😀ab——中",
+      "old": " éb😀ab—",
+      "new": " aaa😀中\n\n",
+      "patched": "—éa— aaa😀中\n\n—中",
+      "status": "none"
+    },
+    {
+      "entry": "b中😀—é\nb",
+      "old": "\n",
+      "new": "😀😀é中中😀é—b",
+      "patched": null,
+      "status": "invalid_args"
+    },
+    {
+      "entry": "éaba中中é\nba a😀éé—中—a\n—",
+      "old": "😀é",
+      "new": "中é",
+      "patched": "éaba中中é\nba a中éé—中—a\n—",
+      "status": "none"
+    },
+    {
+      "entry": "—a é\n中éa",
+      "old": "not found",
+      "new": "中b中中ab中 中",
+      "patched": null,
+      "status": "no_match"
+    },
+    {
+      "entry": "a中a中\n—",
+      "old": "中a中",
+      "new": "é中",
+      "patched": "aé中\n—",
+      "status": "none"
+    },
+    {
+      "entry": "中😀a a中 a😀a",
+      "old": " a😀a",
+      "new": "ba中",
+      "patched": "中😀a a中ba中",
+      "status": "none"
+    },
+    {
+      "entry": "éb éé\na中é\naé😀—",
+      "old": "—",
+      "new": "éé😀a\na",
+      "patched": "éb éé\na中é\naé😀éé😀a\na",
+      "status": "none"
+    },
+    {
+      "entry": "aé—😀😀中a—",
+      "old": "aé",
+      "new": "😀 b中",
+      "patched": "😀 b中—😀😀中a—",
+      "status": "none"
+    },
+    {
+      "entry": "a中ab😀a—😀éa",
+      "old": "a中ab😀a",
+      "new": "\n—\n中",
+      "patched": "—\n中—😀éa",
+      "status": "none"
+    },
+    {
+      "entry": "ba—a中éééa\na",
+      "old": "éa",
+      "new": " é 中中b\n—",
+      "patched": "ba—a中éé é 中中b\n—\na",
+      "status": "none"
+    },
+    {
+      "entry": "😀中ééba a😀a\n— b中b",
+      "old": "not found",
+      "new": "a\n😀a",
+      "patched": null,
+      "status": "no_match"
+    },
+    {
+      "entry": "é—b— \na中\n😀",
+      "old": "b—",
+      "new": " a\nbb中é—",
+      "patched": "é— a\nbb中é— \na中\n😀",
+      "status": "none"
+    },
+    {
+      "entry": "中a 中",
+      "old": "a 中",
+      "new": "ééb",
+      "patched": "中ééb",
+      "status": "none"
+    },
+    {
+      "entry": "中中 éé\n中b\n——a中 b  a —",
+      "old": "中 éé\n中b\n——",
+      "new": "中",
+      "patched": "中中a中 b  a —",
+      "status": "none"
+    },
+    {
+      "entry": "b—😀😀b—\n中\n中a中中",
+      "old": "—\n中\n",
+      "new": "abbéa",
+      "patched": "b—😀😀babbéa中a中中",
+      "status": "none"
+    },
+    {
+      "entry": "😀é\né——",
+      "old": "é\né——",
+      "new": " 中é\n中\né",
+      "patched": "😀 中é\n中\né",
+      "status": "none"
+    },
+    {
+      "entry": "中😀a—😀😀b中\n \n\n\n中中é中 中",
+      "old": "中\n \n\n\n中中é",
+      "new": "b😀中",
+      "patched": "中😀a—😀😀bb😀中中 中",
+      "status": "none"
+    },
+    {
+      "entry": "bé—ba中é😀———",
+      "old": "not found",
+      "new": "—中éb 😀b ",
+      "patched": null,
+      "status": "no_match"
+    },
+    {
+      "entry": "b中b",
+      "old": "not found",
+      "new": "aa😀 😀—",
+      "patched": null,
+      "status": "no_match"
+    },
+    {
+      "entry": "é a b—éab 中",
+      "old": "é a b—éab ",
+      "new": "a ",
+      "patched": "a 中",
+      "status": "none"
+    },
+    {
+      "entry": "a  éa",
+      "old": "  é",
+      "new": "a中😀",
+      "patched": "aa中😀a",
+      "status": "none"
+    },
+    {
+      "entry": "—中中é",
+      "old": "中",
+      "new": "é😀 é中—",
+      "patched": null,
+      "status": "ambiguous"
+    },
+    {
+      "entry": "—\n😀\n  中é中—ééb b éb😀b中b",
+      "old": "😀b",
+      "new": "b ",
+      "patched": "—\n😀\n  中é中—ééb b ébb 中b",
+      "status": "none"
+    },
+    {
+      "entry": "— — ——\n \n中 😀b 😀é",
+      "old": "— ——\n \n中 😀",
+      "new": "—a—",
+      "patched": "— —a—b 😀é",
+      "status": "none"
+    },
+    {
+      "entry": "😀 —a",
+      "old": "a",
+      "new": "😀",
+      "patched": "😀 —😀",
+      "status": "none"
+    },
+    {
+      "entry": "😀\n😀\na",
+      "old": "😀\n",
+      "new": "é中b\n中b",
+      "patched": null,
+      "status": "ambiguous"
+    },
+    {
+      "entry": "é中— — é",
+      "old": "中— — é",
+      "new": "😀a 😀中a",
+      "patched": "é😀a 😀中a",
+      "status": "none"
+    },
+    {
+      "entry": "a  中b",
+      "old": "not found",
+      "new": "—中 ",
+      "patched": null,
+      "status": "no_match"
+    },
+    {
+      "entry": "—é —abab😀😀😀—— é😀中",
+      "old": "—é —abab😀😀😀—",
+      "new": "中中aé",
+      "patched": "中中aé— é😀中",
+      "status": "none"
+    },
+    {
+      "entry": "中é—é中",
+      "old": "é—é",
+      "new": "b—😀😀",
+      "patched": "中b—😀😀中",
+      "status": "none"
+    },
+    {
+      "entry": "中\n 中b\n😀😀 中 \n中",
+      "old": "中",
+      "new": "é中b— 😀中",
+      "patched": null,
+      "status": "ambiguous"
+    },
+    {
+      "entry": "—é—😀\n\na\n —a\na————中\n😀",
+      "old": "not found",
+      "new": "\n",
+      "patched": null,
+      "status": "invalid_args"
+    },
+    {
+      "entry": "bb—a中éa",
+      "old": "b—a中éa",
+      "new": " 中ab\n\n😀",
+      "patched": "b 中ab\n\n😀",
+      "status": "none"
+    },
+    {
+      "entry": "b😀a bé—😀 —\n😀b😀a中b",
+      "old": " —\n😀b",
+      "new": "é😀",
+      "patched": "b😀a bé—😀é😀😀a中b",
+      "status": "none"
+    },
+    {
+      "entry": "😀 abé——b 😀中é—\n😀b😀",
+      "old": "not found",
+      "new": "b é\n ",
+      "patched": null,
+      "status": "no_match"
+    },
+    {
+      "entry": "a 😀—é😀 —中\na—",
+      "old": "a",
+      "new": "bé\na",
+      "patched": null,
+      "status": "ambiguous"
+    },
+    {
+      "entry": "b中—a😀a\nbbbé\né",
+      "old": "bb",
+      "new": "😀aé ",
+      "patched": null,
+      "status": "ambiguous"
+    },
+    {
+      "entry": "中é——b中b",
+      "old": "not found",
+      "new": "——   éa😀 ",
+      "patched": null,
+      "status": "no_match"
+    },
+    {
+      "entry": "中a\né中😀",
+      "old": "é中😀",
+      "new": "中—é 😀\n",
+      "patched": "中a\n中—é 😀",
+      "status": "none"
+    },
+    {
+      "entry": "é😀—中中😀😀😀b",
+      "old": "b",
+      "new": "a—😀 😀b—\n",
+      "patched": "é😀—中中😀😀😀a—😀 😀b—",
+      "status": "none"
+    },
+    {
+      "entry": "😀ab中",
+      "old": "😀a",
+      "new": "—😀中b 中—\né",
+      "patched": "—😀中b 中—\néb中",
+      "status": "none"
+    },
+    {
+      "entry": "—  a\nba😀b  b中\nb中—béab",
+      "old": "b",
+      "new": "a—\n",
+      "patched": null,
+      "status": "ambiguous"
+    },
+    {
+      "entry": "— 😀é😀b—",
+      "old": "😀é",
+      "new": " 😀aa",
+      "patched": "—  😀aa😀b—",
+      "status": "none"
+    },
+    {
+      "entry": "😀中😀😀———é\na\n— éaa\n —😀",
+      "old": "😀",
+      "new": "é中😀",
+      "patched": null,
+      "status": "ambiguous"
+    },
+    {
+      "entry": "—b—éé\n a— \n\n中a中中",
+      "old": " ",
+      "new": "\n",
+      "patched": null,
+      "status": "invalid_args"
+    },
+    {
+      "entry": "😀 a😀 —😀😀a",
+      "old": "😀 —😀😀a",
+      "new": "béaéa中\n",
+      "patched": "😀 abéaéa中",
+      "status": "none"
+    },
+    {
+      "entry": "b—\n—中\nb\né————中—中",
+      "old": "—\n—中\nb\né————中—中",
+      "new": "a",
+      "patched": "ba",
+      "status": "none"
+    },
+    {
+      "entry": "éé—é中",
+      "old": "é—é中",
+      "new": "😀\n—\n中",
+      "patched": "é😀\n—\n中",
+      "status": "none"
+    },
+    {
+      "entry": "é😀\nb— aab😀———é\n😀é—bé",
+      "old": "———é\n",
+      "new": "\nb中 é",
+      "patched": "é😀\nb— aab😀\nb中 é😀é—bé",
+      "status": "none"
+    },
+    {
+      "entry": "é 😀 b😀ab—a\n中b—😀",
+      "old": " b😀",
+      "new": "\n—中—éb—é",
+      "patched": "é 😀\n—中—éb—éab—a\n中b—😀",
+      "status": "none"
+    },
+    {
+      "entry": "b—aaéab\n—b",
+      "old": "b—aa",
+      "new": "\na——\n\néa—",
+      "patched": "a——\n\néa—éab\n—b",
+      "status": "none"
+    },
+    {
+      "entry": "中b b中—😀中é😀",
+      "old": "中—😀中é😀",
+      "new": " 😀— 中中",
+      "patched": "中b b 😀— 中中",
+      "status": "none"
+    },
+    {
+      "entry": "ébééb— aéa😀é a",
+      "old": "not found",
+      "new": "bbéa a",
+      "patched": null,
+      "status": "no_match"
+    },
+    {
+      "entry": "b😀 b中😀",
+      "old": "中",
+      "new": "😀b—😀",
+      "patched": "b😀 b😀b—😀😀",
+      "status": "none"
+    },
+    {
+      "entry": "éa中😀b中é  a",
+      "old": "b中",
+      "new": " 中a\n",
+      "patched": "éa中😀 中a\né  a",
+      "status": "none"
+    },
+    {
+      "entry": "b \n—éé—b😀 éaaé\n😀b",
+      "old": "\n",
+      "new": "中—中b中中é",
+      "patched": null,
+      "status": "invalid_args"
+    },
+    {
+      "entry": "aa中b\n😀a—bbb😀b\n中😀😀ab",
+      "old": "😀a—bbb",
+      "new": "a中b",
+      "patched": "aa中b\na中b😀b\n中😀😀ab",
+      "status": "none"
+    },
+    {
+      "entry": "😀😀—中é😀—中—ééé中a",
+      "old": "中é😀—中—éé",
+      "new": "😀—",
+      "patched": "😀😀—😀—é中a",
+      "status": "none"
+    },
+    {
+      "entry": "aé  é中—中—aé 😀é😀",
+      "old": "  é中—中—aé 😀",
+      "new": " \na😀😀é",
+      "patched": "aé \na😀😀éé😀",
+      "status": "none"
+    },
+    {
+      "entry": "b—中éé😀中\n😀中—a b😀😀中😀é a",
+      "old": "中—a b😀😀中😀é a",
+      "new": "a ",
+      "patched": "b—中éé😀中\n😀a",
+      "status": "none"
+    },
+    {
+      "entry": "é😀😀é—béaéb 😀aé中ba\né",
+      "old": "not found",
+      "new": " ",
+      "patched": null,
+      "status": "invalid_args"
+    },
+    {
+      "entry": "中éb",
+      "old": "é",
+      "new": " ",
+      "patched": null,
+      "status": "invalid_args"
+    },
+    {
+      "entry": "中—b😀\nba 中 a é",
+      "old": "not found",
+      "new": "é—",
+      "patched": null,
+      "status": "no_match"
+    },
+    {
+      "entry": "ééa\n中—\nbé   bé—é😀b",
+      "old": "not found",
+      "new": " é😀—b \n😀b",
+      "patched": null,
+      "status": "no_match"
+    },
+    {
+      "entry": "😀éa a ——",
+      "old": "—",
+      "new": "b— ",
+      "patched": null,
+      "status": "ambiguous"
+    },
+    {
+      "entry": "é\nab中a😀😀a\n中\n\na",
+      "old": "😀😀a\n中\n\na",
+      "new": "中b—😀\n\nb😀😀",
+      "patched": "é\nab中a中b—😀\n\nb😀😀",
+      "status": "none"
+    },
+    {
+      "entry": "aéa😀中é  éa😀é—éa😀中 éb",
+      "old": "中",
+      "new": "😀— 中中 😀😀",
+      "patched": null,
+      "status": "ambiguous"
+    },
+    {
+      "entry": "a\n\n中😀b😀éé\n中—é中😀a \nab",
+      "old": "b",
+      "new": "éa中—a",
+      "patched": null,
+      "status": "ambiguous"
+    },
+    {
+      "entry": "ba—é中aé\n😀aa中",
+      "old": "a中",
+      "new": "—",
+      "patched": "ba—é中aé\n😀a—",
+      "status": "none"
+    },
+    {
+      "entry": "—a—ba\n—😀é— 😀ab—aa a\n😀b",
+      "old": "—a—ba\n—😀é— 😀ab",
+      "new": "😀中—é— é",
+      "patched": "😀中—é— é—aa a\n😀b",
+      "status": "none"
+    },
+    {
+      "entry": "—中中é\na\n—ab\nbb—\n\n—\nb",
+      "old": "not found",
+      "new": "😀 \n\na—😀",
+      "patched": null,
+      "status": "no_match"
+    },
+    {
+      "entry": "éé中— \nbb中—aé😀é",
+      "old": "中— ",
+      "new": "\n😀é😀",
+      "patched": "éé\n😀é😀\nbb中—aé😀é",
+      "status": "none"
+    },
+    {
+      "entry": "éé\n  é",
+      "old": "éé\n  é",
+      "new": "aa中😀\n",
+      "patched": "aa中😀",
+      "status": "none"
+    },
+    {
+      "entry": "a😀a😀a  😀\n—",
+      "old": "a😀a😀a  😀\n—",
+      "new": "a😀",
+      "patched": "a😀",
+      "status": "none"
+    },
+    {
+      "entry": "😀😀\n\nb中",
+      "old": "b",
+      "new": "éé 😀—b ",
+      "patched": "😀😀\n\néé 😀—b 中",
+      "status": "none"
+    },
+    {
+      "entry": "—😀\n😀b😀\n中 b 中\n—éb",
+      "old": "b 中\n—éb",
+      "new": "é\n bb éé",
+      "patched": "—😀\n😀b😀\n中 é\n bb éé",
+      "status": "none"
+    },
+    {
+      "entry": "éa中a—b——😀aé\nbéé中\na",
+      "old": "aé\nbéé中",
+      "new": "aa中😀中😀aé😀",
+      "patched": "éa中a—b——😀aa中😀中😀aé😀\na",
+      "status": "none"
+    },
+    {
+      "entry": "ébb 中",
+      "old": "b ",
+      "new": "\né",
+      "patched": "éb\né中",
+      "status": "none"
+    },
+    {
+      "entry": "b 中中",
+      "old": "not found",
+      "new": "b \n—中 ba—",
+      "patched": null,
+      "status": "no_match"
+    },
+    {
+      "entry": "😀中中\n\na",
+      "old": "not found",
+      "new": "é中",
+      "patched": null,
+      "status": "no_match"
+    },
+    {
+      "entry": "b 中é😀é中a中a\né😀— \n—\n\na",
+      "old": "😀— \n",
+      "new": "—— bb\naé中",
+      "patched": "b 中é😀é中a中a\né—— bb\naé中—\n\na",
+      "status": "none"
+    },
+    {
+      "entry": "😀b—é😀a",
+      "old": "—",
+      "new": "—",
+      "patched": null,
+      "status": "invalid_args"
+    },
+    {
+      "entry": "éa中\n—\n中a😀 😀b—\n—",
+      "old": "not found",
+      "new": "ab\n———\nb",
+      "patched": null,
+      "status": "no_match"
+    },
+    {
+      "entry": "aa\n😀—",
+      "old": "not found",
+      "new": "😀b é",
+      "patched": null,
+      "status": "no_match"
+    },
+    {
+      "entry": "😀é 中\néé😀aaaa——",
+      "old": "not found",
+      "new": "\n",
+      "patched": null,
+      "status": "invalid_args"
+    },
+    {
+      "entry": "é——bab —😀中\né😀 a—",
+      "old": "中",
+      "new": "aé中a b😀—a",
+      "patched": "é——bab —😀aé中a b😀—a\né😀 a—",
+      "status": "none"
+    },
+    {
+      "entry": "aaaé 😀—\n éa é—ba—",
+      "old": "not found",
+      "new": "a\n中ba ",
+      "patched": null,
+      "status": "no_match"
+    },
+    {
+      "entry": "a😀bb中—  éaa中 —中aé😀",
+      "old": " ",
+      "new": "中",
+      "patched": null,
+      "status": "invalid_args"
+    },
+    {
+      "entry": "—  \n—ébb\n— é\na\né😀\na",
+      "old": " \n",
+      "new": "中—中—é",
+      "patched": null,
+      "status": "invalid_args"
+    },
+    {
+      "entry": "😀😀a ébb😀 😀a😀 —中",
+      "old": "😀a😀 ",
+      "new": "b😀中—中b——",
+      "patched": "😀😀a ébb😀 b😀中—中b———中",
+      "status": "none"
+    },
+    {
+      "entry": "é😀—ébéa中—éé é😀—",
+      "old": "é😀—",
+      "new": "é",
+      "patched": null,
+      "status": "ambiguous"
+    },
+    {
+      "entry": "😀b😀a éa中 bb😀b",
+      "old": "😀a éa中 bb😀b",
+      "new": "b—\n😀",
+      "patched": "😀bb—\n😀",
+      "status": "none"
+    },
+    {
+      "entry": "😀é😀中éb",
+      "old": "b",
+      "new": "—b😀bb\n中\n",
+      "patched": "😀é😀中é—b😀bb\n中",
+      "status": "none"
+    },
+    {
+      "entry": "é\nb中中\né中———aé😀é",
+      "old": "😀é",
+      "new": "😀中b—中",
+      "patched": "é\nb中中\né中———aé😀中b—中",
+      "status": "none"
+    },
+    {
+      "entry": "ébé\n é😀😀———😀—",
+      "old": "é",
+      "new": "a ",
+      "patched": null,
+      "status": "ambiguous"
+    },
+    {
+      "entry": "ab— aé中bé bb 😀",
+      "old": "b— aé中bé",
+      "new": "中 é ",
+      "patched": "a中 é  bb 😀",
+      "status": "none"
+    },
+    {
+      "entry": "éab—",
+      "old": "b",
+      "new": "—😀中 ",
+      "patched": "éa—😀中 —",
+      "status": "none"
+    },
+    {
+      "entry": "b   é中😀中\na",
+      "old": "é中😀",
+      "new": "😀",
+      "patched": "b   😀中\na",
+      "status": "none"
+    },
+    {
+      "entry": "é中b 😀  \naé \n—😀😀 —",
+      "old": "  \naé \n—😀😀 —",
+      "new": "中\n😀b—中😀a",
+      "patched": "é中b 😀中\n😀b—中😀a",
+      "status": "none"
+    },
+    {
+      "entry": "aé 中—",
+      "old": "not found",
+      "new": "😀",
+      "patched": null,
+      "status": "no_match"
+    },
+    {
+      "entry": "b中\n a\n é😀éa—😀😀",
+      "old": "é",
+      "new": "—中ééb\na😀",
+      "patched": null,
+      "status": "ambiguous"
+    },
+    {
+      "entry": "aba b—😀中\n a—😀—",
+      "old": " ",
+      "new": "😀é  b",
+      "patched": null,
+      "status": "invalid_args"
+    },
+    {
+      "entry": "—😀 — —\nabab😀—中b",
+      "old": "— —\nabab😀—中",
+      "new": "é😀中 éab",
+      "patched": "—😀 é😀中 éabb",
+      "status": "none"
+    },
+    {
+      "entry": "😀 中——\n—中a😀bb中b",
+      "old": "—中a",
+      "new": " éa\n—中😀",
+      "patched": "😀 中——\n éa\n—中😀😀bb中b",
+      "status": "none"
+    },
+    {
+      "entry": "中———a\n—a—\n😀—中— 😀\né",
+      "old": "not found",
+      "new": "é😀\n 中baé\n",
+      "patched": null,
+      "status": "no_match"
+    },
+    {
+      "entry": "a\n\nébb中😀😀 a中aé\n a",
+      "old": "é\n ",
+      "new": "中\n😀 \n\n",
+      "patched": "a\n\nébb中😀😀 a中a中\n😀 \n\na",
+      "status": "none"
+    },
+    {
+      "entry": "—— 中é\nb—baéabéé😀😀😀b",
+      "old": "not found",
+      "new": "é😀",
+      "patched": null,
+      "status": "no_match"
+    },
+    {
+      "entry": "😀aé😀b ba—é中 中",
+      "old": "b ba—",
+      "new": "ba",
+      "patched": "😀aé😀baé中 中",
+      "status": "none"
+    },
+    {
+      "entry": "ba中—a中😀",
+      "old": "中—a",
+      "new": "aabbbéaé",
+      "patched": "baaabbbéaé中😀",
+      "status": "none"
+    },
+    {
+      "entry": "—a a",
+      "old": "a",
+      "new": " a—bé中😀",
+      "patched": null,
+      "status": "ambiguous"
+    },
+    {
+      "entry": "😀\nb😀😀ba",
+      "old": "😀ba",
+      "new": "bbé\n",
+      "patched": "😀\nb😀bbé",
+      "status": "none"
+    },
+    {
+      "entry": "—abb",
+      "old": "b",
+      "new": " bé",
+      "patched": null,
+      "status": "ambiguous"
+    },
+    {
+      "entry": "—b b b",
+      "old": " b",
+      "new": "😀é😀 ",
+      "patched": null,
+      "status": "ambiguous"
+    },
+    {
+      "entry": "中 \nab😀中éb😀\n😀",
+      "old": "\n",
+      "new": " b中",
+      "patched": null,
+      "status": "invalid_args"
+    },
+    {
+      "entry": "é\n中中中é a—— a😀",
+      "old": "a😀",
+      "new": "😀",
+      "patched": "é\n中中中é a—— 😀",
+      "status": "none"
+    },
+    {
+      "entry": "b—bab\n中aa  ba—ab",
+      "old": "not found",
+      "new": "éb—中é中 — ",
+      "patched": null,
+      "status": "no_match"
+    },
+    {
+      "entry": "a\n😀😀 😀ba—b\n\nb—😀",
+      "old": "b\n\n",
+      "new": "a\n😀\n😀a—中",
+      "patched": "a\n😀😀 😀ba—a\n😀\n😀a—中b—😀",
+      "status": "none"
+    },
+    {
+      "entry": "—aééé",
+      "old": "not found",
+      "new": "\n\né\nb —",
+      "patched": null,
+      "status": "no_match"
+    },
+    {
+      "entry": "😀\n😀éab😀 a—é aé",
+      "old": "é",
+      "new": "\nééa\n",
+      "patched": null,
+      "status": "ambiguous"
+    },
+    {
+      "entry": "—éab",
+      "old": "éab",
+      "new": "\n中b—中",
+      "patched": "—\n中b—中",
+      "status": "none"
+    },
+    {
+      "entry": "—a中a—a😀aa😀ééb😀ébaba",
+      "old": "aa",
+      "new": "a\n😀 b ",
+      "patched": "—a中a—a😀a\n😀 b 😀ééb😀ébaba",
+      "status": "none"
+    },
+    {
+      "entry": "é— é é",
+      "old": " ",
+      "new": "é😀 b\n",
+      "patched": null,
+      "status": "invalid_args"
+    },
+    {
+      "entry": "é—",
+      "old": "é—",
+      "new": "é  é",
+      "patched": "é  é",
+      "status": "none"
+    },
+    {
+      "entry": "😀中\n中a中\néé a— \n\n—b\n—\n中",
+      "old": "\néé a",
+      "new": " 中— \n 😀ab",
+      "patched": "😀中\n中a中 中— \n 😀ab— \n\n—b\n—\n中",
+      "status": "none"
+    },
+    {
+      "entry": "a😀b😀😀ééa😀\n—ba\na\n😀éa é",
+      "old": "a\na\n😀é",
+      "new": "\n—\n\n 😀",
+      "patched": "a😀b😀😀ééa😀\n—b\n—\n\n 😀a é",
+      "status": "none"
+    },
+    {
+      "entry": "——中😀 ——",
+      "old": "not found",
+      "new": "\n— éa——",
+      "patched": null,
+      "status": "no_match"
+    },
+    {
+      "entry": "——— é bb——😀éab\n—b \nab",
+      "old": "not found",
+      "new": "—é  a",
+      "patched": null,
+      "status": "no_match"
+    },
+    {
+      "entry": "ééé中éé b—😀bé\n—\n😀中中\n中",
+      "old": "中\n中",
+      "new": "中😀  —中  中",
+      "patched": "ééé中éé b—😀bé\n—\n😀中中😀  —中  中",
+      "status": "none"
+    },
+    {
+      "entry": "baa中😀 中",
+      "old": "not found",
+      "new": "\né中a—",
+      "patched": null,
+      "status": "no_match"
+    },
+    {
+      "entry": "中b——aba bé 😀abab",
+      "old": "a",
+      "new": "b— a",
+      "patched": null,
+      "status": "ambiguous"
+    },
+    {
+      "entry": "😀中中中中aaa 😀😀é— é😀",
+      "old": "中",
+      "new": "   \nb a 😀",
+      "patched": null,
+      "status": "ambiguous"
+    },
+    {
+      "entry": "—\n—😀—",
+      "old": "\n—",
+      "new": "a—b中—b  ",
+      "patched": "—a—b中—b  😀—",
+      "status": "none"
+    },
+    {
+      "entry": "—\n\n\n 😀😀\nb中é😀a",
+      "old": "é😀",
+      "new": "中中aa aa——",
+      "patched": "—\n\n\n 😀😀\nb中中中aa aa——a",
+      "status": "none"
+    },
+    {
+      "entry": "é—中😀— é—a—a😀中 a\nb\né中é",
+      "old": "not found",
+      "new": "—中😀\nab—",
+      "patched": null,
+      "status": "no_match"
+    },
+    {
+      "entry": "—😀aa 😀—",
+      "old": "😀aa",
+      "new": " 😀\n— ab 😀",
+      "patched": "— 😀\n— ab 😀 😀—",
+      "status": "none"
+    },
+    {
+      "entry": "😀中é \nbb中 \né中—中😀  😀\na\n中",
+      "old": "中😀 ",
+      "new": "éé",
+      "patched": "😀中é \nbb中 \né中—éé 😀\na\n中",
+      "status": "none"
+    },
+    {
+      "entry": "b—😀— 😀é\né—b——b—中中aa中é",
+      "old": "—中中",
+      "new": "ba—\n",
+      "patched": "b—😀— 😀é\né—b——bba—\naa中é",
+      "status": "none"
+    },
+    {
+      "entry": "é—éa é\n—éb—😀中",
+      "old": " é\n—éb",
+      "new": "a",
+      "patched": "é—éaa—😀中",
+      "status": "none"
+    },
+    {
+      "entry": "中   a—a😀中 😀😀é😀中—aé —",
+      "old": " a—a😀中 😀😀é",
+      "new": "中 ",
+      "patched": "中  中 😀中—aé —",
+      "status": "none"
+    },
+    {
+      "entry": "aéé—a",
+      "old": "a",
+      "new": "\n中",
+      "patched": null,
+      "status": "ambiguous"
+    },
+    {
+      "entry": "a —中",
+      "old": "not found",
+      "new": "—ébéé",
+      "patched": null,
+      "status": "no_match"
+    },
+    {
+      "entry": "中— \nb",
+      "old": " \n",
+      "new": "中b中",
+      "patched": null,
+      "status": "invalid_args"
+    },
+    {
+      "entry": "😀😀a—",
+      "old": "not found",
+      "new": "b",
+      "patched": null,
+      "status": "no_match"
+    },
+    {
+      "entry": "a\n \n😀aéb",
+      "old": "aé",
+      "new": "é中ééa— a ",
+      "patched": "a\n \n😀é中ééa— a b",
+      "status": "none"
+    },
+    {
+      "entry": "é\nb\nb—aé😀—",
+      "old": "not found",
+      "new": "😀\n\nb😀中a",
+      "patched": null,
+      "status": "no_match"
+    },
+    {
+      "entry": "中\naéaa中b 中aa  b——",
+      "old": "aa中b 中aa ",
+      "new": "é —😀é",
+      "patched": "中\naéé —😀é b——",
+      "status": "none"
+    },
+    {
+      "entry": "—中 \né —\nb\n😀é中😀",
+      "old": "é中",
+      "new": "😀",
+      "patched": "—中 \né —\nb\n😀😀😀",
+      "status": "none"
+    },
+    {
+      "entry": "bb a😀",
+      "old": "😀",
+      "new": "😀",
+      "patched": null,
+      "status": "invalid_args"
+    },
+    {
+      "entry": "bb\n\n—— bé",
+      "old": "é",
+      "new": "—",
+      "patched": "bb\n\n—— b—",
+      "status": "none"
+    },
+    {
+      "entry": "a中—中",
+      "old": "a中—",
+      "new": "中ba😀中a😀",
+      "patched": "中ba😀中a😀中",
+      "status": "none"
+    },
+    {
+      "entry": "😀😀b— ——a😀\n中中中\n\n\nb😀中😀",
+      "old": "not found",
+      "new": "b\n中 \n—",
+      "patched": null,
+      "status": "no_match"
+    },
+    {
+      "entry": "a中b\né 😀—😀bbé",
+      "old": "b",
+      "new": "—",
+      "patched": null,
+      "status": "ambiguous"
+    },
+    {
+      "entry": "—\né😀中é éé中bb\n—",
+      "old": "not found",
+      "new": "\n中\n ",
+      "patched": null,
+      "status": "no_match"
+    },
+    {
+      "entry": "中b\n ——",
+      "old": "not found",
+      "new": "😀",
+      "patched": null,
+      "status": "no_match"
+    },
+    {
+      "entry": "—😀😀é😀😀é 中aa",
+      "old": "😀😀é😀😀é 中a",
+      "new": "😀ba\n",
+      "patched": "—😀ba\na",
+      "status": "none"
+    },
+    {
+      "entry": "—é😀ba😀 \na中 a——\na—",
+      "old": "——",
+      "new": "中中\n  ",
+      "patched": "—é😀ba😀 \na中 a中中\n  \na—",
+      "status": "none"
+    },
+    {
+      "entry": "b中😀\na中é😀b—a😀ba😀",
+      "old": "😀",
+      "new": " \n😀\né\n中😀",
+      "patched": null,
+      "status": "ambiguous"
+    },
+    {
+      "entry": "中\n  aé b",
+      "old": "not found",
+      "new": "中 b 中a😀\n ",
+      "patched": null,
+      "status": "no_match"
+    },
+    {
+      "entry": "b\n—\n😀é\na—",
+      "old": "not found",
+      "new": "\n \n",
+      "patched": null,
+      "status": "invalid_args"
+    },
+    {
+      "entry": "é😀中é中ab中\nab😀中 ——a😀—b",
+      "old": "😀中 ——a😀",
+      "new": "é  中 \néé",
+      "patched": "é😀中é中ab中\nabé  中 \néé—b",
+      "status": "none"
+    },
+    {
+      "entry": "中a",
+      "old": "a",
+      "new": "é\n😀——😀éb中",
+      "patched": "中é\n😀——😀éb中",
+      "status": "none"
+    },
+    {
+      "entry": "a😀—中😀a中中—中",
+      "old": "中—",
+      "new": "\na\n中a",
+      "patched": "a😀—中😀a中\na\n中a中",
+      "status": "none"
+    },
+    {
+      "entry": "bé😀éa\n—b中中",
+      "old": "—",
+      "new": "ééé",
+      "patched": "bé😀éa\néééb中中",
+      "status": "none"
+    },
+    {
+      "entry": "é😀a—é\néé  😀",
+      "old": " 😀",
+      "new": " b",
+      "patched": "é😀a—é\néé  b",
+      "status": "none"
+    },
+    {
+      "entry": "aé—\n\néé😀\n中中中",
+      "old": "中",
+      "new": " \n— —中b",
+      "patched": null,
+      "status": "ambiguous"
+    },
+    {
+      "entry": "😀中 中😀",
+      "old": " ",
+      "new": "—😀\n aé\n",
+      "patched": null,
+      "status": "invalid_args"
+    },
+    {
+      "entry": "中aa a\né —中b —é  中",
+      "old": "é  ",
+      "new": " 中é😀bbb\n",
+      "patched": "中aa a\né —中b — 中é😀bbb\n中",
+      "status": "none"
+    },
+    {
+      "entry": "b中—\n中a😀b—é b—😀",
+      "old": "not found",
+      "new": "中 a é中b",
+      "patched": null,
+      "status": "no_match"
+    }
+  ]
+}

@@ -580,3 +580,38 @@ async fn reviewed_supporting_text_actual_host_grant_read_list_replace() {
     assert!(!tool_output(&result).contains(&secret));
     assert!(!root.join("workflow/references/blocked.md").exists());
 }
+
+
+#[cfg(unix)]
+#[tokio::test(flavor="multi_thread",worker_threads=2)]
+async fn reviewed_memory_patch_actual_host_grant_pins_full_entry(){
+    use nero_agent::agent_builder::bridge_tool_registry;
+    use nero_core::ToolHandler;
+    use nero_config::curated_memory::{CuratedMemory,Target,Edit};
+    let tmp=tempfile::tempdir().unwrap();
+    let selected=tmp.path().canonicalize().unwrap().join("owner");
+    let memory=CuratedMemory::new(selected.clone());
+    memory.edit(Target::Memory,Edit::Add("Use tea daily; keep sibling facts.")).unwrap();
+    let handler=Arc::new(nero_tools::MemoryHandler::new(Arc::new(nero_tools::FileMemoryBackend::with_profile(selected.clone()).enable_reviewed_patch())));
+    let registry=nero_tools::ToolRegistry::new();
+    registry.register("memory","memory",handler.schema(),handler,Arc::new(||true),vec![],true,"Reviewed patch","",None);
+    let run=|args:Value,cb:Option<ApprovalCallback>|{
+        let provider=Arc::new(FixtureProvider{requests:vec![call("memory",&args)],calls:AtomicUsize::new(0)});
+        let mut agent=AgentLoop::new(AgentConfig{
+            session_id:Some(SESSION.into()),nero_home:Some(selected.to_string_lossy().into_owned()),
+            background_review_enabled:false,background_review_metrics_enabled:false,rollback_on_tool_error_threshold:0,max_turns:4,..AgentConfig::default()
+        },Arc::new(bridge_tool_registry(&registry)),provider);
+        if let Some(cb)=cb{agent=agent.with_approval_callback(cb);}
+        async move{agent.run(vec![Message::user("synthetic reviewed memory patch")],None).await.unwrap()}
+    };
+    let args=json!({"action":"patch","target":"memory","matched_entry":"Use tea daily; keep sibling facts.","old_text":"tea","content":"coffee"});
+    let first=run(args.clone(),None).await;
+    assert!(tool_output(&first).contains("Approval required"));
+    assert_eq!(memory.read_prompt(Target::Memory).unwrap(),["Use tea daily; keep sibling facts."]);
+    let approved=run(args.clone(),Some(approved_scope("memory",args.clone()))).await;
+    assert!(tool_output(&approved).contains("Entry patched."));
+    assert_eq!(memory.read_prompt(Target::Memory).unwrap(),["Use coffee daily; keep sibling facts."]);
+    let stale=run(args.clone(),Some(approved_scope("memory",args))).await;
+    assert!(tool_output(&stale).contains("changed since review"));
+    assert_eq!(memory.read_prompt(Target::Memory).unwrap(),["Use coffee daily; keep sibling facts."]);
+}

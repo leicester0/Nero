@@ -629,7 +629,7 @@ pub async fn handle_cli_chat(
         }
         None => None,
     };
-    nero_tools::register_builtin_tools_in_profile(&tool_registry, terminal_backend, skill_provider, &skill_home);
+    nero_tools::register_builtin_tools_in_profile_with_reviewed_patch(&tool_registry, terminal_backend, skill_provider, &skill_home);
     let live_count =
         crate::live_messaging::enable_live_messaging_tool(&config, &tool_registry).await;
     if live_count > 0 {

@@ -191,6 +191,7 @@ mod tests {
                 json!({"action":"add","operations":[{"action":"remove"}]}),
             ),
             ("memory", json!({"action":"replace"})),
+            ("memory", json!({"action":"patch","target":"memory","matched_entry":"fixture","old_text":"fixture","content":"updated"})),
             ("skill_manage", json!({"action":"create"})),
             ("credential_files", json!({})),
             ("read_file", json!({"path":"/sensitive"})),

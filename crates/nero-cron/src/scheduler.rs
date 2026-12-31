@@ -230,10 +230,10 @@ impl CronScheduler {
         })
     }
     /// Read a fresh durable snapshot without acquiring mutation authority,
-    /// recovering claims, or updating the scheduler's local cache.
+    /// recovering claims, creating profile state, or updating the local cache.
     pub async fn read_jobs(&self) -> Result<Vec<CronJob>, CronError> {
         self.persistence
-            .load_jobs()
+            .read_jobs()
             .await
             .map_err(|e| CronError::Persistence(e.to_string()))
     }
@@ -273,7 +273,7 @@ impl CronScheduler {
         }
         let jobs = self
             .persistence
-            .load_jobs()
+            .read_jobs()
             .await
             .map_err(|e| CronError::Persistence(e.to_string()))?;
         let mut guard = self.jobs.lock().await;
@@ -873,6 +873,73 @@ mod tests {
         assert_eq!(loaded.prompt, "hello");
         assert_eq!(sched.list_jobs().await.len(), 1);
     }
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn read_only_scheduler_does_not_create_absent_profile_cron_or_lock() {
+        use std::os::unix::fs::{symlink, DirBuilderExt, PermissionsExt};
+        let tmp = tempdir().unwrap();
+        let profile = tmp.path().canonicalize().unwrap().join("profile");
+        let cron = profile.join("cron");
+        let scheduler = cron_scheduler_for_data_dir(cron.clone());
+        assert!(scheduler.read_jobs().await.unwrap().is_empty());
+        assert!(scheduler.read_job("missing").await.unwrap().is_none());
+        scheduler.load_persisted_jobs().await.unwrap();
+        assert!(!profile.exists());
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
+
+        // Missing beneath an invalid alias or traversal is not safe absence.
+        symlink(tmp.path().join("missing-target"), &profile).unwrap();
+        assert!(scheduler.read_jobs().await.is_err());
+        assert!(std::fs::symlink_metadata(&profile).unwrap().file_type().is_symlink());
+        std::fs::remove_file(&profile).unwrap();
+        let traversal = cron_scheduler_for_data_dir(profile.join("..").join("cron"));
+        assert!(traversal.read_jobs().await.is_err());
+
+        std::fs::DirBuilder::new().mode(0o700).create(&profile).unwrap();
+        assert!(scheduler.read_jobs().await.unwrap().is_empty());
+        assert_eq!(std::fs::read_dir(&profile).unwrap().count(), 0);
+
+        for mode in [0o755, 0o500] {
+            std::fs::set_permissions(&profile, std::fs::Permissions::from_mode(mode)).unwrap();
+            assert!(scheduler.read_jobs().await.is_err());
+            assert!(scheduler.read_job("missing").await.is_err());
+            assert!(scheduler.load_persisted_jobs().await.is_err());
+            assert!(!cron.exists());
+            assert_eq!(std::fs::metadata(&profile).unwrap().permissions().mode() & 0o777, mode);
+        }
+        std::fs::set_permissions(&profile, std::fs::Permissions::from_mode(0o700)).unwrap();
+        symlink(profile.join("does-not-exist"), &cron).unwrap();
+        assert!(scheduler.read_jobs().await.is_err());
+        assert!(std::fs::symlink_metadata(&cron).unwrap().file_type().is_symlink());
+        std::fs::remove_file(&cron).unwrap();
+        std::fs::DirBuilder::new().mode(0o755).create(&cron).unwrap();
+        assert!(scheduler.read_jobs().await.is_err());
+        assert_eq!(std::fs::metadata(&cron).unwrap().permissions().mode() & 0o777, 0o755);
+        std::fs::set_permissions(&cron, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(scheduler.read_jobs().await.unwrap().is_empty());
+
+        let corrupt = cron.join("corrupt.json");
+        std::fs::write(&corrupt, b"invalid fixture").unwrap();
+        std::fs::set_permissions(&corrupt, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(scheduler.read_jobs().await.is_err());
+        assert_eq!(std::fs::read(&corrupt).unwrap(), b"invalid fixture");
+        assert_eq!(std::fs::read_dir(&cron).unwrap().count(), 1);
+        assert!(!profile.join("gateway.lock").exists());
+        assert!(!cron.join(".credential-write.lock").exists());
+    }
+
+    #[tokio::test]
+    async fn legacy_sqlite_scheduler_read_refuses_without_creating_database() {
+        let tmp = tempdir().unwrap();
+        let path = tmp.path().join("missing").join("cron.db");
+        let persistence: Arc<dyn JobPersistence> = Arc::new(crate::SqliteJobPersistence::with_path(path.clone()));
+        let runner = Arc::new(FakeExecutor::new(persistence.clone(), false));
+        let scheduler = CronScheduler::construct(persistence, runner, Authority::Unbound);
+        assert!(scheduler.read_jobs().await.is_err());
+        assert!(scheduler.load_persisted_jobs().await.is_err());
+        assert!(!path.parent().unwrap().exists());
+    }
+
     // Synthetic runner: no LLM, provider, tool, network or messaging adapter.
     struct FakeExecutor {
         persistence: Arc<dyn JobPersistence>,
@@ -1191,6 +1258,9 @@ mod tests {
             &self,
         ) -> Result<Vec<CronJob>, crate::persistence::CronPersistenceError> {
             self.inner.load_jobs().await
+        }
+        async fn read_jobs(&self) -> Result<Vec<CronJob>, crate::persistence::CronPersistenceError> {
+            self.inner.read_jobs().await
         }
         async fn delete_job(
             &self,

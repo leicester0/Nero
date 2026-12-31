@@ -1210,6 +1210,8 @@ impl AgentLoop {
             .map(str::trim)
             .unwrap_or("")
             .to_lowercase();
+        // Reviewed local exact-span patches are deliberately not forwarded to
+        // an external memory plugin; the native durable store is authoritative.
         if action != "add" && action != "replace" && action != "remove" {
             return None;
         }
@@ -6741,6 +6743,18 @@ mod tests {
         assert_eq!(event.0, "add");
         assert_eq!(event.1, "user");
         assert_eq!(event.2, "Prefers concise answers");
+    }
+
+    #[test]
+    fn test_reviewed_memory_patch_never_forwards_to_external_plugin() {
+        let tc=ToolCall{
+            id:"fixture".into(),
+            function:nero_core::FunctionCall{
+                name:"memory".into(),
+                arguments:r#"{"action":"patch","target":"memory","matched_entry":"old fact","old_text":"old","content":"new"}"#.into(),
+            },
+        };
+        assert!(AgentLoop::memory_write_event_from_tool_call(&tc).is_none());
     }
 
     #[test]

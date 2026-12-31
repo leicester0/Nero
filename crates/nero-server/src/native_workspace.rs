@@ -460,8 +460,8 @@ fn overlay(summary_data: &ProfileSummary,selected: &str,tabs:&PreviewTabs,files:
     let tasks_active=tasks.is_some_and(|t|!matches!(t,TaskView::Start{..}));
     let settings_active=summary_data.effective.is_some();
     let mut out = format!(
-        r#"<details class="workspace-drawer agent-popover{}"{}><summary aria-label="Toggle agent Activity, Files and Customize" title="Agent workspace">{}</summary><aside class="agent-flyout" aria-label="Agent workspace"><div class="workspace-body workspace-tabs"><div class="agent-identity"><span class="agent-avatar" aria-hidden="true">N</span><strong>Nero</strong><p class="muted">Selected agent workspace</p></div><div class="workspace-tabbar" role="group" aria-label="Workspace sections">"#,
-        if files_active {" files-active"} else {""}, if files_active || tasks_active || settings_active {" open"} else {""}, icon("activity")
+        r#"<details class="workspace-drawer agent-popover{}"{}><summary aria-label="Toggle agent Activity, Files and Customize" title="Agent workspace">{}</summary><aside class="agent-flyout" aria-label="Agent workspace"><div class="workspace-panel-header"><a class="workspace-close" href="{}" aria-label="Close workspace and clear loaded views" aria-describedby="workspace-close-note">{}<span>Close workspace</span></a><small id="workspace-close-note">Reloads chat; unsent text is not saved.</small></div><div class="workspace-body workspace-tabs"><div class="agent-identity"><span class="agent-avatar" aria-hidden="true">N</span><strong>Nero</strong><p class="muted">Selected agent workspace</p></div><div class="workspace-tabbar" role="group" aria-label="Workspace sections">"#,
+        if files_active {" files-active"} else {""}, if files_active || tasks_active || settings_active {" open"} else {""}, icon("activity"), escape(&tabs.href(selected)), icon("close")
     );
     for (value, label, name) in [
         ("activity", "Activity", "activity"),

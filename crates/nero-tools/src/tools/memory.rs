@@ -1,4 +1,4 @@
-//! Memory tool: add, replace, remove operations on persistent memory
+//! Memory tool: add, replace, reviewed patch and remove operations on persistent memory
 
 use async_trait::async_trait;
 use indexmap::IndexMap;
@@ -24,6 +24,11 @@ pub trait MemoryBackend: Send + Sync {
         old_text: &str,
         new_content: &str,
     ) -> Result<String, ToolError>;
+    /// Exact reviewed span splice; unsupported/direct-dispatch backends refuse.
+    fn supports_reviewed_patch(&self)->bool{false}
+    async fn patch(&self,_target:&str,_matched_entry:&str,_old_text:&str,_new_content:&str)->Result<String,ToolError>{
+        Err(ToolError::ExecutionFailed("Reviewed memory patch unavailable".into()))
+    }
     /// Remove a memory entry.
     async fn remove(&self, target: &str, old_text: &str) -> Result<String, ToolError>;
 }
@@ -47,7 +52,7 @@ impl MemoryHandler {
 impl ToolHandler for MemoryHandler {
     async fn execute(&self, params: Value) -> Result<String, ToolError> {
         let fields=params.as_object().ok_or_else(||ToolError::InvalidParams("Memory arguments must be an object".into()))?;
-        if fields.keys().any(|k|!matches!(k.as_str(),"action"|"target"|"content"|"old_text")) {
+        if fields.keys().any(|k|!matches!(k.as_str(),"action"|"target"|"content"|"old_text"|"matched_entry")) {
             return Err(ToolError::InvalidParams("Unsupported memory argument".into()));
         }
         let action = params
@@ -64,6 +69,9 @@ impl ToolHandler for MemoryHandler {
             ));
         }
 
+        if action!="patch" && fields.contains_key("matched_entry"){
+            return Err(ToolError::InvalidParams("matched_entry is only supported for reviewed patch".into()));
+        }
         match action {
             "add" => {
                 let content = params
@@ -90,6 +98,15 @@ impl ToolHandler for MemoryHandler {
                     })?;
                 self.backend.replace(target, old_text, content).await
             }
+            "patch" => {
+                if !self.backend.supports_reviewed_patch(){
+                    return Err(ToolError::ExecutionFailed("Reviewed memory patch unavailable on this surface".into()));
+                }
+                let matched=params.get("matched_entry").and_then(Value::as_str).ok_or_else(||ToolError::InvalidParams("Exact full reviewed matched_entry required".into()))?;
+                let old=params.get("old_text").and_then(Value::as_str).ok_or_else(||ToolError::InvalidParams("Exact old_text span required".into()))?;
+                let content=params.get("content").and_then(Value::as_str).ok_or_else(||ToolError::InvalidParams("Non-empty replacement content required".into()))?;
+                self.backend.patch(target,matched,old,content).await
+            }
             "remove" => {
                 let old_text =
                     params
@@ -101,7 +118,7 @@ impl ToolHandler for MemoryHandler {
                 self.backend.remove(target, old_text).await
             }
             other => Err(ToolError::InvalidParams(format!(
-                "Unknown action: '{}'. Use 'add', 'replace', or 'remove'.",
+                "Unknown memory action: '{}'. Check tool schema.",
                 other
             ))),
         }
@@ -114,7 +131,7 @@ impl ToolHandler for MemoryHandler {
             json!({
                 "type": "string",
                 "description": "Action to perform.",
-                "enum": ["add", "replace", "remove"]
+                "enum": if self.backend.supports_reviewed_patch(){vec!["add","patch","replace","remove"]}else{vec!["add","replace","remove"]}
             }),
         );
         props.insert(
@@ -129,16 +146,20 @@ impl ToolHandler for MemoryHandler {
             "content".into(),
             json!({
                 "type": "string",
-                "description": "Entry content (required for add and replace)."
+                "description": "Entry content (add/replace) or non-empty exact span replacement (patch)."
             }),
         );
         props.insert(
             "old_text".into(),
             json!({
                 "type": "string",
-                "description": "Exact whole entry preferred; otherwise unique substring identifying entry to replace or remove."
+                "description": "Exact whole entry preferred for replace/remove; patch requires exact once span in matched_entry."
             }),
         );
+
+        if self.backend.supports_reviewed_patch(){
+            props.insert("matched_entry".into(),json!({"type":"string","description":"Full exact reviewed current entry; required for patch so stale changes are refused."}));
+        }
 
         tool_schema(
             "memory",

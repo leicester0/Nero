@@ -12,6 +12,7 @@ use nero_core::ToolError;
 
 pub struct FileMemoryBackend {
     store: CuratedMemory,
+    reviewed_patch: bool,
 }
 impl FileMemoryBackend {
     pub fn new() -> Self {
@@ -20,7 +21,13 @@ impl FileMemoryBackend {
     pub fn with_profile(home: PathBuf) -> Self {
         Self {
             store: CuratedMemory::new(home),
+            reviewed_patch: false,
         }
+    }
+    /// Only for a host AgentLoop registry that enforces exact approval.
+    pub fn enable_reviewed_patch(mut self)->Self{
+        self.reviewed_patch=true;
+        self
     }
     /// Compatibility constructor. Only a fixed memories child of a selected
     /// profile is accepted; arbitrary directory aliases fail closed.
@@ -38,8 +45,9 @@ impl FileMemoryBackend {
         let target = Target::parse(target)
             .ok_or_else(|| ToolError::InvalidParams("Invalid memory target".into()))?;
         let removed = matches!(edit, Edit::Remove(_));
+        let patched = matches!(edit, Edit::Patch{..});
         let outcome = self.store.edit(target, edit).map_err(map_error)?;
-        Ok(response(target, outcome, removed).to_string())
+        Ok(response(target, outcome, removed, patched).to_string())
     }
 }
 impl Default for FileMemoryBackend {
@@ -53,7 +61,7 @@ fn map_error(e: MemoryError) -> ToolError {
         _ => ToolError::ExecutionFailed(e.to_string()),
     }
 }
-fn response(target: Target, outcome: Outcome, removed: bool) -> Value {
+fn response(target: Target, outcome: Outcome, removed: bool, patched: bool) -> Value {
     // Never echo known blocked text into a tool result/model prompt; the
     // owner can inspect the original private file locally if needed.
     let count = outcome.entries.join(ENTRY_DELIMITER).chars().count();
@@ -74,6 +82,8 @@ fn response(target: Target, outcome: Outcome, removed: bool) -> Value {
     if let Some(previous) = outcome.previous.filter(|s| safe_prompt_entry(s)) {
         value[if removed {
             "removed_entry"
+        } else if patched {
+            "patched_entry_before"
         } else {
             "replaced_entry"
         }] = json!(previous);
@@ -98,6 +108,11 @@ impl MemoryBackend for FileMemoryBackend {
                 new: new_content,
             },
         )
+    }
+    fn supports_reviewed_patch(&self)->bool{self.reviewed_patch}
+    async fn patch(&self,target:&str,matched_entry:&str,old_text:&str,new_content:&str)->Result<String,ToolError>{
+        if !self.reviewed_patch{return Err(ToolError::ExecutionFailed("Reviewed memory patch unavailable".into()));}
+        self.execute(target,Edit::Patch{matched_entry,old:old_text,new:new_content})
     }
     async fn remove(&self, target: &str, old_text: &str) -> Result<String, ToolError> {
         self.execute(target, Edit::Remove(old_text))
@@ -145,6 +160,23 @@ mod tests {
             .unwrap();
         assert!(!result.contains(&secret));
         assert!(!std::fs::read_to_string(&path).unwrap().contains(&secret));
+    }
+    #[tokio::test]
+    async fn reviewed_memory_patch_adapter_requires_native_opt_in_and_exact_entry(){
+        let tmp=tempfile::tempdir().unwrap();
+        let home=tmp.path().canonicalize().unwrap().join("owner");
+        let direct=MemoryHandler::new(std::sync::Arc::new(FileMemoryBackend::with_profile(home.clone())));
+        direct.execute(json!({"action":"add","target":"memory","content":"Use tea daily; keep notes."})).await.unwrap();
+        let args=json!({"action":"patch","target":"memory","matched_entry":"Use tea daily; keep notes.","old_text":"tea","content":"coffee"});
+        assert!(direct.execute(args.clone()).await.is_err());
+        let reviewed=MemoryHandler::new(std::sync::Arc::new(FileMemoryBackend::with_profile(home.clone()).enable_reviewed_patch()));
+        assert!(reviewed.execute(json!({"action":"patch","target":"memory","old_text":"tea","content":"coffee"})).await.is_err());
+        let result:Value=serde_json::from_str(&reviewed.execute(args.clone()).await.unwrap()).unwrap();
+        assert_eq!(result["entries"],json!(["Use coffee daily; keep notes."]));
+        assert_eq!(result["patched_entry_before"],"Use tea daily; keep notes.");
+        assert!(reviewed.execute(args).await.is_err());
+        assert!(reviewed.execute(json!({"action":"replace","target":"memory","matched_entry":"Use coffee daily; keep notes.","old_text":"coffee","content":"oops"})).await.is_err());
+        assert_eq!(CuratedMemory::new(home).read_prompt(Target::Memory).unwrap(),["Use coffee daily; keep notes."]);
     }
     #[tokio::test]
     async fn curated_memory_actual_tool_adapter_isolated_profile_and_fenced_response() {

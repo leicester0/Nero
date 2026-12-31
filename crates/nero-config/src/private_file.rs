@@ -116,10 +116,22 @@ mod unix {
     }
 
     fn strict_state_dir(path: &Path) -> io::Result<File> {
+        if !path.is_absolute()
+            || !path.components().all(|c| matches!(c, Component::RootDir | Component::Normal(_)))
+        {
+            return Err(unsafe_path());
+        }
+        let name = path.file_name().ok_or_else(unsafe_path)?;
         let profile = directory(path.parent().ok_or_else(unsafe_path)?, false)?;
-        let dir = directory(path, false)?;
-        if profile.metadata()?.mode() & 0o777 != 0o700
-            || dir.metadata()?.mode() & 0o777 != 0o700 {
+        // Validate the existing profile BEFORE distinguishing a missing child
+        // from an unavailable, non-private or incorrectly permissioned one.
+        if profile.metadata()?.mode() & 0o777 != 0o700 {
+            return Err(unsafe_path());
+        }
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let dir = File::from(fs::openat(&profile, name, flags, Mode::empty())?);
+        let meta = dir.metadata()?;
+        if meta.uid() != rustix::process::geteuid().as_raw() || meta.mode() & 0o777 != 0o700 {
             return Err(unsafe_path());
         }
         Ok(dir)
@@ -131,8 +143,14 @@ mod unix {
         }
         Ok(meta)
     }
+    /// List existing private state only. A missing directory is an empty
+    /// snapshot, never an instruction to create the profile or its child.
     pub fn list_private_state_names(path: &Path, limit: usize) -> io::Result<Vec<String>> {
-        let dir = strict_state_dir(path)?;
+        let dir = match strict_state_dir(path) {
+            Ok(dir) => dir,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e),
+        };
         let mut entries = fs::Dir::read_from(&dir)?;
         let mut names = Vec::new();
         let mut seen = 0usize;

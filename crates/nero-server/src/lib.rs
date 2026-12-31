@@ -94,7 +94,7 @@ impl HttpServerState {
         let skill_store = Arc::new(nero_skills::FileSkillStore::new(nero_home.join("skills")));
         let skill_provider: Arc<dyn nero_core::SkillProvider> =
             Arc::new(nero_skills::SkillManager::new(skill_store).with_policy(config.skills.clone(), Some("local")));
-        nero_tools::register_builtin_tools_in_profile(&tool_registry, terminal_backend, skill_provider, &nero_home);
+        nero_tools::register_builtin_tools_in_profile_with_reviewed_patch(&tool_registry, terminal_backend, skill_provider, &nero_home);
 
         let session_persistence = Arc::new(
             nero_agent::session_persistence::SessionPersistence::new(&nero_home),

@@ -746,6 +746,25 @@ async fn reviewed_project_files_http_one_use_scope_and_owner_review() {
     assert_eq!(status,StatusCode::OK);
     assert!(html.contains("Confirm metadata review") && html.contains("test-project") && !html.contains("metadata-only"));
     let confirm=token(&html,"confirm");
+    // Even when detailed Files hides the outer disclosure, the explicit
+    // workspace close link returns to the same chat/dock and clears the review.
+    let marker="class=\"workspace-close\" href=\"";
+    let start=html.find(marker).unwrap()+marker.len();
+    let close=html[start..].split('"').next().unwrap().replace("&amp;","&");
+    assert_eq!(close,uri);
+    assert!(html.contains("aria-label=\"Close workspace and clear loaded views\""));
+    let (status,html)=body(&app,get(&close)).await;
+    assert_eq!(status,StatusCode::OK);
+    assert!(html.contains("artifact-dock")&&!html.contains("Confirm metadata review"));
+    assert!(!html.contains("Project K")&&!html.contains("metadata-only"));
+    assert!(html.contains(r#"<details class="workspace-drawer agent-popover">"#));
+    assert_eq!(body(&app,post_files("native-one","confirm",&confirm,ORIGIN,"")).await.0,StatusCode::CONFLICT);
+    let (_,html)=body(&app,get(&uri)).await;
+    let choose=token(&html,"choose");
+    let (_,html)=body(&app,post_files("native-one","choose",&choose,ORIGIN,"")).await;
+    let review=token(&html,"review");
+    let (_,html)=body(&app,post_files("native-one","review",&review,ORIGIN,"")).await;
+    let confirm=token(&html,"confirm");
     let (status,html)=body(&app,post_files("native-one","confirm",&confirm,ORIGIN,"")).await;
     assert_eq!(status,StatusCode::OK);
     assert!(html.contains("metadata-only&lt;name&gt;.txt") && html.contains("files-result"));

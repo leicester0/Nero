@@ -35,6 +35,26 @@ pub fn register_builtin_tools_in_profile(
     skill_provider: Arc<dyn SkillProvider>,
     profile: &std::path::Path,
 ) {
+    register_builtin_tools_for_surface(registry,terminal_backend,skill_provider,profile,false);
+}
+
+/// Native AgentLoop only. Do not use for direct MCP/tool dispatch registries:
+/// reviewed memory patch depends on exact mandatory host approval at call time.
+pub fn register_builtin_tools_in_profile_with_reviewed_patch(
+    registry:&ToolRegistry,
+    terminal_backend:Arc<dyn TerminalBackend>,
+    skill_provider:Arc<dyn SkillProvider>,
+    profile:&std::path::Path,
+){
+    register_builtin_tools_for_surface(registry,terminal_backend,skill_provider,profile,true);
+}
+fn register_builtin_tools_for_surface(
+    registry:&ToolRegistry,
+    terminal_backend:Arc<dyn TerminalBackend>,
+    skill_provider:Arc<dyn SkillProvider>,
+    profile:&std::path::Path,
+    reviewed_patch:bool,
+){
     fn reg(
         registry: &ToolRegistry,
         toolset: &str,
@@ -264,11 +284,13 @@ pub fn register_builtin_tools_in_profile(
     );
 
     // -- Memory --------------------------------------------------------------
+    let mut memory_backend=crate::backends::memory::FileMemoryBackend::with_profile(profile.to_path_buf());
+    if reviewed_patch{memory_backend=memory_backend.enable_reviewed_patch();}
     reg(
         registry,
         "memory",
         Arc::new(crate::tools::memory::MemoryHandler::new(Arc::new(
-            crate::backends::memory::FileMemoryBackend::with_profile(profile.to_path_buf()),
+            memory_backend,
         ))),
         "🧠",
         vec![],
