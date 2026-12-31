@@ -1,0 +1,979 @@
+#![allow(clippy::doc_lazy_continuation, clippy::field_reassign_with_default)]
+//! HTTP and WebSocket API server for Nero.
+//!
+//! Environment (see also `security` module):
+//! - `NERO_HTTP_MAX_BODY_BYTES` — max JSON body size for POST routes (default 2 MiB).
+//! - `NERO_HTTP_CORS_ORIGINS` — comma-separated explicit browser origins; empty means no cross-origin grants.
+//! - `NERO_SERVE_WEB_STATIC` — set `0`/`false`/`off` to skip serving `apps/dashboard/dist` (API-only).
+//! Policy HTTP routes are intentionally omitted (Nero Python does not expose them).
+
+pub mod dashboard;
+pub mod native_workspace;
+mod native_web;
+mod security;
+
+pub use security::parse_allowed_ips;
+pub use security::PolicyGuardConfig;
+
+use std::convert::Infallible;
+use std::net::SocketAddr;
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+
+use axum::body::Body;
+use axum::extract::ws::{Message as WsMessage, WebSocket};
+use axum::extract::{Path, State, WebSocketUpgrade};
+use axum::http::header;
+use axum::http::{HeaderValue, Method, StatusCode};
+use axum::middleware;
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use chrono::Utc;
+use futures::StreamExt;
+use nero_config::GatewayConfig;
+use nero_core::{AgentError, StreamChunk};
+use nero_agent::session_scope::{self, ScopeError};
+use nero_tools::ToolRegistry;
+use nero_transport::{
+    CreateSessionRequest, ListSessionsResponse, ProtocolMessage, RenameSessionRequest,
+    SendMessageRequest, SendMessageResponse, SessionMessagesResponse, SessionSummary, StreamEvent,
+    WsEnvelope,
+};
+use serde::{Deserialize, Serialize};
+use tower::service_fn;
+use tower_http::cors::{AllowHeaders, AllowOrigin, CorsLayer};
+use tower_http::services::ServeDir;
+
+pub use nero_agent::session_scope::HTTP_PLATFORM;
+
+#[derive(Clone)]
+pub struct HttpServerState {
+    pub config: Arc<GatewayConfig>,
+    pub tool_registry: Arc<ToolRegistry>,
+    pub nero_home: std::path::PathBuf,
+    pub session_persistence: Arc<nero_agent::session_persistence::SessionPersistence>,
+    pub cron_scheduler: Option<Arc<nero_cron::CronScheduler>>,
+    pub skill_store: Option<Arc<dyn nero_skills::SkillStore>>,
+    pub runtime_gateway_running: Option<Arc<AtomicBool>>,
+    agent_service: Arc<dyn nero_core::traits::AgentService>,
+}
+
+impl HttpServerState {
+    /// Build dashboard state using the default [`nero_config::nero_home`] resolution.
+    pub async fn build(config: GatewayConfig) -> Result<Self, AgentError> {
+        let home = config.home_dir.as_deref().map(std::path::PathBuf::from)
+            .unwrap_or_else(nero_config::nero_home);
+        Self::build_with_nero_home(config, home).await
+    }
+
+    /// Build dashboard state with an explicit Nero data directory (sessions DB, cron dir,
+    /// `dashboard_plugins.json`, etc.). Useful for tests and alternate install layouts.
+    pub async fn build_with_nero_home(
+        mut config: GatewayConfig,
+        nero_home: std::path::PathBuf,
+    ) -> Result<Self, AgentError> {
+        // Bind prompt, skill provider and session persistence to one explicit profile.
+        config.home_dir = Some(nero_home.to_string_lossy().into_owned());
+        let tool_registry = Arc::new(ToolRegistry::new());
+        // Register builtin tools (file, shell, browser, etc.)
+        let terminal_backend: Arc<dyn nero_core::TerminalBackend> =
+            nero_environments::manager::local_agent_backend(&config.terminal)?;
+        let skill_store = Arc::new(nero_skills::FileSkillStore::new(nero_home.join("skills")));
+        let skill_provider: Arc<dyn nero_core::SkillProvider> =
+            Arc::new(nero_skills::SkillManager::new(skill_store).with_policy(config.skills.clone(), Some("local")));
+        nero_tools::register_builtin_tools(&tool_registry, terminal_backend, skill_provider);
+
+        let session_persistence = Arc::new(
+            nero_agent::session_persistence::SessionPersistence::new(&nero_home),
+        );
+        session_scope::initialize_http_db(&nero_home)?;
+
+        // Create LocalAgentService
+        let agent_service: Arc<dyn nero_core::traits::AgentService> =
+            Arc::new(nero_agent::LocalAgentService::new(
+                Arc::new(config.clone()),
+                tool_registry.clone(),
+                session_persistence.clone(),
+            ).with_http_session_scope(nero_home.clone()));
+
+        // Initialize cron scheduler backed by `$nero_home/cron`
+        let cron_dir = nero_home.join("cron");
+        let cron_scheduler = Arc::new(nero_cron::cli_support::cron_scheduler_for_data_dir(
+            cron_dir,
+        ));
+
+        // Initialize skill store
+        let skill_store: Arc<dyn nero_skills::SkillStore> = Arc::new(
+            nero_skills::FileSkillStore::new(nero_home.join("skills")),
+        );
+
+        Ok(Self {
+            config: Arc::new(config),
+            tool_registry,
+            nero_home,
+            session_persistence,
+            cron_scheduler: Some(cron_scheduler),
+            skill_store: Some(skill_store),
+            runtime_gateway_running: None,
+            agent_service,
+        })
+    }
+
+    pub async fn build_with_agent_service(
+        config: GatewayConfig,
+        agent_service: Arc<dyn nero_core::traits::AgentService>,
+    ) -> Result<Self, AgentError> {
+        let nero_home = config.home_dir.as_deref().map(std::path::PathBuf::from)
+            .unwrap_or_else(nero_config::nero_home);
+        let tool_registry = Arc::new(ToolRegistry::new());
+        // Register builtin tools (file, shell, browser, etc.)
+        let terminal_backend: Arc<dyn nero_core::TerminalBackend> =
+            nero_environments::manager::local_agent_backend(&config.terminal)?;
+        let skill_store = Arc::new(nero_skills::FileSkillStore::new(nero_home.join("skills")));
+        let skill_provider: Arc<dyn nero_core::SkillProvider> =
+            Arc::new(nero_skills::SkillManager::new(skill_store).with_policy(config.skills.clone(), Some("local")));
+        nero_tools::register_builtin_tools(&tool_registry, terminal_backend, skill_provider);
+
+        let session_persistence = Arc::new(
+            nero_agent::session_persistence::SessionPersistence::new(&nero_home),
+        );
+        session_scope::initialize_http_db(&nero_home)?;
+
+        // Initialize cron scheduler backed by $NERO_HOME/cron
+        let cron_dir = nero_home.join("cron");
+        let cron_scheduler = Arc::new(nero_cron::cli_support::cron_scheduler_for_data_dir(
+            cron_dir,
+        ));
+
+        // Initialize skill store
+        let skill_store: Arc<dyn nero_skills::SkillStore> = Arc::new(
+            nero_skills::FileSkillStore::new(nero_home.join("skills")),
+        );
+
+        Ok(Self {
+            config: Arc::new(config),
+            tool_registry,
+            nero_home,
+            session_persistence,
+            cron_scheduler: Some(cron_scheduler),
+            skill_store: Some(skill_store),
+            runtime_gateway_running: None,
+            agent_service,
+        })
+    }
+
+    pub fn with_runtime_gateway_running(
+        mut self,
+        runtime_gateway_running: Arc<AtomicBool>,
+    ) -> Self {
+        self.runtime_gateway_running = Some(runtime_gateway_running);
+        self
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct HealthResponse {
+    pub status: &'static str,
+    pub timestamp: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CommandRequest {
+    pub command: String,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub user_id: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CommandResponse {
+    pub accepted: bool,
+    pub output: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ClientTelemetryEvent {
+    pub runtime: String,
+    pub level: String,
+    pub message: String,
+    #[serde(default)]
+    pub app_version: Option<String>,
+    #[serde(default)]
+    pub trace_id: Option<String>,
+    #[serde(default)]
+    pub tags: Option<serde_json::Value>,
+}
+
+fn max_request_body_bytes() -> usize {
+    const DEFAULT: usize = 2 * 1024 * 1024;
+    std::env::var("NERO_HTTP_MAX_BODY_BYTES")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(DEFAULT)
+}
+
+/// Parse an explicit browser origin allowlist. Do not accept wildcard/null,
+/// user-info, paths, queries, fragments, or malformed values.
+fn parse_http_cors_origins(raw: &str) -> Result<Vec<HeaderValue>, AgentError> {
+    let mut origins = Vec::new();
+    for origin in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let invalid = || AgentError::Config(
+            "Invalid HTTP CORS origin: configure exact http(s)://host[:port] origins".into(),
+        );
+        let Some((scheme, authority)) = origin.split_once("://") else {
+            return Err(invalid());
+        };
+        if !matches!(scheme, "http" | "https")
+            || authority.is_empty()
+            || authority.contains(['/', '?', '#', '@', '*'])
+        {
+            return Err(invalid());
+        }
+        let parsed = authority.parse::<axum::http::uri::Authority>()
+            .map_err(|_| invalid())?;
+        let host = parsed.host();
+        let host_valid = if let Some(ipv6) = host.strip_prefix('[').and_then(|v| v.strip_suffix(']')) {
+            ipv6.parse::<std::net::Ipv6Addr>().is_ok()
+        } else {
+            !host.is_empty()
+                && host.trim_end_matches('.').split('.').all(|label| {
+                    !label.is_empty() && !label.starts_with('-') && !label.ends_with('-')
+                        && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                })
+        };
+        if !host_valid {
+            return Err(invalid());
+        }
+        let suffix = authority.strip_prefix(host).ok_or_else(invalid)?;
+        if !suffix.is_empty() {
+            let port = suffix.strip_prefix(':').ok_or_else(invalid)?;
+            if port.is_empty() || !port.bytes().all(|c| c.is_ascii_digit())
+                || port.parse::<u16>().ok().is_none_or(|v| v == 0)
+            {
+                return Err(invalid());
+            }
+        }
+        let value = origin.parse::<HeaderValue>().map_err(|_| invalid())?;
+        if !origins.contains(&value) {
+            origins.push(value);
+        }
+    }
+    Ok(origins)
+}
+
+fn http_cors_layer(origins: Vec<HeaderValue>) -> CorsLayer {
+    if origins.is_empty() {
+        // Same-origin dashboard and native clients need no cross-origin grant.
+        return CorsLayer::new();
+    }
+    CorsLayer::new()
+        .allow_origin(AllowOrigin::list(origins))
+        .allow_methods([
+            Method::GET,
+            Method::POST,
+            Method::PUT,
+            Method::DELETE,
+            Method::OPTIONS,
+        ])
+        .allow_headers(AllowHeaders::list([
+            header::AUTHORIZATION,
+            header::CONTENT_TYPE,
+        ]))
+}
+
+/// Refuse non-loopback listeners unless a nonempty bearer key has been
+/// explicitly configured. Never expose unauthenticated metrics remotely.
+fn validate_listener(
+    addr: SocketAddr,
+    mut security: security::HttpSecurity,
+) -> Result<security::HttpSecurity, AgentError> {
+    if !addr.ip().is_loopback() {
+        if security.api_key.as_deref().is_none_or(|key| key.trim().is_empty()) {
+            return Err(AgentError::Config(
+                "Non-loopback HTTP bind requires an explicitly configured NERO_HTTP_API_KEY".into(),
+            ));
+        }
+        security.metrics_require_auth = true;
+    }
+    Ok(security)
+}
+
+fn prepare_http_listener(addr: SocketAddr) -> Result<(Arc<security::HttpSecurity>, CorsLayer), AgentError> {
+    let security = Arc::new(validate_listener(addr, security::HttpSecurity::from_env())?);
+    let origins = parse_http_cors_origins(&std::env::var("NERO_HTTP_CORS_ORIGINS").unwrap_or_default())?;
+    Ok((security, http_cors_layer(origins)))
+}
+
+/// CLI admission preflight; actual listener uses an independently validated
+/// snapshot shared by every request guard.
+pub fn validate_http_bind(addr: SocketAddr) -> Result<(), AgentError> {
+    prepare_http_listener(addr).map(|_| ())
+}
+
+/// Local/in-process router constructor. Invalid origins do not grant access;
+/// bound servers use the explicit admission path below and reject invalid config.
+pub fn router(state: HttpServerState) -> Router {
+    let security = Arc::new(security::HttpSecurity::from_env());
+    let origins = match parse_http_cors_origins(
+        &std::env::var("NERO_HTTP_CORS_ORIGINS").unwrap_or_default(),
+    ) {
+        Ok(origins) => origins,
+        Err(_) => {
+            tracing::warn!("Invalid HTTP CORS origins; no cross-origin grants");
+            vec![]
+        }
+    };
+    router_with_security(state, security, http_cors_layer(origins))
+}
+
+fn router_with_security(
+    state: HttpServerState,
+    security: Arc<security::HttpSecurity>,
+    cors: CorsLayer,
+) -> Router {
+    let rate = Arc::new(security::RateLimiter::new(security.rate_limit_per_minute));
+    let sec_guard = security.clone();
+    let rate_guard = rate.clone();
+    let body_limit = max_request_body_bytes();
+
+    let plugin_dir = state.nero_home.join("dashboard-plugins");
+    if let Err(e) = std::fs::create_dir_all(&plugin_dir) {
+        tracing::warn!(
+            error = %e,
+            dir = %plugin_dir.display(),
+            "could not create dashboard-plugins directory"
+        );
+    }
+
+    let mut app = Router::new()
+        .route("/health", get(health))
+        .route("/v1/protocol/schema", get(protocol_schema))
+        .route("/v1/telemetry/client-event", post(client_telemetry_event))
+        .route("/metrics", get(metrics_prometheus))
+        .route("/v1/sessions", get(list_sessions).post(create_session))
+        .route(
+            "/v1/sessions/{session_id}",
+            post(rename_session).delete(delete_session),
+        )
+        .route(
+            "/v1/sessions/{session_id}/messages",
+            get(get_session_messages).post(send_message),
+        )
+        .route("/v1/commands", post(exec_command))
+        .route("/v1/ws/{session_id}", get(ws_upgrade))
+        .route("/v1/ws-stream/{session_id}", get(ws_stream_upgrade))
+        // Dashboard management API
+        .merge(dashboard::router())
+        .merge(native_web::router())
+        .nest_service("/dashboard-plugins", ServeDir::new(plugin_dir))
+        .with_state(state);
+
+    // Optional SPA static hosting (`NERO_SERVE_WEB_STATIC=0` disables for Vercel-split deploy).
+    let serve_web_static = !matches!(
+        std::env::var("NERO_SERVE_WEB_STATIC").as_deref(),
+        Ok("0") | Ok("false") | Ok("no") | Ok("off")
+    );
+
+    if serve_web_static {
+        // Serve the dashboard SPA from the `apps/dashboard/dist` directory if it exists.
+        // Checks NERO_WEB_DIST env var first, then common relative paths.
+        let web_dist = std::env::var("NERO_WEB_DIST")
+            .ok()
+            .map(std::path::PathBuf::from)
+            .or_else(|| {
+                let candidates = [
+                    std::path::PathBuf::from("apps/dashboard/dist"),
+                    std::path::PathBuf::from("../apps/dashboard/dist"),
+                    std::path::PathBuf::from("../../apps/dashboard/dist"),
+                ];
+                candidates
+                    .into_iter()
+                    .find(|p| p.join("index.html").exists())
+            });
+
+        if let Some(dist_dir) = web_dist {
+            let index_html = dist_dir.join("index.html");
+            if index_html.exists() {
+                tracing::info!("Serving web dashboard from {}", dist_dir.display());
+                // SPA: static files from `dist/`, and missing paths fall back to `index.html`.
+                // Use `fallback`, not `not_found_service` — the latter wraps responses in
+                // `SetStatus(404)` per tower-http, which breaks client-side routes (browser shows
+                // "404" even when HTML is present).
+                let index_nf = Arc::new(index_html);
+                let spa = ServeDir::new(&dist_dir).fallback(service_fn(
+                    move |_req: axum::http::Request<Body>| {
+                        let p = index_nf.clone();
+                        async move {
+                            let bytes = tokio::fs::read(&*p).await.unwrap_or_default();
+                            let res = Response::builder()
+                                .status(StatusCode::OK)
+                                .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+                                .body(Body::from(bytes))
+                                .unwrap();
+                            Ok::<_, Infallible>(res)
+                        }
+                    },
+                ));
+                app = app.fallback_service(spa);
+            }
+        }
+    } else {
+        tracing::info!("NERO_SERVE_WEB_STATIC disables bundled SPA static hosting");
+    }
+
+    app.layer(middleware::from_fn(move |req, next| {
+        let sec = sec_guard.clone();
+        let rl = rate_guard.clone();
+        async move { security::request_guard(sec, rl, req, next).await }
+    }))
+    .layer(tower_http::limit::RequestBodyLimitLayer::new(body_limit))
+    .layer(tower_http::trace::TraceLayer::new_for_http())
+    .layer(cors)
+}
+
+pub async fn run_server(addr: SocketAddr, config: GatewayConfig) -> Result<(), AgentError> {
+    validate_http_bind(addr)?;
+    let state = HttpServerState::build(config).await?;
+    run_server_with_state(addr, state).await
+}
+
+pub async fn run_server_with_state(
+    addr: SocketAddr,
+    state: HttpServerState,
+) -> Result<(), AgentError> {
+    let (security, cors) = prepare_http_listener(addr)?;
+    let app = router_with_security(state, security, cors);
+    let listener = tokio::net::TcpListener::bind(addr)
+        .await
+        .map_err(|e| AgentError::Io(e.to_string()))?;
+    tracing::info!("nero-server listening on {}", addr);
+    let shutdown = async {
+        let _ = tokio::signal::ctrl_c().await;
+        tracing::info!("nero-server graceful shutdown");
+    };
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown)
+    .await
+    .map_err(|e| AgentError::Io(e.to_string()))
+}
+
+async fn health() -> impl IntoResponse {
+    Json(HealthResponse {
+        status: "ok",
+        timestamp: Utc::now().to_rfc3339(),
+    })
+}
+
+async fn metrics_prometheus() -> impl IntoResponse {
+    (
+        [(
+            header::CONTENT_TYPE,
+            "text/plain; version=0.0.4; charset=utf-8",
+        )],
+        nero_telemetry::prometheus_text(),
+    )
+}
+
+async fn protocol_schema() -> impl IntoResponse {
+    Json(serde_json::json!({
+        "version": 1,
+        "ws_envelope": nero_transport::ws_schema_json()
+    }))
+}
+
+async fn client_telemetry_event(
+    Json(event): Json<ClientTelemetryEvent>,
+) -> Result<Json<serde_json::Value>, HttpError> {
+    match event.level.as_str() {
+        "error" => tracing::error!(
+            runtime = %event.runtime,
+            message = %event.message,
+            app_version = ?event.app_version,
+            trace_id = ?event.trace_id,
+            tags = ?event.tags,
+            "client telemetry event"
+        ),
+        "warn" => tracing::warn!(
+            runtime = %event.runtime,
+            message = %event.message,
+            app_version = ?event.app_version,
+            trace_id = ?event.trace_id,
+            tags = ?event.tags,
+            "client telemetry event"
+        ),
+        _ => tracing::info!(
+            runtime = %event.runtime,
+            message = %event.message,
+            app_version = ?event.app_version,
+            trace_id = ?event.trace_id,
+            tags = ?event.tags,
+            "client telemetry event"
+        ),
+    }
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+/// Selected-profile ownership check for requests that invoke an agent.
+fn require_session_in_state(state:&HttpServerState,session_id:&str)->Result<(),HttpError>{
+    let (conn,_) = session_scope::open_existing_http_db(&state.nero_home,false)?;
+    session_scope::require_http_session(&conn,session_id)?;
+    Ok(())
+}
+
+async fn list_sessions(State(state): State<HttpServerState>) -> Result<Json<ListSessionsResponse>,HttpError> {
+    let (conn,_) = session_scope::open_existing_http_db(&state.nero_home,false)?;
+    let mut stmt = conn.prepare(
+        "SELECT id,title,created_at,updated_at,message_count FROM sessions
+         WHERE platform=?1 AND length(id) BETWEEN 1 AND 128 AND id NOT GLOB '*[^A-Za-z0-9_-]*'
+         ORDER BY updated_at DESC"
+    ).map_err(ScopeError::from)?;
+    let sessions:Vec<SessionSummary>=stmt.query_map(rusqlite::params![HTTP_PLATFORM],|row|{
+        let count:Option<i64>=row.get(4)?;
+        Ok(SessionSummary{
+            id:row.get(0)?,
+            title:row.get::<_,Option<String>>(1)?.unwrap_or_else(||"New chat".to_owned()),
+            created_at:row.get(2)?,updated_at:row.get(3)?,
+            message_count:count.unwrap_or(0).max(0) as usize,
+        })
+    }).map_err(ScopeError::from)?.collect::<Result<Vec<_>,_>>().map_err(ScopeError::from)?;
+    Ok(Json(ListSessionsResponse{total:sessions.len(),sessions}))
+}
+
+async fn create_session(
+    State(state): State<HttpServerState>,
+    Json(req): Json<CreateSessionRequest>,
+) -> Result<Json<SessionSummary>,HttpError> {
+    let session_id=uuid::Uuid::new_v4().to_string();
+    let title=if req.title.trim().is_empty(){"New chat".to_owned()}else{req.title.trim().to_owned()};
+    let now=session_scope::create_http_session(&state.nero_home,&session_id,&title,state.config.model.as_deref())?;
+    Ok(Json(SessionSummary{id:session_id,title,created_at:now.clone(),updated_at:now,message_count:0}))
+}
+
+async fn rename_session(
+    Path(session_id): Path<String>,
+    State(state): State<HttpServerState>,
+    Json(req): Json<RenameSessionRequest>,
+) -> Result<Json<serde_json::Value>,HttpError> {
+    session_scope::rename_http_session(&state.nero_home,&session_id,&req.title)?;
+    Ok(Json(serde_json::json!({"ok":true})))
+}
+
+async fn delete_session(
+    Path(session_id): Path<String>,
+    State(state): State<HttpServerState>,
+) -> Result<Json<serde_json::Value>,HttpError> {
+    session_scope::delete_http_session(&state.nero_home,&session_id)?;
+    Ok(Json(serde_json::json!({"ok":true})))
+}
+
+async fn get_session_messages(
+    Path(session_id): Path<String>,
+    State(state): State<HttpServerState>,
+) -> Result<Json<SessionMessagesResponse>,HttpError> {
+    let snapshot=session_scope::snapshot_http_session(&state.nero_home,&session_id)?;
+    // HTTP clients render human-visible replies. Internal system prompts
+    // and tool arguments/results may contain private credentials or context.
+    let messages=snapshot.messages.into_iter().filter_map(|m|{
+        let role=match m.role.as_str(){
+            "user"=>nero_transport::Role::User,"assistant"=>nero_transport::Role::Assistant,_=>return None,
+        };
+        Some(ProtocolMessage{id:format!("{}-{}",session_id,m.id),role,content:m.content.unwrap_or_default(),
+            timestamp:m.created_at,model:None})
+    }).collect();
+    Ok(Json(SessionMessagesResponse{session_id,messages}))
+}
+
+async fn send_message(
+    Path(session_id): Path<String>,
+    State(state): State<HttpServerState>,
+    Json(req): Json<SendMessageRequest>,
+) -> Result<Json<SendMessageResponse>, HttpError> {
+    require_session_in_state(&state,&session_id)?;
+    nero_telemetry::record_http_request();
+    let trace_id = nero_transport::new_trace_id();
+
+    // Build AgentOverrides from request
+    let overrides = nero_core::traits::AgentOverrides {
+        model: req.model.clone(),
+        personality: req.personality.clone(),
+    };
+
+    // Call agent service
+    let reply = state
+        .agent_service
+        .send_message(&session_id, &req.text, overrides)
+        .await
+        .map_err(|_| HttpError {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            message: "Session turn failed or changed".to_owned(),
+        })?;
+
+    Ok(Json(SendMessageResponse {
+        session_id,
+        reply: reply.text,
+        message_count: reply.message_count,
+        trace_id,
+    }))
+}
+
+async fn exec_command(
+    State(state): State<HttpServerState>,
+    Json(req): Json<CommandRequest>,
+) -> Result<Json<CommandResponse>, HttpError> {
+    nero_telemetry::record_http_request();
+    let trimmed = req.command.trim();
+    if trimmed.is_empty() {
+        return Ok(Json(CommandResponse {
+            accepted: false,
+            output: "empty command".to_string(),
+        }));
+    }
+
+    let cmd = if trimmed.starts_with('/') {
+        trimmed.to_string()
+    } else {
+        format!("/{}", trimmed)
+    };
+
+    let session_id=req.session_id.clone().filter(|s|!s.is_empty()).ok_or(ScopeError::Invalid)?;
+    require_session_in_state(&state,&session_id)?;
+
+    // For now, we'll just send the command as a regular message
+    // In a real implementation, we'd need to handle slash commands specially
+    let overrides = nero_core::traits::AgentOverrides::default();
+    let reply = state
+        .agent_service
+        .send_message(&session_id, &cmd, overrides)
+        .await
+        .map_err(|_| HttpError {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            message: "Session turn failed or changed".to_owned(),
+        })?;
+
+    Ok(Json(CommandResponse {
+        accepted: true,
+        output: reply.text,
+    }))
+}
+
+async fn ws_upgrade(
+    ws: WebSocketUpgrade,
+    Path(session_id): Path<String>,
+    State(state): State<HttpServerState>,
+) -> Response {
+    if let Err(error)=require_session_in_state(&state,&session_id) {
+        return error.into_response();
+    }
+    ws.on_upgrade(move |socket| handle_ws(socket, state, session_id))
+}
+
+async fn handle_ws(mut socket: WebSocket, state: HttpServerState, session_id: String) {
+    let _ = socket
+        .send(WsMessage::Text(
+            format!("connected session={}", session_id).into(),
+        ))
+        .await;
+    while let Some(Ok(msg)) = socket.next().await {
+        match msg {
+            WsMessage::Text(text) => {
+                if require_session_in_state(&state,&session_id).is_err() {
+                    let _=socket.send(WsMessage::Close(None)).await;
+                    break;
+                }
+                let parsed: Option<SendMessageRequest> = serde_json::from_str(&text).ok();
+                let request = parsed.unwrap_or_else(|| SendMessageRequest {
+                    text: text.to_string(),
+                    model: None,
+                    provider: None,
+                    personality: None,
+                    user_id: None,
+                    request_id: None,
+                });
+
+                // Build AgentOverrides from request
+                let overrides = nero_core::traits::AgentOverrides {
+                    model: request.model.clone(),
+                    personality: request.personality.clone(),
+                };
+
+                // Call agent service
+                match state
+                    .agent_service
+                    .send_message(&session_id, &request.text, overrides)
+                    .await
+                {
+                    Ok(reply) => {
+                        let _ = socket.send(WsMessage::Text(reply.text.into())).await;
+                    }
+                    Err(_) => {
+                        let _ = socket.send(WsMessage::Text("Session turn failed or changed".into())).await;
+                    }
+                }
+            }
+            WsMessage::Close(_) => break,
+            _ => {}
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Streaming WebSocket endpoint — real-time Agent events
+// ---------------------------------------------------------------------------
+
+/// WebSocket upgrade for streaming endpoint.
+async fn ws_stream_upgrade(
+    ws: WebSocketUpgrade,
+    Path(session_id): Path<String>,
+    State(state): State<HttpServerState>,
+) -> Response {
+    if let Err(error)=require_session_in_state(&state,&session_id) {
+        return error.into_response();
+    }
+    ws.on_upgrade(move |socket| handle_ws_stream(socket, state, session_id))
+}
+
+/// Streaming WebSocket handler.
+async fn handle_ws_stream(mut socket: WebSocket, state: HttpServerState, session_id: String) {
+    use tokio::sync::mpsc;
+    let trace_id_base = nero_transport::new_trace_id();
+    let connected = WsEnvelope {
+        version: 1,
+        request_id: None,
+        trace_id: trace_id_base.clone(),
+        event: StreamEvent::Connected {
+            session_id: session_id.clone(),
+        },
+    };
+    let _ = socket
+        .send(WsMessage::Text(
+            serde_json::to_string(&connected).unwrap_or_default().into(),
+        ))
+        .await;
+
+    while let Some(Ok(msg)) = socket.next().await {
+        match msg {
+            WsMessage::Text(text) => {
+                if require_session_in_state(&state,&session_id).is_err() {
+                    let _=socket.send(WsMessage::Close(None)).await;
+                    break;
+                }
+                let trace_id = trace_id_base.clone();
+                let parsed: Option<SendMessageRequest> = serde_json::from_str(&text).ok();
+                let request = parsed.unwrap_or_else(|| SendMessageRequest {
+                    text: text.to_string(),
+                    model: None,
+                    provider: None,
+                    personality: None,
+                    user_id: None,
+                    request_id: None,
+                });
+
+                // Build AgentOverrides from request
+                let overrides = nero_core::traits::AgentOverrides {
+                    model: request.model.clone(),
+                    personality: request.personality.clone(),
+                };
+
+                // Create a bounded queue to avoid unbounded memory usage under slow clients.
+                let queue_cap = std::env::var("NERO_WS_STREAM_BUFFER")
+                    .ok()
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .filter(|v| *v > 0)
+                    .unwrap_or(128);
+                let (tx, mut rx) = mpsc::channel::<WsEnvelope>(queue_cap);
+                let tx_clone = tx.clone();
+                let request_id = request.request_id.clone();
+                let trace_id_for_stream = trace_id.clone();
+                let on_chunk = Arc::new(move |chunk: StreamChunk| {
+                    if let Some(delta) = &chunk.delta {
+                        if let Some(text) = &delta.content {
+                            if !text.is_empty() {
+                                let _ = tx_clone.try_send(WsEnvelope {
+                                    version: 1,
+                                    request_id: request_id.clone(),
+                                    trace_id: trace_id_for_stream.clone(),
+                                    event: StreamEvent::Text {
+                                        content: redact_sensitive(text),
+                                    },
+                                });
+                            }
+                        }
+                    }
+                });
+
+                // Call agent service with streaming
+                let agent_service = state.agent_service.clone();
+                let session_id_clone = session_id.clone();
+                let request_text = request.text.clone();
+
+                tokio::spawn(async move {
+                    match agent_service
+                        .send_message_stream(&session_id_clone, &request_text, overrides, on_chunk)
+                        .await
+                    {
+                        Ok(reply) => {
+                            let _ = tx
+                                .send(WsEnvelope {
+                                    version: 1,
+                                    request_id: request.request_id.clone(),
+                                    trace_id: trace_id.clone(),
+                                    event: StreamEvent::Done {
+                                        content: redact_sensitive(&reply.text),
+                                    },
+                                })
+                                .await;
+                        }
+                        Err(_) => {
+                            let _ = tx
+                                .send(WsEnvelope {
+                                    version: 1,
+                                    request_id: request.request_id.clone(),
+                                    trace_id: trace_id.clone(),
+                                    event: StreamEvent::Error {
+                                        code: "agent_error".to_string(),
+                                        message: "Session turn failed or changed".to_owned(),
+                                    },
+                                })
+                                .await;
+                        }
+                    }
+                });
+
+                // Forward channel events to WebSocket
+                while let Some(event_json) = rx.recv().await {
+                    if socket
+                        .send(WsMessage::Text(
+                            serde_json::to_string(&event_json)
+                                .unwrap_or_default()
+                                .into(),
+                        ))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            }
+            WsMessage::Close(_) => break,
+            _ => {}
+        }
+    }
+}
+
+fn redact_sensitive(input: &str) -> String {
+    let mut out = input.to_string();
+    let patterns = [
+        ("sk-", "sk-***"),
+        ("ghp_", "ghp_***"),
+        ("xoxb-", "xoxb-***"),
+    ];
+    for (needle, replacement) in patterns {
+        if out.contains(needle) {
+            out = out.replace(needle, replacement);
+        }
+    }
+    out
+}
+
+#[derive(Debug)]
+pub struct HttpError {
+    pub status: StatusCode,
+    pub message: String,
+}
+
+impl From<ScopeError> for HttpError {
+    fn from(error:ScopeError)->Self {
+        let status=match error{
+            ScopeError::NotFound=>StatusCode::NOT_FOUND,
+            ScopeError::Invalid=>StatusCode::BAD_REQUEST,
+            ScopeError::Unavailable=>StatusCode::SERVICE_UNAVAILABLE,
+            ScopeError::Conflict=>StatusCode::CONFLICT,
+        };
+        Self{status,message:error.to_string()}
+    }
+}
+
+impl From<AgentError> for HttpError {
+    fn from(value: AgentError) -> Self {
+        Self {
+            status: StatusCode::BAD_REQUEST,
+            message: value.to_string(),
+        }
+    }
+}
+
+impl std::fmt::Display for HttpError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.status, self.message)
+    }
+}
+
+impl IntoResponse for HttpError {
+    fn into_response(self) -> Response {
+        (
+            self.status,
+            Json(serde_json::json!({ "error": self.message })),
+        )
+            .into_response()
+    }
+}
+
+#[cfg(test)]
+mod boundary_tests {
+    use super::*;
+    use tower::ServiceExt;
+
+    fn test_security(key: Option<&str>) -> security::HttpSecurity {
+        security::HttpSecurity {
+            api_key: key.map(Arc::from),
+            metrics_require_auth: false,
+            rate_limit_per_minute: 0,
+            allowed_ips: None,
+        }
+    }
+
+    #[test]
+    fn local_admission_preserved_remote_requires_key_and_metrics_auth() {
+        for addr in ["127.0.0.1:0", "[::1]:0"] {
+            let addr = addr.parse().unwrap();
+            assert!(!validate_listener(addr, test_security(None)).unwrap().metrics_require_auth);
+        }
+        for addr in ["0.0.0.0:0", "[::]:0", "192.0.2.1:0"] {
+            let addr = addr.parse().unwrap();
+            assert!(validate_listener(addr, test_security(None)).is_err());
+            assert!(validate_listener(addr, test_security(Some("   "))).is_err());
+            assert!(validate_listener(addr, test_security(Some("synthetic-only"))).unwrap().metrics_require_auth);
+        }
+    }
+
+    #[test]
+    fn cors_accepts_only_exact_http_origins() {
+        assert!(parse_http_cors_origins("").unwrap().is_empty());
+        assert_eq!(parse_http_cors_origins("http://localhost:3001, https://app.example.test, https://app.example.test").unwrap().len(), 2);
+        for raw in ["*", "null", "https://*", "https://user@example.test", "https://example.test/", "https://example.test/path", "https://example.test?a=1", "https://example.test#frag", "ftp://example.test", "https://", "https://example.test:bad", "https://example.test:65536", "https://example.test:", "https://valid.test,*"] {
+            assert!(parse_http_cors_origins(raw).is_err(), "bad origin admitted");
+        }
+    }
+
+    #[tokio::test]
+    async fn absent_or_mismatched_origin_has_no_cross_origin_grant() {
+        for (raw, origin, granted) in [
+            ("", "https://untrusted.test", false),
+            ("https://trusted.test", "https://untrusted.test", false),
+            ("https://trusted.test", "https://trusted.test", true),
+        ] {
+            let app = Router::new().route("/fixture", get(|| async { "fixture" }))
+                .layer(http_cors_layer(parse_http_cors_origins(raw).unwrap()));
+            let response = app.oneshot(axum::http::Request::builder()
+                .uri("/fixture").header(header::ORIGIN,origin).body(Body::empty()).unwrap()).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN).and_then(|h| h.to_str().ok()), if granted { Some(origin) } else { None });
+        }
+    }
+}

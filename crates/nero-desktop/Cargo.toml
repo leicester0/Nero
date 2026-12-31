@@ -1,0 +1,21 @@
+[package]
+name = "nero-desktop"
+version = {workspace = true}
+edition = {workspace = true}
+license = {workspace = true}
+repository = {workspace = true}
+description = "Native desktop workspace for Nero"
+
+[dependencies]
+# Native GPU window and immediate-mode widgets. No embedded remote browser,
+# Electron, JS runtime or arbitrary remote navigation.
+eframe = { version = "=0.31.1", default-features = false, features = ["default_fonts", "glow", "x11"] }
+nero-server = { workspace = true }
+nero-agent = { workspace = true }
+nero-core = { workspace = true }
+nero-config = { workspace = true }
+rusqlite = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+tempfile = "3"

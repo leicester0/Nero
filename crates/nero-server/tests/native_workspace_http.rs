@@ -1,0 +1,585 @@
+use axum::{
+    body::Body,
+    extract::ConnectInfo,
+    http::{header, Request, StatusCode},
+    Router,
+};
+use http_body_util::BodyExt;
+use nero_core::Message;
+use nero_server::HttpServerState;
+use std::net::SocketAddr;
+use tempfile::TempDir;
+use tower::ServiceExt;
+
+async fn fixture() -> (TempDir, Router, HttpServerState, i64, i64, i64) {
+    let home = tempfile::tempdir().unwrap();
+    let state = HttpServerState::build_with_nero_home(
+        nero_config::GatewayConfig::default(),
+        home.path().to_path_buf(),
+    )
+    .await
+    .unwrap();
+    for (id, platform, title, msgs) in [
+        (
+            "native-one",
+            "http",
+            "Visible <one>",
+            vec![
+                Message::user("hello"),
+                Message::assistant("<script>safe</script>"),
+                Message::assistant("Second saved response"),
+            ],
+        ),
+        (
+            "native-two",
+            "http",
+            "Second",
+            vec![Message::assistant("Other session private")],
+        ),
+        (
+            "foreign-cli",
+            "cli",
+            "Not a native conversation",
+            vec![Message::assistant("Non-HTTP secret")],
+        ),
+    ] {
+        state
+            .session_persistence
+            .persist_session(id, &msgs, None, Some(platform), Some(title), None)
+            .unwrap();
+    }
+    let conn = rusqlite::Connection::open(home.path().join("sessions.db")).unwrap();
+    // Insert actual tool/system records; they must never reach native UI.
+    conn.execute("INSERT INTO messages(session_id,role,content,created_at) VALUES ('native-one','tool','TOOL_PAYLOAD_PRIVATE','fixture')",[]).unwrap();
+    conn.execute("INSERT INTO messages(session_id,role,content,created_at) VALUES ('native-one','system','SYSTEM_PRIVATE','fixture')",[]).unwrap();
+    let ids: Vec<i64> = {
+        let mut stmt=conn.prepare("SELECT id FROM messages WHERE session_id='native-one' AND role='assistant' ORDER BY id").unwrap();
+        stmt.query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    };
+    let foreign: i64 = conn
+        .query_row(
+            "SELECT id FROM messages WHERE session_id='native-two' AND role='assistant'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let app = nero_server::router(state.clone());
+    (home, app, state, ids[0], ids[1], foreign)
+}
+
+fn get(path: &str) -> Request<Body> {
+    Request::builder()
+        .uri(path)
+        .header(header::HOST, "127.0.0.1:8080")
+        .extension(ConnectInfo(
+            "127.0.0.1:54321".parse::<SocketAddr>().unwrap(),
+        ))
+        .body(Body::empty())
+        .unwrap()
+}
+
+async fn body(app: &Router, req: Request<Body>) -> (StatusCode, String) {
+    let r = app.clone().oneshot(req).await.unwrap();
+    let status = r.status();
+    let raw = r.into_body().collect().await.unwrap().to_bytes();
+    (status, String::from_utf8(raw.to_vec()).unwrap())
+}
+
+#[tokio::test]
+async fn native_http_tabs_search_and_guard() {
+    let (_home, app, _state, first, second, other) = fixture().await;
+    let (status, html) = body(&app, get("/native/chat/native-one")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!html.contains(r#"<aside class="artifact-dock""#));
+    assert!(html.contains(r#"workspace-drawer agent-popover"#));
+    assert!(html.contains("Visible &lt;one&gt;"));
+    assert!(html.contains("&lt;script&gt;safe&lt;/script&gt;"));
+    assert!(!html.contains("<script>"));
+    for denied in [
+        "TOOL_PAYLOAD_PRIVATE",
+        "SYSTEM_PRIVATE",
+        "Non-HTTP secret",
+        "Other session private",
+    ] {
+        assert!(!html.contains(denied), "{denied}");
+    }
+    let path = format!("/native/chat/native-one?tabs={first},{other},{second}&active={other}");
+    let (status, html) = body(&app, get(&path)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(html.contains(r#"<aside class="artifact-dock""#));
+    assert!(html.contains("artifact-tab-pill is-active"));
+    assert!(html.contains("Second saved response"));
+    assert!(!html.contains("Other session private"));
+    assert!(!html.contains("Workspace preview"));
+    assert!(html.contains(&format!("tabs={first}&amp;active={first}")));
+    let (_, html) = body(
+        &app,
+        get(&format!(
+            "/native/chat/native-one?tabs={other}&active={other}"
+        )),
+    )
+    .await;
+    assert!(!html.contains(r#"<aside class="artifact-dock""#));
+    assert_eq!(
+        body(&app, get("/native/chat/foreign-cli")).await.0,
+        StatusCode::NOT_FOUND
+    );
+    let (_, html) = body(&app, get("/native/search?q=Visible")).await;
+    assert!(html.contains("Visible &lt;one&gt;"));
+    assert!(!html.contains("Not a native conversation"));
+    let mut bad = get("/native");
+    bad.headers_mut()
+        .insert(header::HOST, "evil.example".parse().unwrap());
+    assert_eq!(body(&app, bad).await.0, StatusCode::FORBIDDEN);
+    let mut bad = get("/native");
+    bad.headers_mut()
+        .insert(header::ORIGIN, "https://evil.example".parse().unwrap());
+    assert_eq!(body(&app, bad).await.0, StatusCode::FORBIDDEN);
+    let bad = Request::builder()
+        .uri("/native")
+        .header(header::HOST, "127.0.0.1:8080")
+        .extension(ConnectInfo(
+            "192.0.2.20:12345".parse::<SocketAddr>().unwrap(),
+        ))
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(body(&app, bad).await.0, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn explicit_new_session_creation_and_no_get_side_effects() {
+    let (_home, app, state, _, _, _) = fixture().await;
+    let count = || {
+        rusqlite::Connection::open(state.nero_home.join("sessions.db"))
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get::<_, i64>(0))
+            .unwrap()
+    };
+    let before = count();
+    assert_eq!(body(&app, get("/native/chat/new")).await.0, StatusCode::OK);
+    assert_eq!(count(), before);
+    fn post(origin: Option<&str>) -> Request<Body> {
+        let mut b = Request::builder()
+            .uri("/native/chat/new")
+            .method("POST")
+            .header(header::HOST, "127.0.0.1:8080")
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .extension(ConnectInfo(
+                "127.0.0.1:54321".parse::<SocketAddr>().unwrap(),
+            ));
+        if let Some(origin) = origin {
+            b = b.header(header::ORIGIN, origin);
+        }
+        b.body(Body::from("title=Created+from+Nero")).unwrap()
+    }
+    assert_eq!(body(&app, post(None)).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(
+        body(&app, post(Some("http://wrong.local"))).await.0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(count(), before);
+    let r = app
+        .clone()
+        .oneshot(post(Some("http://127.0.0.1:8080")))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::SEE_OTHER);
+    assert_eq!(r.headers()[header::CACHE_CONTROL], "no-store");
+    assert!(r.headers()[header::CONTENT_SECURITY_POLICY]
+        .to_str()
+        .unwrap()
+        .contains("frame-ancestors 'none'"));
+    let path = r.headers()[header::LOCATION].to_str().unwrap().to_string();
+    assert_eq!(count(), before + 1);
+    let (status, html) = body(&app, get(&path)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(html.contains("Created from Nero"));
+    assert!(html.contains("Read-only restoration mode"));
+}
+
+// Real synthetic HTTP model endpoint; no provider credentials or real network
+// beyond an ephemeral, explicitly configured loopback listener.
+#[cfg(unix)]
+mod native_send {
+    use super::*;
+    use axum::{extract::State, http::HeaderMap, response::IntoResponse, routing::post, Json};
+    use nero_agent::session_scope::{
+        delete_http_session, rename_http_session, snapshot_http_session,
+    };
+    use serde_json::{json, Value};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+    use tokio::sync::Notify;
+
+    #[derive(Clone)]
+    struct Model {
+        requests: Arc<Mutex<Vec<(Option<String>, Value)>>>,
+        started: Arc<Notify>,
+        release: Arc<Notify>,
+        // 0 success, 1 fail, 2 blocked success, 3 malicious tool call
+        mode: Arc<AtomicUsize>,
+    }
+    impl Model {
+        fn count(&self) -> usize {
+            self.requests.lock().unwrap().len()
+        }
+    }
+
+    async fn model_endpoint(
+        State(model): State<Model>,
+        headers: HeaderMap,
+        Json(body): Json<Value>,
+    ) -> axum::response::Response {
+        model.requests.lock().unwrap().push((
+            headers
+                .get(header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned),
+            body,
+        ));
+        let mode = model.mode.load(Ordering::SeqCst);
+        model.started.notify_one();
+        if mode == 1 {
+            return (StatusCode::BAD_GATEWAY, "SYNTHETIC_PROVIDER_PRIVATE_ERROR").into_response();
+        }
+        if mode == 2 {
+            model.release.notified().await;
+        }
+        if mode == 3 {
+            return Json(json!({"choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","content":"Untrusted","tool_calls":[{"function":{"name":"terminal","arguments":"{\"command\":\"touch unwanted\"}"}}]}}]})).into_response();
+        }
+        Json(json!({"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"Synthetic <safe> answer"}}]})).into_response()
+    }
+
+    struct Fixture {
+        _home: TempDir,
+        app: Router,
+        state: HttpServerState,
+        model: Model,
+        _endpoint: tokio::task::JoinHandle<()>,
+    }
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            self._endpoint.abort();
+        }
+    }
+
+    async fn setup() -> Fixture {
+        let home = tempfile::tempdir().unwrap();
+        let model = Model {
+            requests: Arc::new(Mutex::new(vec![])),
+            started: Arc::new(Notify::new()),
+            release: Arc::new(Notify::new()),
+            mode: Arc::new(AtomicUsize::new(0)),
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let endpoint = Router::new()
+            .route("/v1/chat/completions", post(model_endpoint))
+            .with_state(model.clone());
+        let task = tokio::spawn(async move {
+            axum::serve(listener, endpoint).await.unwrap();
+        });
+        let mut config = nero_config::GatewayConfig::default();
+        config.model = Some("custom:local-fixture".into());
+        config.llm_providers.insert(
+            "custom".into(),
+            nero_config::LlmProviderConfig {
+                api_key: Some("synthetic-not-a-secret".into()),
+                base_url: Some(format!("http://{addr}/v1")),
+                ..Default::default()
+            },
+        );
+        let state = HttpServerState::build_with_nero_home(config, home.path().to_path_buf())
+            .await
+            .unwrap();
+        for (id, platform, title) in [
+            ("native-one", "http", "First"),
+            ("native-two", "http", "Second"),
+            ("foreign-cli", "cli", "Foreign"),
+        ] {
+            state
+                .session_persistence
+                .persist_session(
+                    id,
+                    &[
+                        Message::user("visible question"),
+                        Message::assistant("visible previous answer"),
+                    ],
+                    None,
+                    Some(platform),
+                    Some(title),
+                    None,
+                )
+                .unwrap();
+        }
+        let conn = rusqlite::Connection::open(home.path().join("sessions.db")).unwrap();
+        for (role, content) in [
+            ("tool", "SYNTHETIC_TOOL_PRIVATE"),
+            ("system", "SYNTHETIC_SYSTEM_PRIVATE"),
+        ] {
+            conn.execute("INSERT INTO messages(session_id,role,content,created_at) VALUES ('native-one',?1,?2,'fixture')",rusqlite::params![role,content]).unwrap();
+        }
+        let app = nero_server::router(state.clone());
+        Fixture {
+            _home: home,
+            app,
+            state,
+            model,
+            _endpoint: task,
+        }
+    }
+
+    async fn ticket(f: &Fixture, id: &str) -> String {
+        let (status, html) = body(&f.app, get(&format!("/native/chat/{id}"))).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(html.contains("Text-only mode"));
+        assert!(html.contains("custom:local-fixture"));
+        assert!(!html.contains("synthetic-not-a-secret"));
+        let token = html
+            .split("name=\"ticket\" value=\"")
+            .nth(1)
+            .unwrap()
+            .split('"')
+            .next()
+            .unwrap();
+        assert!(uuid::Uuid::parse_str(token).is_ok());
+        token.into()
+    }
+
+    fn post_text(id: &str, token: &str, origin: Option<&str>, text: &str) -> Request<Body> {
+        let encoded = reqwest::Url::parse_with_params(
+            "http://localhost/",
+            [("ticket", token), ("text", text)],
+        )
+        .unwrap();
+        let mut req = Request::builder()
+            .uri(format!("/native/chat/{id}/send"))
+            .method("POST")
+            .header(header::HOST, "127.0.0.1:8080")
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .extension(ConnectInfo(
+                "127.0.0.1:54321".parse::<SocketAddr>().unwrap(),
+            ));
+        if let Some(origin) = origin {
+            req = req.header(header::ORIGIN, origin);
+        }
+        req.body(Body::from(encoded.query().unwrap().to_owned()))
+            .unwrap()
+    }
+    const ORIGIN: Option<&str> = Some("http://127.0.0.1:8080");
+
+    fn rows(f: &Fixture, id: &str) -> Vec<(i64, String, Option<String>, String)> {
+        snapshot_http_session(&f.state.nero_home, id)
+            .unwrap()
+            .messages
+            .into_iter()
+            .map(|m| (m.id, m.role, m.content, m.created_at))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn explicit_text_only_send_persists_exactly_two_rows_and_refuses_replay() {
+        let f = setup().await;
+        let before = rows(&f, "native-one");
+        let token = ticket(&f, "native-one").await;
+        assert_eq!(f.model.count(), 0, "GET must never call the model");
+        assert_eq!(
+            body(
+                &f.app,
+                post_text("native-one", &token, None, "same origin only")
+            )
+            .await
+            .0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            body(
+                &f.app,
+                post_text(
+                    "native-one",
+                    &token,
+                    Some("https://wrong.example"),
+                    "same origin only"
+                )
+            )
+            .await
+            .0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            body(
+                &f.app,
+                post_text("native-two", &token, ORIGIN, "foreign session")
+            )
+            .await
+            .0,
+            StatusCode::CONFLICT
+        );
+        assert_eq!(f.model.count(), 0);
+        let response = f
+            .app
+            .clone()
+            .oneshot(post_text("native-one", &token, ORIGIN, "Hello <Nero>"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        assert_eq!(
+            response.headers()[header::LOCATION],
+            "/native/chat/native-one"
+        );
+        assert_eq!(f.model.count(), 1);
+        let req = f.model.requests.lock().unwrap()[0].clone();
+        assert_eq!(req.0.as_deref(), Some("Bearer synthetic-not-a-secret"));
+        assert_eq!(req.1["model"], "local-fixture");
+        assert_eq!(req.1["stream"], false);
+        assert!(
+            req.1.get("tools").is_none()
+                && req.1.get("functions").is_none()
+                && req.1.get("tool_choice").is_none()
+        );
+        assert_eq!(
+            req.1["messages"],
+            json!([
+                {"role":"user","content":"visible question"},
+                {"role":"assistant","content":"visible previous answer"},
+                {"role":"user","content":"Hello <Nero>"},
+            ])
+        );
+        let after = rows(&f, "native-one");
+        assert_eq!(&after[..before.len()], &before);
+        assert_eq!(after.len(), before.len() + 2);
+        assert_eq!(
+            (&after[before.len()].1, after[before.len()].2.as_deref()),
+            (&"user".to_owned(), Some("Hello <Nero>"))
+        );
+        assert_eq!(
+            (
+                &after[before.len() + 1].1,
+                after[before.len() + 1].2.as_deref()
+            ),
+            (&"assistant".to_owned(), Some("Synthetic <safe> answer"))
+        );
+        let (_, html) = body(&f.app, get("/native/chat/native-one")).await;
+        assert!(html.contains("Synthetic &lt;safe&gt; answer"));
+        assert!(!html.contains("SYNTHETIC_TOOL_PRIVATE"));
+        assert_eq!(
+            body(&f.app, post_text("native-one", &token, ORIGIN, "duplicate"))
+                .await
+                .0,
+            StatusCode::CONFLICT
+        );
+        assert_eq!(f.model.count(), 1);
+        assert_eq!(rows(&f, "native-one"), after);
+    }
+
+    #[tokio::test]
+    async fn stale_foreign_profile_and_model_failures_do_not_persist() {
+        let f = setup().await;
+        let another = setup().await;
+        let before = rows(&f, "native-one");
+        let token = ticket(&f, "native-one").await;
+        assert_eq!(
+            body(
+                &another.app,
+                post_text("native-one", &token, ORIGIN, "wrong profile")
+            )
+            .await
+            .0,
+            StatusCode::CONFLICT
+        );
+        assert_eq!(another.model.count(), 0);
+        // A profile config file appearing/changing invalidates the old form
+        // before inference; the loaded provider is not silently switched.
+        std::fs::write(f.state.nero_home.join("config.yaml"), "synthetic: fixture").unwrap();
+        assert_eq!(
+            body(
+                &f.app,
+                post_text("native-one", &token, ORIGIN, "stale profile")
+            )
+            .await
+            .0,
+            StatusCode::CONFLICT
+        );
+        assert_eq!(f.model.count(), 0);
+        let token = ticket(&f, "native-one").await;
+        rename_http_session(&f.state.nero_home, "native-one", "Changed after ticket").unwrap();
+        assert_eq!(
+            body(
+                &f.app,
+                post_text("native-one", &token, ORIGIN, "stale ticket")
+            )
+            .await
+            .0,
+            StatusCode::CONFLICT
+        );
+        assert_eq!(f.model.count(), 0);
+        assert_eq!(rows(&f, "native-one"), before);
+        assert_eq!(
+            body(&f.app, get("/native/chat/foreign-cli")).await.0,
+            StatusCode::NOT_FOUND
+        );
+        let token = ticket(&f, "native-one").await;
+        f.model.mode.store(1, Ordering::SeqCst);
+        let (status, html) = body(
+            &f.app,
+            post_text("native-one", &token, ORIGIN, "model failure"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        assert!(html.contains("No messages were saved"));
+        assert!(!html.contains("SYNTHETIC_PROVIDER_PRIVATE_ERROR"));
+        assert_eq!(rows(&f, "native-one"), before);
+        let token = ticket(&f, "native-one").await;
+        f.model.mode.store(3, Ordering::SeqCst);
+        let (status, _) = body(
+            &f.app,
+            post_text("native-one", &token, ORIGIN, "model tool request"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        assert_eq!(rows(&f, "native-one"), before);
+        assert_eq!(
+            f.model.count(),
+            2,
+            "failure releases the claim; no automatic retry"
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_turn_blocks_model_call_and_deleted_session_cannot_be_recreated() {
+        let f = setup().await;
+        let token_a = ticket(&f, "native-one").await;
+        let token_b = ticket(&f, "native-one").await;
+        f.model.mode.store(2, Ordering::SeqCst);
+        let app = f.app.clone();
+        let first = tokio::spawn(async move {
+            body(&app, post_text("native-one", &token_a, ORIGIN, "first"))
+                .await
+                .0
+        });
+        tokio::time::timeout(Duration::from_secs(5), f.model.started.notified())
+            .await
+            .unwrap();
+        let (status, _) = body(&f.app, post_text("native-one", &token_b, ORIGIN, "second")).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(f.model.count(), 1);
+        // Delete via the same safe native helper while provider is responding.
+        delete_http_session(&f.state.nero_home, "native-one").unwrap();
+        f.model.release.notify_one();
+        let status = tokio::time::timeout(Duration::from_secs(5), first)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            status,
+            StatusCode::CONFLICT | StatusCode::NOT_FOUND
+        ));
+        assert!(snapshot_http_session(&f.state.nero_home, "native-one").is_err());
+        assert_eq!(f.model.count(), 1);
+    }
+}

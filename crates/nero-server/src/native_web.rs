@@ -1,0 +1,373 @@
+//! Local-only Rust-rendered workspace, restored from the user's saved UI
+//! design. Explicit configured tool-free text-model POST only; no browser
+//! provisioning, arbitrary file reads, tool execution, or hidden model requests.
+use std::net::SocketAddr;
+
+use axum::body::Body;
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Form, Path, Query, State};
+use axum::http::{header, HeaderMap, HeaderValue, Request, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{Html, IntoResponse, Redirect, Response};
+use axum::routing::{get, post};
+use axum::Router;
+use nero_agent::session_scope::{
+    create_http_session, open_existing_http_db, snapshot_http_session, ScopeError,
+};
+use rusqlite::{params, Connection};
+#[path = "native_chat.rs"]
+mod native_chat;
+use serde::Deserialize;
+
+use crate::native_workspace::{
+    self as view, ProfileSummary, Session, VisibleMessage, MAX_OPEN_TABS,
+};
+use crate::{HttpServerState, HTTP_PLATFORM};
+
+pub fn router() -> Router<HttpServerState> {
+    Router::new()
+        .route("/native", get(overview))
+        .route("/native/chat/new", get(new_chat).post(create_chat))
+        .route("/native/chat/{session_id}", get(chat))
+        .route("/native/chat/{session_id}/send", post(send_chat))
+        .route("/native/search", get(search))
+        .route("/native/settings", get(settings))
+        .layer(DefaultBodyLimit::max(32 * 1024))
+        .layer(middleware::from_fn(local_guard))
+}
+
+fn verified_host(headers: &HeaderMap) -> Option<String> {
+    let raw = headers.get(header::HOST)?.to_str().ok()?;
+    let authority = raw.parse::<axum::http::uri::Authority>().ok()?;
+    let host = authority.host();
+    if !matches!(host, "localhost" | "127.0.0.1" | "[::1]" | "::1") {
+        return None;
+    }
+    // Reject user-info, path, fragment, malformed ports, and ambiguous authority.
+    if raw.contains('@') || raw.contains('/') || raw.contains('#') || raw.ends_with(':') {
+        return None;
+    }
+    Some(raw.to_owned())
+}
+
+async fn local_guard(req: Request<Body>, next: Next) -> Response {
+    let loopback = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .is_some_and(|addr| addr.0.ip().is_loopback());
+    let host = verified_host(req.headers());
+    let forwarding = [
+        "forwarded",
+        "x-forwarded-for",
+        "x-forwarded-host",
+        "x-forwarded-proto",
+    ]
+    .iter()
+    .any(|name| req.headers().contains_key(*name));
+    let response = if !loopback || host.is_none() || forwarding {
+        (
+            StatusCode::FORBIDDEN,
+            "Native workspace requires a direct local connection.",
+        )
+            .into_response()
+    } else {
+        let origin = req.headers().get(header::ORIGIN);
+        let expected = format!("http://{}", host.unwrap_or_default());
+        // Cross-site navigations/fetches must not expose local conversations.
+        let fetch_site_ok = req.headers().get("sec-fetch-site").is_none_or(|v| {
+            v.to_str()
+                .ok()
+                .is_some_and(|s| matches!(s, "same-origin" | "none"))
+        });
+        let origin_ok = origin
+            .map(|v| v.to_str().ok() == Some(expected.as_str()))
+            .unwrap_or_else(|| req.method() == axum::http::Method::GET);
+        if !fetch_site_ok || !origin_ok {
+            (
+                StatusCode::FORBIDDEN,
+                "Native workspace origin was not accepted.",
+            )
+                .into_response()
+        } else {
+            next.run(req).await
+        }
+    };
+    let mut response = response;
+    let headers = response.headers_mut();
+    for (key,value) in [
+        (header::CACHE_CONTROL, "no-store"),
+        (header::CONTENT_SECURITY_POLICY, "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"),
+        (header::REFERRER_POLICY, "no-referrer"),
+        (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        (header::X_FRAME_OPTIONS, "DENY"),
+    ] { headers.insert(key, HeaderValue::from_static(value)); }
+    response
+}
+
+fn scope_status(err: ScopeError) -> StatusCode {
+    match err {
+        ScopeError::NotFound => StatusCode::NOT_FOUND,
+        ScopeError::Invalid => StatusCode::BAD_REQUEST,
+        ScopeError::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
+        ScopeError::Conflict => StatusCode::CONFLICT,
+    }
+}
+fn db(state: &HttpServerState) -> Result<Connection, StatusCode> {
+    open_existing_http_db(&state.nero_home, false)
+        .map(|(conn, _)| conn)
+        .map_err(scope_status)
+}
+
+fn sessions(conn: &Connection, search: Option<&str>) -> Result<Vec<Session>, StatusCode> {
+    let mut statement = conn
+        .prepare(
+            "SELECT id, substr(COALESCE(title,'New chat'),1,200) FROM sessions
+         WHERE platform=?1 AND (?2 IS NULL OR instr(lower(COALESCE(title,'New chat')),lower(?2))>0)
+         ORDER BY updated_at DESC LIMIT 100",
+        )
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let rows = statement
+        .query_map(params![HTTP_PLATFORM, search], |row| {
+            Ok(Session {
+                id: row.get(0)?,
+                title: row.get(1)?,
+            })
+        })
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let rows: Result<Vec<_>, _> = rows.collect();
+    Ok(rows
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+        .into_iter()
+        .filter(|row| view::valid_session_id(&row.id))
+        .collect())
+}
+
+fn summary(state: &HttpServerState) -> ProfileSummary {
+    ProfileSummary {
+        available_tools: state.tool_registry.get_definitions().len(),
+        model_configured: state
+            .config
+            .model
+            .as_ref()
+            .is_some_and(|s| !s.trim().is_empty()),
+        scheduler_connected: state.cron_scheduler.is_some(),
+    }
+}
+
+async fn overview(State(state): State<HttpServerState>) -> Result<Html<String>, StatusCode> {
+    let sessions = sessions(&db(&state)?, None)?;
+    Ok(Html(view::render_overview(&sessions, &summary(&state))))
+}
+
+async fn settings(State(state): State<HttpServerState>) -> Result<Html<String>, StatusCode> {
+    let sessions = sessions(&db(&state)?, None)?;
+    Ok(Html(view::render_settings(&sessions, &summary(&state))))
+}
+
+#[derive(Deserialize, Default)]
+struct SearchQuery {
+    #[serde(default)]
+    q: String,
+}
+
+async fn search(
+    State(state): State<HttpServerState>,
+    Query(query): Query<SearchQuery>,
+) -> Result<Html<String>, StatusCode> {
+    if query.q.chars().count() > 100 {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let db = db(&state)?;
+    let sessions = sessions(&db, None)?;
+    let matching = self::sessions(&db, Some(&query.q))?;
+    Ok(Html(view::render_search(&sessions, &matching, &query.q)))
+}
+
+async fn new_chat(State(state): State<HttpServerState>) -> Result<Html<String>, StatusCode> {
+    let sessions = sessions(&db(&state)?, None)?;
+    Ok(Html(view::render_new(&sessions)))
+}
+
+#[derive(Deserialize)]
+struct NewChat {
+    title: String,
+}
+
+async fn create_chat(
+    State(state): State<HttpServerState>,
+    Form(form): Form<NewChat>,
+) -> Result<Redirect, StatusCode> {
+    let title = form.title.trim();
+    if title.is_empty() || title.chars().count() > 100 || title.chars().any(char::is_control) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let id = uuid::Uuid::new_v4().to_string();
+    create_http_session(&state.nero_home, &id, title, state.config.model.as_deref())
+        .map_err(scope_status)?;
+    Ok(Redirect::to(&format!("/native/chat/{id}")))
+}
+
+#[derive(Deserialize, Default)]
+struct ChatQuery {
+    tabs: Option<String>,
+    active: Option<i64>,
+}
+
+fn requested_tabs(query: &ChatQuery) -> Result<Vec<i64>, StatusCode> {
+    let Some(raw) = query.tabs.as_deref() else {
+        return Ok(vec![]);
+    };
+    if raw.len() > MAX_OPEN_TABS * 21 || raw.is_empty() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let mut out = Vec::new();
+    for part in raw.split(',') {
+        if out.len() >= MAX_OPEN_TABS
+            || part.is_empty()
+            || !part.bytes().all(|b| b.is_ascii_digit())
+        {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        let id = part.parse::<i64>().map_err(|_| StatusCode::BAD_REQUEST)?;
+        if id <= 0 {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        out.push(id);
+    }
+    Ok(out)
+}
+
+async fn chat(
+    State(state): State<HttpServerState>,
+    Path(session_id): Path<String>,
+    Query(query): Query<ChatQuery>,
+) -> Result<Html<String>, StatusCode> {
+    if !view::valid_session_id(&session_id) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let requested = requested_tabs(&query)?;
+    let snapshot = snapshot_http_session(&state.nero_home, &session_id).map_err(scope_status)?;
+    let (conn, identity) = open_existing_http_db(&state.nero_home, false).map_err(scope_status)?;
+    if identity != snapshot.identity {
+        return Err(StatusCode::CONFLICT);
+    }
+    let sessions = sessions(&conn, None)?;
+    let selected = Session {
+        id: session_id.clone(),
+        title: snapshot
+            .title
+            .as_deref()
+            .unwrap_or("New chat")
+            .chars()
+            .take(200)
+            .collect(),
+    };
+    let messages = native_chat::visible(&snapshot);
+    let composer = native_chat::composer(&state, &session_id, &snapshot);
+    Ok(Html(view::render_chat_with_composer(
+        &sessions,
+        &selected,
+        &messages,
+        &requested,
+        query.active,
+        &summary(&state),
+        composer.as_ref(),
+    )))
+}
+
+async fn send_chat(
+    State(state): State<HttpServerState>,
+    Path(session_id): Path<String>,
+    Form(form): Form<native_chat::SendForm>,
+) -> Response {
+    if !view::valid_session_id(&session_id) {
+        return (
+            StatusCode::BAD_REQUEST,
+            "Native conversation was not accepted.",
+        )
+            .into_response();
+    }
+    // Validate and later resolve preview IDs, but never let them choose input
+    // context or model destination. Existing tabs can survive a saved turn.
+    let query = ChatQuery {
+        tabs: form.tabs.clone(),
+        active: form.active,
+    };
+    let requested = match requested_tabs(&query) {
+        Ok(ids) => ids,
+        Err(status) => return (status, "Preview state was not accepted.").into_response(),
+    };
+    match native_chat::submit(&state, &session_id, &form).await {
+        Ok(()) => {
+            let href = snapshot_http_session(&state.nero_home, &session_id)
+                .ok()
+                .map(|snapshot| {
+                    view::PreviewTabs::resolve(
+                        &native_chat::visible(&snapshot),
+                        &requested,
+                        query.active,
+                    )
+                    .href(&session_id)
+                })
+                .unwrap_or_else(|| format!("/native/chat/{session_id}"));
+            Redirect::to(&href).into_response()
+        }
+        Err(failure) => {
+            let body = format!(
+                r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Nero conversation</title></head><body><h1>Message not saved</h1><p>{}</p><p><a href="/native/chat/{}">Return to conversation</a></p></body></html>"#,
+                view::escape(failure.message),
+                view::escape(&session_id)
+            );
+            (failure.status, Html(body)).into_response()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn tab_query_bounds() {
+        assert!(requested_tabs(&ChatQuery {
+            tabs: Some("1,2".into()),
+            active: Some(2)
+        })
+        .is_ok());
+        for text in [
+            "",
+            "1,-2",
+            "1,no",
+            "1,",
+            "0",
+            "1,2,3,4,5,6,7,8,9",
+            "9223372036854775808",
+        ] {
+            assert!(
+                requested_tabs(&ChatQuery {
+                    tabs: Some(text.into()),
+                    active: None
+                })
+                .is_err(),
+                "{text}"
+            );
+        }
+    }
+    #[test]
+    fn hosts_fail_closed() {
+        for host in ["localhost:8080", "127.0.0.1:8080", "[::1]:8080"] {
+            let mut h = HeaderMap::new();
+            h.insert(header::HOST, HeaderValue::from_str(host).unwrap());
+            assert!(verified_host(&h).is_some(), "{host}");
+        }
+        for host in [
+            "evil.example",
+            "localhost.evil.example",
+            "localhost@evil.example",
+            "localhost/path",
+            "localhost:",
+        ] {
+            let mut h = HeaderMap::new();
+            h.insert(header::HOST, HeaderValue::from_str(host).unwrap());
+            assert!(verified_host(&h).is_none(), "{host}");
+        }
+    }
+}

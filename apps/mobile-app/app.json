@@ -1,0 +1,20 @@
+{
+  "expo": {
+    "name": "Nero",
+    "slug": "nero-mobile",
+    "version": "0.1.0",
+    "orientation": "portrait",
+    "userInterfaceStyle": "dark",
+    "ios": {
+      "bundleIdentifier": "com.nero.mobile",
+      "supportsTablet": true
+    },
+    "android": {
+      "package": "com.nero.mobile",
+      "adaptiveIcon": {
+        "backgroundColor": "#0a0e14"
+      }
+    },
+    "scheme": "nero"
+  }
+}

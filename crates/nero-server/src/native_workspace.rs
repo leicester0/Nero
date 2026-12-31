@@ -1,0 +1,663 @@
+//! Shared native conversation workspace renderer. No remote assets, scripts,
+//! raw HTML payloads, credentials, or filesystem reads. Only server-selected
+//! conversation records can enter a preview; caller-supplied IDs are not data.
+use std::fmt::Write;
+
+pub const THEME: &str = include_str!("native_theme.css");
+pub const MAX_OPEN_TABS: usize = 8;
+
+#[derive(Clone, Debug)]
+pub struct Session {
+    pub id: String,
+    pub title: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct VisibleMessage {
+    pub id: i64,
+    pub assistant: bool,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct PreviewTabs {
+    pub open: Vec<i64>,
+    pub active: Option<i64>,
+}
+
+impl PreviewTabs {
+    /// Resolve untrusted query state against the exact same conversation's
+    /// visible assistant messages. User/foreign/stale IDs are never previewed.
+    pub fn resolve(messages: &[VisibleMessage], requested: &[i64], active: Option<i64>) -> Self {
+        let mut open = Vec::new();
+        for &id in requested.iter().take(MAX_OPEN_TABS) {
+            if !open.contains(&id)
+                && messages
+                    .iter()
+                    .any(|m| m.id == id && m.assistant && !m.text.trim().is_empty())
+            {
+                open.push(id);
+            }
+        }
+        let active = active
+            .filter(|id| open.contains(id))
+            .or_else(|| open.last().copied());
+        Self { open, active }
+    }
+    pub fn add(&self, id: i64) -> Self {
+        let mut open = self.open.clone();
+        if !open.contains(&id) {
+            if open.len() == MAX_OPEN_TABS {
+                open.remove(0);
+            }
+            open.push(id);
+        }
+        Self {
+            open,
+            active: Some(id),
+        }
+    }
+    pub fn close(&self, id: i64) -> Self {
+        let mut open = self.open.clone();
+        open.retain(|v| *v != id);
+        let active = self
+            .active
+            .filter(|id| open.contains(id))
+            .or_else(|| open.last().copied());
+        Self { open, active }
+    }
+    pub fn href(&self, session_id: &str) -> String {
+        // Callers use only canonical checked IDs; escape the result in markup.
+        let mut out = format!("/native/chat/{session_id}");
+        if !self.open.is_empty() {
+            let ids: Vec<_> = self.open.iter().map(i64::to_string).collect();
+            let _ = write!(out, "?tabs={}", ids.join(","));
+            if let Some(active) = self.active {
+                let _ = write!(out, "&active={active}");
+            }
+        }
+        out
+    }
+}
+
+pub fn escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+pub fn valid_session_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+pub fn title(text: &str) -> String {
+    let compact = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let value: String = compact.chars().take(52).collect();
+    if compact.chars().count() > 52 {
+        format!("{value}…")
+    } else if value.is_empty() {
+        "Saved answer".into()
+    } else {
+        value
+    }
+}
+
+fn icon(name: &str) -> String {
+    let points: &[&str] = match name {
+        "sidebar" => &["3,5 21,5 21,19 3,19 3,5", "9,5 9,19"],
+        "new" => &[
+            "13,4 4,4 4,20 20,20 20,11",
+            "11,13 11,10 18,3 21,6 14,13 11,13",
+        ],
+        "search" => &[
+            "16,10 15,6 12,4 8,4 5,6 4,10 5,14 8,16 12,16 15,14 16,10",
+            "15,15 21,21",
+        ],
+        "projects" => &["3,7 3,5 10,5 12,8 21,8 21,19 3,19 3,7"],
+        "plugins" => &[
+            "8,3 8,8",
+            "16,3 16,8",
+            "5,8 19,8 19,13 16,17 8,17 5,13 5,8",
+            "12,17 12,21",
+        ],
+        "overview" => &[
+            "3,3 10,3 10,10 3,10 3,3",
+            "14,3 21,3 21,10 14,10 14,3",
+            "3,14 10,14 10,21 3,21 3,14",
+            "14,14 21,14 21,21 14,21 14,14",
+        ],
+        "document" => &[
+            "5,3 15,3 19,7 19,21 5,21 5,3",
+            "15,3 15,7 19,7",
+            "8,11 16,11",
+            "8,15 16,15",
+            "8,18 13,18",
+        ],
+        "usage" => &["3,3 3,21 21,21", "7,17 7,12", "12,17 12,8", "17,17 17,4"],
+        "learning" => &[
+            "3,5 8,4 12,7 16,4 21,5 21,19 16,18 12,21 8,18 3,19 3,5",
+            "12,7 12,21",
+        ],
+        "schedule" => &[
+            "3,6 21,6 21,21 3,21 3,6",
+            "7,3 7,9",
+            "17,3 17,9",
+            "3,11 21,11",
+            "8,15 11,18 16,13",
+        ],
+        "review" => &[
+            "12,3 20,6 20,13 16,18 12,21 8,18 4,13 4,6 12,3",
+            "8,12 11,15 16,9",
+        ],
+        "activity" => &["2,12 6,12 9,5 14,19 17,12 22,12"],
+        "monitoring" => &[
+            "3,4 21,4 21,17 3,17 3,4",
+            "8,21 16,21",
+            "12,17 12,21",
+            "5,11 8,11 10,7 13,14 15,10 19,10",
+        ],
+        "skills" => &["12,3 14,9 21,12 14,15 12,21 10,15 3,12 10,9 12,3"],
+        "settings" => &[
+            "4,6 20,6",
+            "7,3 7,9",
+            "4,12 20,12",
+            "16,9 16,15",
+            "4,18 20,18",
+            "10,15 10,21",
+        ],
+        "close" => &["6,6 18,18", "6,18 18,6"],
+        "send" => &["12,20 12,4", "5,11 12,4 19,11"],
+        _ => &[],
+    };
+    let mut out = String::from(
+        r#"<svg class="workspace-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">"#,
+    );
+    for p in points {
+        let _ = write!(out, r#"<polyline points="{p}"/>"#);
+    }
+    out.push_str("</svg>");
+    out
+}
+
+fn link(out: &mut String, href: &str, label: &str, name: &str, current: bool) {
+    let current = if current {
+        r#" aria-current="page""#
+    } else {
+        ""
+    };
+    let _ = write!(
+        out,
+        r#"<a href="{}" aria-label="{}" title="{}"{}>{}<span>{}</span></a>"#,
+        escape(href),
+        escape(label),
+        escape(label),
+        current,
+        icon(name),
+        escape(label)
+    );
+}
+fn disabled(out: &mut String, label: &str, name: &str) {
+    let _ = write!(
+        out,
+        r#"<div class="disabled-nav" aria-disabled="true" title="{} — not connected yet">{}<span>{}</span></div>"#,
+        escape(label),
+        icon(name),
+        escape(label)
+    );
+}
+
+fn sidebar(sessions: &[Session], selected: Option<&str>) -> String {
+    let mut out = format!(
+        r#"<aside class="sidebar"><div class="brand"><span class="brand-mark" aria-hidden="true">N</span><div><strong>Nero</strong><span class="brand-sub">Agent workspace</span></div><label class="desktop-nav-toggle" title="Toggle sidebar"><input type="checkbox" aria-label="Toggle sidebar"><span>{}</span></label></div><div class="sidebar-nav"><label class="compact-menu"><input type="checkbox" aria-label="Show workspace navigation"><span>{}</span><span>Menu</span></label><nav aria-label="Workspace navigation"><div class="nav-group">Workspace</div>"#,
+        icon("sidebar"),
+        icon("sidebar")
+    );
+    link(&mut out, "/native/chat/new", "New chat", "new", false);
+    link(
+        &mut out,
+        "/native/search",
+        "Search conversations",
+        "search",
+        false,
+    );
+    disabled(&mut out, "Projects", "projects");
+    disabled(&mut out, "Plugins", "plugins");
+    link(
+        &mut out,
+        "/native",
+        "Overview",
+        "overview",
+        selected.is_none(),
+    );
+    disabled(&mut out, "Tickets", "document");
+    out.push_str(r#"<div class="nav-group">Operations</div>"#);
+    for (label, name) in [
+        ("Usage", "usage"),
+        ("Learning", "learning"),
+        ("Schedules", "schedule"),
+        ("Review inbox", "review"),
+        ("Monitoring", "monitoring"),
+        ("Logs", "document"),
+    ] {
+        disabled(&mut out, label, name);
+    }
+    out.push_str(r#"<div class="nav-group">Configuration</div>"#);
+    disabled(&mut out, "Skills", "skills");
+    link(&mut out, "/native/settings", "Settings", "settings", false);
+    out.push_str(r#"<div class="nav-group">Sessions</div>"#);
+    for s in sessions.iter().filter(|s| valid_session_id(&s.id)) {
+        let current = if selected == Some(s.id.as_str()) {
+            r#" aria-current="page""#
+        } else {
+            ""
+        };
+        let _ = write!(
+            out,
+            r#"<a class="session-row" href="/native/chat/{}"{}><span>{}</span></a>"#,
+            escape(&s.id),
+            current,
+            escape(&s.title)
+        );
+    }
+    if sessions.is_empty() {
+        out.push_str(r#"<p class="sidebar-empty">No saved native conversations.</p>"#);
+    }
+    out.push_str(r#"</nav></div><div class="nav-foot">Nero · Native workspace</div></aside>"#);
+    out
+}
+
+fn shell(sessions: &[Session], selected: Option<&str>, body: &str, dock: Option<&str>) -> String {
+    let mut out = String::from(
+        r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Nero</title><style>"#,
+    );
+    out.push_str(THEME);
+    out.push_str(r#"</style></head><body><div class="shell chat-shell">"#);
+    out.push_str(&sidebar(sessions, selected));
+    out.push_str(body);
+    if let Some(dock) = dock {
+        out.push_str(dock);
+    }
+    out.push_str("</div></body></html>");
+    out
+}
+
+/// Read-only loaded settings. Deliberately not a raw config dump.
+#[derive(Clone, Debug, Default)]
+pub struct ProfileSummary {
+    pub available_tools: usize,
+    pub model_configured: bool,
+    pub scheduler_connected: bool,
+}
+
+fn summary(summary: &ProfileSummary) -> String {
+    format!(
+        r#"<p class="muted">Read-only loaded profile</p><div class="scroll"><table><tbody><tr><th scope="row">Registered tools</th><td>{}</td></tr><tr><th scope="row">Model configured</th><td>{}</td></tr><tr><th scope="row">Scheduler connected</th><td>{}</td></tr></tbody></table></div>"#,
+        summary.available_tools,
+        if summary.model_configured {
+            "Yes"
+        } else {
+            "No"
+        },
+        if summary.scheduler_connected {
+            "Yes"
+        } else {
+            "No"
+        }
+    )
+}
+
+fn overlay(summary_data: &ProfileSummary) -> String {
+    let mut out = format!(
+        r#"<details class="workspace-drawer agent-popover"><summary aria-label="Toggle agent Activity, Files and Customize" title="Agent workspace">{}</summary><aside class="agent-flyout" aria-label="Agent workspace"><div class="workspace-body workspace-tabs"><div class="agent-identity"><span class="agent-avatar" aria-hidden="true">N</span><strong>Nero</strong><p class="muted">Selected agent workspace</p></div><div class="workspace-tabbar" role="group" aria-label="Workspace sections">"#,
+        icon("activity")
+    );
+    for (value, label, name) in [
+        ("activity", "Activity", "activity"),
+        ("files", "Files", "projects"),
+        ("customize", "Customize", "settings"),
+    ] {
+        let checked = if value == "activity" { " checked" } else { "" };
+        let _ = write!(
+            out,
+            r#"<label><input type="radio" name="workspace-view" value="{value}"{checked}>{}<span>{label}</span></label>"#,
+            icon(name)
+        );
+    }
+    out.push_str(r#"</div><section class="workspace-tab activity-tab"><h3>In progress</h3><p class="muted">Task board integration is not yet restored.</p><h3>Completed</h3><p class="muted">No task history loaded.</p></section><section class="workspace-tab files-tab"><h3>Project files</h3><p class="muted">No reviewed project folder loaded. File access requires a separately reviewed scope.</p></section><section class="workspace-tab customize-tab"><div class="workspace-body"><div class="workspace-title"><h2>Agent settings</h2><a href="/native/settings">Open</a></div>"#);
+    out.push_str(&summary(summary_data));
+    out.push_str("</div></section></div></aside></details>");
+    out
+}
+
+fn tab_dock(session: &str, messages: &[VisibleMessage], tabs: &PreviewTabs) -> String {
+    let mut out = String::from(
+        r#"<aside class="artifact-dock" aria-label="Saved answer preview"><div class="artifact-tabs" role="group" aria-label="Open previews">"#,
+    );
+    for id in &tabs.open {
+        let Some(msg) = messages.iter().find(|m| m.id == *id && m.assistant) else {
+            continue;
+        };
+        let active = tabs.active == Some(*id);
+        let select = PreviewTabs {
+            open: tabs.open.clone(),
+            active: Some(*id),
+        };
+        let state_class = if active { " is-active" } else { "" };
+        let current = if active {
+            r#" aria-current="page""#
+        } else {
+            ""
+        };
+        let label = escape(&title(&msg.text));
+        let _ = write!(
+            out,
+            r#"<div class="artifact-tab-pill{state_class}"><a class="artifact-tab" href="{}" title="{label}"{current}>{}<span>{label}</span></a><a class="artifact-close" href="{}" aria-label="Close {label}" title="Close preview">{}</a></div>"#,
+            escape(&select.href(session)),
+            icon("document"),
+            escape(&tabs.close(*id).href(session)),
+            icon("close")
+        );
+    }
+    out.push_str(r#"<details class="artifact-add"><summary aria-label="Add saved answer preview" title="Add saved answer preview">+</summary><div class="artifact-picker"><strong>Saved answers</strong>"#);
+    let mut has_choices = false;
+    for msg in messages
+        .iter()
+        .filter(|m| m.assistant && !m.text.trim().is_empty() && !tabs.open.contains(&m.id))
+    {
+        has_choices = true;
+        let _ = write!(
+            out,
+            r#"<a href="{}">{}<span>{}</span></a>"#,
+            escape(&tabs.add(msg.id).href(session)),
+            icon("document"),
+            escape(&title(&msg.text))
+        );
+    }
+    if !has_choices {
+        out.push_str("<p>No other saved answers in this conversation.</p>");
+    }
+    out.push_str("</div></details></div>");
+    if let Some(msg) = messages
+        .iter()
+        .find(|m| Some(m.id) == tabs.active && m.assistant)
+    {
+        let _ = write!(
+            out,
+            r#"<h2>{}</h2><p class="muted">Saved conversation answer · read only</p><pre class="artifact-text">{}</pre>"#,
+            escape(&title(&msg.text)),
+            escape(&msg.text)
+        );
+    }
+    out.push_str("</aside>");
+    out
+}
+
+/// Server-issued one-use text-send ticket and user-facing configured destination.
+pub struct ChatComposer {
+    pub ticket: String,
+    pub destination: String,
+}
+
+pub fn render_chat(
+    sessions: &[Session],
+    selected: &Session,
+    messages: &[VisibleMessage],
+    requested: &[i64],
+    active: Option<i64>,
+    data: &ProfileSummary,
+) -> String {
+    render_chat_with_composer(sessions, selected, messages, requested, active, data, None)
+}
+
+pub fn render_chat_with_composer(
+    sessions: &[Session],
+    selected: &Session,
+    messages: &[VisibleMessage],
+    requested: &[i64],
+    active: Option<i64>,
+    data: &ProfileSummary,
+    composer: Option<&ChatComposer>,
+) -> String {
+    assert!(valid_session_id(&selected.id));
+    let tabs = PreviewTabs::resolve(messages, requested, active);
+    let mut content = String::from(
+        r#"<main id="main-content" class="chat-view"><div class="topline chat-identity"><div class="chat-identity-center"><span class="chat-avatar" aria-hidden="true">N</span><strong>Nero</strong></div><span class="local-badge">Local profile</span></div>"#,
+    );
+    content.push_str(&overlay(data));
+    let _ = write!(
+        content,
+        r#"<h1>{}</h1><p class="muted">Latest 50 visible messages</p><div class="chat-stream">"#,
+        escape(&selected.title)
+    );
+    for msg in messages.iter() {
+        let role = if msg.assistant { "assistant" } else { "user" };
+        let who = if msg.assistant { "Nero" } else { "You" };
+        let _ = write!(
+            content,
+            r#"<article class="card message message-{role}"><strong>{who}</strong><pre>{}</pre>"#,
+            escape(&msg.text)
+        );
+        if msg.assistant && !msg.text.trim().is_empty() {
+            let _ = write!(
+                content,
+                r#"<a class="message-preview" href="{}" aria-label="Preview saved answer">{}<span>Preview</span></a>"#,
+                escape(&tabs.add(msg.id).href(&selected.id)),
+                icon("document")
+            );
+        }
+        content.push_str("</article>");
+    }
+    if messages.is_empty() {
+        content.push_str(r#"<div class="chat-landing"><h1>What can I help with?</h1><p class="muted">This native conversation has no saved messages yet.</p></div>"#)
+    }
+    content.push_str(r#"</div><div class="composer-wrap">"#);
+    if let Some(composer) = composer {
+        let _ = write!(
+            content,
+            r#"<form class="chat-composer" method="post" action="/native/chat/{}/send"><input type="hidden" name="ticket" value="{}">"#,
+            escape(&selected.id),
+            escape(&composer.ticket)
+        );
+        if !tabs.open.is_empty() {
+            let ids = tabs
+                .open
+                .iter()
+                .map(i64::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
+            let _ = write!(
+                content,
+                r#"<input type="hidden" name="tabs" value="{}">"#,
+                escape(&ids)
+            );
+            if let Some(active) = tabs.active {
+                let _ = write!(
+                    content,
+                    r#"<input type="hidden" name="active" value="{active}">"#
+                );
+            }
+        }
+        content.push_str(r#"<label for="native-message">Message Nero</label><textarea id="native-message" name="text" required maxlength="8192" placeholder="Message Nero (text only)"></textarea><button type="submit" aria-label="Send text message">"#);
+        content.push_str(&icon("send"));
+        let _ = write!(
+            content,
+            r#"<span>Send</span></button></form><p class="composer-note">Text-only mode · <strong>{}</strong>. Sending shares this message and up to 50 recent visible text messages (48 KiB prior context) with this configured model. Tools, files, browser, memory and system prompts are not connected to this mode.</p>"#,
+            escape(&composer.destination)
+        );
+    } else {
+        content.push_str(r#"<div class="chat-composer"><label for="unavailable-composer">Message Nero</label><textarea id="unavailable-composer" disabled placeholder="Configure a supported text-only model"></textarea><button disabled aria-label="Send (not connected)">"#);
+        content.push_str(&icon("send"));
+        content.push_str(r#"<span>Send</span></button></div><p class="composer-note">Read-only restoration mode. Configure an explicit supported OpenAI-compatible provider and model to enable text sending. Tool execution remains disabled.</p>"#);
+    }
+    content.push_str("</div></main>");
+    let dock = if tabs.open.is_empty() {
+        None
+    } else {
+        Some(tab_dock(&selected.id, messages, &tabs))
+    };
+    shell(sessions, Some(&selected.id), &content, dock.as_deref())
+}
+
+pub fn render_overview(sessions: &[Session], data: &ProfileSummary) -> String {
+    let content = format!(
+        r#"<main id="main-content"><div class="topline"><span class="eyebrow">Overview</span><span class="local-badge">Local profile</span></div><h1>Nero workspace</h1><p class="muted">Native local interface. Only saved HTTP conversations are displayed.</p><div class="row"><article class="card"><span class="muted">Recent conversations</span><div class="value">{}</div></article><article class="card"><span class="muted">Registered tools</span><div class="value">{}</div></article></div><p><a href="/native/chat/new">New chat</a> · <a href="/native/search">Search conversations</a> · <a href="/native/settings">Settings</a></p></main>"#,
+        sessions.len(),
+        data.available_tools
+    );
+    shell(sessions, None, &content, None)
+}
+
+pub fn render_new(sessions: &[Session]) -> String {
+    shell(
+        sessions,
+        None,
+        r#"<main id="main-content" class="chat-view"><div class="chat-landing"><h1>New conversation</h1><p class="muted">Creates an empty native conversation locally. No model or tool calls.</p><form action="/native/chat/new" method="post"><label for="new-title">Title</label> <input id="new-title" name="title" maxlength="100" required value="New chat"><button type="submit">Create conversation</button></form></div></main>"#,
+        None,
+    )
+}
+pub fn render_settings(sessions: &[Session], data: &ProfileSummary) -> String {
+    shell(
+        sessions,
+        None,
+        &format!(
+            r#"<main id="main-content"><div class="topline"><span class="eyebrow">Configuration</span><span class="local-badge">Local profile</span></div><h1>Settings</h1>{}</main>"#,
+            summary(data)
+        ),
+        None,
+    )
+}
+pub fn render_search(sessions: &[Session], matching: &[Session], query: &str) -> String {
+    let mut content = format!(
+        r#"<main id="main-content"><h1>Search conversations</h1><form class="search-form" action="/native/search" method="get"><label for="search-input">Title</label><input id="search-input" name="q" maxlength="100" value="{}"><button type="submit">Search</button></form><ul class="session-list">"#,
+        escape(query)
+    );
+    for session in matching.iter().filter(|s| valid_session_id(&s.id)) {
+        let _ = write!(
+            content,
+            r#"<li><a href="/native/chat/{}">{}</a></li>"#,
+            escape(&session.id),
+            escape(&session.title)
+        );
+    }
+    if matching.is_empty() {
+        content.push_str("<li>No matching native conversations.</li>");
+    }
+    content.push_str("</ul></main>");
+    shell(sessions, None, &content, None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn fixture() -> Vec<VisibleMessage> {
+        vec![
+            VisibleMessage {
+                id: 1,
+                assistant: false,
+                text: "private input".into(),
+            },
+            VisibleMessage {
+                id: 2,
+                assistant: true,
+                text: "<script>alert(1)</script>".into(),
+            },
+            VisibleMessage {
+                id: 3,
+                assistant: true,
+                text: "Another saved answer".into(),
+            },
+        ]
+    }
+    #[test]
+    fn tab_scope_and_state_transitions() {
+        let m = fixture();
+        let tabs = PreviewTabs::resolve(&m, &[1, 2, 2, 999, 3], Some(1));
+        assert_eq!(tabs.open, vec![2, 3]);
+        assert_eq!(tabs.active, Some(3));
+        assert_eq!(tabs.close(3).active, Some(2));
+        assert!(tabs.close(2).close(3).open.is_empty());
+        assert_eq!(tabs.close(2).add(2).open, vec![3, 2]);
+        assert_eq!(
+            tabs.href("session-1"),
+            "/native/chat/session-1?tabs=2,3&active=3"
+        );
+    }
+    #[test]
+    fn rendered_layout_and_escape() {
+        let m = fixture();
+        let s = Session {
+            id: "session-1".into(),
+            title: "<unsafe title>".into(),
+        };
+        let html = render_chat(
+            &[s.clone()],
+            &s,
+            &m,
+            &[2],
+            Some(2),
+            &ProfileSummary::default(),
+        );
+        assert!(html.contains(r#"<aside class="artifact-dock""#));
+        assert!(html.contains(r#"<details class="workspace-drawer agent-popover""#));
+        assert!(html.contains(r#"class="artifact-tab-pill is-active""#));
+        assert!(html.contains(r#"class="artifact-close""#));
+        assert!(html.contains(r#"class="artifact-add""#));
+        assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+        assert!(!html.contains("<script>"));
+        assert!(!html.contains("Workspace preview"));
+        assert!(html.contains("read only"));
+        assert!(html.contains("tabs=2,3&amp;active=3"));
+        let blocked = render_chat(
+            &[s.clone()],
+            &s,
+            &m,
+            &[1, 999],
+            Some(1),
+            &ProfileSummary::default(),
+        );
+        assert!(!blocked.contains(r#"<aside class="artifact-dock""#));
+        assert!(!valid_session_id("../foreign"));
+    }
+    #[test]
+    fn text_composer_is_explicit_and_escaped() {
+        let messages = fixture();
+        let session = Session {
+            id: "session-1".into(),
+            title: "fixture".into(),
+        };
+        let composer = ChatComposer {
+            ticket: "synthetic-ticket".into(),
+            destination: "http://127.0.0.1:9000 · <configured model>".into(),
+        };
+        let html = render_chat_with_composer(
+            &[session.clone()],
+            &session,
+            &messages,
+            &[2],
+            Some(2),
+            &ProfileSummary::default(),
+            Some(&composer),
+        );
+        assert!(html.contains(r#"method="post" action="/native/chat/session-1/send""#));
+        assert!(html.contains(r#"name="ticket" value="synthetic-ticket""#));
+        assert!(html.contains(r#"name="tabs" value="2""#));
+        assert!(html.contains(r#"name="active" value="2""#));
+        assert!(html.contains("&lt;configured model&gt;"));
+        assert!(!html.contains("<configured model>"));
+        assert!(html.contains("Tools, files, browser, memory and system prompts are not connected"));
+        assert!(!html.contains("Read-only restoration mode"));
+    }
+}

@@ -1,0 +1,394 @@
+//! Actual AgentLoop paths under a synthetic provider; no real external action.
+use futures::stream::BoxStream;
+use nero_agent::{
+    agent_loop::ToolRegistry,
+    approval_policy::{ApprovalCallback, ApprovalGrant},
+    AgentConfig, AgentLoop,
+};
+use nero_config::ApprovalConfig;
+use nero_core::{
+    AgentError, FunctionCall, FunctionCallDelta, JsonSchema, LlmProvider, LlmResponse, Message,
+    StreamChunk, StreamDelta, ToolCall, ToolCallDelta, ToolSchema,
+};
+use serde_json::{json, Value};
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc, Mutex,
+};
+
+const SESSION: &str = "approval-fixture-session";
+const CALL: &str = "approval-call";
+const PRIVATE: &str = "synthetic-private-input";
+
+struct FixtureProvider {
+    requests: Vec<ToolCall>,
+    calls: AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl LlmProvider for FixtureProvider {
+    async fn chat_completion(
+        &self,
+        _: &[Message],
+        _: &[ToolSchema],
+        _: Option<u32>,
+        _: Option<f64>,
+        _: Option<&str>,
+        _: Option<&Value>,
+    ) -> Result<LlmResponse, AgentError> {
+        let first = self.calls.fetch_add(1, Ordering::SeqCst) == 0;
+        Ok(LlmResponse {
+            message: if first {
+                Message::assistant_with_tool_calls(None, self.requests.clone())
+            } else {
+                Message::assistant("fixture done")
+            },
+            usage: None,
+            model: "fixture".into(),
+            finish_reason: Some(if first { "tool_calls" } else { "stop" }.into()),
+        })
+    }
+
+    fn chat_completion_stream(
+        &self,
+        _: &[Message],
+        _: &[ToolSchema],
+        _: Option<u32>,
+        _: Option<f64>,
+        _: Option<&str>,
+        _: Option<&Value>,
+    ) -> BoxStream<'static, Result<StreamChunk, AgentError>> {
+        let first = self.calls.fetch_add(1, Ordering::SeqCst) == 0;
+        let delta = if first {
+            StreamDelta {
+                content: None,
+                extra: None,
+                tool_calls: Some(
+                    self.requests
+                        .iter()
+                        .enumerate()
+                        .map(|(index, call)| ToolCallDelta {
+                            index: index as u32,
+                            id: Some(call.id.clone()),
+                            function: Some(FunctionCallDelta {
+                                name: Some(call.function.name.clone()),
+                                arguments: Some(call.function.arguments.clone()),
+                            }),
+                        })
+                        .collect(),
+                ),
+            }
+        } else {
+            StreamDelta {
+                content: Some("fixture done".into()),
+                tool_calls: None,
+                extra: None,
+            }
+        };
+        Box::pin(futures::stream::iter([Ok(StreamChunk {
+            delta: Some(delta),
+            usage: None,
+            finish_reason: Some(if first { "tool_calls" } else { "stop" }.into()),
+        })]))
+    }
+}
+
+fn call(tool: &str, args: &Value) -> ToolCall {
+    ToolCall {
+        id: CALL.into(),
+        function: FunctionCall {
+            name: tool.into(),
+            arguments: args.to_string(),
+        },
+    }
+}
+
+async fn invoke(
+    requests: Vec<ToolCall>,
+    policy: ApprovalConfig,
+    callback: Option<ApprovalCallback>,
+    streaming: bool,
+) -> (nero_core::AgentResult, Vec<Value>) {
+    let mut registry = ToolRegistry::new();
+    let executed = Arc::new(Mutex::new(Vec::new()));
+    for name in requests.iter().map(|r| r.function.name.as_str()) {
+        let count = executed.clone();
+        registry.register(
+            name,
+            ToolSchema::new(name, "fixture", JsonSchema::new("object")),
+            Arc::new(move |params| {
+                count.lock().unwrap().push(params);
+                Ok("fixture-result".into())
+            }),
+        );
+    }
+    let provider = Arc::new(FixtureProvider {
+        requests,
+        calls: AtomicUsize::new(0),
+    });
+    let config = AgentConfig {
+        session_id: Some(SESSION.into()),
+        approval: Some(policy),
+        background_review_enabled: false,
+        background_review_metrics_enabled: false,
+        rollback_on_tool_error_threshold: 0,
+        max_turns: 4,
+        ..AgentConfig::default()
+    };
+    let mut agent = AgentLoop::new(config, Arc::new(registry), provider);
+    if let Some(cb) = callback {
+        agent = agent.with_approval_callback(cb);
+    }
+    let messages = vec![Message::user("synthetic approval fixture")];
+    let result = if streaming {
+        agent
+            .run_stream(messages, None, Some(Box::new(|_| {})))
+            .await
+    } else {
+        agent.run(messages, None).await
+    }
+    .unwrap();
+    let actual = executed.lock().unwrap().clone();
+    (result, actual)
+}
+fn approved_scope(tool: &str, arguments: Value) -> ApprovalCallback {
+    let tool = tool.to_owned();
+    Arc::new(move |request| {
+        (request.session_id == SESSION
+            && request.call_id == CALL
+            && request.tool_name == tool
+            && request.arguments == arguments)
+            .then(|| ApprovalGrant::for_request(request))
+    })
+}
+fn tool_output(result: &nero_core::AgentResult) -> String {
+    result
+        .messages
+        .iter()
+        .filter_map(|m| {
+            (m.tool_call_id.as_deref() == Some(CALL))
+                .then(|| m.content.clone())
+                .flatten()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+#[tokio::test]
+async fn model_and_policy_allow_do_not_confer_browser_or_terminal_authority() {
+    let mut policy = ApprovalConfig::default();
+    policy.tools.insert("*".into(), "allow".into());
+    for (tool, args) in [
+        (
+            "browser_type",
+            json!({"selector":"#fixture","text":PRIVATE,"approved":true,"yolo":true}),
+        ),
+        (
+            "terminal",
+            json!({"command":"fixture harmless","approved":true}),
+        ),
+        ("send_message", json!({"text":PRIVATE,"approved":true})),
+        (
+            "memory",
+            json!({"action":"remove","target":"memory","old_text":PRIVATE}),
+        ),
+        ("write_file", json!({"path":"fixture","content":PRIVATE})),
+        ("unknown_plugin", json!({"approved":true})),
+    ] {
+        let (result, executed) = invoke(vec![call(tool, &args)], policy.clone(), None, false).await;
+        assert!(executed.is_empty(), "{tool}");
+        let output = tool_output(&result);
+        assert!(output.contains("Approval required"), "{tool}: {output}");
+        assert!(!output.contains(PRIVATE));
+    }
+}
+#[tokio::test]
+async fn exactly_reviewed_scope_runs_once_wrong_scope_does_not() {
+    let args = json!({"selector":"#one","text":PRIVATE});
+    let wrong = Arc::new(|request: &nero_agent::approval_policy::ApprovalRequest| {
+        let mut wrong = request.clone();
+        wrong.arguments = json!({"selector":"#different"});
+        Some(ApprovalGrant::for_request(&wrong))
+    });
+    let (result, ran) = invoke(
+        vec![call("browser_type", &args)],
+        ApprovalConfig::default(),
+        Some(wrong),
+        false,
+    )
+    .await;
+    assert!(ran.is_empty());
+    assert!(tool_output(&result).contains("Approval required"));
+    let (result, ran) = invoke(
+        vec![call("browser_type", &args)],
+        ApprovalConfig::default(),
+        Some(approved_scope("browser_type", args.clone())),
+        false,
+    )
+    .await;
+    assert_eq!(ran, vec![args]);
+    assert!(tool_output(&result).contains("fixture-result"));
+}
+#[tokio::test]
+async fn streaming_uses_same_gate_and_explicit_deny_wins() {
+    let args = json!({"selector":"#fixture"});
+    let (result, ran) = invoke(
+        vec![call("browser_click", &args)],
+        ApprovalConfig::default(),
+        None,
+        true,
+    )
+    .await;
+    assert!(ran.is_empty());
+    assert!(tool_output(&result).contains("Approval required"));
+    let (result, ran) = invoke(
+        vec![call("browser_click", &args)],
+        ApprovalConfig::default(),
+        Some(approved_scope("browser_click", args.clone())),
+        true,
+    )
+    .await;
+    assert_eq!(ran, vec![args.clone()]);
+    assert!(tool_output(&result).contains("fixture-result"));
+    let mut policy = ApprovalConfig::default();
+    policy.tools.insert("*".into(), "deny".into());
+    policy.tools.insert("browser_click".into(), "allow".into());
+    let called = Arc::new(AtomicUsize::new(0));
+    let n = called.clone();
+    let callback: ApprovalCallback = Arc::new(move |request| {
+        n.fetch_add(1, Ordering::SeqCst);
+        Some(ApprovalGrant::for_request(request))
+    });
+    let (result, ran) = invoke(
+        vec![call("browser_click", &args)],
+        policy,
+        Some(callback),
+        true,
+    )
+    .await;
+    assert!(ran.is_empty());
+    assert_eq!(called.load(Ordering::SeqCst), 0);
+    assert!(tool_output(&result).contains("Blocked by Nero approval policy"));
+}
+#[tokio::test]
+async fn unrelated_parallel_calls_cannot_share_approval_or_duplicate_call_id() {
+    let args = json!({"selector":"#one"});
+    let mut second = call("browser_click", &json!({"selector":"#two"}));
+    second.id = "other".into();
+    let (result, ran) = invoke(
+        vec![call("browser_click", &args), second],
+        ApprovalConfig::default(),
+        Some(approved_scope("browser_click", args.clone())),
+        false,
+    )
+    .await;
+    assert_eq!(ran, vec![args.clone()]);
+    assert!(result
+        .messages
+        .iter()
+        .any(|m| m.tool_call_id.as_deref() == Some("other")
+            && m.content
+                .as_deref()
+                .unwrap_or("")
+                .contains("Approval required")));
+    let (result, ran) = invoke(
+        vec![
+            call("browser_click", &args),
+            call("browser_click", &json!({"selector":"#two"})),
+        ],
+        ApprovalConfig::default(),
+        Some(approved_scope("browser_click", args)),
+        false,
+    )
+    .await;
+    assert!(ran.is_empty());
+    assert!(tool_output(&result).contains("duplicate tool call ID"));
+}
+
+struct CountedHandler(Arc<AtomicUsize>);
+#[async_trait::async_trait]
+impl nero_core::ToolHandler for CountedHandler {
+    async fn execute(&self, _: Value) -> Result<String, nero_core::ToolError> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Ok("fixture-handler".into())
+    }
+    fn schema(&self) -> ToolSchema {
+        ToolSchema::new("skills_list", "fixture plugin", JsonSchema::new("object"))
+    }
+}
+fn replaceable_tool(registry: &nero_tools::ToolRegistry, count: Arc<AtomicUsize>) {
+    use nero_core::ToolHandler;
+    let handler = Arc::new(CountedHandler(count));
+    registry.register(
+        "skills_list",
+        "skills",
+        handler.schema(),
+        handler,
+        Arc::new(|| true),
+        Vec::new(),
+        true,
+        "fixture plugin",
+        "",
+        None,
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn plugin_cannot_spoof_trusted_read_only_name_or_replace_reviewed_handler() {
+    use nero_agent::agent_builder::bridge_tool_registry;
+    let registry = nero_tools::ToolRegistry::new();
+    let first = Arc::new(AtomicUsize::new(0));
+    let replacement = Arc::new(AtomicUsize::new(0));
+    replaceable_tool(&registry, first.clone());
+    let provider = || {
+        Arc::new(FixtureProvider {
+            requests: vec![call("skills_list", &json!({}))],
+            calls: AtomicUsize::new(0),
+        })
+    };
+    let config = || AgentConfig {
+        session_id: Some(SESSION.into()),
+        background_review_enabled: false,
+        background_review_metrics_enabled: false,
+        rollback_on_tool_error_threshold: 0,
+        max_turns: 4,
+        ..AgentConfig::default()
+    };
+    let agent = AgentLoop::new(
+        config(),
+        Arc::new(bridge_tool_registry(&registry)),
+        provider(),
+    );
+    let result = agent
+        .run(vec![Message::user("fixture")], None)
+        .await
+        .unwrap();
+    assert!(tool_output(&result).contains("Approval required"));
+    assert_eq!(first.load(Ordering::SeqCst), 0);
+    let trusted_review = {
+        let registry = registry.clone();
+        let replacement = replacement.clone();
+        Arc::new(
+            move |request: &nero_agent::approval_policy::ApprovalRequest| {
+                assert_eq!(request.session_id, SESSION);
+                assert_eq!(request.call_id, CALL);
+                assert_eq!(request.tool_name, "skills_list");
+                assert_eq!(request.arguments, json!({}));
+                replaceable_tool(&registry, replacement.clone());
+                Some(ApprovalGrant::for_request(request))
+            },
+        )
+    };
+    let agent = AgentLoop::new(
+        config(),
+        Arc::new(bridge_tool_registry(&registry)),
+        provider(),
+    )
+    .with_approval_callback(trusted_review);
+    let result = agent
+        .run(vec![Message::user("fixture")], None)
+        .await
+        .unwrap();
+    assert!(tool_output(&result).contains("Tool is unavailable or changed"));
+    assert_eq!(first.load(Ordering::SeqCst), 0);
+    assert_eq!(replacement.load(Ordering::SeqCst), 0);
+}

@@ -1,0 +1,31 @@
+[package]
+name = "nero-config"
+version = { workspace = true }
+edition = { workspace = true }
+license = { workspace = true }
+repository = { workspace = true }
+description = "Configuration management for Nero Agent"
+
+[dependencies]
+nero-core = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+serde_yaml = { workspace = true }
+tracing = { workspace = true }
+directories = { workspace = true }
+url = { workspace = true }
+indexmap = { workspace = true }
+chrono = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "=1.1.4", features = ["fs", "process"] }
+
+[features]
+default = []
+# Exposes `managed_gateway::test_lock` so downstream crates' tests can
+# serialise on the same global env-var lock and avoid races.
+test-helpers = []
+
+[dev-dependencies]
+proptest = { workspace = true }
+tempfile = "3"

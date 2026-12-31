@@ -1,0 +1,31 @@
+# Nero
+
+**Public development checkpoint — not production.** See [development scope and asset exclusions](PUBLIC_DEVELOPMENT.md).
+
+Nero is an independent, native Rust agent runtime under reconstruction. It is
+not a production-ready release yet. The Rust runtime is being validated
+against the official upstream behavior, with explicit functional and security
+checks before acceptance.
+
+## Build and test from source
+
+Install Rust with Cargo, then use the repository's locked dependency versions:
+
+```sh
+cargo build --locked --release -p nero-cli --bin nero
+cargo test --locked --workspace --all-features
+```
+
+Use a dedicated `NERO_HOME` when testing and keep your existing agent
+configuration separate. Real model, provider, browser, plugin, worker and
+platform compatibility must be validated independently; do not infer parity
+from the successful build alone. There is no verified published installer or
+release yet.
+
+The desktop/browser chat interface is also being rebuilt. The retained JS/TS
+UI and SDK references are separate from the native Rust runtime.
+
+## License and provenance
+
+MIT; see [LICENSE](LICENSE) and [PROVENANCE.md](PROVENANCE.md). The original
+copyright and license notices are retained.
