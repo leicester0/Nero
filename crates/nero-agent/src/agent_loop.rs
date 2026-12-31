@@ -224,7 +224,7 @@ const MEMORY_GUIDANCE: &str = "You have persistent memory across sessions. Save 
 
 const SESSION_SEARCH_GUIDANCE: &str = "When the user references something from a past conversation or you suspect relevant cross-session context exists, use session_search to recall it before asking them to repeat themselves.";
 
-const SKILLS_GUIDANCE: &str = "After completing a complex task (5+ tool calls), fixing a tricky error, or discovering a non-trivial workflow, save the approach as a skill with skill_manage so you can reuse it next time. When using a skill and finding it outdated or incomplete, patch it immediately with skill_manage(action='patch').";
+const SKILLS_GUIDANCE: &str = "After completing a complex task (5+ tool calls), fixing a tricky error, or discovering a non-trivial workflow, propose saving the approach as a skill with skill_manage for trusted host approval so you can reuse it next time. When using a skill and finding it outdated or incomplete, view its current revision with skill_view and propose one exact unique body patch with skill_manage(action='patch', expected_revision=..., old_string=..., new_string=...); wait for trusted host approval before saving.";
 const OAUTH_REFRESH_BACKOFF_SECS: u64 = 60;
 
 // Python `AIAgent._MEMORY_REVIEW_PROMPT` / `_SKILL_REVIEW_PROMPT` / `_COMBINED_REVIEW_PROMPT` (v2026.4.16)

@@ -6,6 +6,7 @@
 //! validation, and versioning.
 
 mod guard;
+mod patch;
 mod hub;
 mod skill;
 mod store;

@@ -154,4 +154,29 @@ fn project_task_board_cli_lists_and_refuses_noninteractive_mutation() {
         std::fs::read(profile.join("project.tasks.json")).unwrap(),
         before
     );
+    use nero_config::project_registry::TaskChange;
+    store
+        .apply_reviewed_task(
+            store
+                .review_task_change("project", "dev", 1, TaskChange::ReviewPlan)
+                .unwrap(),
+        )
+        .unwrap();
+    let before_plan = std::fs::read(profile.join("project.tasks.json")).unwrap();
+    let image = format!(
+        "registry.example.invalid/nero/worker@sha256:{}",
+        "a".repeat(64)
+    );
+    assert!(!cli(&["container-plan", "project", "dev", "2", &image])
+        .status
+        .success());
+    assert!(
+        !cli(&["container-plan", "project", "dev", "2", &image, "--yes"])
+            .status
+            .success()
+    );
+    assert_eq!(
+        std::fs::read(profile.join("project.tasks.json")).unwrap(),
+        before_plan
+    );
 }

@@ -2,6 +2,7 @@
 //! authorize execution: linked Git worktrees share metadata and are NOT OS
 //! sandboxes. No subprocess ever receives a user-selected executable.
 use super::{
+    container_plan::{export_path_allowed, ManifestEntry},
     unix::{directory_identity, open_dir},
     ProjectError, ProjectStore,
 };
@@ -202,7 +203,16 @@ fn entries(raw: &[u8], index: bool, len: usize) -> Result<Entries, ProjectError>
     }
     Ok(entries)
 }
-fn verify_files(root: &Path, tree: &Entries, oid_len: usize) -> Result<(), ProjectError> {
+fn verify_files(
+    root: &Path,
+    tree: &Entries,
+    oid_len: usize,
+    collect_manifest: bool,
+) -> Result<Vec<ManifestEntry>, ProjectError> {
+    let mut manifest = Vec::new();
+    if collect_manifest && tree.keys().any(|path| !export_path_allowed(path)) {
+        return Err(ProjectError::Invalid);
+    }
     let start = Instant::now();
     let mut allowed_dirs = BTreeSet::new();
     for path in tree.keys() {
@@ -268,12 +278,21 @@ fn verify_files(root: &Path, tree: &Entries, oid_len: usize) -> Result<(), Proje
             if &actual != oid {
                 return Err(ProjectError::Conflict);
             }
+            if collect_manifest {
+                manifest.push(ManifestEntry {
+                    path: relative,
+                    bytes: bytes.len() as u64,
+                    executable: *executable,
+                    sha256: format!("{:x}", sha2::Sha256::digest(&bytes)),
+                });
+            }
         }
     }
     if seen.len() != tree.len() {
         return Err(ProjectError::Conflict);
     }
-    Ok(())
+    manifest.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(manifest)
 }
 
 impl ProjectStore {
@@ -285,6 +304,26 @@ impl ProjectStore {
         worker: &Path,
         commit: &str,
     ) -> Result<WorkerReadiness, ProjectError> {
+        self.verify_worker_inner(id, worker, commit, false)
+            .map(|(ready, _)| ready)
+    }
+
+    pub(super) fn verify_worker_manifest(
+        &self,
+        id: &str,
+        worker: &Path,
+        commit: &str,
+    ) -> Result<(WorkerReadiness, Vec<ManifestEntry>), ProjectError> {
+        self.verify_worker_inner(id, worker, commit, true)
+    }
+
+    fn verify_worker_inner(
+        &self,
+        id: &str,
+        worker: &Path,
+        commit: &str,
+        collect_manifest: bool,
+    ) -> Result<(WorkerReadiness, Vec<ManifestEntry>), ProjectError> {
         if !matches!(commit.len(), 40 | 64)
             || !commit
                 .bytes()
@@ -393,7 +432,7 @@ impl ProjectStore {
         if index != tree {
             return Err(ProjectError::Conflict);
         }
-        verify_files(worker, &tree, commit.len())?;
+        let manifest = verify_files(worker, &tree, commit.len(), collect_manifest)?;
         // Validate identity and detached HEAD after the read-only queries.
         if self.worker_project_scope(id, worker)?
             != (project.clone(), project_identity, worker_identity)
@@ -408,18 +447,21 @@ impl ProjectStore {
             .f_bavail
             .saturating_mul(stat.f_frsize)
             .min(common_stat.f_bavail.saturating_mul(common_stat.f_frsize));
-        Ok(WorkerReadiness {
-            project_id: id.into(),
-            directory: worker.into(),
-            commit: commit.into(),
-            detached_clean_linked_worktree: true,
-            available_bytes,
-            required_bytes: MIN_BYTES,
-            storage_ready: storage_ready(available_bytes),
-            runtime: "local worktree only; no container or remote runtime attested",
-            runtime_isolation_verified: false,
-            execution_authorized: false,
-        })
+        Ok((
+            WorkerReadiness {
+                project_id: id.into(),
+                directory: worker.into(),
+                commit: commit.into(),
+                detached_clean_linked_worktree: true,
+                available_bytes,
+                required_bytes: MIN_BYTES,
+                storage_ready: storage_ready(available_bytes),
+                runtime: "local worktree only; no container or remote runtime attested",
+                runtime_isolation_verified: false,
+                execution_authorized: false,
+            },
+            manifest,
+        ))
     }
 }
 

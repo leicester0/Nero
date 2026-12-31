@@ -173,9 +173,213 @@ pub fn separator_safe(entries: &[String]) -> bool {
     }
     true
 }
+/// Conservative high-confidence credential screen. Only explicit credential
+/// assignments, recognizable secret-token syntax, or private-key markers.
+/// This is not a secret classifier and cannot certify arbitrary free text.
+fn contains_clear_credential(s: &str) -> bool {
+    let upper = s.to_ascii_uppercase();
+    if [
+        "PRIVATE KEY",
+        "RSA PRIVATE KEY",
+        "EC PRIVATE KEY",
+        "DSA PRIVATE KEY",
+        "OPENSSH PRIVATE KEY",
+        "ENCRYPTED PRIVATE KEY",
+        "PGP PRIVATE KEY BLOCK",
+    ]
+    .iter()
+    .any(|label| {
+        upper.contains(&format!("-----BEGIN {label}-----"))
+            || upper.contains(&format!("-----END {label}-----"))
+    }) {
+        return true;
+    }
+    // ASCII token-shaped spans; punctuation and whitespace are boundaries.
+    for token in s.split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))) {
+        let token = token.trim_matches('.');
+        let opaque = |prefix: &str, minimum: usize| {
+            token.strip_prefix(prefix).is_some_and(|rest| {
+                rest.len() >= minimum
+                    && rest
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            })
+        };
+        if ["ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_"]
+            .iter()
+            .any(|p| opaque(p, 20))
+            || ["xoxb-", "xoxp-", "xoxa-", "xoxr-", "xoxs-"]
+                .iter()
+                .any(|p| opaque(p, 12))
+            || ["sk_live_", "sk_test_", "rk_live_", "rk_test_"]
+                .iter()
+                .any(|p| opaque(p, 16))
+            || opaque("sk-", 24)
+            || opaque("AIza", 35)
+            || ["AKIA", "ASIA"].iter().any(|p| {
+                token.strip_prefix(p).is_some_and(|rest| {
+                    rest.len() == 16
+                        && rest
+                            .bytes()
+                            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+                })
+            })
+        {
+            return true;
+        }
+        let jwt: Vec<_> = token.split('.').collect();
+        if jwt.len() == 3
+            && jwt[0].starts_with("eyJ")
+            && jwt[1].starts_with("eyJ")
+            && jwt.iter().all(|part| {
+                part.len() >= 8
+                    && part
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            })
+        {
+            return true;
+        }
+    }
+    // Require a recognizable assignment name and an actual literal value.
+    // Ordinary notes about credential handling, placeholders, environment
+    // variable references and prose without a literal are not credentials.
+    for line in s.lines() {
+        for (idx, sep) in line.char_indices().filter(|(_, c)| *c == '=' || *c == ':') {
+            let lhs = line[..idx]
+                .trim_end()
+                .trim_end_matches(['\'', '"'])
+                .trim_end()
+                .to_ascii_lowercase();
+            let named = [
+                "password",
+                "passwd",
+                "api key",
+                "api token",
+                "access token",
+                "refresh token",
+                "client secret",
+                "secret access key",
+                "authorization",
+                "api_key",
+                "api_token",
+                "access_token",
+                "refresh_token",
+                "client_secret",
+                "secret_access_key",
+            ]
+            .iter()
+            .any(|key| {
+                lhs.strip_suffix(key).is_some_and(|before| {
+                    before
+                        .chars()
+                        .next_back()
+                        .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_')
+                })
+            });
+            let identifier = lhs
+                .rsplit(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .next()
+                .unwrap_or_default();
+            let named = named
+                || [
+                    "_api_key",
+                    "_api_token",
+                    "_access_token",
+                    "_refresh_token",
+                    "_client_secret",
+                    "_secret_key",
+                    "_secret_access_key",
+                    "_password",
+                ]
+                .iter()
+                .any(|suffix| identifier.ends_with(suffix));
+            if !named {
+                continue;
+            }
+            let rhs = line[idx + sep.len_utf8()..].trim_start();
+            if lhs.ends_with("authorization") {
+                if let Some(token) = rhs
+                    .strip_prefix("Bearer ")
+                    .or_else(|| rhs.strip_prefix("bearer "))
+                {
+                    let token = token.trim();
+                    if token.len() >= 16
+                        && token
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+                    {
+                        return true;
+                    }
+                }
+            }
+            let (value, quoted) =
+                if let Some(q) = rhs.chars().next().filter(|c| *c == '\'' || *c == '"') {
+                    let rest = &rhs[q.len_utf8()..];
+                    match rest.find(q) {
+                        Some(end) => (&rest[..end], true),
+                        None => continue,
+                    }
+                } else {
+                    // Only one unquoted token: avoid treating natural-language
+                    // explanatory prose after a colon as a secret value.
+                    let tail = rhs.trim_end().trim_end_matches([',', ';', '.']);
+                    if tail.contains(char::is_whitespace) {
+                        continue;
+                    }
+                    (tail, false)
+                };
+            let value = value.trim();
+            let lower = value.to_ascii_lowercase();
+            if value.is_empty()
+                || value.starts_with('<')
+                || value.starts_with('$')
+                || value.starts_with('{')
+                || value.starts_with('[')
+                || value.chars().all(|c| c == '*' || c == 'x' || c == 'X')
+                || [
+                    "none",
+                    "null",
+                    "unset",
+                    "redacted",
+                    "placeholder",
+                    "example",
+                    "your password",
+                    "your api key",
+                    "not set",
+                    "required",
+                    "optional",
+                    "disabled",
+                    "enabled",
+                    "rotate",
+                    "secret",
+                    "changeme",
+                    "true",
+                    "false",
+                ]
+                .contains(&lower.as_str())
+            {
+                continue;
+            }
+            // A short explicit password literal is meaningful; other keys
+            // need a stable minimum length. Quoted values can contain spaces.
+            let is_password = lhs.ends_with("password") || lhs.ends_with("passwd");
+            if value.len() >= if is_password { 4 } else { 8 }
+                && (quoted || value.chars().any(|c| c.is_ascii_alphanumeric()))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Conservative persistence guard; not a complete upstream threat-pattern port.
 /// The same guard is used on manually edited files before injection.
 pub fn safe_prompt_entry(s: &str) -> bool {
+    if contains_clear_credential(s) {
+        return false;
+    }
     if s.chars().any(|c| c.is_control() && !matches!(c,'\n'|'\r'|'\t')
         || matches!(c,'\u{200b}'..='\u{200f}'|'\u{202a}'..='\u{202e}'|'\u{2060}'..='\u{206f}'|'\u{feff}')) {return false;}
     let folded = normalize_for_match(s).to_lowercase();
@@ -438,6 +642,91 @@ mod tests {
             };
             assert_eq!(actual, row["expected"], "case {row}");
         }
+    }
+    #[test]
+    fn credential_guard_rejects_clear_literals_but_preserves_normal_notes() {
+        let cases = vec![
+            format!("{}{}{}", "-----BEGIN ", "PRIVATE KEY", "-----\nfixture\n"),
+            format!("{}{}", "ghp_", "A".repeat(36)),
+            format!("{}{}", "github_pat_", "B".repeat(36)),
+            format!("{}{}", "sk-", "C".repeat(32)),
+            format!("{}{}", "sk_live_", "D".repeat(24)),
+            format!("{}{}", "xoxb-", "E".repeat(24)),
+            format!("{}{}", "AKIA", "F".repeat(16)),
+            format!("{}{}", "AIza", "G".repeat(35)),
+            format!(
+                "{}{}.{}{}.{}",
+                "eyJ",
+                "H".repeat(12),
+                "eyJ",
+                "I".repeat(12),
+                "J".repeat(16)
+            ),
+            format!("OPENAI_API_KEY={}", "fixture-literal-000"),
+            format!("password: '{}'", "fixture-passphrase with spaces"),
+            format!("api token = {}", "fixture-token-000"),
+            format!("Authorization: Bearer {}", "K".repeat(24)),
+            format!("AWS_SECRET_ACCESS_KEY={}", "fixture-secret-001"),
+        ];
+        for text in cases {
+            assert!(
+                !safe_prompt_entry(&text),
+                "sensitive fixture was not blocked"
+            );
+        }
+        for text in [
+            "I prefer password managers",
+            "Rotate API keys quarterly",
+            "Password: required",
+            "Password: rotate quarterly",
+            "OPENAI_API_KEY=$OPENAI_API_KEY",
+            "api key: <placeholder>",
+            "password=<redacted>",
+            "Use OAuth tokens rather than passwords",
+            "Export sk-demo package",
+            "Use ripgrep for search",
+            "access token: not set",
+            "session token expiry is 30 minutes",
+        ] {
+            assert!(safe_prompt_entry(text), "ordinary note blocked: {text}");
+        }
+    }
+    #[cfg(unix)]
+    #[test]
+    fn secret_memory_refusal_and_snapshot_filter_leave_legacy_bytes_intact() {
+        let t = tempfile::tempdir().unwrap();
+        let home = t.path().canonicalize().unwrap().join("owner");
+        let store = CuratedMemory::new(home.clone());
+        store
+            .edit(Target::Memory, Edit::Add("ordinary note"))
+            .unwrap();
+        let path = home.join("memories/MEMORY.md");
+        let before = std::fs::read(&path).unwrap();
+        let assignment = format!("password={}", "synthetic-fixture-value");
+        assert_eq!(
+            store.edit(Target::Memory, Edit::Add(&assignment)).err(),
+            Some(MemoryError::UnsafeContent)
+        );
+        assert_eq!(
+            store
+                .edit(
+                    Target::Memory,
+                    Edit::Replace {
+                        old: "ordinary note",
+                        new: &assignment
+                    }
+                )
+                .err(),
+            Some(MemoryError::UnsafeContent)
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        let historic = format!("ordinary note{ENTRY_DELIMITER}{assignment}");
+        std::fs::write(&path, &historic).unwrap();
+        assert_eq!(
+            store.read_prompt(Target::Memory).unwrap(),
+            ["ordinary note"]
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), historic.as_bytes());
     }
     #[cfg(unix)]
     #[test]

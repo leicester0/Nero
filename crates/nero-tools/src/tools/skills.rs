@@ -78,8 +78,9 @@ impl ToolHandler for SkillViewHandler {
             .and_then(|v| v.as_str())
             .ok_or_else(|| ToolError::InvalidParams("Missing 'name' parameter".into()))?;
 
-        match self.provider.get_skill(name).await {
-            Ok(Some(skill)) => Ok(skill.content.clone()),
+        match self.provider.get_skill_with_revision(name).await {
+            Ok(Some((skill,Some(revision)))) => Ok(json!({"name":skill.name,"category":skill.category,"content":skill.content,"revision":revision}).to_string()),
+            Ok(Some((skill,None))) => Ok(skill.content.clone()),
             Ok(None) => Err(ToolError::NotFound(format!("Skill '{}' not found", name))),
             Err(e) => Err(ToolError::ExecutionFailed(e.to_string())),
         }
@@ -97,7 +98,7 @@ impl ToolHandler for SkillViewHandler {
 
         tool_schema(
             "skill_view",
-            "View the full content of a skill by name.",
+            "View skill content; a private revision is included when exact reviewed patch is available.",
             JsonSchema::object(props, vec!["name".into()]),
         )
     }
@@ -140,6 +141,18 @@ impl ToolHandler for SkillManageHandler {
                     .await
                     .map_err(|e| ToolError::ExecutionFailed(e.to_string()))?;
                 Ok(format!("Skill '{}' created successfully", name))
+            }
+            "patch" => {
+                let fields=params.as_object().ok_or_else(||ToolError::InvalidParams("Patch arguments must be an object".into()))?;
+                if fields.keys().any(|k|!matches!(k.as_str(),"action"|"name"|"expected_revision"|"old_string"|"new_string")){
+                    return Err(ToolError::InvalidParams("Only a single exact SKILL.md body patch is supported; no supporting file, replace_all, or batch".into()));
+                }
+                let name=params.get("name").and_then(Value::as_str).ok_or_else(||ToolError::InvalidParams("Missing skill name".into()))?;
+                let revision=params.get("expected_revision").and_then(Value::as_str).ok_or_else(||ToolError::InvalidParams("View skill and provide its exact reviewed revision".into()))?;
+                let old=params.get("old_string").and_then(Value::as_str).ok_or_else(||ToolError::InvalidParams("Missing old_string".into()))?;
+                let new=params.get("new_string").and_then(Value::as_str).ok_or_else(||ToolError::InvalidParams("Missing new_string".into()))?;
+                self.provider.patch_skill(name,revision,old,new).await.map_err(|_|ToolError::ExecutionFailed("Reviewed patch refused; check current revision, unique anchor, selected policy and private storage".into()))?;
+                Ok(json!({"success":true,"message":"Reviewed exact skill body patch applied; view again for new revision."}).to_string())
             }
             "update" => {
                 let name = params.get("name")
@@ -229,7 +242,7 @@ impl ToolHandler for SkillManageHandler {
                 }
                 Ok(format!("Installed {} built-in skills", created))
             }
-            other => Err(ToolError::InvalidParams(format!("Unknown action: '{}'. Use create/update/delete/auto_create/self_improve/sync/install_builtins.", other))),
+            other => Err(ToolError::InvalidParams(format!("Unknown action: '{}'. Use create/update/patch/delete/auto_create/self_improve/sync/install_builtins.", other))),
         }
     }
 
@@ -238,7 +251,7 @@ impl ToolHandler for SkillManageHandler {
         props.insert("action".into(), json!({
             "type": "string",
             "description": "Action to perform",
-            "enum": ["create", "update", "delete", "auto_create", "self_improve", "sync", "install_builtins"]
+            "enum": ["create", "update", "patch", "delete", "auto_create", "self_improve", "sync", "install_builtins"]
         }));
         props.insert(
             "name".into(),
@@ -261,6 +274,9 @@ impl ToolHandler for SkillManageHandler {
                 "description": "Skill category (for create)"
             }),
         );
+        props.insert("expected_revision".into(),json!({"type":"string","description":"Exact revision returned by skill_view; required for patch"}));
+        props.insert("old_string".into(),json!({"type":"string","description":"Unique exact existing body text; required for patch"}));
+        props.insert("new_string".into(),json!({"type":"string","description":"Replacement body text; required for patch, may be empty"}));
         props.insert(
             "summary".into(),
             json!({
@@ -286,7 +302,7 @@ impl ToolHandler for SkillManageHandler {
 
         tool_schema(
             "skill_manage",
-            "Create, update, or delete skills.",
+            "Create, update, or delete skills, or apply one host-reviewed exact body patch against a revision from skill_view.",
             JsonSchema::object(props, vec!["action".into(), "name".into()]),
         )
     }

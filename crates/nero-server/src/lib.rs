@@ -13,6 +13,7 @@ pub mod native_chat;
 mod native_web;
 mod native_files;
 pub mod native_tasks;
+pub mod native_settings;
 mod security;
 
 pub use security::parse_allowed_ips;

@@ -447,6 +447,12 @@ fn run_project(cli: &Cli, action: nero_cli::cli::ProjectAction) -> Result<(), Ag
             #[cfg(not(unix))]
             { let _ = (id, directory, commit); return Err(AgentError::Io("Worker verification unavailable on this platform".into())); }
         }
+        ProjectAction::ContainerPlan { project_id, id, revision, image } => {
+            #[cfg(unix)]
+            { return run_container_plan(&store, &project_id, &id, revision, &image); }
+            #[cfg(not(unix))]
+            { let _ = (project_id, id, revision, image); return Err(AgentError::Io("Container planning unavailable on this platform".into())); }
+        }
         action @ (ProjectAction::TaskList { .. } | ProjectAction::TaskPropose { .. }
             | ProjectAction::TaskReview { .. } | ProjectAction::TaskComplete { .. }
             | ProjectAction::TaskCancel { .. }) => {
@@ -476,6 +482,36 @@ fn run_project(cli: &Cli, action: nero_cli::cli::ProjectAction) -> Result<(), Ag
         }
     }.map_err(|e| AgentError::Io(e.to_string()))?;
     println!("{summary}");
+    Ok(())
+}
+
+/// Owner-selected local planning only; no engine/export or execution route.
+#[cfg(unix)]
+fn run_container_plan(
+    store: &nero_config::project_registry::ProjectStore, project_id: &str, id: &str,
+    revision: u64, image: &str,
+) -> Result<(), AgentError> {
+    use std::io::{IsTerminal, Write};
+    if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+        return Err(AgentError::Io("Container plan requires interactive owner review".into()));
+    }
+    let convert = |e: nero_config::project_registry::ProjectError| AgentError::Io(e.to_string());
+    let proposal = store.review_container_plan(project_id, id, revision, image).map_err(convert)?;
+    let preview = proposal.preview();
+    println!("Review exact container requirements and relative source manifest (plan only).");
+    println!("{}", serde_json::to_string_pretty(preview).map_err(|e| AgentError::Io(e.to_string()))?);
+    println!("No image/engine is verified, no source is exported and no execution is authorized.");
+    let expected = format!("review {} {}", preview.task_id(), preview.plan_id());
+    print!("Type '{}' to confirm this plan: ", expected);
+    std::io::stdout().flush().map_err(|e| AgentError::Io(e.to_string()))?;
+    let mut answer = String::new();
+    std::io::stdin().read_line(&mut answer).map_err(|e| AgentError::Io(e.to_string()))?;
+    if answer.trim() != expected {
+        println!("No container plan confirmed.");
+        return Ok(());
+    }
+    let plan = store.confirm_container_plan(proposal).map_err(convert)?;
+    println!("{}", serde_json::to_string_pretty(&plan).map_err(|e| AgentError::Io(e.to_string()))?);
     Ok(())
 }
 

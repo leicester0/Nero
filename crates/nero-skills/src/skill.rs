@@ -266,6 +266,39 @@ impl SkillProvider for SkillManager {
         Ok(skill)
     }
 
+    async fn get_skill_with_revision(&self,name:&str)->Result<Option<(Skill,Option<String>)>,AgentError>{
+        self.enforce(name,None)?;
+        let result=self.store.load_with_revision(name).await.map_err(AgentError::from)?;
+        if let Some((skill,_))=&result {self.enforce(&skill.name,skill.category.as_deref())?;}
+        // Direct MCP tool dispatch has no host approval grant mechanism.
+        if self.platform.as_deref()==Some("mcp"){return Ok(result.map(|(skill,_)|(skill,None)));}
+        Ok(result)
+    }
+
+    async fn patch_skill(&self,name:&str,expected_revision:&str,old:&str,new:&str)->Result<Skill,AgentError>{
+        self.enforce(name,None)?;
+        if self.platform.as_deref()==Some("mcp"){
+            return Err(AgentError::Config("Reviewed skill patch unavailable on direct MCP surface".into()));
+        }
+        if expected_revision.len()!=71||!expected_revision.starts_with("sha256:")||
+            !expected_revision[7..].bytes().all(|b|b.is_ascii_digit()||matches!(b,b'a'..=b'f')) {
+            return Err(AgentError::Config("Exact reviewed skill revision required".into()));
+        }
+        let (current,revision)=self.get_skill_with_revision(name).await?.ok_or_else(||SkillError::NotFound(name.to_owned()))?;
+        if revision.as_deref()!=Some(expected_revision){
+            return Err(AgentError::Config("Reviewed skill revision is stale or unavailable; view again".into()));
+        }
+        let body=crate::patch::replace_unique(&current.content,old,new)
+            .map_err(|e|AgentError::Config(e.to_string()))?;
+        if body.starts_with('\n'){return Err(AgentError::Config("Patch would alter skill body boundary".into()));}
+        let mut edited=current.clone();
+        edited.content=body;
+        self.guard.validate_skill(&edited)?;
+        // Never upload or execute as a side effect of a reviewed local patch.
+        self.store.compare_patch(&current,expected_revision,&edited.content).await.map_err(AgentError::from)?;
+        Ok(edited)
+    }
+
     #[instrument(skip(self))]
     async fn list_skills(&self) -> Result<Vec<SkillMeta>, AgentError> {
         if !self.policy.policy_available {
@@ -489,5 +522,71 @@ mod qualified_skill_policy_regression {
         assert!(restricted.update_skill("foo", "# overwrite").await.is_err());
         assert!(restricted.delete_skill("foo").await.is_err());
         assert!(dir.join("SKILL.md").exists());
+    }
+}
+
+#[cfg(all(test,unix))]
+mod reviewed_skill_patch_tests {
+    use super::*;
+    use crate::store::FileSkillStore;
+    use std::os::unix::fs::{symlink,PermissionsExt};
+    #[tokio::test]
+    async fn reviewed_skill_patch_preserves_metadata_and_refuses_stale_revision() {
+        let home=tempfile::tempdir().unwrap();
+        let root=home.path().canonicalize().unwrap().join("skills");
+        let raw=Arc::new(FileSkillStore::new(root.clone()));
+        let manager=SkillManager::new(raw.clone()).with_policy(nero_config::SkillsSettings::default(),Some("cli"));
+        manager.create_skill("workflow","# Workflow\n- old step\n- untouched",Some("ops")).await.unwrap();
+        let file=root.join("ops/workflow/SKILL.md");
+        let initial=std::fs::read_to_string(&file).unwrap();
+        let raw_with_metadata=initial.replacen("name: workflow","name: workflow\ncustom-note: keep-me # owner comment",1);
+        std::fs::write(&file,&raw_with_metadata).unwrap();
+        let (skill,rev)=manager.get_skill_with_revision("ops/workflow").await.unwrap().unwrap();
+        let rev=rev.unwrap();
+        assert!(skill.content.contains("old step"));
+        let edited=manager.patch_skill("ops/workflow",&rev,"old step","new step").await.unwrap();
+        assert!(edited.content.contains("new step"));
+        let after=std::fs::read_to_string(&file).unwrap();
+        assert_eq!(after,raw_with_metadata.replace("old step","new step"));
+        assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode()&0o777,0o600);
+        assert!(manager.patch_skill("ops/workflow",&rev,"new step","stale edit").await.is_err());
+        let (_,fresh)=manager.get_skill_with_revision("ops/workflow").await.unwrap().unwrap();
+        assert_ne!(fresh.as_deref(),Some(rev.as_str()));
+        assert!(manager.patch_skill("ops/workflow",&fresh.unwrap(),"new  step","approximate").await.is_err());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(),after);
+    }
+
+    #[tokio::test]
+    async fn reviewed_skill_patch_scope_policy_and_private_identity() {
+        let home=tempfile::tempdir().unwrap();
+        let root=home.path().canonicalize().unwrap().join("skills");
+        let raw=Arc::new(FileSkillStore::new(root.clone()));
+        let manager=SkillManager::new(raw.clone()).with_policy(nero_config::SkillsSettings::default(),Some("cli"));
+        manager.create_skill("workflow","# Workflow\n- unique step",Some("ops")).await.unwrap();
+        let file=root.join("ops/workflow/SKILL.md");
+        let before=std::fs::read(&file).unwrap();
+        let (_,rev)=manager.get_skill_with_revision("ops/workflow").await.unwrap().unwrap();
+        let rev=rev.unwrap();
+        let mut policy=nero_config::SkillsSettings::default();
+        policy.disabled=vec!["ops/workflow".into()];
+        let disabled=SkillManager::new(raw.clone()).with_policy(policy,Some("cli"));
+        assert!(disabled.get_skill_with_revision("workflow").await.is_err());
+        assert!(disabled.patch_skill("workflow",&rev,"unique step","new").await.is_err());
+        let mcp=SkillManager::new(raw).with_policy(nero_config::SkillsSettings::default(),Some("mcp"));
+        assert!(mcp.get_skill_with_revision("ops/workflow").await.unwrap().unwrap().1.is_none());
+        assert!(mcp.patch_skill("ops/workflow",&rev,"unique step","new").await.is_err());
+        // Guard validation and no whole-file/supporting path edits.
+        assert!(manager.patch_skill("ops/workflow",&rev,"unique step","rm -rf /").await.is_err());
+        assert!(manager.patch_skill("../workflow",&rev,"unique step","new").await.is_err());
+        std::fs::set_permissions(&file,std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(manager.get_skill_with_revision("ops/workflow").await.unwrap().unwrap().1.is_none());
+        assert!(manager.patch_skill("ops/workflow",&rev,"unique step","new").await.is_err());
+        assert_eq!(std::fs::read(&file).unwrap(),before);
+        std::fs::set_permissions(&file,std::fs::Permissions::from_mode(0o600)).unwrap();
+        let outside=home.path().join("outside");
+        std::fs::rename(&file,&outside).unwrap();
+        symlink(&outside,&file).unwrap();
+        assert!(manager.patch_skill("ops/workflow",&rev,"unique step","new").await.is_err());
+        assert_eq!(std::fs::read(&outside).unwrap(),before);
     }
 }

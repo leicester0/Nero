@@ -10,6 +10,7 @@ use eframe::egui::{
 use nero_agent::approval_broker::{ApprovalBroker, ReviewDecision};
 use nero_agent::project_files::{FilesReview, ProjectFilesPanel};
 use nero_config::project_registry::{ProjectEntry, ProjectEntryKind, ProjectStatus, ProjectStore, ProjectSummary};
+use nero_server::native_settings::NativeSettings;
 use nero_server::native_tasks::{TaskSelection,TaskSnapshot,SNAPSHOT_TTL};
 use nero_server::native_chat::{self, NativeTextContext, SendForm, MAX_PROMPT_BYTES};
 use nero_server::native_workspace::{title, ChatComposer, PreviewTabs, Session, VisibleMessage};
@@ -45,6 +46,9 @@ pub struct LayoutProof {
     pub files_entries_count: usize,
     pub tasks_count: usize,
     pub tasks_project: Option<String>,
+    pub settings_displayed: bool,
+    pub settings_enabled_count: usize,
+    pub settings_disabled_count: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -112,6 +116,7 @@ pub struct Desktop {
     picker_open: bool,
     sidebar_collapsed: bool,
     show_settings: bool,
+    settings_summary: Option<NativeSettings>,
     search_open: bool,
     search: String,
     dark: Option<bool>,
@@ -157,6 +162,7 @@ impl Desktop {
             picker_open: false,
             sidebar_collapsed: false,
             show_settings: false,
+            settings_summary: None,
             search_open: false,
             search: String::new(),
             dark: None,
@@ -188,6 +194,7 @@ impl Desktop {
     /// cancelled before its next persistence check; its result cannot replace
     /// this profile's visible conversation or draft.
     pub fn set_store(&mut self, store: Store) {
+        self.settings_summary=None;
         self.clear_tasks();
         self.approvals.cancel_all();
         self.clear_files();
@@ -221,6 +228,7 @@ impl Desktop {
         }
     }
     fn leave_view(&mut self) {
+        self.settings_summary=None;
         self.clear_tasks();
         self.approvals.cancel_all();
         self.clear_files();
@@ -310,6 +318,7 @@ impl Desktop {
     }
     fn open_settings(&mut self) {
         self.leave_view();
+        self.load_effective_settings();
         self.show_settings = true;
         self.clear_previews();
         self.overlay_open = false;
@@ -758,7 +767,7 @@ impl Desktop {
                 "Recent native conversations: {}",
                 self.sessions.len()
             ));
-            ui.label("Text mode uses the explicit compatible model in this profile config.yaml. Tools and model-management controls are not connected.");
+            self.settings_ui(ui,p);
             ui.horizontal(|ui| {
                 if ui.button("System theme").clicked() {
                     self.dark = None;
@@ -789,7 +798,7 @@ impl Desktop {
                     .clicked()
                 {
                     self.overlay_open = !self.overlay_open;
-                    if !self.overlay_open { self.clear_files(); self.clear_tasks(); }
+                    if !self.overlay_open { self.clear_files(); self.clear_tasks(); self.settings_summary=None; }
                 }
             });
         });
@@ -960,6 +969,34 @@ impl Desktop {
         }
     }
 
+    fn load_effective_settings(&mut self) {
+        self.settings_summary=Some(self.store.as_ref().map(|s|NativeSettings::load(s.home())).unwrap_or_else(NativeSettings::unavailable));
+    }
+    fn settings_ui(&mut self,ui:&mut Ui,p:Palette) {
+        ui.label(RichText::new("Read-only selected profile").color(p.muted));
+        if let Some(data)=&self.settings_summary {
+            self.last_layout.settings_displayed=true;
+            self.last_layout.settings_enabled_count=data.enabled.len();
+            self.last_layout.settings_disabled_count=data.disabled.len();
+            ui.heading("Native text model");
+            ui.label(format!("Provider: {}",data.provider));
+            ui.label(format!("Model: {}",data.model));
+            ui.label(RichText::new(data.model_note).color(p.muted));
+            ui.heading("Local skill policy");
+            ui.label(RichText::new(data.policy_note).color(p.muted));
+            for (label, entries) in [("Enabled",&data.enabled),("Disabled",&data.disabled)] {
+                ui.label(RichText::new(format!("{label} policy entries ({})",entries.len())).strong());
+                if entries.is_empty(){ui.label("None displayed.");}
+                for name in entries {ui.label(name);}
+            }
+            if data.withheld!=0{ui.label(RichText::new(format!("{} qualified or sensitive-looking entries withheld.",data.withheld)).color(p.muted));}
+            if ui.button("Reload selected profile settings").clicked(){self.load_effective_settings();}
+            if ui.button("Clear settings summary").clicked(){self.settings_summary=None;}
+        } else if ui.button("Load selected profile settings").clicked() {
+            self.load_effective_settings();
+        }
+    }
+
     fn clear_tasks(&mut self) {
         self.task_selection=None;
         self.task_snapshot=None;
@@ -1120,7 +1157,7 @@ impl Desktop {
                 ui.vertical_centered(|ui|{Self::paint_avatar(ui,52.,p);ui.label(RichText::new("Nero").size(20.).strong());ui.label(RichText::new("Selected agent workspace").color(p.muted).size(12.));});
                 ui.horizontal(|ui|{
                     for (tab,label) in [(OverlayTab::Activity,"Activity"),(OverlayTab::Files,"Files"),(OverlayTab::Customize,"Customize")]{
-                        if ui.selectable_label(self.overlay_tab==tab,label).clicked(){if self.overlay_tab!=tab {self.clear_files();self.clear_tasks();} self.overlay_tab=tab;}
+                        if ui.selectable_label(self.overlay_tab==tab,label).clicked(){if self.overlay_tab!=tab {self.clear_files();self.clear_tasks();self.settings_summary=None;} self.overlay_tab=tab;}
                     }
                 });
                 ui.separator();
@@ -1128,7 +1165,7 @@ impl Desktop {
                     match self.overlay_tab{
                         OverlayTab::Activity=>{self.tasks_ui(ui,p);}
                         OverlayTab::Files=>{self.files_ui(ui,p);}
-                        OverlayTab::Customize=>{ui.heading("Agent settings");ui.label("Read-only loaded profile");ui.label(format!("Recent conversations: {}",self.sessions.len()));if ui.button("Open settings").clicked(){self.open_settings();}}
+                        OverlayTab::Customize=>{ui.heading("Agent settings");self.settings_ui(ui,p);if ui.button("Open settings").clicked(){self.open_settings();}}
                     }
                 });
             });
@@ -1508,6 +1545,46 @@ mod tests {
         let new_home=tempfile::tempdir().unwrap();let new_store=Store::new(new_home.path().to_path_buf());new_store.create_empty().unwrap();
         app.set_store(new_store);assert!(app.task_snapshot.is_none());assert!(app.task_selection.is_none());
         assert_eq!(std::fs::read(board).unwrap(),before);
+    }
+    #[cfg(unix)]
+    #[test]
+    fn actual_settings_customize_paint_private_projection_and_profile_clear() {
+        use std::os::unix::fs::PermissionsExt;
+        let home=tempfile::Builder::new().permissions(std::fs::Permissions::from_mode(0o700)).tempdir().unwrap();let store=Store::new(home.path().to_path_buf());
+        store.create_empty().unwrap();
+        let path=home.path().join("config.yaml");
+        let saved=r#"model: 'fixture:model-one'
+llm_providers:
+  fixture:
+    base_url: 'http://127.0.0.1:9/private-endpoint'
+    api_key: 'fixture-key-hidden'
+skills:
+  enabled: [graphify, reviewer, fixture-key-hidden]
+  disabled: [reviewer, /private/qualified/path]
+"#;
+        std::fs::write(&path,saved).unwrap();std::fs::set_permissions(&path,std::fs::Permissions::from_mode(0o600)).unwrap();
+        let persistence=nero_agent::session_persistence::SessionPersistence::new(home.path());
+        persistence.persist_session("with-preview",&[nero_core::Message::assistant("Saved preview")],None,Some("http"),None,None).unwrap();
+        let mut app=Desktop::from_store(store);app.select("with-preview");
+        let preview=app.messages.iter().find(|m|m.assistant).unwrap().id;app.open_preview(preview);
+        app.overlay_open=true;app.overlay_tab=OverlayTab::Customize;
+        let ctx=Context::default();let frame=|app:&mut Desktop|ctx.run(egui::RawInput{screen_rect:Some(Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(1440.,900.))),..Default::default()},|ctx|app.paint(ctx));
+        frame(&mut app);assert!(!app.last_layout.settings_displayed);assert!(app.settings_summary.is_none());
+        app.load_effective_settings();
+        let data=app.settings_summary.as_ref().unwrap();
+        assert_eq!(data.provider,"fixture");assert_eq!(data.model,"model-one");
+        assert_eq!(data.enabled,vec!["graphify"]);assert_eq!(data.disabled,vec!["reviewer"]);assert_eq!(data.withheld,2);
+        assert!(!frame(&mut app).shapes.is_empty());
+        assert!(app.last_layout.settings_displayed);assert_eq!(app.last_layout.settings_enabled_count,1);assert_eq!(app.last_layout.settings_disabled_count,1);
+        assert!(app.last_layout.dock.is_some()&&app.last_layout.overlay.is_some());
+        std::fs::set_permissions(&path,std::fs::Permissions::from_mode(0o644)).unwrap();
+        app.load_effective_settings();assert_eq!(app.settings_summary.as_ref().unwrap().model,"Unavailable");assert!(app.settings_summary.as_ref().unwrap().enabled.is_empty());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(),saved);
+        std::fs::set_permissions(&path,std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::write(&path,saved.replace("model-one","/private/model-path")).unwrap();
+        app.load_effective_settings();assert_eq!(app.settings_summary.as_ref().unwrap().model,"Identifier withheld");
+        let another=tempfile::tempdir().unwrap();let store=Store::new(another.path().to_path_buf());store.create_empty().unwrap();
+        app.set_store(store);assert!(app.settings_summary.is_none());frame(&mut app);assert!(!app.last_layout.settings_displayed);
     }
     #[test]
     fn native_store_scope_and_creation() {

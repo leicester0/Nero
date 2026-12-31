@@ -444,6 +444,49 @@ impl ProjectStore {
         result?;
         Ok(next.summary())
     }
+    /// Internal plan-only view, selected by exact reviewed task revision.
+    /// Returns board revision and recorded filesystem identities for CAS.
+    pub(super) fn container_task_scope(
+        &self,
+        project_id: &str,
+        id: &str,
+        expected_revision: u64,
+    ) -> Result<(TaskSummary, u64, Identity, Identity), ProjectError> {
+        if !valid_id(project_id) || !valid_id(id) {
+            return Err(ProjectError::Invalid);
+        }
+        let board = self.read_board(&self.directory()?)?;
+        let record = board
+            .tasks
+            .iter()
+            .find(|t| t.plan.project_id == project_id && t.plan.id == id)
+            .ok_or(ProjectError::NotFound)?;
+        if record.revision != expected_revision
+            || record.state != TaskState::PlanReviewed
+            || !dependencies_complete(&board, record)
+        {
+            return Err(ProjectError::Conflict);
+        }
+        self.validate_scope(record, false)?;
+        let (project, project_identity, worker_identity) =
+            self.worker_project_scope(project_id, &record.plan.worker_directory)?;
+        if (project, project_identity, worker_identity)
+            != (
+                record.project_directory.clone(),
+                record.project_identity,
+                record.worker_identity,
+            )
+        {
+            return Err(ProjectError::Conflict);
+        }
+        Ok((
+            record.summary(),
+            board.revision,
+            project_identity,
+            worker_identity,
+        ))
+    }
+
     pub fn list_project_tasks(&self, project_id: &str) -> Result<Vec<TaskSummary>, ProjectError> {
         let (project, identity) = self.task_project_scope(project_id)?;
         let board = self.read_board(&self.directory()?)?;

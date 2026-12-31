@@ -110,6 +110,43 @@ mod tests {
     use crate::tools::memory::MemoryHandler;
     use nero_core::ToolHandler;
     #[tokio::test]
+    async fn secret_guard_rejects_model_write_and_never_echoes_manual_or_removed_secret() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().canonicalize().unwrap().join("owner");
+        let tool = MemoryHandler::new(std::sync::Arc::new(FileMemoryBackend::with_profile(
+            home.clone(),
+        )));
+        tool.execute(json!({"action":"add","target":"memory","content":"ordinary note"}))
+            .await
+            .unwrap();
+        let secret = format!("{}{}", "ghp_", "Z".repeat(36));
+        let path = home.join("memories/MEMORY.md");
+        let before = std::fs::read(&path).unwrap();
+        let refused = tool
+            .execute(json!({"action":"add","target":"memory","content":secret}))
+            .await
+            .unwrap_err();
+        assert!(!refused.to_string().contains(&secret));
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        let historic = format!("ordinary note{ENTRY_DELIMITER}{secret}");
+        std::fs::write(&path, &historic).unwrap();
+        let result = tool
+            .execute(json!({"action":"add","target":"memory","content":"another safe note"}))
+            .await
+            .unwrap();
+        assert!(result.contains("BLOCKED") && result.contains("another safe note"));
+        assert!(!result.contains(&secret));
+        assert!(std::fs::read_to_string(&path).unwrap().contains(&secret));
+        // An explicit owner/model removal may clean an old entry, but the
+        // response must never return its previous secret contents.
+        let result = tool
+            .execute(json!({"action":"remove","target":"memory","old_text":"ghp_"}))
+            .await
+            .unwrap();
+        assert!(!result.contains(&secret));
+        assert!(!std::fs::read_to_string(&path).unwrap().contains(&secret));
+    }
+    #[tokio::test]
     async fn curated_memory_actual_tool_adapter_isolated_profile_and_fenced_response() {
         let tmp = tempfile::tempdir().unwrap();
         let base = tmp.path().canonicalize().unwrap();

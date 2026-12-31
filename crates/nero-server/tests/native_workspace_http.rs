@@ -861,3 +861,71 @@ async fn owner_project_planning_activity_read_only_isolated_and_one_use() {
     assert_eq!(status,StatusCode::CONFLICT);assert!(!html.contains("MALFORMED_BOARD_PRIVATE"));
     assert_eq!(std::fs::read(&board).unwrap(),b"MALFORMED_BOARD_PRIVATE");
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn explicit_profile_settings_owner_private_effective_projection() {
+    use std::os::unix::fs::PermissionsExt;
+    let home=tempfile::Builder::new().permissions(std::fs::Permissions::from_mode(0o700)).tempdir().unwrap();
+    let config_path=home.path().join("config.yaml");
+    let config=r#"model: 'fixture:model-one'
+llm_providers:
+  fixture:
+    base_url: 'http://127.0.0.1:9/private-endpoint'
+    api_key: 'fixture-credential-not-display'
+skills:
+  enabled: [graphify, reviewer, learning, fixture-credential-not-display]
+  disabled: [reviewer, /private/qualified/path]
+  platform_disabled:
+    local: [old-rule]
+system_prompt: 'HIDDEN_PROMPT_FIXTURE'
+"#;
+    let overlay=r#"skills:
+  platform_disabled:
+    local: [learning]
+"#;
+    for (path,value) in [(&config_path,config),(&home.path().join("cli-config.yaml"),overlay),(&home.path().join(".env"),"PRIVATE_ENV_FIXTURE=never-read")] {
+        std::fs::write(path,value).unwrap();
+        std::fs::set_permissions(path,std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let mut running:nero_config::GatewayConfig=serde_yaml::from_str(config).unwrap();
+    running.skills.platform_disabled.insert("local".into(),vec!["learning".into()]);
+    let state=HttpServerState::build_with_nero_home(running,home.path().to_path_buf()).await.unwrap();
+    state.session_persistence.persist_session("native-one",&[Message::assistant("Saved preview")],None,Some("http"),None,None).unwrap();
+    state.session_persistence.persist_session("foreign-cli",&[Message::assistant("Private CLI fixture")],None,Some("cli"),None,None).unwrap();
+    let first:i64=rusqlite::Connection::open(home.path().join("sessions.db")).unwrap().query_row("SELECT id FROM messages WHERE session_id='native-one'",[],|r|r.get(0)).unwrap();
+    let app=nero_server::router(state);
+    let path=format!("/native/chat/native-one?tabs={first}&active={first}");
+    let (_,html)=body(&app,get(&path)).await;
+    assert!(!html.contains("Enabled policy entries")&&!html.contains(">graphify<"));
+    assert!(html.contains("/native/chat/native-one/settings?tabs="));
+    let detailed=format!("/native/chat/native-one/settings?tabs={first}&active={first}");
+    let (status,html)=body(&app,get(&detailed)).await;
+    assert_eq!(status,StatusCode::OK);
+    for label in ["<td>fixture</td>","<td>model-one</td>","Enabled policy entries (1)",">graphify<","Disabled policy entries (2)",">learning<",">reviewer<","2 qualified or sensitive-looking entries withheld.","artifact-dock","value=\"customize\" checked","Connectivity and credentials have not been tested"] {
+        assert!(html.contains(label),"missing expected fixture label: {label}; private-unavailable={}, route-mismatch={}, skill-mismatch={}",
+            html.contains("Private selected-profile settings unavailable"),html.contains("Loaded route differs"),html.contains("Saved skill policy invalid or differs"));
+    }
+    for hidden in ["fixture-credential-not-display","/private/qualified/path","private-endpoint","HIDDEN_PROMPT_FIXTURE","PRIVATE_ENV_FIXTURE","old-rule","Private CLI fixture"]{assert!(!html.contains(hidden),"{hidden}");}
+    let (status,full)=body(&app,get("/native/settings")).await;assert_eq!(status,StatusCode::OK);assert!(full.contains("Enabled policy entries (1)"));
+    assert_eq!(body(&app,get("/native/chat/foreign-cli/settings")).await.0,StatusCode::NOT_FOUND);
+    let foreign=Request::builder().uri(&detailed).header(header::HOST,"127.0.0.1:8080").header("sec-fetch-site","cross-site").extension(ConnectInfo("127.0.0.1:54321".parse::<SocketAddr>().unwrap())).body(Body::empty()).unwrap();
+    assert_eq!(body(&app,foreign).await.0,StatusCode::FORBIDDEN);
+    let (_,html)=body(&app,get(&path)).await;assert!(!html.contains("Enabled policy entries"));
+    // Replaced saved route is never mislabeled as the loaded server's active route.
+    let changed=config.replace("model-one","model-two");
+    std::fs::write(&config_path,&changed).unwrap();
+    let (_,html)=body(&app,get("/native/settings")).await;
+    assert!(html.contains("Loaded route differs"));assert!(!html.contains("model-two")&&!html.contains("model-one"));
+    std::fs::set_permissions(&config_path,std::fs::Permissions::from_mode(0o644)).unwrap();
+    let (_,html)=body(&app,get("/native/settings")).await;
+    assert!(html.contains("Private selected-profile settings unavailable"));assert!(!html.contains(">graphify<"));
+    assert_eq!(std::fs::read_to_string(&config_path).unwrap(),changed);
+    assert_eq!(std::fs::metadata(&config_path).unwrap().permissions().mode()&0o777,0o644);
+    std::fs::set_permissions(&config_path,std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::fs::set_permissions(home.path(),std::fs::Permissions::from_mode(0o755)).unwrap();
+    let (_,html)=body(&app,get("/native/settings")).await;
+    assert!(html.contains("Private selected-profile settings unavailable"));assert!(!html.contains(">graphify<"));
+    assert_eq!(std::fs::metadata(home.path()).unwrap().permissions().mode()&0o777,0o755);
+    std::fs::set_permissions(home.path(),std::fs::Permissions::from_mode(0o700)).unwrap();
+}

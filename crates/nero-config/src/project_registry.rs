@@ -9,6 +9,10 @@ mod worker_verify;
 #[cfg(unix)]
 pub use worker_verify::WorkerReadiness;
 #[cfg(unix)]
+mod container_plan;
+#[cfg(unix)]
+pub use container_plan::{ContainerExecutionPlan, ContainerPlanReview};
+#[cfg(unix)]
 mod task_board;
 #[cfg(unix)]
 pub use task_board::{TaskChange, TaskPlan, TaskProposal, TaskRole, TaskState, TaskSummary};

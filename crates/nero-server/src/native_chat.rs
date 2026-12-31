@@ -81,7 +81,7 @@ struct FileStamp {
     ino: u64,
 }
 #[derive(Clone, PartialEq, Eq)]
-struct ProfileStamp {
+pub(crate) struct ProfileStamp {
     config: Option<FileStamp>,
     env: Option<FileStamp>,
     cli_config: Option<FileStamp>,
@@ -110,7 +110,7 @@ fn file_stamp(path: &Path, owner: u32) -> Result<Option<FileStamp>, ChatFailure>
     }
 }
 #[cfg(unix)]
-fn profile_stamp(home: &Path) -> Result<ProfileStamp, ChatFailure> {
+pub(crate) fn profile_stamp(home: &Path) -> Result<ProfileStamp, ChatFailure> {
     use std::os::unix::fs::MetadataExt;
     let root = std::fs::symlink_metadata(home).map_err(|_| ChatFailure::unavailable())?;
     let owner = unsafe { libc::geteuid() };
@@ -129,7 +129,7 @@ fn profile_stamp(home: &Path) -> Result<ProfileStamp, ChatFailure> {
     })
 }
 #[cfg(not(unix))]
-fn profile_stamp(_home: &Path) -> Result<ProfileStamp, ChatFailure> {
+pub(crate) fn profile_stamp(_home: &Path) -> Result<ProfileStamp, ChatFailure> {
     Err(ChatFailure::private_profile_required())
 }
 
@@ -401,6 +401,12 @@ pub fn composer(
             provider.route
         ),
     })
+}
+
+pub(crate) fn configured_native_route(config:&GatewayConfig)->Option<(&str,&str)> {
+    // Validation only; provider() does not resolve credentials or make a request.
+    provider(config)?;
+    config.model.as_deref()?.split_once(':')
 }
 
 fn take_ticket(context: &NativeTextContext, id: &str, token: &str) -> Result<Ticket, ChatFailure> {

@@ -4,7 +4,7 @@
 use std::net::SocketAddr;
 
 use crate::native_chat::{self, NativeTextContext};
-use crate::{native_files, native_tasks};
+use crate::{native_files, native_tasks, native_settings::NativeSettings};
 use axum::body::Body;
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Form, Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, Request, StatusCode};
@@ -27,6 +27,7 @@ pub fn router() -> Router<HttpServerState> {
         .route("/native", get(overview))
         .route("/native/chat/new", get(new_chat).post(create_chat))
         .route("/native/chat/{session_id}", get(chat))
+        .route("/native/chat/{session_id}/settings", get(chat_settings))
         .route("/native/chat/{session_id}/send", post(send_chat))
         .route("/native/chat/{session_id}/approval", post(decide_approval))
         .route("/native/chat/{session_id}/files/choose", post(choose_files))
@@ -155,6 +156,7 @@ fn summary(state: &HttpServerState) -> ProfileSummary {
             .as_ref()
             .is_some_and(|s| !s.trim().is_empty()),
         scheduler_connected: state.cron_scheduler.is_some(),
+        effective: None,
     }
 }
 
@@ -177,7 +179,9 @@ async fn overview(State(state): State<HttpServerState>) -> Result<Html<String>, 
 async fn settings(State(state): State<HttpServerState>) -> Result<Html<String>, StatusCode> {
     clear_panels(&state);
     let sessions = sessions(&db(&state)?, None)?;
-    Ok(Html(view::render_settings(&sessions, &summary(&state))))
+    let mut data=summary(&state);
+    data.effective=Some(NativeSettings::load_web(&state.nero_home,&state.config));
+    Ok(Html(view::render_settings(&sessions, &data)))
 }
 
 #[derive(Deserialize, Default)]
@@ -263,11 +267,17 @@ async fn chat(
 ) -> Result<Html<String>, StatusCode> {
     clear_panels(&state);
     let requested=requested_tabs(&query)?;
-    render_chat_page(&state,session_id,requested,query.active,None,None)
+    render_chat_page(&state,session_id,requested,query.active,None,None,false)
+}
+
+async fn chat_settings(State(state):State<HttpServerState>,Path(session_id):Path<String>,Query(query):Query<ChatQuery>)->Result<Html<String>,StatusCode>{
+    clear_panels(&state);
+    let requested=requested_tabs(&query)?;
+    render_chat_page(&state,session_id,requested,query.active,None,None,true)
 }
 
 fn render_chat_page(
-    state:&HttpServerState,session_id:String,requested:Vec<i64>,active:Option<i64>,files:Option<view::FilesView>,tasks:Option<native_tasks::TaskView>,
+    state:&HttpServerState,session_id:String,requested:Vec<i64>,active:Option<i64>,files:Option<view::FilesView>,tasks:Option<native_tasks::TaskView>,show_settings:bool,
 ) -> Result<Html<String>, StatusCode> {
     if !view::valid_session_id(&session_id) {
         return Err(StatusCode::BAD_REQUEST);
@@ -296,13 +306,19 @@ fn render_chat_page(
     let review = state.native_approvals.review(&state.nero_home, &session_id);
     let files = match files { Some(view)=>view, None=>state.native_files.lock().map_err(|_|StatusCode::SERVICE_UNAVAILABLE)?.begin(native_files::Scope::from_selected(state,session_id.clone(),requested.clone(),active).map_err(|_|StatusCode::CONFLICT)?), };
     let tasks=match tasks { Some(view)=>view,None=>state.native_tasks.lock().map_err(|_|StatusCode::SERVICE_UNAVAILABLE)?.begin(&state.nero_home,&session_id,requested.clone(),active).map_err(|_|StatusCode::CONFLICT)? };
+    let mut data=summary(state);
+    if show_settings {
+        data.effective=Some(NativeSettings::load_web(&state.nero_home,&state.config));
+        let current=snapshot_http_session(&state.nero_home,&session_id).map_err(scope_status)?;
+        if current.identity!=snapshot.identity || current.revision!=snapshot.revision{return Err(StatusCode::CONFLICT);}
+    }
     Ok(Html(view::render_chat_with_panels(
         &sessions,
         &selected,
         &messages,
         &requested,
         active,
-        &summary(&state),
+        &data,
         composer.as_ref(),
         review.as_ref(),
         Some(&files),
@@ -333,7 +349,7 @@ fn files_step(state:&HttpServerState,session:&str,form:FilesForm,action:FilesAct
 
     drop(flow);
     match result {
-        Ok((scope,files)) => match render_chat_page(state,scope.session,scope.tabs,scope.active,Some(files),None) {
+        Ok((scope,files)) => match render_chat_page(state,scope.session,scope.tabs,scope.active,Some(files),None,false) {
             Ok(html)=>html.into_response(),
             Err(status)=>{clear_panels(state);(status,"Selected conversation unavailable.").into_response()}
         },
@@ -360,7 +376,7 @@ fn tasks_step(state:&HttpServerState, session:&str, form:FilesForm, choose:bool)
     let result=if choose {flow.choose(&state.nero_home,session,&form.token)} else {flow.select(&state.nero_home,session,&form.token)};
     drop(flow);
     match result {
-        Ok((tabs,active,tasks))=>match render_chat_page(state,session.into(),tabs,active,None,Some(tasks)) {
+        Ok((tabs,active,tasks))=>match render_chat_page(state,session.into(),tabs,active,None,Some(tasks),false) {
             Ok(html)=>html.into_response(),
             Err(status)=>{clear_panels(state);(status,"Selected conversation unavailable.").into_response()}
         },

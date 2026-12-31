@@ -4,6 +4,7 @@
 use nero_agent::approval_broker::ApprovalReview;
 use nero_config::project_registry::{ProjectEntry,ProjectEntryKind};
 use crate::native_tasks::TaskView;
+use crate::native_settings::NativeSettings;
 use std::fmt::Write;
 
 pub const THEME: &str = include_str!("native_theme.css");
@@ -302,11 +303,12 @@ fn shell(sessions: &[Session], selected: Option<&str>, body: &str, dock: Option<
 }
 
 /// Read-only loaded settings. Deliberately not a raw config dump.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct ProfileSummary {
     pub available_tools: usize,
     pub model_configured: bool,
     pub scheduler_connected: bool,
+    pub effective: Option<NativeSettings>,
 }
 
 fn summary(summary: &ProfileSummary) -> String {
@@ -324,6 +326,18 @@ fn summary(summary: &ProfileSummary) -> String {
             "No"
         }
     )
+}
+
+fn effective_settings(data:&NativeSettings)->String {
+    let mut out=String::new();
+    let _=write!(out,r#"<h3>Native text model</h3><div class="scroll"><table><tbody><tr><th scope="row">Provider</th><td>{}</td></tr><tr><th scope="row">Model</th><td>{}</td></tr></tbody></table></div><p class="muted">{}</p><h3>Local skill policy</h3><p class="muted">{}</p>"#,escape(&data.provider),escape(&data.model),escape(data.model_note),escape(data.policy_note));
+    for (label,entries) in [("Enabled", &data.enabled),("Disabled", &data.disabled)] {
+        let _=write!(out,r#"<h4>{label} policy entries ({})</h4>"#,entries.len());
+        if entries.is_empty(){out.push_str("<p>None displayed.</p>");}
+        else {out.push_str("<ul>");for name in entries{let _=write!(out,"<li>{}</li>",escape(name));}out.push_str("</ul>");}
+    }
+    if data.withheld!=0{let _=write!(out,r#"<p class="muted">{} qualified or sensitive-looking entries withheld.</p>"#,data.withheld);}
+    out
 }
 
 /// Already-scoped server-owned display data only; never raw file authority.
@@ -399,16 +413,17 @@ fn activity_card(session:&str,tabs:&PreviewTabs,view:Option<&TaskView>) -> Strin
 fn overlay(summary_data: &ProfileSummary,selected: &str,tabs:&PreviewTabs,files:Option<&FilesView>,tasks:Option<&TaskView>) -> String {
     let files_active=files.is_some_and(|f|!matches!(f,FilesView::Start{..}));
     let tasks_active=tasks.is_some_and(|t|!matches!(t,TaskView::Start{..}));
+    let settings_active=summary_data.effective.is_some();
     let mut out = format!(
         r#"<details class="workspace-drawer agent-popover{}"{}><summary aria-label="Toggle agent Activity, Files and Customize" title="Agent workspace">{}</summary><aside class="agent-flyout" aria-label="Agent workspace"><div class="workspace-body workspace-tabs"><div class="agent-identity"><span class="agent-avatar" aria-hidden="true">N</span><strong>Nero</strong><p class="muted">Selected agent workspace</p></div><div class="workspace-tabbar" role="group" aria-label="Workspace sections">"#,
-        if files_active {" files-active"} else {""}, if files_active || tasks_active {" open"} else {""}, icon("activity")
+        if files_active {" files-active"} else {""}, if files_active || tasks_active || settings_active {" open"} else {""}, icon("activity")
     );
     for (value, label, name) in [
         ("activity", "Activity", "activity"),
         ("files", "Files", "projects"),
         ("customize", "Customize", "settings"),
     ] {
-        let checked = if (files_active && value=="files") || (!files_active && value=="activity") { " checked" } else { "" };
+        let checked = if (settings_active && value=="customize") || (!settings_active && files_active && value=="files") || (!settings_active && !files_active && value=="activity") { " checked" } else { "" };
         let _ = write!(
             out,
             r#"<label><input type="radio" name="workspace-view" value="{value}"{checked}>{}<span>{label}</span></label>"#,
@@ -421,6 +436,13 @@ fn overlay(summary_data: &ProfileSummary,selected: &str,tabs:&PreviewTabs,files:
     out.push_str(&files_card(selected,tabs,files));
     out.push_str(r#"</section><section class="workspace-tab customize-tab"><div class="workspace-body"><div class="workspace-title"><h2>Agent settings</h2><a href="/native/settings">Open</a></div>"#);
     out.push_str(&summary(summary_data));
+    if let Some(data)=&summary_data.effective {
+        out.push_str(&effective_settings(data));
+        let _=write!(out,r#"<p><a href="{}">Clear settings summary</a></p>"#,escape(&tabs.href(selected)));
+    } else {
+        let href=tabs.href(selected).replacen(&format!("/native/chat/{selected}"),&format!("/native/chat/{selected}/settings"),1);
+        let _=write!(out,r#"<p><a href="{}">Load selected profile settings</a></p>"#,escape(&href));
+    }
     out.push_str("</div></section></div></aside></details>");
     out
 }
@@ -692,12 +714,14 @@ pub fn render_new(sessions: &[Session]) -> String {
     )
 }
 pub fn render_settings(sessions: &[Session], data: &ProfileSummary) -> String {
+    let mut details=summary(data);
+    if let Some(effective)=&data.effective { details.push_str(&effective_settings(effective)); }
     shell(
         sessions,
         None,
         &format!(
             r#"<main id="main-content"><div class="topline"><span class="eyebrow">Configuration</span><span class="local-badge">Local profile</span></div><h1>Settings</h1>{}</main>"#,
-            summary(data)
+            details
         ),
         None,
     )

@@ -392,3 +392,46 @@ async fn plugin_cannot_spoof_trusted_read_only_name_or_replace_reviewed_handler(
     assert_eq!(first.load(Ordering::SeqCst), 0);
     assert_eq!(replacement.load(Ordering::SeqCst), 0);
 }
+
+#[cfg(unix)]
+#[tokio::test(flavor="multi_thread",worker_threads=2)]
+async fn reviewed_skill_patch_actual_tool_requires_exact_host_grant() {
+    use nero_agent::agent_builder::bridge_tool_registry;
+    use nero_core::{SkillProvider,ToolHandler};
+    use nero_skills::{FileSkillStore,SkillManager};
+    let home=tempfile::tempdir().unwrap();
+    let selected=home.path().canonicalize().unwrap();
+    let store=Arc::new(FileSkillStore::new(selected.join("skills")));
+    let manager=Arc::new(SkillManager::new(store).with_policy(nero_config::SkillsSettings::default(),Some("cli")));
+    manager.create_skill("workflow","# Workflow\n- old step\n- untouched",Some("ops")).await.unwrap();
+    let registry=nero_tools::ToolRegistry::new();
+    let handler=Arc::new(nero_tools::SkillManageHandler::new(manager.clone()));
+    registry.register("skill_manage","skills",handler.schema(),handler,Arc::new(||true),vec![],true,"Reviewed patch","",None);
+    let viewer=nero_tools::SkillViewHandler::new(manager.clone());
+    let viewed:Value=serde_json::from_str(&viewer.execute(json!({"name":"ops/workflow"})).await.unwrap()).unwrap();
+    let revision=viewed["revision"].as_str().unwrap();
+    let arguments=json!({"action":"patch","name":"ops/workflow","expected_revision":revision,"old_string":"old step","new_string":"new step"});
+    let run=|args:Value,cb:Option<ApprovalCallback>| {
+        let provider=Arc::new(FixtureProvider{requests:vec![call("skill_manage",&args)],calls:AtomicUsize::new(0)});
+        let mut agent=AgentLoop::new(AgentConfig{
+            session_id:Some(SESSION.into()),nero_home:Some(selected.to_string_lossy().into_owned()),
+            background_review_enabled:false,background_review_metrics_enabled:false,rollback_on_tool_error_threshold:0,max_turns:4,..AgentConfig::default()
+        },Arc::new(bridge_tool_registry(&registry)),provider);
+        if let Some(cb)=cb{agent=agent.with_approval_callback(cb);}
+        async move{agent.run(vec![Message::user("synthetic skill review")],None).await.unwrap()}
+    };
+    let result=run(arguments.clone(),None).await;
+    assert!(tool_output(&result).contains("Approval required"));
+    assert!(manager.get_skill("ops/workflow").await.unwrap().unwrap().content.contains("old step"));
+    let result=run(arguments.clone(),Some(approved_scope("skill_manage",arguments.clone()))).await;
+    assert!(tool_output(&result).contains("Reviewed exact skill body patch applied"));
+    assert!(manager.get_skill("ops/workflow").await.unwrap().unwrap().content.contains("new step"));
+    // Stale revision remains refused even with a matching trusted grant.
+    let result=run(arguments.clone(),Some(approved_scope("skill_manage",arguments.clone()))).await;
+    assert!(tool_output(&result).contains("Reviewed patch refused"));
+    let viewed:Value=serde_json::from_str(&viewer.execute(json!({"name":"ops/workflow"})).await.unwrap()).unwrap();
+    let wrong=json!({"action":"patch","name":"ops/workflow","expected_revision":viewed["revision"],"old_string":"new step","new_string":"not allowed","file_path":"scripts/run.sh"});
+    let result=run(wrong.clone(),Some(approved_scope("skill_manage",wrong))).await;
+    assert!(tool_output(&result).contains("no supporting file"));
+    assert!(manager.get_skill("ops/workflow").await.unwrap().unwrap().content.contains("new step"));
+}

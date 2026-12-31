@@ -25,6 +25,15 @@ pub trait SkillStore: Send + Sync {
     /// Load a skill by name. Returns `None` if not found.
     async fn load(&self, name: &str) -> Result<Option<Skill>, SkillError>;
 
+    /// Exact revision view and atomic body compare-and-swap. Non-native
+    /// stores must implement the transaction or refuse; no unsafe fallback.
+    async fn load_with_revision(&self, name: &str) -> Result<Option<(Skill,Option<String>)>,SkillError> {
+        Ok(self.load(name).await?.map(|skill|(skill,None)))
+    }
+    async fn compare_patch(&self,_skill:&Skill,_revision:&str,_body:&str)->Result<(),SkillError>{
+        Err(SkillError::GuardViolation("Reviewed patch transaction unsupported".into()))
+    }
+
     /// List metadata for all stored skills.
     async fn list(&self) -> Result<Vec<SkillMeta>, SkillError>;
 
@@ -217,6 +226,50 @@ impl FileSkillStore {
         Ok(body)
     }
 
+    #[cfg(unix)]
+    fn reviewed_revision(&self, relative:&Path,raw:&[u8])->Result<String,SkillError>{
+        use sha2::{Digest,Sha256};
+        let mut hash=Sha256::new();
+        for bytes in [self.skills_dir.as_os_str().as_encoded_bytes(),relative.as_os_str().as_encoded_bytes(),raw] {
+            hash.update((bytes.len() as u64).to_be_bytes());
+            hash.update(bytes);
+        }
+        Ok(format!("sha256:{:x}",hash.finalize()))
+    }
+
+    fn reviewed_body_offset(raw:&str)->Result<usize,SkillError>{
+        // Keep the exact original YAML header, unknown metadata, and blank
+        // lines. LF-only frontmatter is the bounded reviewed patch contract.
+        if !raw.starts_with("---\n")||raw.contains('\r') {
+            return Err(SkillError::GuardViolation("Reviewed patch requires LF skill frontmatter".into()));
+        }
+        let close=raw[4..].find("\n---\n").ok_or_else(||SkillError::GuardViolation("Invalid skill frontmatter".into()))?+4;
+        let offset=close+5;
+        Ok(offset+raw[offset..].len()-raw[offset..].trim_start_matches('\n').len())
+    }
+
+    fn private_review_root(&self)->Result<(),SkillError>{
+        #[cfg(unix)] {
+            use std::os::unix::fs::MetadataExt;
+            if !self.skills_dir.is_absolute()||self.skills_dir.parent().is_none()
+                ||self.skills_dir.as_os_str()!=self.skills_dir.components().collect::<PathBuf>().as_os_str()
+                ||!self.skills_dir.components().all(|c|matches!(c,std::path::Component::RootDir|std::path::Component::Normal(_))) {
+                return Err(SkillError::GuardViolation("Invalid selected skill root".into()));
+            }
+            for ancestor in self.skills_dir.ancestors() {
+                let m=std::fs::symlink_metadata(ancestor)?;
+                if !m.is_dir()||m.file_type().is_symlink(){return Err(SkillError::GuardViolation("Unsafe skill root ancestor".into()));}
+            }
+            let meta=std::fs::symlink_metadata(&self.skills_dir)?;
+            if !meta.is_dir()||meta.uid()!=rustix::process::geteuid().as_raw()||meta.mode()&0o022!=0 {
+                return Err(SkillError::GuardViolation("Reviewed patch requires an owner-controlled skill root".into()));
+            }
+            Ok(())
+        }
+        #[cfg(not(unix))]
+        {Err(SkillError::GuardViolation("Reviewed skill patch unavailable on this platform".into()))}
+    }
+
     /// Write a `SKILL.md` file with frontmatter + content.
     fn render_skill_file(fm: &SkillFrontmatter, content: &str) -> String {
         let yaml = serde_yaml::to_string(fm).unwrap_or_default();
@@ -258,6 +311,19 @@ impl SkillStore for FileSkillStore {
     #[instrument(skip(self, skill), fields(name = %skill.name))]
     async fn save(&self, skill: &Skill) -> Result<(), SkillError> {
         let relative = self.skill_dir(&skill.name, skill.category.as_deref())?;
+        #[cfg(unix)]
+        {
+            match std::fs::symlink_metadata(&self.skills_dir) {
+                Ok(_) => {},
+                Err(e) if e.kind()==std::io::ErrorKind::NotFound => {
+                    nero_config::private_file::ensure_private_directory(&self.skills_dir)
+                        .map_err(|_|SkillError::GuardViolation("Private skill root unavailable or unsafe".into()))?;
+                }
+                Err(e)=>return Err(e.into()),
+            }
+            self.private_review_root()?;
+        }
+        #[cfg(not(unix))]
         fs::create_dir_all(&self.skills_dir).await?;
         let dir = self.skills_dir.join(&relative);
         #[cfg(not(unix))]
@@ -292,30 +358,12 @@ impl SkillStore for FileSkillStore {
         debug!("Writing skill file: {}", path.display());
         #[cfg(unix)]
         {
-            use rustix::fs::{openat, Mode, OFlags};
-            use std::io::Write;
-            use std::os::unix::fs::MetadataExt;
-            let owned_dir = self.open_relative_directory(&relative, true)?;
-            let fd = openat(
-                &owned_dir,
-                "SKILL.md",
-                OFlags::WRONLY
-                    | OFlags::CREATE
-                    | OFlags::NOFOLLOW
-                    | OFlags::CLOEXEC
-                    | OFlags::NONBLOCK,
-                Mode::RUSR | Mode::WUSR,
-            )
-            .map_err(|_| SkillError::GuardViolation("Unsafe skill file".into()))?;
-            let mut file = std::fs::File::from(fd);
-            let meta = file.metadata()?;
-            if !meta.is_file() || meta.nlink() != 1 {
-                return Err(SkillError::GuardViolation(
-                    "Unsafe skill file identity".into(),
-                ));
-            }
-            file.set_len(0)?;
-            file.write_all(content.as_bytes())?;
+            self.private_review_root()?;
+            // Co-operate with reviewed patch CAS on the same private lock.
+            // Existing unsafe files/directories are not chmod'd or truncated.
+            let _owned_dir = self.open_relative_directory(&relative, true)?;
+            nero_config::private_file::write_private_file(&path,content.as_bytes())
+                .map_err(|_|SkillError::GuardViolation("Private skill write unavailable or unsafe".into()))?;
         }
         #[cfg(not(unix))]
         {
@@ -344,6 +392,65 @@ impl SkillStore for FileSkillStore {
             category,
             description: fm.description,
         }))
+    }
+
+    async fn load_with_revision(&self,name:&str)->Result<Option<(Skill,Option<String>)>,SkillError>{
+        let Some(relative)=self.resolve_dir(name).await? else{return Ok(None);};
+        // Regular skill reads preserve existing behavior. A revision is issued
+        // only if the exact selected file satisfies the private patch boundary.
+        #[cfg(unix)] {
+            if self.private_review_root().is_ok() {
+                let path=self.skills_dir.join(&relative).join("SKILL.md");
+                if let Ok(Some(bytes))=nero_config::private_file::read_private_file(&path) {
+                    if bytes.len()<=crate::patch::MAX_SKILL_BYTES {
+                        let raw=std::str::from_utf8(&bytes).map_err(|_|SkillError::Parse("Invalid UTF-8 skill".into()))?;
+                        if let Ok(offset)=Self::reviewed_body_offset(raw) {
+                            let (fm,body)=Self::parse_skill_file(raw)?;
+                            let category=Self::resolved_category(&relative,&fm.name)?;
+                            if body==raw[offset..] {
+                                let revision=self.reviewed_revision(&relative,&bytes)?;
+                                return Ok(Some((Skill{name:fm.name,content:body,category,description:fm.description},Some(revision))));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(self.load(name).await?.map(|skill|(skill,None)))
+    }
+
+    async fn compare_patch(&self,skill:&Skill,revision:&str,body:&str)->Result<(),SkillError>{
+        self.private_review_root()?;
+        let relative=self.skill_dir(&skill.name,skill.category.as_deref())?;
+        let qualified=relative.to_str().ok_or_else(||SkillError::GuardViolation("Invalid skill identifier".into()))?;
+        if self.resolve_dir(qualified).await?.as_ref()!=Some(&relative) {
+            return Err(SkillError::GuardViolation("Reviewed skill identity changed".into()));
+        }
+        #[cfg(unix)] {
+            let path=self.skills_dir.join(&relative).join("SKILL.md");
+            nero_config::private_file::update_private_file(&path,|current|{
+                let fail=||std::io::Error::new(std::io::ErrorKind::InvalidData,"Reviewed skill changed or unsafe");
+                let bytes=current.ok_or_else(fail)?;
+                if bytes.len()>crate::patch::MAX_SKILL_BYTES||self.reviewed_revision(&relative,&bytes).map_err(|_|fail())?!=revision {
+                    return Err(fail());
+                }
+                let raw=std::str::from_utf8(&bytes).map_err(|_|fail())?;
+                let (fm,original)=Self::parse_skill_file(raw).map_err(|_|fail())?;
+                let category=Self::resolved_category(&relative,&fm.name).map_err(|_|fail())?;
+                if fm.name!=skill.name||category!=skill.category||fm.description!=skill.description||original!=skill.content {
+                    return Err(fail());
+                }
+                let offset=Self::reviewed_body_offset(raw).map_err(|_|fail())?;
+                if original!=raw[offset..]||offset+body.len()>crate::patch::MAX_SKILL_BYTES||body.starts_with('\n')||body.contains('\r')||body.contains('\0')||body.trim().is_empty(){return Err(fail());}
+                // Revision is full raw hash; preserve owner-authored YAML bytes
+                // (including legacy version metadata) and untouched body bytes.
+                let mut output=raw.as_bytes()[..offset].to_vec();output.extend_from_slice(body.as_bytes());
+                Ok((Some(output),()))
+            }).map_err(|_|SkillError::GuardViolation("Reviewed skill changed or private patch transaction unavailable".into()))?;
+            Ok(())
+        }
+        #[cfg(not(unix))]
+        {let _=(revision,body);Err(SkillError::GuardViolation("Reviewed skill patch unavailable on this platform".into()))}
     }
 
     #[instrument(skip(self))]
@@ -478,6 +585,30 @@ impl FileSkillStore {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reviewed_skill_patch_store_cas_refuses_stale_and_preserves_raw_metadata() {
+        let dir=tempdir().unwrap();
+        let root=dir.path().canonicalize().unwrap();
+        let store=FileSkillStore::new(root.clone());
+        let skill=Skill{name:"note".into(),content:"# Note\n- old".into(),category:Some("ops".into()),description:Some("Owner note".into())};
+        store.save(&skill).await.unwrap();
+        let file=root.join("ops/note/SKILL.md");
+        let raw=std::fs::read_to_string(&file).unwrap();
+        let custom=raw.replacen("name: note","name: note\ncustom: owner # preserve",1);
+        std::fs::write(&file,&custom).unwrap();
+        let (selected,rev)=store.load_with_revision("ops/note").await.unwrap().unwrap();
+        let rev=rev.unwrap();
+        // Another editor changes an unrelated byte after review; no overwrite.
+        let changed=custom.replace("# Note","# Owner edit");
+        std::fs::write(&file,&changed).unwrap();
+        assert!(store.compare_patch(&selected,&rev,"# Note\n- new").await.is_err());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(),changed);
+        let (selected,rev)=store.load_with_revision("ops/note").await.unwrap().unwrap();
+        store.compare_patch(&selected,&rev.unwrap(),"# Owner edit\n- new").await.unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(),changed.replace("- old","- new"));
+    }
 
     #[test]
     fn test_render_and_parse_frontmatter() {

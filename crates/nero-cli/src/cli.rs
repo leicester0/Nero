@@ -47,6 +47,8 @@ pub enum ProjectAction {
     Status { id: String },
     /// Read-only verification of an existing detached linked worker worktree.
     WorkerVerify { id: String, directory: std::path::PathBuf, commit: String },
+    /// Review a typed container plan; never launch, export or authorize execution.
+    ContainerPlan { project_id: String, id: String, revision: u64, image: String },
     /// List project planning tasks; no worker execution status is implied.
     TaskList { project_id: String },
     /// Propose a scoped plan for an existing verified detached worker worktree.

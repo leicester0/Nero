@@ -181,6 +181,18 @@ pub trait SkillProvider: Send + Sync {
     /// Get a skill by name.
     async fn get_skill(&self, name: &str) -> Result<Option<Skill>, AgentError>;
 
+    /// View a skill with an opaque, provider-issued exact revision for a
+    /// host-reviewed targeted patch. Providers without CAS support return no revision.
+    async fn get_skill_with_revision(&self, name: &str) -> Result<Option<(Skill, Option<String>)>, AgentError> {
+        Ok(self.get_skill(name).await?.map(|skill| (skill,None)))
+    }
+
+    /// Apply a unique targeted body edit only against the exact reviewed revision.
+    /// The default fails closed; never emulate CAS via get/update.
+    async fn patch_skill(&self, _name: &str, _expected_revision: &str, _old: &str, _new: &str) -> Result<Skill, AgentError> {
+        Err(AgentError::Config("Reviewed targeted skill patch unsupported by this provider".into()))
+    }
+
     /// List all skills with metadata.
     async fn list_skills(&self) -> Result<Vec<SkillMeta>, AgentError>;
 
