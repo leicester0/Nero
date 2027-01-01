@@ -3,7 +3,7 @@
 //! Actual managers retain exact phase/worker ownership and durable claims.
 use crate::HttpServerState;
 use std::sync::{Arc,atomic::{AtomicUsize,Ordering}};
-use axum::{http::StatusCode,response::{IntoResponse,Response}};
+use axum::{extract::{Request,State},http::{Method,StatusCode},middleware::Next,response::{IntoResponse,Response}};
 
 pub(crate) fn lock(state:&HttpServerState)->Result<std::sync::MutexGuard<'_,()>,Response>{
     state.native_mode_admission.lock().map_err(|_|conflict())
@@ -11,8 +11,9 @@ pub(crate) fn lock(state:&HttpServerState)->Result<std::sync::MutexGuard<'_,()>,
 pub(crate) fn conflict()->Response{
     (StatusCode::CONFLICT,"Finish or close the previous native Agent or UTC operation before changing modes.").into_response()
 }
-/// Actual listener-owned reservation for ordinary text or legacy dispatch.
-/// It covers the pre-claim interval and the awaited operation. Acquired
+/// Actual listener-owned reservation for ordinary/legacy dispatch or
+/// independent local mutation. Covers the pre-claim/parse/validation
+/// interval and the entire awaited operation. Acquired
 /// under the same short mode mutex as reviewed Agent/UTC starts; no mutex
 /// guard survives an await and abort drops the lease with the actual future.
 /// The existing durable claim remains the cross-process authority.
@@ -24,11 +25,28 @@ impl Drop for NonSkillDispatchLease{
     }
 }
 pub(crate) fn reserve_non_skill_dispatch(state:&HttpServerState)->Result<NonSkillDispatchLease,Response>{
-    let _admission=lock(state)?;
+    let admission=lock(state)?;
+    reserve_non_skill_while_locked(state,&admission)
+}
+/// An existing short synchronous mode-locked transition (e.g. reviewed
+/// model save) must not recursively acquire the same mutex.
+pub(crate) fn reserve_non_skill_while_locked(state:&HttpServerState,_admission:&std::sync::MutexGuard<'_,()>)->Result<NonSkillDispatchLease,Response>{
     if state.native_skill_receipts.blocked(){return Err(conflict());}
     state.native_non_skill_dispatch.fetch_update(Ordering::AcqRel,Ordering::Acquire,|n|n.checked_add(1))
         .map_err(|_|conflict())?;
     Ok(NonSkillDispatchLease(state.native_non_skill_dispatch.clone()))
+}
+/// Actual dashboard ingress guard. Every state-mutating method is
+/// reserved before handler/body extraction and held through completion;
+/// keep ordinary read-only GET/HEAD/OPTIONS (including health/list via
+/// other routers) independent. POST metadata actions also reserve to
+/// avoid accidentally widening authority when a handler evolves.
+pub(crate) async fn dashboard_mutation_gate(State(state):State<HttpServerState>,req:Request,next:Next)->Response{
+    if req.method()==Method::GET||req.method()==Method::HEAD||req.method()==Method::OPTIONS{
+        return next.run(req).await;
+    }
+    let _mutation=match reserve_non_skill_dispatch(&state){Ok(lease)=>lease,Err(response)=>return response};
+    next.run(req).await
 }
 pub(crate) fn non_skill_dispatch_idle(state:&HttpServerState)->bool{
     state.native_non_skill_dispatch.load(Ordering::Acquire)==0
@@ -177,6 +195,53 @@ mod tests{
         assert_eq!(endpoint.calls.load(Ordering::SeqCst),2);
         assert!(no_durable_claims(&state));server.abort();
     }
+    #[tokio::test(flavor="multi_thread",worker_threads=2)]
+    async fn held_listener_mutation_actual_dashboard_pre_body_reservation_commit_or_abort(){
+        use axum::body::Bytes;
+        use std::convert::Infallible;
+        let (_temp,state,_endpoint)=fixture().await;
+        let config=state.nero_home.join("config.yaml");
+        nero_config::private_file::write_private_file(&config,b"model: original-fixture\n").unwrap();
+        let app=crate::router(state.clone());
+        for abort in [true,false]{
+            let started=Arc::new(Notify::new());
+            let release=Arc::new(Semaphore::new(0));
+            let announced=started.clone();
+            let unpause=release.clone();
+            let body=Body::from_stream(futures::stream::once(async move{
+                // The actual dashboard handler waits for the remaining
+                // body; no config mutation or claim has happened yet.
+                announced.notify_one();
+                unpause.acquire().await.unwrap().forget();
+                Ok::<_,Infallible>(Bytes::from_static(br#"{"yaml_text":"model: updated-fixture\n"}"#))
+            }));
+            let service=app.clone();
+            let worker=tokio::spawn(async move{
+                service.oneshot(Request::builder().method("PUT").uri("/api/config/raw")
+                    .header("content-type","application/json").body(body).unwrap()).await.unwrap()
+            });
+            tokio::time::timeout(Duration::from_secs(3),started.notified()).await.unwrap();
+            assert_preclaim_blocked(&state);
+            assert_eq!(std::fs::read(&config).unwrap(),b"model: original-fixture\n");
+            // Read-only health/status/list do not acquire a mutation lease
+            // or wait for this paused ingress.
+            for path in ["/health","/v1/sessions","/api/sessions"]{
+                let response=tokio::time::timeout(Duration::from_secs(3),app.clone().oneshot(Request::builder().uri(path)
+                    .body(Body::empty()).unwrap())).await.unwrap().unwrap();
+                assert_eq!(response.status(),StatusCode::OK);
+            }
+            if abort{
+                worker.abort();assert!(worker.await.err().unwrap().is_cancelled());
+                assert_eq!(std::fs::read(&config).unwrap(),b"model: original-fixture\n");
+            }else{
+                release.add_permits(1);
+                assert_eq!(worker.await.unwrap().status(),StatusCode::OK);
+                assert_eq!(std::fs::read(&config).unwrap(),b"model: updated-fixture\n");
+            }
+            await_idle(&state).await;
+        }
+    }
+
     #[tokio::test(flavor="multi_thread",worker_threads=2)]
     async fn non_skill_dispatch_actual_native_text_finishes_or_cancels_under_lease(){
         use axum::{Json,extract::State,routing::post};

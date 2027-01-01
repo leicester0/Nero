@@ -139,6 +139,7 @@ async fn forward(State(state):State<HttpServerState>,Path(session):Path<String>,
 async fn cancel(State(state):State<HttpServerState>,Path(session):Path<String>,Form(form):Form<StartForm>)->Response{
     let(manager,context)=match parts(&state){Ok(parts)=>parts,Err(r)=>return r};
     if !valid_session_id(&session)||!token_ok(&form.start_id){return invalid();}
+    let _admission=match crate::native_mode_admission::lock(&state){Ok(guard)=>guard,Err(response)=>return response};
     if !manager.cancel_reply(context,&session,&form.start_id){return (StatusCode::CONFLICT,"UTC reply pilot cancellation was not accepted.").into_response();}
     Redirect::to(&format!("/native/chat/{session}")).into_response()
 }

@@ -270,6 +270,7 @@ async fn create_chat(
     State(state): State<HttpServerState>,
     Form(form): Form<NewChat>,
 ) -> Result<Redirect, StatusCode> {
+    let _mutation=crate::native_mode_admission::reserve_non_skill_dispatch(&state).map_err(|_|StatusCode::CONFLICT)?;
     crate::native_reviewed_agent_web::leave_view(&state);
     crate::native_utc_web::leave_view(&state);
     clear_panels(&state);
@@ -571,6 +572,7 @@ async fn chat_skill_description(State(state):State<HttpServerState>,Path(id):Pat
 #[serde(deny_unknown_fields)]
 struct RenameForm{rename_ticket:String,title:String,tabs:Option<String>,active:Option<i64>}
 async fn rename_chat(State(state):State<HttpServerState>,Path(session):Path<String>,Form(form):Form<RenameForm>)->Response{
+    let _mutation=match crate::native_mode_admission::reserve_non_skill_dispatch(&state){Ok(lease)=>lease,Err(response)=>return response};
     clear_files(&state);clear_tasks(&state);clear_skill(&state);
     if !view::valid_session_id(&session){clear_panels(&state);return (StatusCode::BAD_REQUEST,"Rename scope not accepted.").into_response();}
     if !crate::native_reviewed_agent_web::ordinary_allowed(&state){return (StatusCode::CONFLICT,"Exit Agent mode before renaming.").into_response();}
@@ -686,6 +688,14 @@ async fn decide_approval(
         "deny" => ReviewDecision::Deny,
         _ => return (StatusCode::BAD_REQUEST, "Review decision was not accepted.").into_response(),
     };
+    // Legacy generic approval cannot authorize a retained skill operation.
+    // Exact denial remains possible and is serialized with mode admission.
+    let _approve_lease=if decision==ReviewDecision::Approve{
+        match crate::native_mode_admission::reserve_non_skill_dispatch(&state){Ok(lease)=>Some(lease),Err(response)=>return response}
+    }else{None};
+    let _deny_admission=if decision==ReviewDecision::Deny{
+        match crate::native_mode_admission::lock(&state){Ok(guard)=>Some(guard),Err(response)=>return response}
+    }else{None};
     if !state
         .native_approvals
         .decide(&state.nero_home, &session_id, &form.review_id, decision)

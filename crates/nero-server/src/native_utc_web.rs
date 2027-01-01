@@ -151,6 +151,7 @@ async fn decide(State(state): State<HttpServerState>, Path(session): Path<String
 async fn cancel(State(state): State<HttpServerState>, Path(session): Path<String>, Form(form): Form<StartForm>) -> Response {
     let (manager, context) = match parts(&state) { Ok(parts) => parts, Err(response) => return response };
     if !valid_session_id(&session) || !token_ok(&form.start_id) { return invalid(); }
+    let _admission=match crate::native_mode_admission::lock(&state){Ok(guard)=>guard,Err(response)=>return response};
     if !manager.cancel(context, &session, &form.start_id) {
         return (StatusCode::CONFLICT, "UTC pilot cancellation was not accepted.").into_response();
     }

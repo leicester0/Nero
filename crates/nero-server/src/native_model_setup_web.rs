@@ -182,6 +182,7 @@ async fn review_picker(State(state):State<HttpServerState>,Path(session):Path<St
     let selection_expiry=pending.selection.expires();
     let reviewed=match local_model_setup::review_configured_route(&state.nero_home,pending.selection,&form.configured_route){Ok(r)=>r,Err(err)=>return error(err)};
     if !picker_admitted(&state,&session,&snapshot,agent_ticket.as_deref())||!pending.selected.current(&state,&pending.scope.db){return conflict();}
+    let _review=match crate::native_mode_admission::reserve_non_skill_while_locked(&state,&_admission){Ok(lease)=>lease,Err(response)=>return response};
     // Retire only the now-verified idle selected composer, never an active
     // worker. Opening Settings in a new tab leaves the textarea DOM alone.
     crate::native_reviewed_agent_web::leave_view(&state);
@@ -211,11 +212,15 @@ async fn review_picker(State(state):State<HttpServerState>,Path(session):Path<St
 }
 async fn page(State(state):State<HttpServerState>)->Response{
     if !available(&state){return absent();}
+    let _admission=match crate::native_mode_admission::lock(&state){Ok(guard)=>guard,Err(response)=>return response};
     // Dedicated view navigation clears old independent review state, but
     // does not authorize another model request or terminate the local server.
     crate::native_reviewed_agent_web::leave_view(&state);
     crate::native_utc_web::leave_view(&state);
     native_web::clear_panels(&state);
+    if state.native_skill_receipts.blocked(){
+        return frame(&state,r#"<section class="card"><h2>Model settings unavailable</h2><p>Acknowledge the pending skill operation in its original private profile before changing or reloading model settings.</p><p><a href="/native">Return to conversations</a></p></section>"#);
+    }
     let Some(scope)=Scope::current(&state)else{return conflict();};
     let id=uuid::Uuid::new_v4().to_string();
     let mut content=format!(
@@ -253,6 +258,7 @@ fn write_conversation_settings(content:&mut String,id:&str,saved_label:&str,elig
 struct ConversationReviewForm{conversation_intent:String,conversation_choice:String}
 async fn review_conversation(State(state):State<HttpServerState>,Form(form):Form<ConversationReviewForm>)->Response{
     if !available(&state){return absent();}
+    let _review=match crate::native_mode_admission::reserve_non_skill_dispatch(&state){Ok(lease)=>lease,Err(response)=>return response};
     if !token_ok(&form.conversation_intent){return conflict();}
     let choice=match form.conversation_choice.as_str(){"agent_default"=>ConversationChoice::AgentDefault,"chat_only"=>ConversationChoice::ChatOnly,_=>return conflict()};
     let Ok(mut flow)=state.native_model_setup.lock()else{return conflict();};
@@ -270,6 +276,7 @@ async fn review_conversation(State(state):State<HttpServerState>,Form(form):Form
 struct ReviewForm{model_intent:String,model_name:String,port:String}
 async fn review(State(state):State<HttpServerState>,Form(form):Form<ReviewForm>)->Response{
     if !available(&state){return absent();}
+    let _review=match crate::native_mode_admission::reserve_non_skill_dispatch(&state){Ok(lease)=>lease,Err(response)=>return response};
     if !token_ok(&form.model_intent){return conflict();}
     let Ok(mut flow)=state.native_model_setup.lock()else{return conflict();};
     if !flow.accepts(&form.model_intent,&state,false){return conflict();}
@@ -296,6 +303,7 @@ async fn review(State(state):State<HttpServerState>,Form(form):Form<ReviewForm>)
 struct AgentReviewForm{agent_intent:String,agent_action:String}
 async fn review_agent(State(state):State<HttpServerState>,Form(form):Form<AgentReviewForm>)->Response{
     if !available(&state){return absent();}
+    let _review=match crate::native_mode_admission::reserve_non_skill_dispatch(&state){Ok(lease)=>lease,Err(response)=>return response};
     if !matches!(local_model_setup::conversation_mode_status(&state.nero_home),Some(ConversationMode::LegacyChatOnly|ConversationMode::OnDemand)){return conflict();}
     if !token_ok(&form.agent_intent){return conflict();}
     let enabled=match form.agent_action.as_str(){"enable"=>true,"disable"=>false,_=>return conflict()};
@@ -319,6 +327,7 @@ async fn review_agent(State(state):State<HttpServerState>,Form(form):Form<AgentR
 struct HistoryReviewForm{history_intent:String,history_action:String}
 async fn review_history(State(state):State<HttpServerState>,Form(form):Form<HistoryReviewForm>)->Response{
     if !available(&state){return absent();}
+    let _review=match crate::native_mode_admission::reserve_non_skill_dispatch(&state){Ok(lease)=>lease,Err(response)=>return response};
     if !token_ok(&form.history_intent){return conflict();}
     let enabled=match form.history_action.as_str(){"enable"=>true,"disable"=>false,_=>return conflict()};
     let Ok(mut flow)=state.native_model_setup.lock()else{return conflict();};

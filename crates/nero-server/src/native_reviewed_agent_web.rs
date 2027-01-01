@@ -459,7 +459,8 @@ async fn scoped_tool_decision(State(state):State<HttpServerState>,Path(session):
     let decision=match form.decision.as_str(){"approve_scoped_content"=>ReviewDecision::Approve,"deny_scoped_content"=>ReviewDecision::Deny,_=>return conflict()};
     let Ok(href)=native_web::reviewed_agent_href(&state,&session,form.tabs,form.active)else{return conflict();};
     let _admission=match crate::native_mode_admission::lock(&state){Ok(guard)=>guard,Err(response)=>return response};
-    if !crate::native_mode_admission::utc_idle(&state)||crate::native_model_setup_web::restart_required(&state){return crate::native_mode_admission::conflict();}
+    if !crate::native_mode_admission::utc_idle(&state)||crate::native_model_setup_web::restart_required(&state)
+        ||decision==ReviewDecision::Approve&&state.native_skill_receipts.blocked(){return crate::native_mode_admission::conflict();}
     let Ok(mut slot)=state.native_reviewed_agent.lock()else{return conflict();};
     if slot.as_mut().is_some_and(|agent|agent.decide_scoped_tool(&session,&form.agent_id,&form.review_id,decision)){
         Redirect::to(&href).into_response()
@@ -471,7 +472,8 @@ async fn scoped_memory_write_decision(State(state):State<HttpServerState>,Path(s
     let decision=match form.decision.as_str(){"approve_memory_add"=>ReviewDecision::Approve,"deny_memory_add"=>ReviewDecision::Deny,_=>return conflict()};
     let Ok(href)=native_web::reviewed_agent_href(&state,&session,form.tabs,form.active)else{return conflict();};
     let _admission=match crate::native_mode_admission::lock(&state){Ok(guard)=>guard,Err(response)=>return response};
-    if !crate::native_mode_admission::utc_idle(&state)||crate::native_model_setup_web::restart_required(&state){return crate::native_mode_admission::conflict();}
+    if !crate::native_mode_admission::utc_idle(&state)||crate::native_model_setup_web::restart_required(&state)
+        ||decision==ReviewDecision::Approve&&state.native_skill_receipts.blocked(){return crate::native_mode_admission::conflict();}
     let Ok(mut slot)=state.native_reviewed_agent.lock()else{return conflict();};
     if slot.as_mut().is_some_and(|agent|agent.decide_scoped_memory_write(&session,&form.agent_id,&form.review_id,decision)){Redirect::to(&href).into_response()}else{conflict()}
 }
@@ -481,6 +483,7 @@ struct ReceiptAckForm{receipt_id:String,tabs:Option<String>,active:Option<i64>}
 async fn memory_receipt_ack(State(state):State<HttpServerState>,Path(session):Path<String>,Form(form):Form<ReceiptAckForm>)->Response{
     if !uuid_ok(&form.receipt_id){return conflict();}
     let Ok(href)=native_web::reviewed_agent_href(&state,&session,form.tabs,form.active)else{return conflict();};
+    let _admission=match crate::native_mode_admission::lock(&state){Ok(guard)=>guard,Err(response)=>return response};
     let Ok(mut slot)=state.native_reviewed_agent.lock()else{return conflict();};
     if slot.as_mut().is_some_and(|agent|agent.acknowledge_memory_receipt(&form.receipt_id)){Redirect::to(&href).into_response()}else{conflict()}
 }
@@ -490,7 +493,8 @@ async fn decide(State(state):State<HttpServerState>,Path(session):Path<String>,F
     let decision=match form.decision.as_str(){"approve_project_counts"=>ReviewDecision::Approve,"deny"=>ReviewDecision::Deny,_=>return conflict()};
     let Ok(href)=native_web::reviewed_agent_href(&state,&session,form.tabs,form.active)else{return conflict();};
     let _admission=match crate::native_mode_admission::lock(&state){Ok(guard)=>guard,Err(response)=>return response};
-    if !crate::native_mode_admission::utc_idle(&state)||crate::native_model_setup_web::restart_required(&state){return crate::native_mode_admission::conflict();}
+    if !crate::native_mode_admission::utc_idle(&state)||crate::native_model_setup_web::restart_required(&state)
+        ||decision==ReviewDecision::Approve&&state.native_skill_receipts.blocked(){return crate::native_mode_admission::conflict();}
     let Ok(mut slot)=state.native_reviewed_agent.lock()else{return conflict();};
     if slot.as_mut().is_some_and(|agent|agent.decide(&session,&form.agent_id,&form.review_id,decision)){
         Redirect::to(&href).into_response()
@@ -499,6 +503,7 @@ async fn decide(State(state):State<HttpServerState>,Path(session):Path<String>,F
 async fn exit(State(state):State<HttpServerState>,Path(session):Path<String>,Form(form):Form<ExitForm>)->Response{
     if !uuid_ok(&form.agent_id){return conflict();}
     let Ok(href)=native_web::reviewed_agent_href(&state,&session,form.tabs,form.active)else{return conflict();};
+    let _admission=match crate::native_mode_admission::lock(&state){Ok(guard)=>guard,Err(response)=>return response};
     let Ok(mut slot)=state.native_reviewed_agent.lock()else{return conflict();};
     if slot.as_mut().is_some_and(|agent|agent.cancel(&session,&form.agent_id)){
         Redirect::to(&href).into_response()

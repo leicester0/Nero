@@ -465,7 +465,7 @@ fn router_with_security(
         .route("/v1/ws/{session_id}", get(ws_upgrade))
         .route("/v1/ws-stream/{session_id}", get(ws_stream_upgrade))
         // Dashboard management API
-        .merge(dashboard::router())
+        .merge(dashboard::router().route_layer(middleware::from_fn_with_state(state.clone(),native_mode_admission::dashboard_mutation_gate)))
         .merge(native_web::router())
         .nest_service("/dashboard-plugins", ServeDir::new(plugin_dir))
         .with_state(state);
@@ -674,6 +674,7 @@ async fn create_session(
     State(state): State<HttpServerState>,
     Json(req): Json<CreateSessionRequest>,
 ) -> Result<Json<SessionSummary>,HttpError> {
+    let _mutation=reserve_session_mutation(&state)?;
     let session_id=uuid::Uuid::new_v4().to_string();
     let title=if req.title.trim().is_empty(){"New chat".to_owned()}else{req.title.trim().to_owned()};
     let now=session_scope::create_http_session(&state.nero_home,&session_id,&title,state.config.model.as_deref())?;
@@ -685,6 +686,7 @@ async fn rename_session(
     State(state): State<HttpServerState>,
     Json(req): Json<RenameSessionRequest>,
 ) -> Result<Json<serde_json::Value>,HttpError> {
+    let _mutation=reserve_session_mutation(&state)?;
     session_scope::rename_http_session(&state.nero_home,&session_id,&req.title)?;
     Ok(Json(serde_json::json!({"ok":true})))
 }
@@ -693,6 +695,7 @@ async fn delete_session(
     Path(session_id): Path<String>,
     State(state): State<HttpServerState>,
 ) -> Result<Json<serde_json::Value>,HttpError> {
+    let _mutation=reserve_session_mutation(&state)?;
     session_scope::delete_http_session(&state.nero_home,&session_id)?;
     Ok(Json(serde_json::json!({"ok":true})))
 }
@@ -739,6 +742,11 @@ fn reserve_legacy_dispatch(state:&HttpServerState)->Result<native_mode_admission
     Ok(lease)
 }
 
+fn reserve_session_mutation(state:&HttpServerState)->Result<native_mode_admission::NonSkillDispatchLease,HttpError>{
+    native_mode_admission::reserve_non_skill_dispatch(state).map_err(|_|HttpError{
+        status:StatusCode::CONFLICT,message:"Session mutation not admitted while a native skill operation is pending.".into(),
+    })
+}
 fn scoped_agent_error(error:AgentError)->HttpError{
     let conflict=matches!(error,AgentError::Io(ref text) if text==&ScopeError::Conflict.to_string());
     HttpError{status:if conflict {StatusCode::CONFLICT}else{StatusCode::INTERNAL_SERVER_ERROR},

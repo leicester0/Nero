@@ -2914,6 +2914,132 @@ Review the supplied diff. Distinguish observed findings from unrun tests.";
         }
     }
 
+    #[tokio::test(flavor="multi_thread",worker_threads=2)]
+    async fn held_listener_mutation_actual_routes_refuse_active_and_joined_skill_inbox(){
+        use crate::reviewed_agent_ui::ReviewedAgentUi;
+        use axum::{body::Body,extract::ConnectInfo,http::{Request,StatusCode}};
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+        fn request(method:&str,path:&str,body:&str,native:bool)->Request<Body>{
+            let mut req=Request::builder().method(method).uri(path);
+            if native{
+                req=req.header("Host","127.0.0.1:8080").header("Origin","http://127.0.0.1:8080")
+                    .header("content-type","application/x-www-form-urlencoded")
+                    .extension(ConnectInfo("127.0.0.1:54321".parse::<std::net::SocketAddr>().unwrap()));
+            }else{req=req.header("content-type","application/json");}
+            req.body(Body::from(body.to_owned())).unwrap()
+        }
+        async fn call(app:&Router,method:&str,path:&str,body:&str,native:bool)->(StatusCode,String){
+            let res=app.clone().oneshot(request(method,path,body,native)).await.unwrap();
+            let status=res.status();let body=res.into_body().collect().await.unwrap().to_bytes();
+            (status,String::from_utf8(body.to_vec()).unwrap_or_default())
+        }
+        fn token(html:&str,field:&str)->String{
+            let marker=format!("name=\"{field}\" value=\"");
+            html.split_once(&marker).expect("review token").1.split('"').next().unwrap().into()
+        }
+        let f=Fixture::new().await;prepare_scoped_fixture(&f);enable_default(&f.home);
+        let path=f.home.join("config.yaml");
+        let mut loaded:GatewayConfig=serde_yaml::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        loaded.home_dir=Some(f.home.to_string_lossy().into());
+        nero_config::private_file::write_private_file(&path,serde_yaml::to_string(&loaded).unwrap().as_bytes()).unwrap();
+        let state=crate::HttpServerState::build_for_listener(loaded).await.unwrap();
+        let app=crate::router(state.clone());
+        let before=std::fs::read(&path).unwrap();
+        let skill_path=f.home.join("skills/review/advisory/SKILL.md");
+        let old_skill=std::fs::read(&skill_path).unwrap();
+        let old_env=std::fs::read(f.home.join(".env")).ok();
+        let (_,html)=call(&app,"GET","/native/settings/model","",true).await;
+        let intent=token(&html,"model_intent");
+        let review_body=format!("model_intent={intent}&model_name=qwen3.5%3A0.8b&port=11434");
+        let (status,html)=call(&app,"POST","/native/settings/model/review",&review_body,true).await;
+        assert_eq!(status,StatusCode::OK,"setup review must be real");
+        let save=token(&html,"model_save_token");
+        let save_body=format!("model_save_token={save}");
+        // Held test-only controller construction. No active create route.
+        let mut ui=ReviewedAgentUi::for_listener_with_skill_receipts(f.home.clone(),&state.config,state.native_skill_receipts.clone()).unwrap();
+        let scope=held_ui_skill_scope(&mut ui,&f,"Skill create fixture",true);
+        assert!(ui.decide_skill_create_scope("owned",&scope.id,ReviewDecision::Approve));
+        let _pending=held_ui_skill_proposal(&mut ui,&scope.id).await;assert_eq!(f.calls(),1);
+        *state.native_reviewed_agent.lock().unwrap()=Some(ui);
+        let fake_uuid=uuid::Uuid::new_v4().to_string();
+        let rename=format!("rename_ticket={fake_uuid}&title=Changed");
+        let approval=format!("review_id={fake_uuid}&decision=approve");
+        let count_sessions=||{
+            let (conn,_)=open_existing_http_db(&f.home,false).unwrap();
+            conn.query_row("SELECT COUNT(*) FROM sessions",[],|r|r.get::<_,i64>(0)).unwrap()
+        };
+        let count_before=count_sessions();
+        for joined in [false,true]{
+            assert!(state.native_skill_receipts.blocked());
+            for (method,route,body,native) in [
+                ("PUT","/api/config",r#"{"config":{"model":"blocked-fixture"}}"#,false),
+                ("PUT","/api/config/raw",r#"{"yaml_text":"model: blocked-fixture"}"#,false),
+                ("PUT","/api/env",r#"{"key":"NERO_MUTATION_GATE_SYNTHETIC","value":"fixture"}"#,false),
+                ("DELETE","/api/env",r#"{"key":"NERO_MUTATION_GATE_SYNTHETIC"}"#,false),
+                ("PUT","/api/skills/toggle",r#"{"name":"review/advisory","enabled":false}"#,false),
+                ("DELETE","/api/sessions/other","",false),
+                ("POST","/api/cron/jobs",r#"{"name":"fixture","prompt":"fixture","schedule":"0 0 * * *"}"#,false),
+                ("DELETE","/api/cron/jobs/fixture","",false),
+                ("POST","/api/cron/jobs/fixture/pause","",false),
+                ("POST","/api/cron/jobs/fixture/resume","",false),
+                ("POST","/api/cron/jobs/fixture/trigger","",false),
+                ("PUT","/api/dashboard/plugins",r#"{"plugins":[]}"#,false),
+                ("POST","/api/dashboard/plugins/rescan","",false),
+                ("PUT","/api/dashboard/theme",r#"{"name":"default"}"#,false),
+                ("POST","/api/providers/oauth/fixture/start","",false),
+                ("DELETE","/api/providers/oauth/fixture","",false),
+                ("POST","/v1/sessions",r#"{"title":"New fixture"}"#,false),
+                ("POST","/v1/sessions/other",r#"{"title":"Change fixture"}"#,false),
+                ("DELETE","/v1/sessions/other","",false),
+                ("POST","/native/chat/new","title=New+fixture",true),
+                ("POST","/native/chat/other/rename",rename.as_str(),true),
+                ("POST","/native/chat/other/approval",approval.as_str(),true),
+                ("POST","/native/settings/model/review",review_body.as_str(),true),
+                ("POST","/native/settings/model/save",save_body.as_str(),true),
+            ]{
+                let (status,_)=call(&app,method,route,body,native).await;
+                assert_eq!(status,StatusCode::CONFLICT,"blocked mutation {method} {route}");
+            }
+            for route in ["/health","/v1/sessions","/api/sessions","/api/config/defaults","/api/skills"]{
+                assert_eq!(call(&app,"GET",route,"",false).await.0,StatusCode::OK,"read-only {route}");
+            }
+            assert_eq!(std::fs::read(&path).unwrap(),before);
+            assert_eq!(std::fs::read(&skill_path).unwrap(),old_skill);
+            assert_eq!(std::fs::read(f.home.join(".env")).ok(),old_env);
+            assert_eq!(count_sessions(),count_before);
+            let other=snapshot_http_session(&f.home,"other").unwrap();
+            assert_eq!(other.title.as_deref(),Some("Other"));
+            assert!(!f.home.join("skills").join(CREATE_NAME).exists());
+            assert!(crate::native_mode_admission::non_skill_dispatch_idle(&state));
+            assert_eq!(f.calls(),1);
+            if !joined{
+                // Actual existing cancellation route is permitted under
+                // the reservation. The receipt must still block ingress
+                // after the durable session claim has gone away.
+                let exit=format!("agent_id={}",scope.id);
+                assert_eq!(call(&app,"POST","/native/chat/owned/agent/exit",&exit,true).await.0,StatusCode::SEE_OTHER);
+                let deadline=Instant::now()+Duration::from_secs(7);
+                loop{
+                    let receipt=state.native_reviewed_agent.lock().unwrap().as_mut().unwrap().skill_receipt();
+                    if let Some(receipt)=receipt{
+                        assert!(receipt.publication==SkillTerminalPublication::NotPublished&&!receipt.chat_saved);break;
+                    }
+                    assert!(Instant::now()<deadline,"joined receipt");tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                let (conn,_)=open_existing_http_db(&f.home,false).unwrap();
+                assert_eq!(conn.query_row("SELECT COUNT(*) FROM nero_native_turn_claims",[],|r|r.get::<_,i64>(0)).unwrap(),0);
+            }
+        }
+        let receipt=state.native_skill_receipts.projection(&f.home).unwrap();
+        assert!(state.native_skill_receipts.acknowledge(&f.home,&receipt.id));
+        assert!(!state.native_skill_receipts.blocked());
+        assert_eq!(call(&app,"POST","/v1/sessions/other",r#"{"title":"After acknowledgement"}"#,false).await.0,StatusCode::OK);
+        assert_eq!(snapshot_http_session(&f.home,"other").unwrap().title.as_deref(),Some("After acknowledgement"));
+        assert_eq!(call(&app,"POST","/native/chat/new","title=After+acknowledgement",true).await.0,StatusCode::SEE_OTHER);
+        assert_eq!(count_sessions(),count_before+1);assert_eq!(f.calls(),1);
+    }
+
     const WRITE_ENTRY:&str="Use verified owner access evidence in future.";
     async fn memory_write_review(host:&NativeReviewedAgentHost,id:&str)->ScopedMemoryWriteReview{
         let until=Instant::now()+Duration::from_secs(7);
