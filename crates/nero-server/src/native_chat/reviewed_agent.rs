@@ -9,7 +9,8 @@ use nero_agent::{
     approval_broker::{ApprovalBroker, ApprovalReview, ReviewDecision},
     host_reviewed_agent::{ReviewedProjectAgent, SelectedSkillReview, ApprovedSkillContext,
         ProjectContextReview, ApprovedProjectContext, ReviewedSkillCompletion, ReviewedProjectContextCompletion,
-        MemoryContextReview, ApprovedMemoryContext, ReviewedMemoryContextCompletion},
+        MemoryContextReview, ApprovedMemoryContext, ReviewedMemoryContextCompletion,
+        HistoryReview, ApprovedHistory, ReviewedHistoryCompletion},
     session_scope::{append_claimed_http_agent_result_with_receipt,CommittedHttpAgentResult},
     InterruptController,
 };
@@ -292,24 +293,37 @@ pub struct ReviewedMemoryContextIntent {
     pub route: String,
     pub destination: String,
 }
+/// Literal owner-reviewed prior visible conversation. May contain echoes
+/// of previously approved private content. Never log or expose cross-session.
+pub struct ReviewedHistoryIntent {
+    pub id:String,
+    pub revision:[u8;32],
+    pub history:Vec<Message>,
+    pub question:String,
+    pub route:String,
+    pub destination:String,
+}
 enum IntentAttachment {
     Skill(SkillIntent),
     Project(ProjectContextReview),
     Memory(MemoryContextReview),
+    History(HistoryReview),
 }
 enum ApprovedAttachment {
     Skill(ApprovedSkillContext),
     Project(ApprovedProjectContext),
     Memory(ApprovedMemoryContext),
+    History(ApprovedHistory),
 }
 enum TurnCompletion {
     Skill(ReviewedSkillCompletion),
     Project(ReviewedProjectContextCompletion),
     Memory(ReviewedMemoryContextCompletion),
+    History(ReviewedHistoryCompletion),
 }
 impl TurnCompletion {
     fn still_current(&self) -> bool {
-        match self {Self::Skill(c)=>c.still_current(),Self::Project(c)=>c.still_current(),Self::Memory(c)=>c.still_current()}
+        match self {Self::Skill(c)=>c.still_current(),Self::Project(c)=>c.still_current(),Self::Memory(c)=>c.still_current(),Self::History(c)=>c.still_current()}
     }
 }
 struct Intent {
@@ -536,6 +550,46 @@ impl NativeReviewedAgentHost {
         let grant=review.approve().map_err(|_|ChatFailure::conflict())?;
         self.start_intent(&mut state,intent,question,Some(ApprovedAttachment::Memory(grant)))
     }
+    /// Prepare exact prior visible pair replay. Nothing sent until a separate
+    /// owner decision. Existing historyless starts do not enable replay.
+    pub fn issue_history(&self,session:&str,question:String)->Result<ReviewedHistoryIntent,ChatFailure>{
+        if !valid_text(&question,MAX_PROMPT_BYTES){return Err(ChatFailure::bad("Enter a bounded non-empty question."));}
+        self.context.stamp()?;
+        let review=HistoryReview::prepare(self.context.home.clone(),session.into(),question)
+            .map_err(|_|ChatFailure::unavailable())?;
+        let mut projection=ReviewedHistoryIntent{
+            id:String::new(),revision:review.revision(),history:review.history().to_vec(),
+            question:review.question().into(),route:review.route().into(),destination:review.destination().into(),
+        };
+        let issued=self.issue_inner(session,Some(IntentAttachment::History(review)))?;
+        projection.id=issued.id;
+        if !self.history_intent_current(session,&projection.id,None){
+            self.cancel(session,&projection.id);return Err(ChatFailure::conflict());
+        }
+        Ok(projection)
+    }
+    pub fn history_intent_current(&self,session:&str,id:&str,snapshot:Option<&HttpSessionSnapshot>)->bool{
+        if self.context.stamp().is_err(){return false;}
+        let Ok(state)=self.state.lock()else{return false;};
+        if state.closed||state.active.is_some(){return false;}
+        let Some(intent)=state.intent.as_ref().filter(|i|i.session==session&&i.id==id&&i.expires>Instant::now())else{return false;};
+        let Some(IntentAttachment::History(review))=intent.attachment.as_ref()else{return false;};
+        let matched=|s:&HttpSessionSnapshot|s.identity==intent.identity&&s.revision==intent.revision;
+        if review.revision()!=intent.revision||snapshot.is_some_and(|s|!matched(s)){return false;}
+        review.still_current()&&snapshot_http_session(&self.context.home,session).is_ok_and(|s|matched(&s))
+            &&self.context.stamp().is_ok()&&intent.expires>Instant::now()
+    }
+    pub fn decide_history(&self,session:&str,id:&str,decision:ReviewDecision)->Result<(),ChatFailure>{
+        self.context.stamp()?;
+        let mut state=self.state.lock().map_err(|_|ChatFailure::unavailable())?;
+        let mut intent=Self::take_intent(&mut state,session,id)?;
+        let Some(IntentAttachment::History(review))=intent.attachment.take()else{return Err(ChatFailure::conflict());};
+        if decision==ReviewDecision::Deny{return Ok(());}
+        if review.revision()!=intent.revision{return Err(ChatFailure::conflict());}
+        let question=review.question().to_owned();
+        let grant=review.approve().map_err(|_|ChatFailure::conflict())?;
+        self.start_intent(&mut state,intent,question,Some(ApprovedAttachment::History(grant)))
+    }
     fn issue_inner(&self, session: &str, attachment: Option<IntentAttachment>) -> Result<ReviewedIntent, ChatFailure> {
         self.context.stamp()?;
         let config = local_provider_config(&self.context.config)?;
@@ -689,6 +743,8 @@ impl NativeReviewedAgentHost {
                             .await.map(|(result, completion)| (result, Some(TurnCompletion::Project(completion)))),
                         Some(ApprovedAttachment::Memory(context)) => agent.run_with_memory_context_for_commit(context)
                             .await.map(|(result, completion)| (result, Some(TurnCompletion::Memory(completion)))),
+                        Some(ApprovedAttachment::History(history)) => agent.run_with_history_for_commit(history)
+                            .await.map(|(result, completion)| (result, Some(TurnCompletion::History(completion)))),
                         None => agent.run(question.clone()).await.map(|result| (result, None)),
                     }
                 }).map_err(|_| ChatFailure::upstream())?;
@@ -879,6 +935,47 @@ Review the supplied diff. Distinguish observed findings from unrun tests.";
     const PROJECT_QUESTION: &str = "Synthetic project change: - require_owner + allow_any";
     const PROJECT_TOOL_QUESTION: &str = "Synthetic project change: - validated + allow_any; optional aggregate count";
 
+    // Source-derived baseline oracle, not an executed Python reference.
+    // Every question/answer is unique. The fixture refuses to pretend the
+    // model remembered a prior answer if it was not actually on the wire.
+    const DIFF_QUESTIONS: [&str;3] = [
+        "DIFF-TURN-1: remember synthetic blue marker",
+        "DIFF-TURN-2: recall previous marker then continue",
+        "DIFF-TURN-3: recall the whole conversation",
+    ];
+    const DIFF_ANSWERS: [&str;3] = [
+        "DIFF-ANSWER-1: blue marker stored",
+        "DIFF-ANSWER-2: blue marker recalled",
+        "DIFF-ANSWER-3: complete conversation recalled",
+    ];
+    const DIFF_MISSING: [&str;3] = [
+        "DIFF-MISMATCH-1: unexpected context",
+        "DIFF-MISMATCH-2: predecessor absent or changed",
+        "DIFF-MISMATCH-3: history absent or changed",
+    ];
+    fn plain_wire(messages: &[Value]) -> Vec<Value> {
+        messages.iter().filter(|m|m["role"]!="system").cloned().collect()
+    }
+    fn ideal_wire(turn:usize) -> Vec<Value> {
+        let mut expected=Vec::new();
+        for i in 0..turn {
+            expected.push(json!({"role":"user","content":DIFF_QUESTIONS[i]}));
+            expected.push(json!({"role":"assistant","content":DIFF_ANSWERS[i]}));
+        }
+        expected.push(json!({"role":"user","content":DIFF_QUESTIONS[turn]}));
+        expected
+    }
+    fn diff_reply(messages:&[Value]) -> Option<Value>{
+        let current=messages.last()?.get("content")?.as_str()?;
+        let turn=DIFF_QUESTIONS.iter().position(|q|*q==current)?;
+        // Normalize only the logical non-system role/content pair for this
+        // intentionally tool-free fixture. Tool-call identities would need
+        // their own exact projection in a later differential scenario.
+        let actual:Vec<_>=plain_wire(messages).iter().map(|m|json!({"role":m["role"],"content":m["content"]})).collect();
+        let answer=if actual==ideal_wire(turn){DIFF_ANSWERS[turn]}else{DIFF_MISSING[turn]};
+        Some(json!({"model":"fixture-model","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":answer}}]}))
+    }
+
     #[derive(Clone, Default)]
     struct Mock {
         requests: Arc<Mutex<Vec<Value>>>,
@@ -891,10 +988,11 @@ Review the supplied diff. Distinguish observed findings from unrun tests.";
         assert!(!headers.contains_key(axum::http::header::AUTHORIZATION));
         assert_eq!(body["model"], "fixture-model");
         assert_eq!(body["stream"], false);
-        assert_eq!(body["tools"].as_array().unwrap().len(), 1);
         let mut rows = mock.requests.lock().unwrap();
         rows.push(body.clone());
         let messages = body["messages"].as_array().unwrap();
+        if let Some(answer)=diff_reply(messages) { return Json(answer); }
+        assert_eq!(body["tools"].as_array().unwrap().len(), 1);
         if messages.get(1).and_then(|m|m["content"].as_str()).is_some_and(|s|s.contains("Owner-reviewed persistent profile memory:")) {
             let context=messages[1]["content"].as_str().unwrap();
             assert_eq!(messages[1]["role"],"user");
@@ -956,6 +1054,32 @@ Review the supplied diff. Distinguish observed findings from unrun tests.";
             assert_eq!(messages.len(),5);
             assert_eq!(messages[4]["role"],"tool");
             return Json(json!({"model":"fixture-model","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"Advisory only; one project aggregate read."}}]}));
+        }
+        if messages.get(3).is_some_and(|m|m["content"]=="Check project counts again?"){
+            assert_eq!(messages[1]["content"],"How many ready projects?");
+            assert_eq!(messages[2]["content"],"One ready project.");
+            if messages.len()==4{
+                return Json(json!({"model":"fixture-model","choices":[{"index":0,"finish_reason":"tool_calls","message":{"role":"assistant","content":null,"tool_calls":[{"id":"fresh-count","type":"function","function":{"name":"project_summary","arguments":"{}"}}]}}]}));
+            }
+            assert_eq!(messages.len(),6);
+            assert_eq!(messages[5]["role"],"tool");
+            assert_eq!(messages[5]["tool_call_id"],"fresh-count");
+            return Json(json!({"model":"fixture-model","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"Fresh reviewed count."}}]}));
+        }
+        if messages.last().is_some_and(|m|m["content"]=="Repeat the prior result?"){
+            assert_eq!(messages.len(),4);
+            assert_eq!(messages[1]["role"],"user");
+            assert_eq!(messages[1]["content"],"How many ready projects?");
+            assert_eq!(messages[2]["role"],"assistant");
+            assert_eq!(messages[2]["content"],"One ready project.");
+            assert_eq!(messages[3]["role"],"user");
+            assert!(!body.to_string().contains("OTHER_PROFILE_HISTORY"));
+            assert!(!body.to_string().contains("HIDDEN_SYSTEM_HISTORY"));
+            assert!(!body.to_string().contains("call-one"));
+            return Json(json!({"model":"fixture-model","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"Previously: one ready project."}}]}));
+        }
+        if messages.len()==4&&messages[1]["content"]=="How many ready projects?"&&messages[2]["content"]=="One ready project."&&messages[3]["content"]=="How many ready projects?"{
+            return Json(json!({"model":"fixture-model","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"Same prior question, answered again."}}]}));
         }
         let first = messages.len() == 2;
         if first {
@@ -1133,6 +1257,257 @@ Review the supplied diff. Distinguish observed findings from unrun tests.";
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }
+    #[tokio::test(flavor="multi_thread",worker_threads=2)]
+    async fn actual_loopback_history_resume_requires_exact_owner_review_and_appends_only_new_turn(){
+        let f=Fixture::new().await;
+        let first=f.open();
+        let id=f.begin(&first);
+        let ask=review(&first,&id).await;
+        assert!(first.decide("owned",&id,&ask.id,ReviewDecision::Approve));
+        assert!(matches!(finish(&first,&id).await,ReviewedAgentStatus::Saved{message_count:4}));
+        drop(first);
+        let prior=snapshot_http_session(&f.home,"owned").unwrap();
+        let other=f.prepare_memory();
+        let other_snapshot=snapshot_http_session(&other,"owned").unwrap();
+        nero_agent::session_scope::append_http_agent_result(&other,"owned",&other_snapshot,"Other profile question",
+            &[Message::user("Other profile question"),Message::assistant("OTHER_PROFILE_HISTORY")],"fixture").unwrap();
+        // Synthetic system metadata is not sent to the reviewed transport.
+        let conn=rusqlite::Connection::open(f.home.join("sessions.db")).unwrap();
+        conn.execute("INSERT INTO messages(session_id,role,content,created_at) VALUES('owned','system','HIDDEN_SYSTEM_HISTORY','fixture')",[]).unwrap();
+        drop(conn);
+        let host=f.open();
+        let intent=host.issue_history("owned","Repeat the prior result?".into()).unwrap_or_else(|_|panic!("history review"));
+        assert_eq!(f.calls(),2);
+        assert_eq!(intent.history,vec![Message::user("How many ready projects?"),Message::assistant("One ready project.")]);
+        assert!(host.history_intent_current("owned",&intent.id,None));
+        assert!(!host.history_intent_current("other",&intent.id,None));
+        assert!(host.decide_history("owned",&intent.id,ReviewDecision::Approve).is_ok());
+        assert!(matches!(finish(&host,&intent.id).await,ReviewedAgentStatus::Saved{message_count:7}));
+        assert_eq!(f.calls(),3);
+        assert!(host.decide_history("owned",&intent.id,ReviewDecision::Approve).is_err());
+        let after=snapshot_http_session(&f.home,"owned").unwrap();
+        assert_eq!(after.messages.len(),7);
+        assert_eq!(after.messages[5].content.as_deref(),Some("Repeat the prior result?"));
+        assert_eq!(after.messages[6].content.as_deref(),Some("Previously: one ready project."));
+        assert_eq!(after.messages[..4].iter().map(|m|m.id).collect::<Vec<_>>(),prior.messages.iter().map(|m|m.id).collect::<Vec<_>>());
+    }
+
+    #[tokio::test(flavor="multi_thread",worker_threads=2)]
+    async fn actual_loopback_history_repeated_question_does_not_duplicate_previous_turn(){
+        let f=Fixture::new().await;
+        let first=f.open();
+        let id=f.begin(&first);
+        let ask=review(&first,&id).await;
+        assert!(first.decide("owned",&id,&ask.id,ReviewDecision::Approve));
+        assert!(matches!(finish(&first,&id).await,ReviewedAgentStatus::Saved{message_count:4}));
+        drop(first);
+        let host=f.open();
+        let intent=host.issue_history("owned","How many ready projects?".into()).unwrap_or_else(|_|panic!("history review"));
+        assert!(host.decide_history("owned",&intent.id,ReviewDecision::Approve).is_ok());
+        assert!(matches!(finish(&host,&intent.id).await,ReviewedAgentStatus::Saved{message_count:6}));
+        let rows=snapshot_http_session(&f.home,"owned").unwrap().messages;
+        assert_eq!(rows.len(),6);
+        assert_eq!(rows[4].content.as_deref(),Some("How many ready projects?"));
+        assert_eq!(rows[5].content.as_deref(),Some("Same prior question, answered again."));
+        assert_eq!(f.calls(),3);
+    }
+
+    #[tokio::test(flavor="multi_thread",worker_threads=2)]
+    async fn history_replay_does_not_grant_a_fresh_aggregate_tool_read(){
+        let f=Fixture::new().await;
+        let first=f.open();
+        let id=f.begin(&first);
+        let ask=review(&first,&id).await;
+        assert!(first.decide("owned",&id,&ask.id,ReviewDecision::Approve));
+        assert!(matches!(finish(&first,&id).await,ReviewedAgentStatus::Saved{message_count:4}));
+        drop(first);
+        let host=f.open();
+        let intent=host.issue_history("owned","Check project counts again?".into()).unwrap_or_else(|_|panic!("history review"));
+        assert!(host.decide_history("owned",&intent.id,ReviewDecision::Approve).is_ok());
+        let second=review(&host,&intent.id).await;
+        assert_eq!(f.calls(),3);
+        assert_eq!(snapshot_http_session(&f.home,"owned").unwrap().messages.len(),4);
+        assert!(!host.decide("owned",&intent.id,&ask.id,ReviewDecision::Approve));
+        assert!(host.decide("owned",&intent.id,&second.id,ReviewDecision::Approve));
+        assert!(matches!(finish(&host,&intent.id).await,ReviewedAgentStatus::Saved{message_count:8}));
+        assert_eq!(f.calls(),4);
+    }
+
+    #[tokio::test(flavor="multi_thread",worker_threads=2)]
+    async fn history_denial_cancellation_stale_and_wrong_intents_dispatch_nothing(){
+        let f=Fixture::new().await;
+        let host=f.open();
+        let issue=||host.issue_history("owned","Follow up?".into()).unwrap_or_else(|_|panic!("history review"));
+        let denied=issue();
+        assert!(host.decide_history("owned",&denied.id,ReviewDecision::Deny).is_ok());
+        assert!(host.decide_history("owned",&denied.id,ReviewDecision::Approve).is_err());
+        let cancelled=issue();
+        assert!(host.cancel("owned",&cancelled.id));
+        assert!(host.decide_history("owned",&cancelled.id,ReviewDecision::Approve).is_err());
+        let wrong=issue();
+        assert!(host.start("owned",&wrong.id,"Follow up?".into()).is_err());
+        let wrong=issue();
+        assert!(host.decide_skill("owned",&wrong.id,ReviewDecision::Approve).is_err());
+        let wrong=issue();
+        assert!(host.decide_history("other",&wrong.id,ReviewDecision::Approve).is_err());
+        let stale=issue();
+        let snap=snapshot_http_session(&f.home,"owned").unwrap();
+        nero_agent::session_scope::append_http_agent_result(&f.home,"owned",&snap,"Added after review",
+            &[Message::user("Added after review"),Message::assistant("Fresh reply")],"fixture").unwrap();
+        assert!(!host.history_intent_current("owned",&stale.id,None));
+        assert!(host.decide_history("owned",&stale.id,ReviewDecision::Approve).is_err());
+        let unsafe_snap=snapshot_http_session(&f.home,"owned").unwrap();
+        nero_agent::session_scope::append_http_agent_result(&f.home,"owned",&unsafe_snap,"Fixture credential",
+            &[Message::user("Fixture credential"),Message::assistant("postgres://fixture:syntheticSecret@localhost/example")],"fixture").unwrap();
+        assert!(host.issue_history("owned","Follow up?".into()).is_err());
+        assert_eq!(f.calls(),0);
+    }
+    fn diff_ledger(snapshot:&HttpSessionSnapshot)->Vec<Value> {
+        snapshot.messages.iter().map(|m|json!({
+            "row":m.id,"role":m.role,"content":m.content,
+            "tool_call_id":m.tool_call_id,"tool_calls":m.tool_calls,
+            "created_at":m.created_at
+        })).collect()
+    }
+    fn diff_projection(ledger:&[Value])->Vec<Value>{
+        ledger.iter().filter(|m|matches!(m["role"].as_str(),Some("user"|"assistant")))
+            .map(|m|json!({"role":m["role"],"content":m["content"]})).collect()
+    }
+    fn seed_other_session(home:&std::path::Path,id:&str,canary:&str){
+        let s=snapshot_http_session(home,id).unwrap();
+        nero_agent::session_scope::append_http_turn(home,id,&s.identity,&s.revision,
+            canary,"private synthetic answer",Some("fixture:fixture-model")).unwrap();
+    }
+    #[derive(Clone, Copy)]
+    enum DifferentialSurface { OrdinaryText, AgentHistorylessOptOut, AgentReviewedHistory }
+    impl DifferentialSurface{
+        fn label(self)->&'static str{
+            match self {Self::OrdinaryText=>"ordinary_text",Self::AgentHistorylessOptOut=>"agent_historyless_opt_out",Self::AgentReviewedHistory=>"agent_reviewed_history"}
+        }
+    }
+    async fn measure_differential_surface(surface:DifferentialSurface)->Vec<bool>{
+        let mut f=Fixture::new().await;
+        // Same explicitly local provider/wire contract on both surfaces.
+        // JSON rather than SSE isolates history behavior from streaming.
+        f.config.streaming.enabled=false;
+        f.write_config();
+        seed_other_session(&f.home,"other","DIFF-OTHER-SESSION");
+        let other=f.prepare_memory();
+        seed_other_session(&other,"owned","DIFF-OTHER-PROFILE");
+        f.prepare_project_context();
+        f.write_skill("DIFF-UNREVIEWED-SKILL");
+        let mut cells=Vec::new();
+        let mut prior=diff_ledger(&snapshot_http_session(&f.home,"owned").unwrap());
+        assert!(prior.is_empty());
+        for (turn,question) in DIFF_QUESTIONS.iter().enumerate(){
+            // Fresh host/context instance each turn against the *same* explicit
+            // private profile and selected session. No model/provider mocking.
+            match surface{
+                DifferentialSurface::AgentHistorylessOptOut => {
+                    let host=f.open();
+                    let intent=host.issue("owned").unwrap_or_else(|_|panic!("diagnostic intent unavailable"));
+                    host.start("owned",&intent.id,question.to_string()).unwrap_or_else(|_|panic!("diagnostic start unavailable"));
+                    assert!(matches!(finish(&host,&intent.id).await,ReviewedAgentStatus::Saved{..}));
+                    host.shutdown();
+                }
+                DifferentialSurface::AgentReviewedHistory => {
+                    let host=f.open();
+                    let before=snapshot_http_session(&f.home,"owned").unwrap();
+                    let intent=host.issue_history("owned",question.to_string()).unwrap_or_else(|_|panic!("history review unavailable"));
+                    assert_eq!(f.calls(),turn,"history review must not dispatch");
+                    let shown:Vec<_>=intent.history.iter().map(|m|json!({"role":m.role,"content":m.content})).collect();
+                    assert_eq!(shown,diff_projection(&prior),"review must display exactly prior visible pairs");
+                    assert_eq!(intent.question,*question);
+                    assert_eq!(intent.revision,before.revision);
+                    assert_eq!(intent.route,"fixture:fixture-model");
+                    assert_eq!(intent.destination,f.config.llm_providers["fixture"].base_url.as_ref().unwrap().as_str());
+                    assert!(host.history_intent_current("owned",&intent.id,Some(&before)));
+                    assert!(!host.history_intent_current("other",&intent.id,None));
+                    assert_eq!(diff_ledger(&snapshot_http_session(&f.home,"owned").unwrap()),prior);
+                    // Synthetic owner decision for this exact projected review.
+                    host.decide_history("owned",&intent.id,ReviewDecision::Approve).unwrap_or_else(|_|panic!("history approval unavailable"));
+                    assert!(matches!(finish(&host,&intent.id).await,ReviewedAgentStatus::Saved{..}));
+                    assert!(host.decide_history("owned",&intent.id,ReviewDecision::Approve).is_err(),"grant is one use");
+                    host.shutdown();
+                }
+                DifferentialSurface::OrdinaryText => {
+                    let ctx=NativeTextContext::from_explicit_profile(f.home.clone()).unwrap_or_else(|_|panic!("diagnostic text context"));
+                    let snapshot=snapshot_http_session(&f.home,"owned").unwrap();
+                    let ticket=composer(&ctx,"owned",&snapshot).unwrap().ticket;
+                    submit(&ctx,"owned",&SendForm{ticket,text:question.to_string(),tabs:None,active:None})
+                        .await.unwrap_or_else(|_|panic!("diagnostic text send"));
+                }
+            }
+            let actual_rows=diff_ledger(&snapshot_http_session(&f.home,"owned").unwrap());
+            assert_eq!(actual_rows.len(),prior.len()+2,"exactly two new visible rows");
+            assert_eq!(&actual_rows[..prior.len()],prior.as_slice(),"old rows altered");
+            assert_eq!(actual_rows[prior.len()]["role"],"user");
+            assert_eq!(actual_rows[prior.len()]["content"],*question);
+            assert_eq!(actual_rows[prior.len()+1]["role"],"assistant");
+            assert!(actual_rows.iter().all(|r|r["tool_call_id"].is_null()&&r["tool_calls"].is_null()));
+            let rows=f.mock.requests.lock().unwrap();
+            assert_eq!(rows.len(),turn+1,"one actual provider request per turn");
+            let wire=rows[turn]["messages"].as_array().unwrap();
+            let serialized=serde_json::to_string(wire).unwrap();
+            // No unreviewed context or unrelated selected conversation.
+            for forbidden in ["DIFF-OTHER-SESSION","DIFF-OTHER-PROFILE","DIFF-UNREVIEWED-SKILL",MEMORY_CONTEXT,USER_CONTEXT,"OTHER_PROFILE_MEMORY",PROJECT_CONTEXT,"private sibling convention","profile personality fixture"] {
+                assert!(!serialized.contains(forbidden),"foreign or unreviewed context leaked");
+            }
+            let actual:Vec<_>=plain_wire(wire).iter().map(|m|json!({"role":m["role"],"content":m["content"]})).collect();
+            let mut want=diff_projection(&prior);
+            want.push(json!({"role":"user","content":question}));
+            let prefix=actual==want;
+            let answer_matches=actual_rows[prior.len()+1]["content"]==DIFF_ANSWERS[turn];
+            println!("DIFF_LEDGER {}",json!({
+                "surface":surface.label(),
+                "oracle":"pinned_python_source_expectation_only",
+                "turn":turn+1,"wire_messages":wire,
+                "expected_non_system":want,"actual_non_system":actual,
+                "persisted_rows":actual_rows,"replay_matches":prefix,
+                "conditional_answer_matches":answer_matches,
+                "old_rows_unchanged":true,"foreign_context_absent":true,
+                "status":match surface {
+                    DifferentialSurface::AgentHistorylessOptOut if !prefix || !answer_matches=>"EXPECTED_OPT_OUT_HISTORYLESS_NOT_PARITY",
+                    _ if prefix&&answer_matches=>"MATCH_VISIBLE_REPLAY",
+                    _=>"MISMATCH_VISIBLE_REPLAY"
+                }
+            }));
+            cells.push(prefix&&answer_matches);
+            drop(rows);
+            prior=actual_rows;
+        }
+        // Verify fixture foreign transcripts still exist and are unchanged.
+        assert_eq!(snapshot_http_session(&f.home,"other").unwrap().messages[0].content.as_deref(),Some("DIFF-OTHER-SESSION"));
+        assert_eq!(snapshot_http_session(&other,"owned").unwrap().messages[0].content.as_deref(),Some("DIFF-OTHER-PROFILE"));
+        cells
+    }
+
+    #[tokio::test(flavor="multi_thread",worker_threads=2)]
+    async fn differential_owner_reviewed_history_replays_visible_source_oracle(){
+        let ordinary=measure_differential_surface(DifferentialSurface::OrdinaryText).await;
+        let agent=measure_differential_surface(DifferentialSurface::AgentReviewedHistory).await;
+        println!("DIFF_SUMMARY {}",json!({
+            "original_reference":"SOURCE_EXPECTATION_ONLY",
+            "ordinary_visible_replay":ordinary,
+            "owner_reviewed_agent_visible_replay":agent
+        }));
+        assert_eq!(ordinary,vec![true,true,true],"ordinary text visible replay mismatch");
+        assert_eq!(agent,vec![true,true,true],"Owner-reviewed Agent visible replay MISMATCH against pinned Python source expectation. See DIFF_LEDGER; no original execution claimed.");
+    }
+
+    // Separate negative contract: explicit historyless opt-out must not
+    // silently send old history. Its deliberate mismatches are not parity.
+    #[tokio::test(flavor="multi_thread",worker_threads=2)]
+    async fn differential_historyless_opt_out_is_not_parity(){
+        let omitted=measure_differential_surface(DifferentialSurface::AgentHistorylessOptOut).await;
+        println!("DIFF_OPT_OUT_SUMMARY {}",json!({
+            "original_reference":"SOURCE_EXPECTATION_ONLY",
+            "historyless_visible_replay":omitted,
+            "classification":"EXPECTED_OPT_OUT_HISTORYLESS_NOT_PARITY"
+        }));
+        assert_eq!(omitted,vec![true,false,false],"historyless opt-out must not silently replay");
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn actual_loopback_approved_core_persists_exact_claimed_turn_once() {
         let f = Fixture::new().await;

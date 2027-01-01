@@ -1,0 +1,130 @@
+# Native Agent visible-history differential: baseline and corrected backend
+
+The historical baseline was an intentionally red diagnostic. The current test suite separately checks a corrected owner-reviewed history route and the explicit historyless opt-out. These are bounded source-oracle checks, not full parity claims. It
+exercises the real native owner-host Agent and ordinary text send paths using
+an actual disposable loopback HTTP provider, an explicit private profile,
+the native session database, fresh host/context instances across turns, and
+no live model or real credentials. It does not exercise full GUI painting or
+the original runtime. It records exact synthetic request messages and
+durable transcript rows. A scripted response is conditional on the actual
+prior user/assistant messages received, rather than merely returning the
+desired answer unconditionally.
+
+## Source oracle and comparator limits
+
+Pinned original Python `fc21b1988dfb20325014cc473c25430d595da5c1`:
+- `tests/e2e/core/history/test_transcript_ledger.py` documents exactly-once
+  history, the persisted model-view prefix on each next turn, preservation
+  of display history and a fresh `chat --resume` process check.
+- `tests/e2e/core/history/_helpers.py` has `identity`, `model_payload`,
+  `assert_replay_equals_persisted`, `prefix_breaks` and `run_oneshot`.
+  The first request of each next turn must replay the persisted non-system
+  logical history, then the new user message. Tool-call IDs and arguments
+  are included by the original oracle; this initial fixture is expressly
+  tool-free and compares role/content, retaining exact wire metadata.
+- `tests/fakes/fake_llm_provider.py` is a real recording OpenAI JSON/SSE
+  loopback provider; `tests/e2e/core/parity/test_entrypoint_parity.py`
+  defines eight actual entrypoint paths and context/skill/memory/tool
+  canaries. Reuse that approach for eventual full comparative execution.
+
+The upstream runtime was **not executed**: available isolated Python
+3.12/3.13 lack required packages including openai and pytest, and no reviewed
+pinned dependency environment or wheel cache was available. No substitute
+runtime or dependencies were installed. Thus the original side is
+`SOURCE_EXPECTATION_ONLY`, not measured historical output.
+
+The user-identified public Rust implementation (unmodified Lumio donor
+`9a145877cacfde43efa07115536b71c51344de75`) is a separate, older comparator.
+Its `crates/hermes-agent/src/local_agent_service.rs::send_message` loads the
+existing session via SessionPersistence, appends the new user turn, runs
+AgentLoop, and persists the resulting sequence; `send_message_stream` also
+loads existing history. Its `crates/hermes-cli/src/commands.rs::handle_cli_chat`
+one-shot path instead starts with only one query and does not persist it in
+that handler. Therefore a CLI one-shot benchmark is not a multiturn-session
+comparison. When authorized resources are available, build the unchanged
+donor offline in a separate target and use its real LocalAgentService,
+fresh service instances, explicit synthetic SessionPersistence, configured
+literal loopback provider and the same fixed conditional responder and
+logical identity projection. Disable all unneeded providers/plugins/hooks/
+background jobs, no real tools or external network, and check actual provider
+wire and durable rows; no mock provider substitution. Do not classify it as
+equivalent to the newer pinned Python reference. A donor build was **not
+attempted in this slice**: no prebuilt donor-name artifacts were found and
+the current cloud disk budget is limited.
+
+## Actual observed baseline at Nero 6cdd4ffe588a12d7d6dbc7f0dde935dc7ac12916
+
+| Surface | Turn | Expected non-system messages | Actual | Prior transcript replay | Conditional answer |
+|---|---:|---:|---:|---|---|
+| Ordinary native text | 1 | 1 | 1 | match | match |
+| Ordinary native text | 2 | 3 | 3 | match | match |
+| Ordinary native text | 3 | 5 | 5 | match | match |
+| Reviewed Agent | 1 | 1 | 1 | match | match |
+| Reviewed Agent | 2 | 3 | 1 | **missing** | explicit missing marker |
+| Reviewed Agent | 3 | 5 | 1 | **missing** | explicit missing marker |
+
+Both surfaces preserved six durable visible rows and all prior row
+identities/timestamps exactly. No other-session, other-profile or unreviewed
+skill/project/memory canaries were sent. The mismatch is in replaying prior
+visible conversation to the actual model transport, not whether the UI can
+display saved history.
+
+Source cause at this base: `host_reviewed_agent.rs::run_inner` initializes
+only the optional separately reviewed attachment and new question;
+`ScopedProvider::chat_completion` enforces exactly that single-turn shape
+and permits only one reviewed aggregate `project_summary` tool. Ordinary
+native text `native_chat.rs::prompt_history` already replays an isolated
+bounded visible transcript. A safe correction must preserve the exact
+selected session claim/revision, profile and destination checks, and never
+automatically replay hidden one-turn attachment bodies or arbitrary prior
+tool payloads. Existing approval boundaries are intentionally not disabled.
+
+## Reproduce the corrected route and separate negative contract
+
+The new tests are based on native core candidate
+`1e7b46522d3f17b2eaf9bb718a0307a673984c6f`, whose new owner-reviewed
+history path does not silently replay earlier turns in the old ordinary Agent
+start. The source fixture uses the same conditional answer oracle and
+durable/wire checks as the original red diagnostic. It adds a separate
+explicit history review for each selected Agent turn (including the empty
+first history), verifies the projected literal prior pairs, route,
+destination, revision and current question, verifies no provider activity
+before review, then performs one exact synthetic owner approval. The same
+selected private profile and session are used across fresh native host
+instances. No profile or unreviewed context is included. It verifies the
+grant cannot be reused.
+
+```sh
+cargo test -p nero-server differential_owner_reviewed_history_replays_visible_source_oracle \
+  --locked --offline -- --nocapture --test-threads=1
+cargo test -p nero-server differential_historyless_opt_out_is_not_parity \
+  --locked --offline -- --nocapture --test-threads=1
+```
+
+The first test is a normal (non-ignored) positive behavior gate: ordinary
+text and explicitly owner-reviewed Agent must both report `[true,true,true]`
+for three consecutive synthetic visible-history turns. Any missed history
+or incorrect answer fails the test. The second is a normal **negative
+scope contract**: the deliberately historyless old Agent start must still
+omit prior turns and report `[true,false,false]`; the missed turns are
+labelled `EXPECTED_OPT_OUT_HISTORYLESS_NOT_PARITY`, not counted as positive
+parity observations. This preserves the no-implicit-replay policy; the
+historyless behavior is not presented as a functioning contextual assistant.
+
+The baseline red run predates this correction and was actually executed at
+6cdd4ff. At that baseline the ignored diagnostic exited 101 (ordinary
+`[true,true,true]`, Agent `[true,false,false]`) and existing focused tests
+passed 15 with the red gate ignored. On the integrated native Rust source, the two normal diagnostic tests both
+passed: ordinary chat [true,true,true], explicit owner-reviewed Agent
+[true,true,true], and historyless opt-out [true,false,false]. The actual
+loopback request ledger and durable-row checks established this narrow
+behavioral correction. The original Python and Lumio reference execution
+gaps remain explicit; the new host path is not yet wired to the GUI.
+
+Further differentiated acceptance: actual fresh process restart and same
+selected conversation, desktop and web entrypoint parity, explicit safe
+prior tool-message replay (if approved), original read_file/terminal
+behavior vs currently limited aggregate tool, project instruction canary,
+reviewed memory and skill context, exact tool id/args/result and final
+answer, retry/interruption/deny and compaction. Report each scenario's
+real artifact and mismatch, not a total pass count or parity percentage.

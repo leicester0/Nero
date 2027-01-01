@@ -36,19 +36,22 @@ const TOOL: &str = "project_summary";
 mod selected_skill;
 mod project_context;
 mod memory_context;
+mod history;
+pub use history::{HistoryReview, ApprovedHistory};
 pub use memory_context::{ApprovedMemoryContext, MemoryContextReview};
 pub use project_context::{ApprovedProjectContext, ProjectContextReview};
 enum ApprovedContext {
     Skill(ApprovedSkillContext),
     Project(ApprovedProjectContext),
     Memory(ApprovedMemoryContext),
+    History(ApprovedHistory),
 }
 impl ApprovedContext {
     fn matches(&self,scope:&Scope,model:&str,provider:&dyn LlmProvider)->bool{
-        match self {Self::Skill(x)=>x.matches(scope,model,provider),Self::Project(x)=>x.matches(scope,model,provider),Self::Memory(x)=>x.matches(scope,model,provider)}
+        match self {Self::Skill(x)=>x.matches(scope,model,provider),Self::Project(x)=>x.matches(scope,model,provider),Self::Memory(x)=>x.matches(scope,model,provider),Self::History(x)=>x.matches(scope,model,provider)}
     }
-    fn current(&self)->bool{match self{Self::Skill(x)=>x.current(),Self::Project(x)=>x.current(),Self::Memory(x)=>x.current()}}
-    fn context_message(&self)->String{match self{Self::Skill(x)=>x.context_message(),Self::Project(x)=>x.context_message(),Self::Memory(x)=>x.context_message()}}
+    fn current(&self)->bool{match self{Self::Skill(x)=>x.current(),Self::Project(x)=>x.current(),Self::Memory(x)=>x.current(),Self::History(x)=>x.current()}}
+    fn context_messages(&self)->Vec<Message>{match self{Self::Skill(x)=>vec![Message::user(x.context_message())],Self::Project(x)=>vec![Message::user(x.context_message())],Self::Memory(x)=>vec![Message::user(x.context_message())],Self::History(x)=>x.messages().to_vec()}}
 }
 
 pub use selected_skill::{ApprovedSkillContext, SelectedSkillReview};
@@ -117,18 +120,16 @@ impl LlmProvider for ScopedProvider {
         }
         let attempt = self.calls.fetch_add(1, Ordering::AcqRel);
         // Fixed system instructions and the explicit owner question. A
-        // separately approved skill may add exactly one user-level advisory
-        // context message; never inject it as system authority or persist it.
-        let question_index = if self.selected_skill.is_some() { 2 } else { 1 };
+        // separately approved attachment is either one user-level advisory
+        // context message or exact ordered historical user+assistant pairs.
+        // Never inject it as system authority or persist it again.
+        let prior = self.selected_skill.as_ref().map(|s|s.context_messages()).unwrap_or_default();
+        let question_index = 1 + prior.len();
         let head = messages.len() > question_index
             && messages[0].role == MessageRole::System
             && messages[0].content.as_deref() == Some(APPROVED_SYSTEM_PROMPT)
-            && messages[question_index].role == MessageRole::User
-            && messages[question_index].content.as_deref() == Some(self.question.as_str())
-            && self.selected_skill.as_ref().is_none_or(|skill| {
-                messages[1].role == MessageRole::User
-                    && messages[1].content.as_deref() == Some(skill.context_message().as_str())
-            });
+            && messages[question_index] == Message::user(&self.question)
+            && messages[1..question_index] == prior[..];
         if !head {
             return Err(refused());
         }
@@ -239,6 +240,10 @@ pub struct ReviewedMemoryContextCompletion(Arc<ApprovedContext>);
 impl ReviewedMemoryContextCompletion{
     pub fn still_current(&self)->bool{self.0.current()}
 }
+/// Read-only exact history grant recheck through the enclosing commit.
+pub struct ReviewedHistoryCompletion(Arc<ApprovedContext>);
+impl ReviewedHistoryCompletion{pub fn still_current(&self)->bool{self.0.current()}}
+
 /// Opaque one-use worker adapter. The caller supplies only a trusted
 /// provider instance (not a model-selected provider) and exact approval
 /// callback. Do not invoke on an async UI event thread: approval can block.
@@ -327,6 +332,15 @@ impl ReviewedProjectAgent {
         let result=self.run_inner(question,Some(selected.clone())).await?;
         Ok((result,ReviewedMemoryContextCompletion(selected)))
     }
+    /// Same real AgentLoop with exact prior visible pairs separately approved.
+    pub async fn run_with_history_for_commit(self,history:ApprovedHistory)
+        ->Result<(AgentResult,ReviewedHistoryCompletion),AgentError>{
+        if !history.matches(&self.scope,&self.model,self.provider.as_ref()){return Err(refused());}
+        let question=history.question().to_owned();
+        let selected=Arc::new(ApprovedContext::History(history));
+        let result=self.run_inner(question,Some(selected.clone())).await?;
+        Ok((result,ReviewedHistoryCompletion(selected)))
+    }
     async fn run_inner(
         self,
         question: String,
@@ -407,7 +421,7 @@ impl ReviewedProjectAgent {
                 .with_approval_callback(self.callback);
         let mut messages = Vec::new();
         if let Some(skill) = selected_skill.as_ref() {
-            messages.push(Message::user(skill.context_message()));
+            messages.extend(skill.context_messages());
         }
         messages.push(Message::user(&question));
         let result = agent.run(messages, None).await?;

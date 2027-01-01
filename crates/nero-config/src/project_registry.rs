@@ -27,6 +27,16 @@ pub use context::{ProjectContextSnapshot, MAX_PROJECT_CONTEXT_BYTES};
 pub(crate) fn screen_reviewed_text(bytes:&[u8])->Result<(),ProjectError>{
     container_plan::screen_text(bytes)
 }
+/// High-confidence credential/control screen for literal owner-reviewed
+/// conversation replay. Not a general secret detector; review is mandatory.
+pub fn safe_reviewed_conversation_text(text:&str)->bool{
+    #[cfg(unix)]
+    {screen_reviewed_text(text.as_bytes()).is_ok()
+        &&crate::curated_memory::safe_prompt_entry(text)
+        &&!text.chars().any(|c|matches!(c,'\u{00ad}'|'\u{061c}'|'\u{2028}'|'\u{2029}'))}
+    #[cfg(not(unix))]
+    {let _=text;false}
+}
 const FILE: &str = "projects.registry.json";
 const MAX_BYTES: u64 = 1024 * 1024;
 const MAX_PROJECTS: usize = 256;
