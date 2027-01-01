@@ -45,15 +45,19 @@ pub fn valid_model(model:&str)->bool {
 pub struct LocalModelReview {
     home: PathBuf,
     model: String,
+    route: String,
+    endpoint: String,
     port: u16,
+    agent_enabled: Option<bool>,
     expires: Instant,
     #[cfg(unix)]
     revision: crate::private_file::ProfileConfigRevision,
 }
 impl LocalModelReview {
     pub fn model(&self)->&str{&self.model}
-    pub fn route(&self)->String{format!("{ROUTE}:{}",self.model)}
-    pub fn endpoint(&self)->String{format!("http://127.0.0.1:{}/v1",self.port)}
+    pub fn route(&self)->String{self.route.clone()}
+    pub fn endpoint(&self)->String{self.endpoint.clone()}
+    pub fn agent_enabled(&self)->Option<bool>{self.agent_enabled}
     pub fn expires(&self)->Instant{self.expires}
 }
 
@@ -115,9 +119,49 @@ pub fn review(home:&Path,model:&str,port:u16)->Result<LocalModelReview,SetupErro
         let (raw,revision)=crate::private_file::read_reviewed_profile_config(home).map_err(|_|SetupError::Unavailable)?;
         // Do not retain raw proposal (which may contain unrelated private data).
         let _=build(raw.as_deref(),model,port)?;
-        Ok(LocalModelReview{home:home.to_path_buf(),model:model.into(),port,expires:Instant::now()+REVIEW_TTL,revision})
+        Ok(LocalModelReview{home:home.to_path_buf(),model:model.into(),route:format!("{ROUTE}:{model}"),endpoint:format!("http://127.0.0.1:{port}/v1"),port,agent_enabled:None,expires:Instant::now()+REVIEW_TTL,revision})
     }
     #[cfg(not(unix))] {let _=home;Err(SetupError::Unavailable)}
+}
+
+/// Exact private config only, using the same strict admission contract as
+/// the actual reviewed runtime. No status implies successful model access.
+#[cfg(unix)]
+fn build_agent(raw:Option<&[u8]>,enabled:bool)->Result<(Vec<u8>,crate::reviewed_local::ReviewedLocalDestination,bool),SetupError>{
+    let raw=raw.ok_or(SetupError::Incompatible)?;
+    let mut root:serde_yaml::Value=serde_yaml::from_slice(raw).map_err(|_|SetupError::Incompatible)?;
+    let mut config:crate::GatewayConfig=serde_yaml::from_slice(raw).map_err(|_|SetupError::Incompatible)?;
+    crate::validate_config(&config).map_err(|_|SetupError::Incompatible)?;
+    let previous=config.native_reviewed_agent;
+    config.native_reviewed_agent=true;
+    let destination=crate::reviewed_local::reviewed_local_destination(&config).ok_or(SetupError::Incompatible)?;
+    if !valid_model(&destination.model){return Err(SetupError::Incompatible);}
+    root.as_mapping_mut().ok_or(SetupError::Incompatible)?.insert(
+        serde_yaml::Value::String("native_reviewed_agent".into()),serde_yaml::Value::Bool(enabled));
+    let output=serde_yaml::to_string(&root).map_err(|_|SetupError::Incompatible)?.into_bytes();
+    let after:crate::GatewayConfig=serde_yaml::from_slice(&output).map_err(|_|SetupError::Incompatible)?;
+    crate::validate_config(&after).map_err(|_|SetupError::Incompatible)?;
+    if after.native_reviewed_agent!=enabled||output.len()>2*1024*1024{return Err(SetupError::Incompatible);}
+    Ok((output,destination,previous))
+}
+
+/// Read only on explicit selected Settings. None means no eligible route.
+pub fn agent_mode_status(home:&Path)->Option<bool>{
+    #[cfg(unix)]{
+        let (raw,_)=crate::private_file::read_reviewed_profile_config(home).ok()?;
+        build_agent(raw.as_deref(),false).ok().map(|(_,_,previous)|previous)
+    }
+    #[cfg(not(unix))]{let _=home;None}
+}
+pub fn review_agent_mode(home:&Path,enabled:bool)->Result<LocalModelReview,SetupError>{
+    #[cfg(unix)]{
+        let (raw,revision)=crate::private_file::read_reviewed_profile_config(home).map_err(|_|SetupError::Unavailable)?;
+        let (_,destination,previous)=build_agent(raw.as_deref(),enabled)?;
+        if previous==enabled{return Err(SetupError::Changed);}
+        Ok(LocalModelReview{home:home.to_path_buf(),model:destination.model,route:destination.route,endpoint:destination.base,
+            port:0,agent_enabled:Some(enabled),expires:Instant::now()+REVIEW_TTL,revision})
+    }
+    #[cfg(not(unix))]{let _=(home,enabled);Err(SetupError::Unavailable)}
 }
 
 /// A saved exact config awaiting explicit reload. This receipt is opaque and
@@ -148,7 +192,7 @@ pub fn save(home:&Path,review:LocalModelReview)->Result<LocalModelSaved,SetupErr
         use sha2::{Digest,Sha256};
         let expected=crate::private_file::update_reviewed_profile_config(home,&review.revision,|raw|{
             if Instant::now()>=review.expires{return Err(std::io::Error::other("Model review expired"));}
-            let output=build(raw.as_deref(),&review.model,review.port)
+            let output=match review.agent_enabled{Some(enabled)=>build_agent(raw.as_deref(),enabled).map(|(bytes,_,_)|bytes),None=>build(raw.as_deref(),&review.model,review.port)}
                 .map_err(|_|std::io::Error::other("Reviewed model settings not accepted"))?;
             let digest:[u8;32]=Sha256::digest(&output).into();
             Ok((Some(output),digest))
@@ -174,6 +218,29 @@ mod tests{
     }
     fn write(home:&Path,bytes:&[u8]){
         crate::private_file::write_private_file(&home.join("config.yaml"),bytes).unwrap();
+    }
+    #[test]
+    fn agent_mode_exact_review_changes_only_flag_and_rejects_stale_or_incompatible(){
+        let temp=private();let home=temp.path().canonicalize().unwrap();let path=home.join("config.yaml");
+        let before=b"model: 'nero-local:qwen3.5:0.8b'\nllm_providers:\n  nero-local: {base_url: 'http://127.0.0.1:11434/v1'}\n  other: {api_key: 'SYNTHETIC_NOT_A_REAL_KEY'}\nunknown_future_value: {hello: [1, 2]}\nnative_reviewed_agent: false\n";
+        write(&home,before);assert_eq!(agent_mode_status(&home),Some(false));
+        let change=review_agent_mode(&home,true).unwrap();
+        assert_eq!(change.agent_enabled(),Some(true));assert_eq!(change.route(),"nero-local:qwen3.5:0.8b");
+        assert_eq!(change.endpoint(),"http://127.0.0.1:11434/v1");assert_eq!(std::fs::read(&path).unwrap(),before);
+        let stale=review_agent_mode(&home,true).unwrap();let saved=save(&home,change).unwrap();
+        assert!(saved.still_current(&home));assert!(matches!(save(&home,stale),Err(SetupError::Changed)));
+        let mut expected:serde_yaml::Value=serde_yaml::from_slice(before).unwrap();expected["native_reviewed_agent"]=serde_yaml::Value::Bool(true);
+        let actual:serde_yaml::Value=serde_yaml::from_slice(&std::fs::read(&path).unwrap()).unwrap();assert_eq!(actual,expected);
+        assert_eq!(agent_mode_status(&home),Some(true));save(&home,review_agent_mode(&home,false).unwrap()).unwrap();
+        assert_eq!(agent_mode_status(&home),Some(false));
+        for bad in [
+            "model: 'local:m'\nllm_providers: {local: {base_url: 'http://127.0.0.1:11434/v1', api_key: 'SYNTHETIC'}}\n",
+            "model: 'local:m'\nllm_providers: {local: {base_url: 'https://example.invalid/v1'}}\n",
+            "model: 'local:m'\nllm_providers: {local: {base_url: 'http://127.0.0.1:11434/v1'}}\nstreaming: {enabled: true}\n",
+        ]{
+            write(&home,bad.as_bytes());assert_eq!(agent_mode_status(&home),None);assert!(review_agent_mode(&home,true).is_err());
+            assert_eq!(std::fs::read(&path).unwrap(),bad.as_bytes());
+        }
     }
     #[test]
     fn creates_and_edits_only_reserved_route_no_key_preserves_other_yaml_values(){

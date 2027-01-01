@@ -940,6 +940,48 @@ mod native_send {
     }
 
     #[tokio::test]
+    async fn actual_listener_agent_setting_exact_review_save_restart_enable_disable(){
+        let (mut f,_project)=reviewed_agent_listener().await;
+        let path=f.state.nero_home.join("config.yaml");
+        let mut config=(*f.state.config).clone();config.native_reviewed_agent=false;
+        nero_config::private_file::write_private_file(&path,serde_yaml::to_string(&config).unwrap().as_bytes()).unwrap();
+        let state=HttpServerState::build_for_listener(config).await.unwrap();f.app=nero_server::router(state.clone());f.state=state;
+        let (_,html)=body(&f.app,get("/native/chat/native-one")).await;
+        assert!(!html.contains("/native/chat/native-one/agent/prepare"));
+        for (action,enabled) in [("enable",true),("disable",false)]{
+            let before=std::fs::read(&path).unwrap();
+            let(status,chat)=body(&f.app,get("/native/chat/native-one")).await;
+            assert_eq!(status,StatusCode::OK);
+            assert!(chat.contains("Text-only mode")&&chat.contains("custom:fixture-model"));
+            assert!(!chat.contains("synthetic-not-a-secret"));
+            let old_ticket=agent_token(&chat,"/native/chat/native-one/send","ticket");
+            let(status,page)=body(&f.app,get("/native/settings/model")).await;
+            assert_eq!(status,StatusCode::OK);assert!(page.contains(if enabled{"Review: Enable Agent mode"}else{"Review: Disable Agent mode"}));
+            let token=model_token(&page,"agent_intent");
+            let fields=[("agent_intent",token.as_str()),("agent_action",action)];
+            assert_eq!(body(&f.app,post_model("/native/settings/model/agent-review",Some("http://wrong.local"),&fields)).await.0,StatusCode::FORBIDDEN);
+            let(status,review)=body(&f.app,post_model("/native/settings/model/agent-review",ORIGIN,&fields)).await;
+            assert_eq!(status,StatusCode::OK,"{review}");
+            assert!(review.contains("Review exact change")&&review.contains("without prior history")&&review.contains("Successful reviewed turns are saved"));
+            assert_eq!(std::fs::read(&path).unwrap(),before);assert_eq!(f.model.count(),0);
+            let save=model_token(&review,"model_save_token");
+            let(status,receipt)=body(&f.app,post_model("/native/settings/model/save",ORIGIN,&[("model_save_token",&save)])).await;
+            assert_eq!(status,StatusCode::OK,"{receipt}");assert!(receipt.contains("Agent setting saved")&&receipt.contains("Restart the local Nero server"));
+            assert_eq!(body(&f.app,post_model("/native/settings/model/save",ORIGIN,&[("model_save_token",&save)])).await.0,StatusCode::CONFLICT);
+            assert_eq!(body(&f.app,post_text("native-one",&old_ticket,ORIGIN,"stale setting")).await.0,StatusCode::CONFLICT);
+            let(_,blocked)=body(&f.app,get("/native/chat/native-one")).await;
+            assert!(!blocked.contains("/native/chat/native-one/agent/prepare")&&!blocked.contains("/native/chat/native-one/send"));
+            let mut expected:serde_yaml::Value=serde_yaml::from_slice(&before).unwrap();expected["native_reviewed_agent"]=serde_yaml::Value::Bool(enabled);
+            let bytes=std::fs::read(&path).unwrap();let actual:serde_yaml::Value=serde_yaml::from_slice(&bytes).unwrap();assert_eq!(actual,expected);
+            let config=serde_yaml::from_slice(&bytes).unwrap();
+            let state=HttpServerState::build_for_listener(config).await.unwrap();f.app=nero_server::router(state.clone());f.state=state;
+            let(_,fresh)=body(&f.app,get("/native/chat/native-one")).await;
+            assert_eq!(fresh.contains("/native/chat/native-one/agent/prepare"),enabled);
+            assert!(fresh.contains("/native/chat/native-one/send"));assert_eq!(f.model.count(),0);
+        }
+    }
+
+    #[tokio::test]
     async fn actual_listener_model_settings_reviewed_save_requires_restart_then_keyless_local_send(){
         let programmatic=setup().await;
         let(status,settings)=body(&programmatic.app,get("/native/settings")).await;

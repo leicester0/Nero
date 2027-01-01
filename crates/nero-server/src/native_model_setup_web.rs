@@ -75,6 +75,7 @@ pub(crate) fn router()->Router<HttpServerState>{
     Router::new()
         .route("/native/settings/model",get(page))
         .route("/native/settings/model/review",post(review))
+        .route("/native/settings/model/agent-review",post(review_agent))
         .route("/native/settings/model/save",post(save))
 }
 fn absent()->Response{(StatusCode::NOT_FOUND,"Local model setup requires the selected local server.").into_response()}
@@ -105,10 +106,14 @@ async fn page(State(state):State<HttpServerState>)->Response{
     native_web::clear_panels(&state);
     let Some(scope)=Scope::current(&state)else{return conflict();};
     let id=uuid::Uuid::new_v4().to_string();
-    let content=format!(
+    let mut content=format!(
         r#"<section class="card model-setup-card"><h2>Local model</h2><p>Configure an installed Ollama model for this profile. Setup does not connect to the endpoint or send a message.</p><p class="muted">Use the exact on-device model name. Known cloud tags are refused; Nero cannot verify whether a loopback service relays requests elsewhere.</p><form action="/native/settings/model/review" method="post" class="model-setup-form"><input type="hidden" name="model_intent" value="{}"><label for="local-model-name">Ollama model name</label><input id="local-model-name" name="model_name" maxlength="{}" placeholder="e.g. qwen3.5:0.8b" required><label for="local-model-port">Local port</label><input id="local-model-port" name="port" inputmode="numeric" pattern="[0-9]{{1,5}}" maxlength="5" value="{}" required><button type="submit">Review local model</button></form></section>"#,
         escape(&id),local_model_setup::MAX_MODEL_CHARS,local_model_setup::DEFAULT_OLLAMA_PORT
     );
+    if let Some(enabled)=local_model_setup::agent_mode_status(&state.nero_home){
+        let (action,label)=if enabled{("disable","Disable Agent mode")}else{("enable","Enable Agent mode")};
+        content.push_str(&format!(r#"<section class="card model-setup-card"><h2>Agent mode</h2><p>Saved setting: {}. Optional, limited reviewed project summary. A request sends the question without prior conversation history; only aggregate project counts may be sent after exact owner approval. Successful turns are saved. The configured local endpoint may relay requests elsewhere. No general tool, file, or worker access is enabled.</p><form method="post" action="/native/settings/model/agent-review"><input type="hidden" name="agent_intent" value="{}"><button name="agent_action" value="{}" type="submit">Review: {}</button></form></section>"#,if enabled{"Enabled"}else{"Disabled"},escape(&id),action,label));
+    }else{content.push_str(r#"<section class="card model-setup-card"><h2>Agent mode</h2><p>Unavailable for this saved configuration. Agent mode requires a supported keyless local model, single-response transport, and no proxy or smart routing. Configure a compatible local model first.</p></section>"#);}
     let Ok(mut flow)=state.native_model_setup.lock()else{return conflict();};
     if flow.selected_db.as_ref()!=Some(&scope.db)||Scope::current(&state).is_none_or(|s|s!=scope){return conflict();}
     flow.pending=Some(Pending{id,expires:Instant::now()+TTL,scope,phase:Phase::Intent});
@@ -143,10 +148,34 @@ async fn review(State(state):State<HttpServerState>,Form(form):Form<ReviewForm>)
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct AgentReviewForm{agent_intent:String,agent_action:String}
+async fn review_agent(State(state):State<HttpServerState>,Form(form):Form<AgentReviewForm>)->Response{
+    if !available(&state){return absent();}
+    if !token_ok(&form.agent_intent){return conflict();}
+    let enabled=match form.agent_action.as_str(){"enable"=>true,"disable"=>false,_=>return conflict()};
+    let Ok(mut flow)=state.native_model_setup.lock()else{return conflict();};
+    if !flow.accepts(&form.agent_intent,&state,false){return conflict();}
+    let Some(pending)=flow.pending.take()else{return conflict();};
+    let reviewed=match local_model_setup::review_agent_mode(&state.nero_home,enabled){
+        Ok(r)=>r,Err(err)=>return error(err),
+    };
+    if pending.expires<=Instant::now()||Scope::current(&state).is_none_or(|s|s!=pending.scope){return conflict();}
+    let id=uuid::Uuid::new_v4().to_string();
+    let action=if enabled{"Enable Agent mode"}else{"Disable Agent mode"};
+    let content=format!(r#"<section class="card model-setup-card"><h2>Review exact change</h2><p><strong>{}</strong></p><dl><dt>Model</dt><dd>{}</dd><dt>Default route</dt><dd>{}</dd><dt>Endpoint</dt><dd>{}</dd></dl><p>Only the saved Agent mode setting changes. Other values are preserved; YAML comments and formatting may change. No model request or tool is run by setup. Restart the local Nero server before using the saved setting. After restart, Agent mode still requires explicit selection, a question without prior history, and approval before aggregate project counts may be sent to this local endpoint, which may relay requests. Successful reviewed turns are saved. Ordinary chat remains separate.</p><form method="post" action="/native/settings/model/save"><input type="hidden" name="model_save_token" value="{}"><button type="submit">Save reviewed Agent setting</button></form><p><a href="/native/settings/model">Cancel</a></p></section>"#,action,escape(reviewed.model()),escape(&reviewed.route()),escape(&reviewed.endpoint()),escape(&id));
+    let expires=pending.expires.min(reviewed.expires());
+    flow.pending=Some(Pending{id,expires,scope:pending.scope,phase:Phase::Save(reviewed)});
+    drop(flow);
+    frame(&state,&content)
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct SaveForm{model_save_token:String}
 async fn save(State(state):State<HttpServerState>,Form(form):Form<SaveForm>)->Response{
     if !available(&state){return absent();}
     if !token_ok(&form.model_save_token){return conflict();}
+    let _admission=match crate::native_mode_admission::lock(&state){Ok(guard)=>guard,Err(response)=>return response};
+    if !crate::native_mode_admission::utc_idle(&state)||!crate::native_reviewed_agent_web::ordinary_allowed(&state){return conflict();}
     let Ok(mut flow)=state.native_model_setup.lock()else{return conflict();};
     if !flow.accepts(&form.model_save_token,&state,true){return conflict();}
     let Some(pending)=flow.pending.take()else{return conflict();};
@@ -174,6 +203,7 @@ async fn save(State(state):State<HttpServerState>,Form(form):Form<SaveForm>)->Re
     // Fail closed for even an uncertain write (e.g. fsync failure after
     // atomic publication). Never advertise the old immutable model as live.
     state.model_restart_latch.store(true,std::sync::atomic::Ordering::Release);
+    let agent_setting=reviewed.agent_enabled().is_some();
     let result=local_model_setup::save(&state.nero_home,reviewed);
     drop(tx); // no DB mutations were made
     drop(conn);
@@ -182,6 +212,7 @@ async fn save(State(state):State<HttpServerState>,Form(form):Form<SaveForm>)->Re
     state.native_approvals.cancel_all();
     native_web::clear_panels(&state);
     match result{
+        Ok(saved) if agent_setting&&saved.still_current(&state.nero_home)=>frame(&state,r#"<section class="card model-setup-card"><h2>Agent setting saved</h2><p>No message has been sent. Restart the local Nero server using its existing launcher, then reopen the browser. Refreshing alone does not reload settings. Native and legacy model sending remains disabled until restart. Other running clients may also need a restart.</p><p><a href="/native/settings">Return to Settings</a></p></section>"#),
         Ok(saved) if saved.still_current(&state.nero_home)=>frame(&state,
             r#"<section class="card model-setup-card"><h2>Local model saved</h2><p>No message has been sent. Restart the local Nero server using its existing launcher, then reopen the browser page. Refreshing the browser alone will not reload settings. Until the server is restarted, native and legacy model sending stays disabled.</p><p>Other running clients may also need a restart.</p><p><a href="/native/settings">Return to Settings</a></p></section>"#),
         _=> (StatusCode::CONFLICT,"Model change did not complete normally. Inspect or review settings again; model sending requires a local server restart. No model request was made by this setup.").into_response(),

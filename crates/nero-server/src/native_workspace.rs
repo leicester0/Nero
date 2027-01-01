@@ -868,10 +868,10 @@ pub fn render_new(sessions: &[Session]) -> String {
 pub fn render_settings(sessions: &[Session], data: &ProfileSummary) -> String {
     let mut details=String::new();
     if data.model_setup_available{
-        details.push_str(r#"<section class="card model-setup-card"><h2>Local model</h2><p>Configure the exact name of an installed Ollama model without using a terminal.</p><a class="model-setup-link" href="/native/settings/model">Configure local model</a></section>"#);
+        details.push_str(r#"<section class="card model-setup-card"><h2>Local model</h2><p>Configure the exact name of an installed Ollama model and optional reviewed Agent mode without using a terminal.</p><a class="model-setup-link" href="/native/settings/model">Configure local model and Agent mode</a></section>"#);
     }
     if data.model_restart_required{
-        details.push_str(r#"<p role="status" class="muted">Saved model settings require a local Nero server restart. Native text sending remains disabled until restart.</p>"#);
+        details.push_str(r#"<p role="status" class="muted">Saved model settings require a local Nero server restart. Native and legacy model sending remains disabled until restart.</p>"#);
     }
     details.push_str(&summary(data));
     if let Some(effective)=&data.effective { details.push_str(&effective_settings(effective)); }

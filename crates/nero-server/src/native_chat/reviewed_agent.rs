@@ -7,7 +7,7 @@ use super::*;
 use futures::stream::BoxStream;
 use nero_agent::{
     approval_broker::{ApprovalBroker, ApprovalReview, ReviewDecision},
-    host_reviewed_agent::ReviewedProjectAgent,
+    host_reviewed_agent::{ReviewedProjectAgent, SelectedSkillReview, ApprovedSkillContext},
     session_scope::{append_claimed_http_agent_result_with_receipt,CommittedHttpAgentResult},
     InterruptController,
 };
@@ -249,12 +249,30 @@ pub struct ReviewedIntent {
     pub id: String,
     pub destination: String,
 }
+/// Exact owner-visible portable prompt review. May contain owner-selected
+/// private text; do not log, serialize globally, or display outside the
+/// selected local conversation. The model may echo this body in its answer.
+pub struct ReviewedSkillIntent {
+    pub id: String,
+    pub skill_id: String,
+    pub revision: String,
+    pub declared_version: Option<String>,
+    pub body: String,
+    pub question: String,
+    pub route: String,
+    pub destination: String,
+}
+struct SkillIntent {
+    review: SelectedSkillReview,
+    question: String,
+}
 struct Intent {
     id: String,
     session: String,
     identity: SessionDbIdentity,
     revision: [u8; 32],
     expires: Instant,
+    skill: Option<SkillIntent>,
 }
 struct CommitState {
     cancelled: bool,
@@ -347,6 +365,33 @@ impl NativeReviewedAgentHost {
         Some(format!("{} · {}",selected.url.origin().ascii_serialization(),selected.route))
     }
     pub fn issue(&self, session: &str) -> Result<ReviewedIntent, ChatFailure> {
+        self.issue_inner(session, None)
+    }
+
+    /// Review the exact user-selected canonical skill and exact question.
+    /// No provider dispatch, turn claim or broad skill inventory occurs here.
+    /// Caller must show every field, including literal body and destination,
+    /// then send the owner's separate one-use decision.
+    pub fn issue_skill(&self, session: &str, skill_id: &str, question: String)
+        -> Result<ReviewedSkillIntent, ChatFailure> {
+        if !valid_text(&question, MAX_PROMPT_BYTES) {
+            return Err(ChatFailure::bad("Enter a bounded non-empty question."));
+        }
+        self.context.stamp()?;
+        let review = SelectedSkillReview::prepare(self.context.home.clone(), session.into(), skill_id)
+            .map_err(|_| ChatFailure::unavailable())?;
+        let mut projection = ReviewedSkillIntent {
+            id: String::new(), skill_id: review.id().into(), revision: review.revision().into(),
+            declared_version: review.declared_version().map(str::to_owned),
+            body: review.body().into(), question: question.clone(), route: review.route().into(),
+            destination: review.destination().into(),
+        };
+        let issued = self.issue_inner(session, Some(SkillIntent { review, question }))?;
+        projection.id = issued.id;
+        Ok(projection)
+    }
+
+    fn issue_inner(&self, session: &str, skill: Option<SkillIntent>) -> Result<ReviewedIntent, ChatFailure> {
         self.context.stamp()?;
         let config = local_provider_config(&self.context.config)?;
         let snapshot = snapshot_http_session(&self.context.home, session).map_err(scope_error)?;
@@ -368,6 +413,7 @@ impl NativeReviewedAgentHost {
             identity: snapshot.identity,
             revision: snapshot.revision,
             expires: Instant::now() + INTENT_TTL,
+            skill,
         });
         Ok(ReviewedIntent {
             id,
@@ -382,16 +428,42 @@ impl NativeReviewedAgentHost {
         if !valid_text(&question, MAX_PROMPT_BYTES) {
             return Err(ChatFailure::bad("Enter a bounded non-empty question."));
         }
-        let profile = self.context.stamp()?;
-        let selected = local_provider_config(&self.context.config)?;
+        self.context.stamp()?;
         let mut state = self.state.lock().map_err(|_| ChatFailure::unavailable())?;
-        if state.closed || state.active.is_some() {
-            return Err(ChatFailure::conflict());
-        }
+        let intent = Self::take_intent(&mut state, session, id)?;
+        // Ordinary start cannot implicitly approve selected skill material.
+        if intent.skill.is_some() { return Err(ChatFailure::conflict()); }
+        self.start_intent(&mut state, intent, question, None)
+    }
+
+    /// Separate owner decision; exact session and intent, no supplied replacement
+    /// question, skill bytes, provider, or tool authority. Denial consumes.
+    pub fn decide_skill(&self, session: &str, id: &str, decision: ReviewDecision)
+        -> Result<(), ChatFailure> {
+        self.context.stamp()?;
+        let mut state = self.state.lock().map_err(|_| ChatFailure::unavailable())?;
+        let mut intent = Self::take_intent(&mut state, session, id)?;
+        let skill = intent.skill.take().ok_or_else(ChatFailure::conflict)?;
+        if decision == ReviewDecision::Deny { return Ok(()); }
+        let grant = skill.review.approve().map_err(|_| ChatFailure::conflict())?;
+        self.start_intent(&mut state, intent, skill.question, Some(grant))
+    }
+
+    fn take_intent(state: &mut HostState, session: &str, id: &str) -> Result<Intent, ChatFailure> {
+        if state.closed || state.active.is_some() { return Err(ChatFailure::conflict()); }
         let intent = state.intent.take().ok_or_else(ChatFailure::conflict)?;
         if intent.id != id || intent.session != session || intent.expires <= Instant::now() {
             return Err(ChatFailure::conflict());
         }
+        Ok(intent)
+    }
+
+    fn start_intent(&self, state: &mut HostState, intent: Intent, question: String,
+        skill: Option<ApprovedSkillContext>) -> Result<(), ChatFailure> {
+        let profile = self.context.stamp()?;
+        let selected = local_provider_config(&self.context.config)?;
+        let session = intent.session.as_str();
+        let id = intent.id.as_str();
         let ticket = Ticket {
             home: self.context.home.clone(),
             profile,
@@ -449,14 +521,21 @@ impl NativeReviewedAgentHost {
                     .worker_threads(2)
                     .build()
                     .map_err(|_| ChatFailure::unavailable())?;
-                let result = runtime
-                    .block_on(agent.run(question.clone()))
-                    .map_err(|_| ChatFailure::upstream())?;
+                let (result, skill_completion) = runtime.block_on(async {
+                    match skill {
+                        Some(skill) => agent.run_with_reviewed_skill_for_commit(question.clone(), skill)
+                            .await.map(|(result, completion)| (result, Some(completion))),
+                        None => agent.run(question.clone()).await.map(|result| (result, None)),
+                    }
+                }).map_err(|_| ChatFailure::upstream())?;
                 let mut commit = commit_worker.lock().map_err(|_| ChatFailure::conflict())?;
                 if commit.cancelled {
                     return Err(ChatFailure::conflict());
                 }
                 guard.verify()?;
+                if skill_completion.as_ref().is_some_and(|skill| !skill.still_current()) {
+                    return Err(ChatFailure::conflict());
+                }
                 let receipt = append_claimed_http_agent_result_with_receipt(
                     &guard.ticket.home,
                     &guard.ticket.session,
@@ -624,6 +703,10 @@ mod tests {
     use nero_config::project_registry::ProjectStore;
     use std::os::unix::fs::PermissionsExt;
 
+    const SKILL: &str = "# Advisory reviewer
+Review the supplied diff. Distinguish observed findings from unrun tests.";
+    const QUESTION: &str = "Synthetic PR diff: - require_owner + allow_any";
+    const QUESTION_TOOL: &str = "Synthetic PR diff: - validated + allow_any; optional project count";
     #[derive(Clone, Default)]
     struct Mock {
         requests: Arc<Mutex<Vec<Value>>>,
@@ -639,7 +722,24 @@ mod tests {
         assert_eq!(body["tools"].as_array().unwrap().len(), 1);
         let mut rows = mock.requests.lock().unwrap();
         rows.push(body.clone());
-        let first = body["messages"].as_array().unwrap().len() == 2;
+        let messages = body["messages"].as_array().unwrap();
+        if messages.get(1).and_then(|m| m["content"].as_str()).is_some_and(|s| s.contains(SKILL)) {
+            assert_eq!(messages[1]["role"], "user");
+            assert!(messages[1]["content"].as_str().unwrap().contains("review/advisory"));
+            assert_eq!(messages[2]["role"], "user");
+            if messages[2]["content"] == QUESTION {
+                assert_eq!(messages.len(),3);
+                return Json(json!({"model":"fixture-model","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"Advisory: unconditional access needs owner review. Tests not run."}}]}));
+            }
+            assert_eq!(messages[2]["content"],QUESTION_TOOL);
+            if messages.len()==3 {
+                return Json(json!({"model":"fixture-model","choices":[{"index":0,"finish_reason":"tool_calls","message":{"role":"assistant","content":null,"tool_calls":[{"id":"call-one","type":"function","function":{"name":"project_summary","arguments":"{}"}}]}}]}));
+            }
+            assert_eq!(messages.len(),5);
+            assert_eq!(messages[4]["role"],"tool");
+            return Json(json!({"model":"fixture-model","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"Advisory only; one project aggregate read."}}]}));
+        }
+        let first = messages.len() == 2;
         if first {
             assert_eq!(body["messages"][1]["content"], "How many ready projects?");
             assert!(!body.to_string().contains("private fixture name"));
@@ -720,6 +820,19 @@ mod tests {
                 mock,
                 server,
             }
+        }
+        fn write_skill(&self, body: &str) {
+            nero_config::private_file::write_private_file(
+                &self.home.join("skills/review/advisory/SKILL.md"),
+                format!("---\nname: advisory\nversion: v1\n---\n{body}").as_bytes()
+            ).unwrap();
+        }
+        fn write_config(&self) {
+            nero_config::private_file::write_private_file(&self.home.join("config.yaml"),
+                serde_yaml::to_string(&self.config).unwrap().as_bytes()).unwrap();
+        }
+        fn skill_intent(&self, host: &NativeReviewedAgentHost, question: &str) -> ReviewedSkillIntent {
+            host.issue_skill("owned","review/advisory",question.into()).unwrap_or_else(|_|panic!("skill review"))
         }
         fn calls(&self) -> usize {
             self.mock.requests.lock().unwrap().len()
@@ -839,6 +952,80 @@ mod tests {
             4
         );
     }
+    #[tokio::test(flavor="multi_thread",worker_threads=2)]
+    async fn actual_selected_skill_advisory_approved_exact_question_and_saved_once() {
+        let f=Fixture::new().await;
+        f.write_skill(SKILL);
+        let host=f.open();
+        let i=f.skill_intent(&host, QUESTION);
+        assert_eq!(i.skill_id,"review/advisory");
+        assert_eq!(i.declared_version.as_deref(),Some("v1"));
+        assert_eq!(i.body,SKILL);
+        assert_eq!(i.question,QUESTION);
+        assert_eq!(i.route,"fixture:fixture-model");
+        assert!(i.revision.starts_with("sha256:"));
+        assert_eq!(i.destination,f.config.llm_providers["fixture"].base_url.as_ref().unwrap().as_str());
+        assert_eq!(f.calls(),0);
+        host.decide_skill("owned",&i.id,ReviewDecision::Approve).unwrap_or_else(|_|panic!("approve"));
+        assert!(matches!(finish(&host,&i.id).await,ReviewedAgentStatus::Saved{message_count:2}));
+        assert_eq!(f.calls(),1);
+        assert!(host.decide_skill("owned",&i.id,ReviewDecision::Approve).is_err());
+        let snapshot=snapshot_http_session(&f.home,"owned").unwrap();
+        assert_eq!(snapshot.messages.len(),2);
+        assert_eq!(snapshot.messages[0].content.as_deref(),Some(QUESTION));
+        assert_eq!(snapshot.messages[1].content.as_deref(),Some("Advisory: unconditional access needs owner review. Tests not run."));
+        assert!(snapshot.messages.iter().all(|m|!m.content.as_deref().unwrap_or("").contains(SKILL)));
+    }
+
+    #[tokio::test(flavor="multi_thread",worker_threads=2)]
+    async fn selected_skill_deny_wrong_replay_stale_and_ordinary_start_refuse_dispatch() {
+        for kind in 0..8 {
+            let mut f=Fixture::new().await;
+            f.write_skill(SKILL);
+            let host=f.open();
+            let i=f.skill_intent(&host,QUESTION);
+            match kind {
+                0 => {host.decide_skill("owned",&i.id,ReviewDecision::Deny).unwrap_or_else(|_|panic!("deny"));}
+                1 => {assert!(host.decide_skill("other",&i.id,ReviewDecision::Approve).is_err());}
+                2 => {assert!(host.decide_skill("owned","wrong",ReviewDecision::Approve).is_err());}
+                3 => {assert!(host.start("owned",&i.id,QUESTION.into()).is_err());}
+                4 => {f.write_skill("# Changed reviewer");}
+                5 => {f.config.skills.disabled.push("advisory".into()); f.write_config();}
+                6 => {let p=f.config.llm_providers["fixture"].clone(); f.config.llm_providers.insert("alternate".into(),p); f.config.model=Some("alternate:fixture-model".into());f.write_config();}
+                _ => {assert!(host.cancel("owned",&i.id));}
+            }
+            assert!(host.decide_skill("owned",&i.id,ReviewDecision::Approve).is_err());
+            assert_eq!(f.calls(),0);
+            assert!(snapshot_http_session(&f.home,"owned").unwrap().messages.is_empty());
+        }
+    }
+
+    #[tokio::test(flavor="multi_thread",worker_threads=2)]
+    async fn selected_skill_shared_claim_tool_review_and_cancel_or_stale_never_continue() {
+        for change in 0..2 {
+            let f=Fixture::new().await;
+            f.write_skill(SKILL);
+            let host=f.open();
+            let second=f.open();
+            let i=f.skill_intent(&host,QUESTION_TOOL);
+            let competitor=f.skill_intent(&second,QUESTION);
+            host.decide_skill("owned",&i.id,ReviewDecision::Approve).unwrap_or_else(|_|panic!("approve"));
+            let pending=review(&host,&i.id).await;
+            assert_eq!(f.calls(),1);
+            assert!(second.decide_skill("owned",&competitor.id,ReviewDecision::Approve).is_err());
+            if change==0 {
+                assert!(host.cancel("owned",&i.id));
+            }else{
+                f.write_skill("# Changed reviewer");
+                // Even an exact tool grant cannot authorize stale skill material.
+                assert!(host.decide("owned",&i.id,&pending.id,ReviewDecision::Approve));
+            }
+            assert!(matches!(finish(&host,&i.id).await,ReviewedAgentStatus::Failed(_)));
+            assert_eq!(f.calls(),1);
+            assert!(snapshot_http_session(&f.home,"owned").unwrap().messages.is_empty());
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn terminal_saved_receipt_is_not_reused_for_replaced_session() {
         let f=Fixture::new().await;

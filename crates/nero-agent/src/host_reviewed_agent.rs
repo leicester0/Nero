@@ -207,6 +207,11 @@ impl LlmProvider for ScopedProvider {
     }
 }
 
+/// Read-only post-run verification, not reusable authority to dispatch.
+pub struct ReviewedSkillCompletion(Arc<ApprovedSkillContext>);
+impl ReviewedSkillCompletion {
+    pub fn still_current(&self) -> bool { self.0.current() }
+}
 /// Opaque one-use worker adapter. The caller supplies only a trusted
 /// provider instance (not a model-selected provider) and exact approval
 /// callback. Do not invoke on an async UI event thread: approval can block.
@@ -259,10 +264,19 @@ impl ReviewedProjectAgent {
         question: String,
         skill: ApprovedSkillContext,
     ) -> Result<AgentResult, AgentError> {
+        self.run_with_reviewed_skill_for_commit(question, skill).await.map(|(result, _)| result)
+    }
+    /// Retain read-only exact skill/config/session validation through the
+    /// enclosing owner's history commit. The completion cannot run anything.
+    pub async fn run_with_reviewed_skill_for_commit(
+        self, question: String, skill: ApprovedSkillContext,
+    ) -> Result<(AgentResult, ReviewedSkillCompletion), AgentError> {
         if !skill.matches(&self.scope, &self.model, self.provider.as_ref()) {
             return Err(refused());
         }
-        self.run_inner(question, Some(Arc::new(skill))).await
+        let selected = Arc::new(skill);
+        let result = self.run_inner(question, Some(selected.clone())).await?;
+        Ok((result, ReviewedSkillCompletion(selected)))
     }
     async fn run_inner(
         self,

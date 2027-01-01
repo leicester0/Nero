@@ -69,6 +69,7 @@ pub struct LayoutProof {
     pub agent_saved:bool,
     pub configure_model: Option<Rect>,
     pub model_review_button: Option<Rect>,
+    pub agent_setting_review_button: Option<Rect>,
     pub model_save_button: Option<Rect>,
     pub model_reload_button: Option<Rect>,
     pub model_review_visible: bool,
@@ -245,6 +246,7 @@ pub struct Desktop {
     model_saved:Option<LocalModelSaved>,
     model_reload_required:bool,
     model_notice:Option<&'static str>,
+    agent_setting_status:Option<bool>,
     composer: Option<ChatComposer>,
     draft: String,
     drafts: HashMap<String, String>,
@@ -321,6 +323,7 @@ impl Desktop {
             model_saved:None,
             model_reload_required:false,
             model_notice:None,
+            agent_setting_status:None,
             composer: None,
             draft: String::new(),
             drafts: HashMap::new(),
@@ -644,7 +647,7 @@ impl Desktop {
     }
 
     fn clear_model_review(&mut self){
-        self.model_review=None;self.model_name.clear();self.model_port=local_model_setup::DEFAULT_OLLAMA_PORT.to_string();self.model_notice=None;
+        self.agent_setting_status=None;self.model_review=None;self.model_name.clear();self.model_port=local_model_setup::DEFAULT_OLLAMA_PORT.to_string();self.model_notice=None;
     }
     fn may_edit_model(&self)->bool{
         self.show_settings&&self.store.is_some()&&self.pending.is_none()&&self.utc_turn.is_none()&&self.agent_ordinary_allowed()
@@ -659,18 +662,50 @@ impl Desktop {
             Err(err)=>self.model_notice=Some(err.message()),
         }
     }
+    fn review_agent_setting(&mut self,enabled:bool){
+        self.model_review=None;self.model_notice=None;
+        if !self.may_edit_model(){return;}
+        let Some(store)=self.store.as_ref()else{return;};
+        match local_model_setup::review_agent_mode(store.home(),enabled){
+            Ok(review)=>self.model_review=Some((self.profile_generation,self.view_generation,review)),
+            Err(_)=>self.model_notice=Some("Agent mode requires a supported keyless local configuration. Review settings again."),
+        }
+    }
     fn save_local_model(&mut self){
         let Some((profile,view,review))=self.model_review.take()else{return;};
         if !self.may_edit_model()||profile!=self.profile_generation||view!=self.view_generation{return;}
         let Some(store)=self.store.as_ref()else{return;};
+        // Keep the same cross-process write/claim exclusion as browser settings.
+        let Ok((mut conn,_identity))=nero_agent::session_scope::open_existing_http_db(store.home(),true)else{
+            self.model_notice=Some("Selected conversation store unavailable. Review again.");return;
+        };
+        let Ok(tx)=conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)else{
+            self.model_notice=Some("Selected conversation store busy. Review again.");return;
+        };
+        let claims=tx.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='nero_native_turn_claims')",[],|r|r.get::<_,bool>(0));
+        let idle=match claims{
+            Ok(false)=>true,
+            Ok(true)=>std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()
+                .and_then(|d|i64::try_from(d.as_secs()).ok())
+                .is_some_and(|now|matches!(tx.query_row("SELECT EXISTS(SELECT 1 FROM nero_native_turn_claims WHERE expires_at>?1)",[now],|r|r.get::<_,bool>(0)),Ok(false))),
+            Err(_)=>false,
+        };
+        if !idle{self.model_notice=Some("Finish the active model request before reviewing settings again.");return;}
+        if nero_agent::session_scope::open_existing_http_db(store.home(),false).ok().is_none_or(|(_,current)|current!=_identity){
+            self.model_notice=Some("Selected conversation store changed. Review again.");return;
+        }
+        let agent_change=review.agent_enabled().is_some();
         let result=local_model_setup::save(store.home(),review);
+        let setting_status=local_model_setup::agent_mode_status(store.home());
+        drop(tx);drop(conn);
         // A write or stale/uncertain write attempt invalidates the old loaded
         // context. No ordinary refresh, new chat or navigation auto-loads it.
         self.text_context=None;self.composer=None;self.close_utc_profile();self.close_reviewed_agent_profile();
         self.approvals.cancel_all();self.clear_rename();self.clear_skill_compat();self.clear_tasks();self.clear_files();
         self.settings_summary=None;self.model_reload_required=true;self.model_saved=None;
+        self.agent_setting_status=setting_status;
         match result{
-            Ok(saved)=>{self.model_saved=Some(saved);self.model_notice=Some("Local model settings saved. Reload to use them; no message has been sent.");}
+            Ok(saved)=>{self.model_saved=Some(saved);self.model_notice=Some(if agent_change{"Agent setting saved. Reload to use it; no message has been sent."}else{"Local model settings saved. Reload to use them; no message has been sent."});}
             Err(err)=>self.model_notice=Some(err.message()),
         }
     }
@@ -1763,9 +1798,16 @@ impl Desktop {
             ui.label(format!("Model: {}",review.model()));
             ui.label(format!("Default route: {}",review.route()));
             ui.label(format!("Endpoint: {}",review.endpoint()));
-            ui.label("Changes this profile's default model after reload. Other config values are preserved; YAML comments and formatting may change. No key is used by this route. Other running clients may need restart.");
+            if let Some(enabled)=review.agent_enabled(){
+                ui.label(RichText::new(if enabled{"Enable Agent mode"}else{"Disable Agent mode"}).strong());
+                ui.label("Only the saved Agent setting changes after reload. Other config values are preserved; YAML comments and formatting may change. No model request is made. Other running clients may need restart.");
+                ui.label("Agent mode requires explicit selection. It sends a question without prior conversation history; only aggregate project counts may be sent after exact owner approval. Successful reviewed turns are saved. The local endpoint may relay requests. No general tool, file or worker access.");
+            }else{
+                ui.label("Changes this profile's default model after reload. Other config values are preserved; YAML comments and formatting may change. No key is used by this route. Other running clients may need restart.");
+            }
+            let save_label=if review.agent_enabled().is_some(){"Save reviewed Agent setting"}else{"Save reviewed model"};
             ui.horizontal_wrapped(|ui|{
-                let save=ui.add_enabled(self.may_edit_model(),egui::Button::new("Save reviewed model"));
+                let save=ui.add_enabled(self.may_edit_model(),egui::Button::new(save_label));
                 self.last_layout.model_save_button=Some(save.rect);
                 if save.clicked(){self.save_local_model();}
                 if ui.button("Cancel").clicked(){self.model_review=None;}
@@ -1781,8 +1823,21 @@ impl Desktop {
             self.last_layout.model_review_button=Some(review.rect);
             if review.clicked(){self.review_local_model();}
         }
+        if self.model_review.is_none(){
+            ui.separator();
+            ui.heading("Agent mode");
+            if let Some(enabled)=self.agent_setting_status{
+                ui.label(if enabled{"Saved setting: Enabled"}else{"Saved setting: Disabled"});
+                ui.label("Optional reviewed project summary. Sends a question without prior history; only aggregate project counts may be sent after exact approval. Successful turns are saved. The local endpoint may relay requests.");
+                let control=ui.add_enabled(self.may_edit_model(),egui::Button::new(if enabled{"Review: Disable Agent mode"}else{"Review: Enable Agent mode"}));
+                self.last_layout.agent_setting_review_button=Some(control.rect);
+                if control.clicked(){self.review_agent_setting(!enabled);}
+            }else{
+                ui.label("Unavailable for this saved configuration. Requires a supported keyless local model, single-response transport, and no proxy or smart routing.");
+            }
+        }
         if self.model_reload_required{
-            let reload=ui.add_enabled(self.may_edit_model()&&self.model_saved.is_some(),egui::Button::new("Reload saved model"));
+            let reload=ui.add_enabled(self.may_edit_model()&&self.model_saved.is_some(),egui::Button::new("Reload saved settings"));
             self.last_layout.model_reload_button=Some(reload.rect);
             if reload.clicked(){self.reload_local_model();}
             if self.model_saved.is_none(){ui.label("Review and save the local model again before reload.");}
@@ -1793,6 +1848,7 @@ impl Desktop {
 
     fn load_effective_settings(&mut self) {
         self.clear_skill_compat();
+        self.agent_setting_status=self.store.as_ref().and_then(|s|local_model_setup::agent_mode_status(s.home()));
         self.settings_summary=Some(self.store.as_ref().map(|s|NativeSettings::load(s.home())).unwrap_or_else(NativeSettings::unavailable));
     }
     fn settings_ui(&mut self,ui:&mut Ui,p:Palette) {
@@ -3434,6 +3490,32 @@ mod native_desktop_text_tests {
             wait_agent_close(&mut app,&ctx);
             assert_eq!(rows(&home,"native-one"),before);assert_eq!(ep.count(),1);
             assert!(!app.last_layout.agent_review_pending&&!app.last_layout.agent_saved);
+        }
+    }
+
+    #[test]
+    fn agent_setting_actual_desktop_enable_disable_requires_exact_reload(){
+        let ep=Endpoint::new(Mode::ReviewedAgent);
+        let(home,_project)=reviewed_agent_home(&ep);
+        let path=home.path().join("config.yaml");
+        let initial=std::fs::read_to_string(&path).unwrap().replace("native_reviewed_agent: true","native_reviewed_agent: false");
+        nero_config::private_file::write_private_file(&path,initial.as_bytes()).unwrap();
+        let mut app=Desktop::from_store(Store::new(home.path().to_path_buf()));app.select("native-one");
+        let ctx=Context::default();paint(&mut app,&ctx,vec![]);assert!(app.last_layout.agent_mode_button.is_none());
+        for enabled in [true,false]{
+            app.open_settings();paint(&mut app,&ctx,vec![]);paint(&mut app,&ctx,vec![]);
+            assert_eq!(app.agent_setting_status,Some(!enabled));
+            let before=std::fs::read(&path).unwrap();
+            let button=app.last_layout.agent_setting_review_button.unwrap();click(&mut app,&ctx,button);
+            paint(&mut app,&ctx,vec![]);assert_eq!(app.model_review.as_ref().unwrap().2.agent_enabled(),Some(enabled));
+            assert_eq!(std::fs::read(&path).unwrap(),before);assert_eq!(ep.count(),0);
+            let save=app.last_layout.model_save_button.unwrap();click(&mut app,&ctx,save);
+            assert!(app.model_reload_required&&app.model_saved.is_some()&&app.reviewed_agent.is_none()&&app.text_context.is_none());
+            assert_eq!(local_model_setup::agent_mode_status(home.path()),Some(enabled));assert_eq!(ep.count(),0);
+            paint(&mut app,&ctx,vec![]);paint(&mut app,&ctx,vec![]);
+            let reload=app.last_layout.model_reload_button.unwrap();click(&mut app,&ctx,reload);
+            paint(&mut app,&ctx,vec![]);assert!(!app.model_reload_required&&app.last_layout.composer_enabled);
+            assert_eq!(app.last_layout.agent_mode_button.is_some(),enabled);assert_eq!(ep.count(),0);
         }
     }
 
