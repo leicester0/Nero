@@ -333,6 +333,10 @@ pub struct ProfileSummary {
     pub(crate) model_restart_required:bool,
     pub(crate) reviewed_agent_available:bool,
     pub(crate) reviewed_agent_view:Option<crate::reviewed_agent_ui::AgentView>,
+    pub(crate) default_agent_composer:Option<crate::native_chat::reviewed_agent::DefaultAgentComposer>,
+    pub(crate) default_context_entry:Option<String>,
+    pub(crate) agent_default:bool,
+    pub(crate) conversation_block:Option<&'static str>,
     pub(crate) local_skill_candidates:Option<crate::reviewed_agent_ui::LocalSkillCandidates>,
     pub(crate) memory_receipt:Option<crate::native_chat::reviewed_agent::ScopedMemoryReceiptProjection>,
     pub effective: Option<NativeSettings>,
@@ -782,7 +786,11 @@ pub(crate) fn render_chat_with_panels_artifact(
         let _=write!(content,r#"<section class="agent-inline-review" aria-label="Persistent note operation receipt"><strong>{}</strong><p>Target: {}. {} A saved addition is not undone by cancellation. {}</p><p>{} Acknowledge this outcome before another write or model settings save.</p><form method="post" action="/native/chat/{}/agent/memory-receipt-ack"><input type="hidden" name="receipt_id" value="{}">{}<button type="submit">Acknowledge memory outcome</button></form></section>"#,escape(status),escape(target),if receipt.chat_saved{"Chat completion confirmed."}else{"Chat completion not confirmed."},if partial{escape(MEMORY_RECEIPT_PARTIAL)}else{String::new()},escape(MEMORY_RECEIPT_LIFETIME),escape(&selected.id),escape(&receipt.id),agent_preview_fields(&tabs));
     }
     if let Some(agent)=&data.reviewed_agent_view{
-        content.push_str(&reviewed_agent_composer(&selected.id,&tabs,agent,data.local_skill_candidates.as_ref()));
+        content.push_str(&reviewed_agent_composer(&selected.id,&tabs,agent,data.local_skill_candidates.as_ref(),data.agent_default));
+    }else if let Some(display)=&data.default_agent_composer{
+        let _=write!(content,r#"<form class="chat-composer text-composer" method="post" action="/native/chat/{}/agent/default-send"><input type="hidden" name="default_ticket" value="{}">{}<label for="native-message">Message Nero</label><textarea id="native-message" name="text" required maxlength="8192" aria-describedby="native-destination native-sharing" placeholder="Message Nero"></textarea><div class="text-composer-actions">"#,escape(&selected.id),escape(&display.ticket),agent_preview_fields(&tabs));
+        content.push_str(&composer_model_pill(Some(&display.model),data.model_setup_available,false));
+        let _=write!(content,r#"<button type="submit" aria-label="Send message">{}<span>Send</span></button></div></form><p class="composer-status" id="native-destination">Reviewed local assistant · <strong>{}</strong></p><p class="composer-status" id="native-sharing">This question only, no prior conversation history. The local model may relay requests; aggregate project counts require separate approval. No general file, command, or memory access.</p>"#,icon("send"),escape(&display.destination));
     } else if let Some(composer) = composer.filter(|_| review.is_none()) {
         let _ = write!(
             content,
@@ -821,6 +829,11 @@ pub(crate) fn render_chat_with_panels_artifact(
         let _=write!(content,r#"<p class="composer-note response-mode">{}</p></details>"#,escape(composer.response_mode.label()));
     } else if review.is_some() {
         content.push_str(r#"<p class="composer-note">Resolve the pending review before sending another text message.</p>"#);
+    } else if let Some(reason)=data.conversation_block{
+        content.push_str(r#"<div class="chat-composer text-composer"><label for="unavailable-composer">Message Nero</label><textarea id="unavailable-composer" disabled placeholder="Review conversation settings before sending"></textarea><div class="text-composer-actions">"#);
+        content.push_str(&composer_model_pill(None,data.model_setup_available,data.model_restart_required));
+        let _=write!(content,r#"<button disabled aria-label="Send (unavailable)">{}<span>Send</span></button></div></div><p class="composer-status" role="status">{}</p>"#,icon("send"),escape(reason));
+        if data.model_setup_available{content.push_str(r#"<p class="composer-status" id="native-model-draft-warning">Model pill opens Settings; unsent text is not saved.</p>"#);}
     } else {
         content.push_str(r#"<div class="chat-composer text-composer"><label for="unavailable-composer">Message Nero</label><textarea id="unavailable-composer" disabled placeholder="Connect a model to send messages"></textarea><div class="text-composer-actions">"#);
         content.push_str(&composer_model_pill(None,data.model_setup_available,data.model_restart_required));
@@ -828,13 +841,16 @@ pub(crate) fn render_chat_with_panels_artifact(
         content.push_str(&icon("send"));
         content.push_str(r#"<span>Send</span></button></div></div><details class="composer-details"><summary>Model not connected · Read-only chat <span class="details-label">Details</span></summary><p>Read-only restoration mode. Configure an explicit supported OpenAI-compatible provider and model in a private profile (directory 0700, sensitive files 0600) to enable text sending. Tool execution remains disabled.</p></details>"#);
     }
-    if data.reviewed_agent_available&&data.reviewed_agent_view.is_none()&&review.is_none(){
+    if let Some(ticket)=&data.default_context_entry{
+        let _=write!(content,r#"<details class="composer-details"><summary>Details</summary><p>Deliberately review one selected context before sending. Opening prepares no selected skill, file, memory or prior-conversation attachment and makes no model request. Reloads this page; unsent text is not saved.</p><form method="post" action="/native/chat/{}/agent/default-context"><input type="hidden" name="context_ticket" value="{}">{}<button type="submit">Review selected context or history</button></form></details>"#,escape(&selected.id),escape(ticket),agent_preview_fields(&tabs));
+    }
+    if data.reviewed_agent_available&&!data.agent_default&&data.reviewed_agent_view.is_none()&&review.is_none(){
         let _=write!(content,r#"<form method="post" action="/native/chat/{}/agent/prepare" class="agent-mode-selector">{}<button type="submit">Agent mode</button><span>Reviewed local agent with limited scoped tools.</span></form>"#,escape(&selected.id),agent_preview_fields(&tabs));
     }
     if data.model_restart_required {
         content.push_str(r#"<p class="composer-status" role="status">Restart the local Nero server to use saved model settings. Native sending is disabled until restart.</p>"#);
     }
-    if data.model_setup_available&&data.reviewed_agent_view.is_none() {
+    if data.model_setup_available&&data.reviewed_agent_view.is_none()&&data.conversation_block.is_none() {
         if review.is_some(){
             // Pending review has no ordinary composer. Preserve the existing
             // admitted model-settings link and its navigation disclosure.
@@ -864,15 +880,20 @@ fn agent_preview_fields(tabs:&PreviewTabs)->String{
 fn memory_target_label(target:nero_config::curated_memory::Target)->&'static str{
     match target{nero_config::curated_memory::Target::Memory=>"Memory notes (MEMORY.md)",nero_config::curated_memory::Target::User=>"User notes (USER.md)"}
 }
-fn reviewed_agent_composer(session:&str,tabs:&PreviewTabs,view:&crate::reviewed_agent_ui::AgentView,local_skills:Option<&crate::reviewed_agent_ui::LocalSkillCandidates>)->String{
+fn reviewed_agent_composer(session:&str,tabs:&PreviewTabs,view:&crate::reviewed_agent_ui::AgentView,local_skills:Option<&crate::reviewed_agent_ui::LocalSkillCandidates>,agent_default:bool)->String{
     use crate::reviewed_agent_ui::{AgentView,DISCLOSURE,SKILL_DISCLOSURE,PROJECT_CONTEXT_DISCLOSURE,MEMORY_CONTEXT_DISCLOSURE,HISTORY_DISCLOSURE,SCOPED_SCOPE_DISCLOSURE,SCOPED_TOOL_DISCLOSURE,SCOPED_MEMORY_WRITE_SCOPE_DISCLOSURE,SCOPED_MEMORY_WRITE_DISCLOSURE};
     let session=escape(session);let fields=agent_preview_fields(tabs);
-    let mut out=String::from(r#"<section class="reviewed-agent-composer"><header><strong>Agent mode</strong><span>Reviewed local agent</span></header>"#);
+    let mut out=String::from(if agent_default{r#"<section class="reviewed-agent-composer"><header><strong>Assistant response and review</strong></header>"#}else{r#"<section class="reviewed-agent-composer"><header><strong>Agent mode</strong><span>Reviewed local agent</span></header>"#});
     let refresh=|label:&str|format!(r#"<a href="{}">{}</a>"#,escape(&tabs.href(&session)),escape(label));
     match view{
         AgentView::Ready{id,destination,project_ids,history_enabled}|AgentView::Saved{id,destination,project_ids,history_enabled,..}=>{
             if matches!(view,AgentView::Saved{..}){out.push_str("<p>Agent reply saved to this conversation.</p>");}
-            let mut options=if *history_enabled{String::from(r#"<option value="history" selected>Conversation history</option><option value="none">No prior conversation</option><option value="skill">Reusable skill</option>"#)}
+            // An explicit default context entry is review-only. The ordinary
+            // question-only default Send remains in the separate main composer.
+            let mut options=if agent_default{
+                if *history_enabled{String::from(r#"<option value="history" selected>Conversation history</option><option value="skill">Reusable skill</option>"#)}
+                else{String::from(r#"<option value="skill" selected>Reusable skill</option>"#)}
+            }else if *history_enabled{String::from(r#"<option value="history" selected>Conversation history</option><option value="none">No prior conversation</option><option value="skill">Reusable skill</option>"#)}
                 else{String::from(r#"<option value="none" selected>+ Add context (none)</option><option value="skill">Reusable skill</option>"#)};
             if !project_ids.is_empty(){
                 options.push_str(r#"<optgroup label="Projects">"#);
@@ -891,7 +912,7 @@ fn reviewed_agent_composer(session:&str,tabs:&PreviewTabs,view:&crate::reviewed_
             // For scriptless fallback browsers without :has, present the
             // default context's correct action first. Wrong combinations
             // (including implicit Enter) still fail closed on the server.
-            let actions=if *history_enabled{format!("{review}{send}")}else{format!("{send}{review}")};
+            let actions=if agent_default{review.to_owned()}else if *history_enabled{format!("{review}{send}")}else{format!("{send}{review}")};
             let selected=local_skills.and_then(|r|r.selected.as_deref());
             let skill_field=selected.map(|id|format!(r#"<input id="agent-skill-id" name="skill_id" value="{}" readonly><input type="hidden" name="roster_selection" value="{}"><small>Selected local metadata only; choose reusable skill or scoped project review. Clear the local selection to type an exact ID.</small>"#,escape(id),escape(id)))
                 .unwrap_or_else(||String::from(r#"<input id="agent-skill-id" name="skill_id" maxlength="256" placeholder="review/advisory" autocomplete="off"><small>Required for reusable skill or scoped project review. Clear it before choosing another context.</small>"#));
@@ -963,7 +984,7 @@ fn reviewed_agent_composer(session:&str,tabs:&PreviewTabs,view:&crate::reviewed_
         AgentView::Failed{..}=>out.push_str("<p>Agent turn did not report a completed save of the chat. Inspect the conversation and any memory outcome. The local model may have received the question or previously approved content.</p>"),
     }
     if let Some(id)=view.active_id(){
-        let label=match view{AgentView::Running{..}|AgentView::Review{..}|AgentView::ScopedToolReview{..}|AgentView::ScopedMemoryWriteReview{..}|AgentView::Cancelling{..}=>"Cancel agent and return to text",_=>"Return to text mode"};
+        let label=if agent_default{match view{AgentView::Running{..}|AgentView::Review{..}|AgentView::Cancelling{..}=>"Cancel response",_=>"Close response"}}else{match view{AgentView::Running{..}|AgentView::Review{..}|AgentView::ScopedToolReview{..}|AgentView::ScopedMemoryWriteReview{..}|AgentView::Cancelling{..}=>"Cancel agent and return to text",_=>"Return to text mode"}};
         let _=write!(out,r#"<form method="post" action="/native/chat/{}/agent/exit"><input type="hidden" name="agent_id" value="{}">{}<button type="submit">{label}</button></form>"#,session,escape(id),fields);
     }
     out.push_str("</section>");out

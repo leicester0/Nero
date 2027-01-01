@@ -711,6 +711,9 @@ fn require_claimed_agent_service(state:&HttpServerState)->Result<(),HttpError>{
     if !state.legacy_service_claimed{
         return Err(HttpError{status:StatusCode::SERVICE_UNAVAILABLE,message:"Unverified external agent service is not admitted to native session dispatch".into()});
     }
+    if !nero_config::local_model_setup::legacy_generic_dispatch_allowed(&state.nero_home,&state.config){
+        return Err(HttpError{status:StatusCode::CONFLICT,message:"This profile requires its selected native conversation workflow. Legacy generic dispatch was not admitted.".into()});
+    }
     Ok(())
 }
 
@@ -944,10 +947,16 @@ async fn handle_ws_stream(mut socket: WebSocket, state: HttpServerState, session
 
                 // Call agent service with streaming
                 let agent_service = state.agent_service.clone();
+                let dispatch_state=state.clone();
                 let session_id_clone = session_id.clone();
                 let request_text = request.text.clone();
 
                 let mut producer=WsProducer(tokio::spawn(async move {
+                    if require_claimed_agent_service(&dispatch_state).is_err(){
+                        let _=tx.send(WsEnvelope{version:1,request_id:request.request_id.clone(),trace_id:trace_id.clone(),
+                            event:StreamEvent::Error{code:"agent_error".into(),message:"Legacy generic dispatch was not admitted.".into()}}).await;
+                        return;
+                    }
                     match agent_service
                         .send_message_stream(&session_id_clone, &request_text, overrides, on_chunk)
                         .await

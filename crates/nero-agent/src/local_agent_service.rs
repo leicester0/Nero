@@ -122,6 +122,13 @@ impl LocalAgentService {
         if self.model_restart_latch.as_ref().is_some_and(|latch|latch.load(Ordering::Acquire)){
             return Err(ScopeError::Conflict.into());
         }
+        // Recheck the exact selected HTTP profile after durable claim
+        // admission and immediately before provider construction. The
+        // enclosing route also checks before calling this service.
+        // Non-HTTP/local callers preserve their existing runtime semantics.
+        if self.http_scope.as_ref().is_some_and(|home|!nero_config::local_model_setup::legacy_generic_dispatch_allowed(home,&self.config)){
+            return Err(ScopeError::Conflict.into());
+        }
         Ok(())
     }
 

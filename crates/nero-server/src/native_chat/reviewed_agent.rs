@@ -485,9 +485,26 @@ impl Active {
         }
     }
 }
+/// A display-only, bounded one-use default composer ticket. Distinct
+/// from an ordinary text ticket or an existing Agent Ready review.
+struct DefaultComposerTicket{
+    id:String,
+    session:String,
+    profile:ProfileStamp,
+    identity:SessionDbIdentity,
+    revision:[u8;32],
+    expires:Instant,
+}
+#[derive(Clone,PartialEq,Eq)]
+pub struct DefaultAgentComposer{
+    pub ticket:String,
+    pub model:String,
+    pub destination:String,
+}
 #[derive(Default)]
 struct HostState {
     closed: bool,
+    default_composer:Option<DefaultComposerTicket>,
     intent: Option<Intent>,
     active: Option<Active>,
 }
@@ -524,7 +541,9 @@ impl NativeReviewedAgentHost {
         let host = Self::open(home)?;
         let current = local_provider_config(&host.context.config)?;
         let previous = local_provider_config(loaded)?;
-        if !current.same_destination(&previous) || host.context.config.approval != loaded.approval {
+        if !current.same_destination(&previous) || host.context.config.approval != loaded.approval
+            ||host.context.config.native_conversation_default!=loaded.native_conversation_default
+            ||host.context.config.native_reviewed_history!=loaded.native_reviewed_history {
             return Err(ChatFailure::reload_required());
         }
         host.context.stamp()?;
@@ -543,6 +562,83 @@ impl NativeReviewedAgentHost {
         self.destination()?;
         let policy = self.context.config.skills.clone();
         (policy.policy_available && self.context.stamp().is_ok()).then_some(policy)
+    }
+    /// This held first slice is question-only. An explicit history review
+    /// preference is not silently ignored; its default-submit path must be
+    /// implemented separately before making it available.
+    fn question_default_profile(&self)->Result<ProfileStamp,ChatFailure>{
+        use nero_config::local_model_setup::{conversation_mode_status,history_mode_status,ConversationMode};
+        let stamp=self.context.stamp()?;
+        if self.context.config.native_conversation_default.as_ref().is_none_or(|c|c.choice!=nero_config::config::ConversationChoice::AgentDefault)
+            ||conversation_mode_status(&self.context.home)!=Some(ConversationMode::AgentDefault)
+            // Some(false) alone conflates explicitly absent history with a
+            // stale/mismatched reviewed preference. Never silently omit.
+            ||self.context.config.native_reviewed_history.is_some()
+            ||history_mode_status(&self.context.home)!=Some(false)
+            ||self.context.stamp()?!=stamp{return Err(ChatFailure::conflict());}
+        local_provider_config(&self.context.config)?;
+        Ok(stamp)
+    }
+    fn default_idle(state:&HostState)->bool{
+        !state.closed&&state.intent.is_none()&&state.active.as_ref().is_none_or(|a|a.worker.is_none()&&(a.write_target.is_none()||a.receipt_taken))
+    }
+    fn snapshot_default_matches(ticket:&DefaultComposerTicket,session:&str,snapshot:&HttpSessionSnapshot)->bool{
+        ticket.session==session&&ticket.identity==snapshot.identity&&ticket.revision==snapshot.revision&&ticket.expires>Instant::now()
+    }
+    /// GET/paint may obtain this owner-local metadata ticket only. It does
+    /// not issue an Agent intent, consume another review, acquire a claim,
+    /// load context, send a provider request, or start a worker. The one
+    /// slot is reused for the same exact view until expiry.
+    pub fn default_composer(&self,session:&str,snapshot:&HttpSessionSnapshot)->Option<DefaultAgentComposer>{
+        let profile=self.question_default_profile().ok()?;
+        let selected=local_provider_config(&self.context.config).ok()?;
+        let mut state=self.state.lock().ok()?;
+        if !Self::default_idle(&state){return None;}
+        let current=snapshot_http_session(&self.context.home,session).ok()?;
+        if current.identity!=snapshot.identity||current.revision!=snapshot.revision||self.question_default_profile().ok()!=Some(profile.clone()){return None;}
+        if !state.default_composer.as_ref().is_some_and(|t|t.profile==profile&&Self::snapshot_default_matches(t,session,snapshot)){
+            state.default_composer=Some(DefaultComposerTicket{id:uuid::Uuid::new_v4().to_string(),session:session.into(),profile,identity:snapshot.identity.clone(),revision:snapshot.revision,expires:Instant::now()+INTENT_TTL});
+        }
+        let ticket=state.default_composer.as_ref()?;
+        Some(DefaultAgentComposer{ticket:ticket.id.clone(),model:selected.model.clone(),destination:format!("{} · {}",selected.url.origin().ascii_serialization(),selected.route)})
+    }
+    /// Literal pre/post-render recheck. No renewal or grant on a stale view.
+    pub fn default_composer_current(&self,session:&str,id:&str,snapshot:&HttpSessionSnapshot)->bool{
+        let Ok(profile)=self.question_default_profile()else{return false;};
+        let Ok(state)=self.state.lock()else{return false;};
+        Self::default_idle(&state)&&state.default_composer.as_ref().is_some_and(|t|
+            t.id==id&&t.profile==profile&&Self::snapshot_default_matches(t,session,snapshot)
+            &&snapshot_http_session(&self.context.home,session).is_ok_and(|s|Self::snapshot_default_matches(t,session,&s))
+            &&self.question_default_profile().is_ok_and(|stamp|stamp==profile)&&t.expires>Instant::now())
+    }
+    /// Held explicit question-only owner Send. A trusted surface must first
+    /// hold its existing mode admission gate and confirm same selected view;
+    /// this host independently owns the exact ticket/session/profile and
+    /// final native durable claim. Never call from render/paint.
+    pub fn start_default_question(&self,session:&str,id:&str,question:String)->Result<ReviewedIntent,ChatFailure>{
+        if !valid_text(&question,MAX_PROMPT_BYTES){return Err(ChatFailure::bad("Enter a bounded non-empty question."));}
+        let profile=self.question_default_profile()?;
+        let mut state=self.state.lock().map_err(|_|ChatFailure::unavailable())?;
+        // Wrong/older/cross-session token cannot consume the current valid
+        // one. An exact matching submission is one-use even if later stale.
+        if !state.default_composer.as_ref().is_some_and(|t|t.id==id&&t.session==session){return Err(ChatFailure::conflict());}
+        let ticket=state.default_composer.take().ok_or_else(ChatFailure::conflict)?;
+        if !Self::default_idle(&state)||ticket.profile!=profile{return Err(ChatFailure::conflict());}
+        let snapshot=snapshot_http_session(&self.context.home,session).map_err(scope_error)?;
+        if !Self::snapshot_default_matches(&ticket,session,&snapshot)||self.question_default_profile()?!=profile{return Err(ChatFailure::conflict());}
+        let selected=local_provider_config(&self.context.config)?;
+        let issued=ReviewedIntent{id:uuid::Uuid::new_v4().to_string(),destination:format!("{} · {}",selected.url.origin().ascii_serialization(),selected.route)};
+        // Issue the ordinary Ready on explicit Send only. Use the *original*
+        // ticket identity/revision rather than loading/relabeling a newer
+        // snapshot on the gap between issue and start. Same lock and
+        // existing take_intent/start_intent claim+CAS path.
+        state.active=None;
+        state.intent=Some(Intent{id:issued.id.clone(),session:session.into(),identity:ticket.identity,revision:ticket.revision,
+            expires:ticket.expires,attachment:None});
+        let intent=Self::take_intent(&mut state,session,&issued.id)?;
+        if intent.identity!=snapshot.identity||intent.revision!=snapshot.revision||self.question_default_profile()?!=profile||intent.expires<=Instant::now(){return Err(ChatFailure::conflict());}
+        self.start_intent(&mut state,intent,question,None)?;
+        Ok(issued)
     }
     pub fn issue(&self, session: &str) -> Result<ReviewedIntent, ChatFailure> {
         self.issue_inner(session, None)
@@ -865,6 +961,7 @@ impl NativeReviewedAgentHost {
             }
         }
         state.active = None;
+        state.default_composer=None;
         let id = uuid::Uuid::new_v4().to_string();
         state.intent = Some(Intent {
             id: id.clone(),
@@ -1177,6 +1274,7 @@ impl NativeReviewedAgentHost {
     pub fn leave_view(&self) {
         if let Ok(mut state) = self.state.lock() {
             state.intent = None;
+            state.default_composer=None;
             if let Some(a) = state.active.as_ref() {
                 a.cancel();
             }
@@ -1186,6 +1284,7 @@ impl NativeReviewedAgentHost {
         if let Ok(mut state) = self.state.lock() {
             state.closed = true;
             state.intent = None;
+            state.default_composer=None;
             if let Some(a) = state.active.as_ref() {
                 a.cancel();
             }
@@ -1197,6 +1296,7 @@ impl Drop for NativeReviewedAgentHost {
         let state = self.state.get_mut().unwrap_or_else(|e| e.into_inner());
         state.closed = true;
         state.intent = None;
+        state.default_composer=None;
         if let Some(active) = state.active.as_mut() {
             active.cancel();
             // Even poisoned state cannot detach a worker.
@@ -1614,6 +1714,166 @@ Review the supplied diff. Distinguish observed findings from unrun tests.";
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }
+    fn enable_default(home:&Path){
+        use nero_config::local_model_setup::{review_conversation_default,save,ConversationChoice};
+        save(home,review_conversation_default(home,ConversationChoice::AgentDefault).unwrap()).unwrap();
+    }
+    #[tokio::test(flavor="multi_thread",worker_threads=2)]
+    async fn default_composer_metadata_only_then_one_explicit_question_only_agent_dispatch(){
+        let f=Fixture::new().await;
+        enable_default(&f.home);
+        let host=f.open();
+        let initial=snapshot_http_session(&f.home,"owned").unwrap();
+        nero_agent::session_scope::append_http_agent_result(&f.home,"owned",&initial,"Earlier private question",
+            &[Message::user("Earlier private question"),Message::assistant("Earlier private answer")],"fixture").unwrap();
+        let snapshot=snapshot_http_session(&f.home,"owned").unwrap();
+        let display=host.default_composer("owned",&snapshot).unwrap();
+        assert_eq!(display.model,"fixture-model");
+        assert_eq!(host.default_composer("owned",&snapshot).unwrap().ticket,display.ticket);
+        assert!(host.default_composer_current("owned",&display.ticket,&snapshot));
+        {
+            let state=host.state.lock().unwrap();
+            assert!(state.intent.is_none()&&state.active.is_none());
+        }
+        let conn=rusqlite::Connection::open(f.home.join("sessions.db")).unwrap();
+        let table=conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='nero_native_turn_claims')",[],|r|r.get::<_,bool>(0)).unwrap();
+        if table{assert_eq!(conn.query_row("SELECT COUNT(*) FROM nero_native_turn_claims",[],|r|r.get::<_,i64>(0)).unwrap(),0);}
+        drop(conn);
+        assert_eq!(f.calls(),0);
+        assert!(host.start_default_question("other",&display.ticket,DIFF_QUESTIONS[0].into()).is_err());
+        assert!(host.start_default_question("owned","wrong-ticket",DIFF_QUESTIONS[0].into()).is_err());
+        assert!(host.default_composer_current("owned",&display.ticket,&snapshot));
+        let issued=host.start_default_question("owned",&display.ticket,DIFF_QUESTIONS[0].into()).ok().expect("synthetic valid reviewed host request");
+        assert_ne!(issued.id,display.ticket);
+        assert!(host.start_default_question("owned",&display.ticket,DIFF_QUESTIONS[0].into()).is_err());
+        assert!(matches!(finish(&host,&issued.id).await,ReviewedAgentStatus::Saved{message_count} if message_count==snapshot.messages.len()+2));
+        assert_eq!(f.calls(),1);
+        let requests=f.mock.requests.lock().unwrap();
+        assert_eq!(requests[0]["messages"].as_array().unwrap().len(),2);
+        assert_eq!(requests[0]["messages"][1]["content"],DIFF_QUESTIONS[0]);
+        assert!(!requests[0].to_string().contains("Earlier private"));
+        drop(requests);
+        let saved=snapshot_http_session(&f.home,"owned").unwrap();
+        assert_eq!(saved.messages.len(),snapshot.messages.len()+2);
+        assert_eq!(saved.messages[..snapshot.messages.len()].iter().map(|m|m.id).collect::<Vec<_>>(),snapshot.messages.iter().map(|m|m.id).collect::<Vec<_>>());
+        assert_eq!(saved.messages.last().unwrap().content.as_deref(),Some(DIFF_ANSWERS[0]));
+        let next=host.default_composer("owned",&saved).unwrap();assert_ne!(next.ticket,display.ticket);
+        assert_eq!(f.calls(),1);
+    }
+
+    #[tokio::test(flavor="multi_thread",worker_threads=2)]
+    async fn default_composer_refuses_unreviewed_modes_stale_sessions_and_foreign_hosts(){
+        use nero_config::local_model_setup::{review_conversation_default,save,review_history_mode,ConversationChoice};
+        use nero_agent::session_scope::{rename_http_session,delete_http_session};
+        let f=Fixture::new().await;
+        let before=snapshot_http_session(&f.home,"owned").unwrap();
+        let legacy=f.open();
+        assert!(legacy.default_composer("owned",&before).is_none());
+        assert!(legacy.start_default_question("owned","invented",DIFF_QUESTIONS[0].into()).is_err());
+        drop(legacy);
+        enable_default(&f.home);
+        assert!(NativeReviewedAgentHost::for_listener(f.home.clone(),&f.config).is_err(),"old listener must restart");
+        let host=f.open();
+        let display=host.default_composer("owned",&before).unwrap();
+        let foreign=f.prepare_memory();
+        enable_default(&foreign);
+        let foreign_host=NativeReviewedAgentHost::open(foreign.clone()).ok().expect("synthetic valid reviewed host request");
+        let foreign_snapshot=snapshot_http_session(&foreign,"owned").unwrap();
+        assert!(foreign_host.default_composer("owned",&before).is_none());
+        let foreign_ticket=foreign_host.default_composer("owned",&foreign_snapshot).unwrap();
+        assert!(foreign_host.start_default_question("owned",&display.ticket,DIFF_QUESTIONS[0].into()).is_err());
+        assert!(host.start_default_question("owned",&foreign_ticket.ticket,DIFF_QUESTIONS[0].into()).is_err());
+        assert_eq!(f.calls(),0);
+        rename_http_session(&f.home,"owned","Changed title").unwrap();
+        assert!(!host.default_composer_current("owned",&display.ticket,&before));
+        assert!(host.start_default_question("owned",&display.ticket,DIFF_QUESTIONS[0].into()).is_err());
+        let snapshot=snapshot_http_session(&f.home,"owned").unwrap();
+        let display=host.default_composer("owned",&snapshot).unwrap();
+        delete_http_session(&f.home,"owned").unwrap();
+        create_http_session(&f.home,"owned","Replacement conversation",None).unwrap();
+        assert!(host.start_default_question("owned",&display.ticket,DIFF_QUESTIONS[0].into()).is_err());
+        let snapshot=snapshot_http_session(&f.home,"owned").unwrap();
+        let display=host.default_composer("owned",&snapshot).unwrap();
+        host.state.lock().unwrap().default_composer.as_mut().unwrap().expires=Instant::now();
+        assert!(host.start_default_question("owned",&display.ticket,DIFF_QUESTIONS[0].into()).is_err());
+        let display=host.default_composer("owned",&snapshot).unwrap();
+        host.leave_view();
+        assert!(host.start_default_question("owned",&display.ticket,DIFF_QUESTIONS[0].into()).is_err());
+        let display=host.default_composer("owned",&snapshot).unwrap();
+        save(&f.home,review_history_mode(&f.home,true).unwrap()).unwrap();
+        assert!(host.start_default_question("owned",&display.ticket,DIFF_QUESTIONS[0].into()).is_err());
+        let history_host=f.open();assert!(history_host.default_composer("owned",&snapshot).is_none(),"history mode must not silently dispatch question only");
+        save(&f.home,review_conversation_default(&f.home,ConversationChoice::ChatOnly).unwrap()).unwrap();
+        assert!(NativeReviewedAgentHost::open(f.home.clone()).is_err(),"ChatOnly never opens reviewed agent host");
+        assert_eq!(f.calls(),0);
+    }
+
+    #[tokio::test(flavor="multi_thread",worker_threads=2)]
+    async fn default_composer_listener_rejects_stale_history_preference_before_host_load(){
+        use nero_config::local_model_setup::{review_history_mode,save};
+        let f=Fixture::new().await;enable_default(&f.home);
+        save(&f.home,review_history_mode(&f.home,true).unwrap()).unwrap();
+        let loaded:GatewayConfig=serde_yaml::from_slice(&std::fs::read(f.home.join("config.yaml")).unwrap()).unwrap();
+        assert!(loaded.native_reviewed_history.is_some());
+        // The listener had history review ON, but disk is changed before
+        // opening the real host. It cannot silently admit question-only.
+        save(&f.home,review_history_mode(&f.home,false).unwrap()).unwrap();
+        assert!(NativeReviewedAgentHost::for_listener(f.home.clone(),&loaded).is_err());
+        let current:GatewayConfig=serde_yaml::from_slice(&std::fs::read(f.home.join("config.yaml")).unwrap()).unwrap();
+        let host=NativeReviewedAgentHost::for_listener(f.home.clone(),&current).ok().expect("synthetic valid reviewed host request");
+        let snapshot=snapshot_http_session(&f.home,"owned").unwrap();
+        assert!(host.default_composer("owned",&snapshot).is_some());
+        assert_eq!(f.calls(),0);
+    }
+
+    #[tokio::test(flavor="multi_thread",worker_threads=2)]
+    async fn default_composer_refuses_stale_explicit_history_metadata(){
+        use nero_config::local_model_setup::{review_history_mode,save,history_mode_status};
+        let f=Fixture::new().await;enable_default(&f.home);
+        save(&f.home,review_history_mode(&f.home,true).unwrap()).unwrap();
+        let mut config:GatewayConfig=serde_yaml::from_slice(&std::fs::read(f.home.join("config.yaml")).unwrap()).unwrap();
+        // Same valid default route, but mismatched retained history metadata.
+        config.native_reviewed_history.as_mut().unwrap().model="stale-model".into();
+        nero_config::private_file::write_private_file(&f.home.join("config.yaml"),serde_yaml::to_string(&config).unwrap().as_bytes()).unwrap();
+        assert_eq!(history_mode_status(&f.home),Some(false));
+        let host=NativeReviewedAgentHost::for_listener(f.home.clone(),&config).ok().expect("synthetic valid reviewed host request");
+        let snapshot=snapshot_http_session(&f.home,"owned").unwrap();
+        assert!(host.default_composer("owned",&snapshot).is_none());
+        assert!(host.start_default_question("owned","invented",DIFF_QUESTIONS[0].into()).is_err());
+        assert_eq!(f.calls(),0);
+    }
+
+    #[tokio::test(flavor="multi_thread",worker_threads=2)]
+    async fn default_composer_uses_shared_controller_and_existing_tool_approval(){
+        let f=Fixture::new().await;
+        enable_default(&f.home);
+        let mut ui=crate::reviewed_agent_ui::ReviewedAgentUi::open(f.home.clone()).unwrap();
+        let snapshot=snapshot_http_session(&f.home,"owned").unwrap();
+        let display=ui.default_composer("owned",&snapshot).unwrap();
+        assert!(!ui.has_mode()&&f.calls()==0);
+        assert!(ui.default_composer_current("owned",&display.ticket,&snapshot));
+        assert!(ui.submit_default_question("owned",&display.ticket,"How many ready projects?".into()));
+        assert!(!ui.submit_default_question("owned",&display.ticket,"Another question".into()));
+        let deadline=Instant::now()+Duration::from_secs(7);
+        let(id,ask)=loop{
+            if let Some(crate::reviewed_agent_ui::AgentView::Review{id,review,..})=ui.view("owned"){break(id,review);}
+            assert!(Instant::now()<deadline);tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        assert_eq!(f.calls(),1,"no tool result before exact approval");
+        assert!(!ui.decide("owned",&id,"wrong-review",ReviewDecision::Approve));
+        assert_eq!(f.calls(),1);
+        assert!(ui.decide("owned",&id,&ask.id,ReviewDecision::Approve));
+        let deadline=Instant::now()+Duration::from_secs(7);
+        loop{
+            if matches!(ui.view("owned"),Some(crate::reviewed_agent_ui::AgentView::Saved{..})){break;}
+            assert!(Instant::now()<deadline);tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(f.calls(),2);
+        let saved=snapshot_http_session(&f.home,"owned").unwrap();
+        assert!(ui.default_composer("owned",&saved).is_some());
+        assert_eq!(f.calls(),2);
+    }
+
     #[tokio::test(flavor="multi_thread",worker_threads=2)]
     async fn actual_loopback_history_resume_requires_exact_owner_review_and_appends_only_new_turn(){
         let f=Fixture::new().await;

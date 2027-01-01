@@ -2,7 +2,7 @@
 //! web use the same controller so mode/intent/review/cancel semantics cannot
 //! drift. No provider, registry, credentials, prompt history or raw grant
 //! enters this presentation adapter.
-use crate::native_chat::reviewed_agent::{NativeReviewedAgentHost,ReviewedAgentStatus,ReviewedSkillIntent,ReviewedProjectContextIntent,ReviewedMemoryContextIntent,ReviewedHistoryIntent,ReviewedScopedIntent,ScopedMemoryTerminalReceipt,ScopedMemoryReceiptProjection};
+use crate::native_chat::reviewed_agent::{NativeReviewedAgentHost,DefaultAgentComposer,ReviewedAgentStatus,ReviewedSkillIntent,ReviewedProjectContextIntent,ReviewedMemoryContextIntent,ReviewedHistoryIntent,ReviewedScopedIntent,ScopedMemoryTerminalReceipt,ScopedMemoryReceiptProjection};
 use nero_agent::approval_broker::{ApprovalReview,ReviewDecision,ScopedReadReview,ScopedMemoryWriteReview};
 use std::{path::PathBuf,sync::Arc,time::{Duration,Instant}};
 
@@ -41,6 +41,10 @@ impl AgentView {
 }
 struct Chosen{session:String,id:String,destination:String}
 enum Attachment{Skill(Arc<ReviewedSkillIntent>),Project(Arc<ReviewedProjectContextIntent>),Memory(Arc<ReviewedMemoryContextIntent>),History(Arc<ReviewedHistoryIntent>),Scoped(Arc<ReviewedScopedIntent>)}
+struct DefaultContextEntry{
+    ticket:String,session:String,identity:nero_agent::session_scope::SessionDbIdentity,
+    revision:[u8;32],expires:Instant,
+}
 struct Ready{chosen:Chosen,expires:Instant,attachment:Option<Attachment>}
 struct Running{chosen:Chosen,visible:bool,write_capable:bool}
 struct LocalSkillRoster{
@@ -58,6 +62,9 @@ pub struct ReviewedAgentUi {
     active:Option<Running>,
     local_skills:Option<LocalSkillRoster>,
     memory_receipt:Option<ScopedMemoryTerminalReceipt>,
+    default_session:Option<String>,
+    default_context_entry:Option<DefaultContextEntry>,
+    default_context_ready:Option<(String,String)>,
 }
 impl ReviewedAgentUi{
     pub fn open(home:PathBuf)->Option<Self>{
@@ -66,10 +73,74 @@ impl ReviewedAgentUi{
     pub fn for_listener(home:PathBuf,config:&nero_config::GatewayConfig)->Option<Self>{
         NativeReviewedAgentHost::for_listener(home.clone(),config).ok().map(|host|Self::new(host,home))
     }
-    fn new(host:NativeReviewedAgentHost,home:PathBuf)->Self{Self{host,home,ready:None,active:None,local_skills:None,memory_receipt:None}}
+    fn new(host:NativeReviewedAgentHost,home:PathBuf)->Self{Self{host,home,ready:None,active:None,local_skills:None,memory_receipt:None,default_session:None,default_context_entry:None,default_context_ready:None}}
     fn project_ids(&self)->Vec<String>{
         use nero_config::project_registry::{ProjectStatus,ProjectStore};
         ProjectStore::open(&self.home).and_then(|store|store.list()).map(|rows|rows.into_iter().filter(|p|p.status==ProjectStatus::Ready).map(|p|p.id).collect()).unwrap_or_default()
+    }
+    /// Held shared main-composer projection; no new Ready or worker here.
+    /// Future web/native surfaces keep their existing admission and selected
+    /// view guards around explicit default submission.
+    pub fn default_composer(&mut self,session:&str,snapshot:&nero_agent::session_scope::HttpSessionSnapshot)->Option<DefaultAgentComposer>{
+        if self.ready.is_some()||self.busy()||self.active.as_ref().is_some_and(|a|a.visible&&a.chosen.session!=session){return None;}
+        let display=self.host.default_composer(session,snapshot)?;
+        self.default_session=Some(session.into());Some(display)
+    }
+    pub fn default_composer_current(&self,session:&str,id:&str,snapshot:&nero_agent::session_scope::HttpSessionSnapshot)->bool{
+        self.default_session.as_deref()==Some(session)&&self.ready.is_none()&&self.active.as_ref().is_none_or(|a|!a.visible||a.chosen.session==session)&&self.host.default_composer_current(session,id,snapshot)
+    }
+    pub fn submit_default_question(&mut self,session:&str,id:&str,question:String)->bool{
+        if self.default_session.as_deref()!=Some(session)||self.ready.is_some()||self.busy()||self.active.as_ref().is_some_and(|a|a.visible&&a.chosen.session!=session){return false;}
+        let Ok(intent)=self.host.start_default_question(session,id,question)else{return false;};
+        self.default_session=None;self.default_context_entry=None;self.default_context_ready=None;self.clear_local_skills();
+        self.active=Some(Running{chosen:Chosen{session:session.into(),id:intent.id,destination:intent.destination},visible:true,write_capable:false});
+        true
+    }
+    fn default_context_profile_current(&self)->bool{
+        use nero_config::local_model_setup::{conversation_mode_status,stale_history_preference,history_mode_status,ConversationMode};
+        self.destination().is_some()&&conversation_mode_status(&self.home)==Some(ConversationMode::AgentDefault)
+            &&!stale_history_preference(&self.home)&&history_mode_status(&self.home).is_some()&&self.destination().is_some()
+    }
+    /// GET/paint may obtain this metadata ticket; no Ready or context data is
+    /// prepared. Valid explicit history ON may deliberately enter a review,
+    /// never authorize the ordinary question-only default Send.
+    pub fn default_context_entry(&mut self,session:&str,snapshot:&nero_agent::session_scope::HttpSessionSnapshot)->Option<String>{
+        if !self.default_context_profile_current()||self.ready.is_some()||self.busy()||self.has_pending_memory_receipt(){return None;}
+        if let Some(a)=self.active.as_ref().filter(|a|a.visible){
+            if a.chosen.session!=session||!self.host.saved_matches(session,&a.chosen.id,snapshot){return None;}
+        }
+        let current=nero_agent::session_scope::snapshot_http_session(&self.home,session).ok()?;
+        if current.identity!=snapshot.identity||current.revision!=snapshot.revision||!self.default_context_profile_current(){return None;}
+        if !self.default_context_entry.as_ref().is_some_and(|t|t.session==session&&t.identity==snapshot.identity&&t.revision==snapshot.revision&&t.expires>Instant::now()){
+            self.default_context_entry=Some(DefaultContextEntry{ticket:uuid::Uuid::new_v4().to_string(),session:session.into(),identity:snapshot.identity.clone(),revision:snapshot.revision,expires:Instant::now()+Duration::from_secs(60)});
+        }
+        self.default_session=Some(session.into());
+        self.default_context_entry.as_ref().map(|t|t.ticket.clone())
+    }
+    pub fn default_context_entry_current(&self,session:&str,id:&str,snapshot:&nero_agent::session_scope::HttpSessionSnapshot)->bool{
+        self.default_session.as_deref()==Some(session)&&self.ready.is_none()&&self.default_context_profile_current()&&self.default_context_entry.as_ref().is_some_and(|t|
+            t.ticket==id&&t.session==session&&t.identity==snapshot.identity&&t.revision==snapshot.revision&&t.expires>Instant::now()
+                &&nero_agent::session_scope::snapshot_http_session(&self.home,session).is_ok_and(|s|s.identity==t.identity&&s.revision==t.revision)
+                &&self.default_context_profile_current())
+    }
+    /// Deliberate owner Details action. Consume only the exact entry token,
+    /// bind the resulting Ready against the original snapshot, and mark it
+    /// context-only. This is not a grant or a provider dispatch.
+    pub fn open_default_context_entry(&mut self,session:&str,id:&str,snapshot:&nero_agent::session_scope::HttpSessionSnapshot)->bool{
+        if !self.default_context_entry_current(session,id,snapshot)||self.has_pending_memory_receipt(){return false;}
+        self.default_context_entry=None;
+        if !self.prepare(session){return false;}
+        let Some(ready)=self.ready.as_ref().map(|r|r.chosen.id.clone())else{return false;};
+        if !self.default_context_profile_current()||!self.host.ready_intent_current(session,&ready,snapshot){self.leave_view();return false;}
+        self.default_context_ready=Some((session.into(),ready));true
+    }
+    /// Only this exact Ready can authorize the existing typed context review
+    /// conversion. Never a Saved receipt or arbitrary legacy Ready.
+    pub fn default_context_ready_current(&mut self,session:&str,id:&str)->bool{
+        if !self.default_context_ready.as_ref().is_some_and(|(s,t)|s==session&&t==id){return false;}
+        let current=self.default_context_profile_current()&&self.ready.as_ref().is_some_and(|r|r.chosen.session==session&&r.chosen.id==id&&r.attachment.is_none()&&r.expires>Instant::now())
+            &&nero_agent::session_scope::snapshot_http_session(&self.home,session).is_ok_and(|s|self.host.ready_intent_current(session,id,&s));
+        if !current{self.leave_view();}current
     }
     pub fn destination(&self)->Option<String>{self.host.destination()}
     fn history_enabled(&self)->bool{
@@ -144,6 +215,7 @@ impl ReviewedAgentUi{
             let snapshot=nero_agent::session_scope::snapshot_http_session(&self.home,session).ok();
             if let Some(snapshot)=snapshot.filter(|s|self.host.ready_intent_current(session,id,s)
                 &&self.ready.as_ref().is_some_and(|r|r.expires>Instant::now())){
+                if self.default_context_ready.as_ref().is_some_and(|(s,t)|s==session&&t==id){self.default_context_ready=None;}
                 return Some((id.into(),snapshot));
             }
             self.ready=None;self.host.cancel(session,id);return None;
@@ -175,6 +247,7 @@ impl ReviewedAgentUi{
         }
     }
     pub fn start(&mut self,session:&str,id:&str,question:String)->bool{
+        if self.default_context_ready.as_ref().is_some_and(|(s,t)|s==session&&t==id){return false;}
         let Some((resolved,_snapshot))=self.ready_id(session,id)else{return false;};let id=resolved.as_str();
         if self.destination().is_none()||self.active.is_some(){return false;}
         if !self.ready.as_ref().is_some_and(|r|r.chosen.session==session&&r.chosen.id==id&&r.expires>Instant::now()&&r.attachment.is_none()){
@@ -426,7 +499,7 @@ impl ReviewedAgentUi{
         true
     }
     pub fn leave_view(&mut self){
-        self.clear_local_skills();
+        self.default_context_entry=None;self.default_context_ready=None;self.default_session=None;self.clear_local_skills();
         self.ready=None;
         if let Some(active)=self.active.as_mut(){active.visible=false;}
         self.host.leave_view();
@@ -458,6 +531,7 @@ impl ReviewedAgentUi{
     /// Keep the exact same selected conversation's dock/tab navigation in
     /// mode. A different session or stale profile cancels and hides results.
     pub fn view(&mut self,session:&str)->Option<AgentView>{
+        if self.default_session.as_deref().is_some_and(|selected|selected!=session){self.leave_view();}
         if self.destination().is_none()
             ||self.ready.as_ref().is_some_and(|r|r.chosen.session!=session)
             ||self.active.as_ref().is_some_and(|a|a.visible&&a.chosen.session!=session){

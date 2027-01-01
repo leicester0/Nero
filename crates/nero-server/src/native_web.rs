@@ -174,6 +174,10 @@ fn summary(state: &HttpServerState) -> ProfileSummary {
         model_restart_required:crate::native_model_setup_web::restart_required(state),
         reviewed_agent_available:false,
         reviewed_agent_view:None,
+        default_agent_composer:None,
+        default_context_entry:None,
+        agent_default:false,
+        conversation_block:None,
         local_skill_candidates:None,
         memory_receipt:None,
         effective: None,
@@ -402,7 +406,9 @@ fn render_chat_page_artifact(
         sessions.insert(0,selected.clone());sessions.truncate(100);
     }
     let messages = native_chat::visible(&snapshot);
-    let composer = if agent_view.is_some()||crate::native_model_setup_web::restart_required(state) {None}else{
+    use nero_config::local_model_setup::ConversationMode;
+    let mode=crate::native_reviewed_agent_web::conversation_mode(state);
+    let composer = if agent_view.is_some()||!crate::native_reviewed_agent_web::text_mode_allowed(state) {None}else{
         state.native_text.as_ref().ok()
             .and_then(|context| native_chat::composer(context, &session_id, &snapshot))
     };
@@ -410,9 +416,26 @@ fn render_chat_page_artifact(
     let files = match files { Some(view)=>view, None=>state.native_files.lock().map_err(|_|StatusCode::SERVICE_UNAVAILABLE)?.begin(native_files::Scope::from_selected(state,session_id.clone(),requested.clone(),active).map_err(|_|StatusCode::CONFLICT)?), };
     let tasks=match tasks { Some(view)=>view,None=>state.native_tasks.lock().map_err(|_|StatusCode::SERVICE_UNAVAILABLE)?.begin(&state.nero_home,&session_id,requested.clone(),active).map_err(|_|StatusCode::CONFLICT)? };
     let mut data=summary(state);
-    data.reviewed_agent_available=!show_settings&&review.is_none()&&crate::native_reviewed_agent_web::available(state);
-    data.reviewed_agent_view=agent_view;
+    data.reviewed_agent_available=!show_settings&&review.is_none()&&crate::native_reviewed_agent_web::on_demand_available(state);
+    data.agent_default=mode==ConversationMode::AgentDefault;
     data.memory_receipt=crate::native_reviewed_agent_web::memory_receipt(state);
+    if data.agent_default&&matches!(&agent_view,None|Some(crate::reviewed_agent_ui::AgentView::Saved{..})){
+        if !show_settings&&review.is_none()&&data.memory_receipt.is_none(){
+            data.default_agent_composer=crate::native_reviewed_agent_web::default_composer(state,&session_id,&snapshot);
+            data.default_context_entry=crate::native_reviewed_agent_web::default_context_entry(state,&session_id,&snapshot);
+        }
+        if data.default_agent_composer.is_none(){
+            data.conversation_block=Some(if data.memory_receipt.is_some(){"Acknowledge the pending memory outcome before sending."}
+                else if nero_config::local_model_setup::stale_history_preference(&state.nero_home)||nero_config::local_model_setup::history_mode_status(&state.nero_home)!=Some(false){"Reviewed history is enabled or needs review. The question-only Agent default cannot send. Review selected history explicitly in Details, if available, or review its setting in Settings. Prior history will not be silently omitted."}
+                else{"The selected Agent composer is unavailable. Return to this conversation or review its settings. No text-only fallback."});
+        }
+        // Saved is a terminal receipt; the default path must never expose
+        // the old OnDemand context/form or an ordinary text-send ticket.
+        agent_view=None;
+    }else if mode==ConversationMode::ReviewRequired{
+        data.conversation_block=Some("Conversation default needs review or settings need restart. No message can be sent until the selected profile is reviewed. No text-only fallback.");
+    }
+    data.reviewed_agent_view=agent_view;
     if let Some(crate::reviewed_agent_ui::AgentView::Ready{id,..}|crate::reviewed_agent_ui::AgentView::Saved{id,..})=&data.reviewed_agent_view{
         data.local_skill_candidates=crate::native_reviewed_agent_web::local_skill_projection(state,&session_id,id,&snapshot);
     }
@@ -440,6 +463,12 @@ fn render_chat_page_artifact(
         Some(&tasks),
         artifact,
     );
+    if let Some(ticket)=&data.default_context_entry{
+        if !crate::native_reviewed_agent_web::default_context_entry_current(state,&session_id,ticket,&snapshot){return Err(StatusCode::CONFLICT);}
+    }
+    if let Some(display)=&data.default_agent_composer{
+        if !crate::native_reviewed_agent_web::default_composer_current(state,&session_id,&display.ticket,&snapshot){return Err(StatusCode::CONFLICT);}
+    }
     if let (Some(expected),Some(crate::reviewed_agent_ui::AgentView::Ready{id,..}|crate::reviewed_agent_ui::AgentView::Saved{id,..}))=(&data.local_skill_candidates,&data.reviewed_agent_view){
         if crate::native_reviewed_agent_web::local_skill_projection(state,&session_id,id,&snapshot).as_ref()!=Some(expected){return Err(StatusCode::CONFLICT);}
     }
@@ -690,6 +719,10 @@ async fn send_chat(
     }
     if crate::native_model_setup_web::restart_required(&state){
         return (StatusCode::CONFLICT,"Local model settings need a server restart before sending. No message sent.").into_response();
+    }
+    if !crate::native_reviewed_agent_web::text_mode_allowed(&state){
+        if let Err(error)=native_chat::profile_stamp(&state.nero_home){return (error.status,error.message).into_response();}
+        return (StatusCode::CONFLICT,"The selected conversation default does not admit text-only sending. No message sent.").into_response();
     }
     if !crate::native_reviewed_agent_web::ordinary_allowed(&state){
         return (StatusCode::CONFLICT,"Finish or exit Agent mode before sending another text message.").into_response();

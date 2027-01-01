@@ -115,6 +115,22 @@ mod unix {
         pub(crate) fn matches_file_identity(&self,dev:u64,ino:u64)->bool{
             self.file.as_ref().is_some_and(|f|f.dev==dev&&f.ino==ino)
         }
+        /// Binds a reviewed preference to this selected physical profile,
+        /// independent of later atomic replacements of its config file.
+        /// A copied or moved profile needs a new explicit owner review.
+        pub(crate) fn conversation_binding(&self,home:&Path)->String{
+            use sha2::{Digest,Sha256};
+            use std::os::unix::ffi::OsStrExt;
+            let bytes=home.as_os_str().as_bytes();
+            let mut hash=Sha256::new();
+            hash.update(b"nero-conversation-profile-v1");
+            hash.update((bytes.len() as u64).to_be_bytes());
+            hash.update(bytes);
+            hash.update(self.root.0.to_be_bytes());
+            hash.update(self.root.1.to_be_bytes());
+            hash.update(rustix::process::geteuid().as_raw().to_be_bytes());
+            format!("sha256:{:x}",hash.finalize())
+        }
     }
     fn config_root(dir:&File)->io::Result<(u64,u64)> {
         let meta=dir.metadata()?;

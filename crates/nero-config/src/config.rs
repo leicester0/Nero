@@ -72,6 +72,11 @@ pub struct GatewayConfig {
     /// exact local route. Never grants a model request or tools by itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native_reviewed_history: Option<ReviewedHistoryPreference>,
+    /// Explicit conversation default for the selected private profile and
+    /// reviewed local route. Absent on older profiles; never an implicit
+    /// migration from on-demand Agent capability or a tool permission.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_conversation_default: Option<ReviewedConversationPreference>,
 
     /// Terminal / command-execution backend settings.
     #[serde(default)]
@@ -142,6 +147,22 @@ pub struct ReviewedHistoryPreference{
     pub endpoint:String,
 }
 
+#[derive(Debug,Clone,Copy,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(rename_all="snake_case")]
+pub enum ConversationChoice{AgentDefault,ChatOnly}
+
+#[derive(Debug,Clone,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReviewedConversationPreference{
+    pub choice:ConversationChoice,
+    pub route:String,
+    pub model:String,
+    pub endpoint:String,
+    /// Domain-separated physical profile binding; not a credential or
+    /// authorization token, and never used to admit a provider on its own.
+    pub profile_binding:String,
+}
+
 impl Default for GatewayConfig {
     fn default() -> Self {
         Self {
@@ -158,6 +179,7 @@ impl Default for GatewayConfig {
             native_utc_reply_pilot: false,
             native_reviewed_agent: false,
             native_reviewed_history: None,
+            native_conversation_default: None,
             terminal: TerminalConfig::default(),
             web: ToolCapabilityConfig::default(),
             image_gen: ToolCapabilityConfig::default(),

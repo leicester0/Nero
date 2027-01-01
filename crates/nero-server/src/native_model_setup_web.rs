@@ -18,6 +18,7 @@ use axum::{
 use nero_agent::session_scope::{open_existing_http_db,SessionDbIdentity};
 use nero_config::local_model_setup::{self,LocalModelReview,SetupError};
 use serde::Deserialize;
+use nero_config::{config::ConversationChoice,local_model_setup::ConversationMode};
 use std::time::{Duration,Instant};
 
 const TTL:Duration=Duration::from_secs(120);
@@ -76,6 +77,7 @@ pub(crate) fn router()->Router<HttpServerState>{
         .route("/native/settings/model",get(page))
         .route("/native/settings/model/review",post(review))
         .route("/native/settings/model/agent-review",post(review_agent))
+        .route("/native/settings/model/conversation-review",post(review_conversation))
         .route("/native/settings/model/history-review",post(review_history))
         .route("/native/settings/model/save",post(save))
 }
@@ -111,19 +113,48 @@ async fn page(State(state):State<HttpServerState>)->Response{
         r#"<section class="card model-setup-card"><h2>Local model</h2><p>Configure an installed Ollama model for this profile. Setup does not connect to the endpoint or send a message.</p><p class="muted">Use the exact on-device model name. Known cloud tags are refused; Nero cannot verify whether a loopback service relays requests elsewhere.</p><form action="/native/settings/model/review" method="post" class="model-setup-form"><input type="hidden" name="model_intent" value="{}"><label for="local-model-name">Ollama model name</label><input id="local-model-name" name="model_name" maxlength="{}" placeholder="e.g. qwen3.5:0.8b" required><label for="local-model-port">Local port</label><input id="local-model-port" name="port" inputmode="numeric" pattern="[0-9]{{1,5}}" maxlength="5" value="{}" required><button type="submit">Review local model</button></form></section>"#,
         escape(&id),local_model_setup::MAX_MODEL_CHARS,local_model_setup::DEFAULT_OLLAMA_PORT
     );
-    if let Some(enabled)=local_model_setup::agent_mode_status(&state.nero_home){
+    let saved_mode=local_model_setup::conversation_mode_status(&state.nero_home);
+    let saved_label=match saved_mode{Some(ConversationMode::AgentDefault)=>"Agent default",Some(ConversationMode::ChatOnly)=>"Chat only",Some(ConversationMode::OnDemand)=>"Legacy Agent on demand",Some(ConversationMode::LegacyChatOnly)=>"Legacy text chat",_=>"Review required or unavailable"};
+    write_conversation_settings(&mut content,&id,saved_label,local_model_setup::agent_mode_status(&state.nero_home).is_some(),saved_mode);
+    if matches!(saved_mode,Some(ConversationMode::LegacyChatOnly|ConversationMode::OnDemand)){if let Some(enabled)=local_model_setup::agent_mode_status(&state.nero_home){
         let (action,label)=if enabled{("disable","Disable Agent mode")}else{("enable","Enable Agent mode")};
         content.push_str(&format!(r#"<section class="card model-setup-card"><h2>Agent mode</h2><p>Saved setting: {}. Optional, limited reviewed project summary. A question-only request omits prior conversation history; an enabled conversation history preference allows exact per-turn review. Only aggregate project counts may be sent after exact owner approval. Successful turns are saved. The configured local endpoint may relay requests elsewhere. No general tool, file, or worker access is enabled.</p><form method="post" action="/native/settings/model/agent-review"><input type="hidden" name="agent_intent" value="{}"><button name="agent_action" value="{}" type="submit">Review: {}</button></form></section>"#,if enabled{"Enabled"}else{"Disabled"},escape(&id),action,label));
-    }else{content.push_str(r#"<section class="card model-setup-card"><h2>Agent mode</h2><p>Unavailable for this saved configuration. Agent mode requires a supported keyless local model, single-response transport, and no proxy or smart routing. Configure a compatible local model first.</p></section>"#);}
-    if let Some(enabled)=local_model_setup::history_mode_status(&state.nero_home){
-        let (action,label)=if enabled{("disable","Disable reviewed conversation history")}else{("enable","Enable reviewed conversation history")};
-        content.push_str(&format!(r#"<section class="card model-setup-card"><h2>Conversation history</h2><p>Saved preference: {}. Agent chat can continue prior visible conversation using an exact review before every send. This applies only to the configured local model and endpoint; it does not authorize sending history or tools. Choose no prior conversation for a question-only turn.</p><form method="post" action="/native/settings/model/history-review"><input type="hidden" name="history_intent" value="{}"><button name="history_action" value="{}" type="submit">Review: {}</button></form></section>"#,if enabled{"Enabled"}else{"Disabled"},escape(&id),action,label));
+    }else{content.push_str(r#"<section class="card model-setup-card"><h2>Agent mode</h2><p>Unavailable for this saved configuration. Agent mode requires a supported keyless local model, single-response transport, and no proxy or smart routing. Configure a compatible local model first.</p></section>"#);}}
+    let stale_history=local_model_setup::stale_history_preference(&state.nero_home);
+    if let Some(enabled)=local_model_setup::history_mode_status(&state.nero_home).or(stale_history.then_some(false)){
+        let stale=stale_history;
+        let (action,label)=if enabled||stale{("disable","Disable reviewed conversation history")}else{("enable","Enable reviewed conversation history")};
+        content.push_str(&format!(r#"<section class="card model-setup-card"><h2>Conversation history</h2><p>Saved preference: {}. Agent chat can continue prior visible conversation using an exact review before every send. This applies only to the configured local model and endpoint; it does not authorize sending history or tools. {} </p><form method="post" action="/native/settings/model/history-review"><input type="hidden" name="history_intent" value="{}"><button name="history_action" value="{}" type="submit">Review: {}</button></form></section>"#,if stale{"Needs review (stale)"}else if enabled{"Enabled"}else{"Disabled"},if saved_mode==Some(ConversationMode::AgentDefault){"Agent default cannot use the question-only composer while history is enabled or stale; explicitly review and disable it to use that path."}else{"Choose no prior conversation for a question-only turn."},escape(&id),action,label));
     }
     let Ok(mut flow)=state.native_model_setup.lock()else{return conflict();};
     if flow.selected_db.as_ref()!=Some(&scope.db)||Scope::current(&state).is_none_or(|s|s!=scope){return conflict();}
     flow.pending=Some(Pending{id,expires:Instant::now()+TTL,scope,phase:Phase::Intent});
     drop(flow);
     frame(&state,&content)
+}
+fn write_conversation_settings(content:&mut String,id:&str,saved_label:&str,eligible:bool,saved_mode:Option<ConversationMode>){
+    content.push_str(&format!(r#"<section class="card model-setup-card"><h2>Default conversation</h2><p>Saved preference: {}.</p><p>Agent default (recommended) uses the same ordinary composer to send this exact question to the selected local model. No saved history is sent in the current question-only default path. A separate approval is required for aggregate project counts. The endpoint may relay requests. Chat only sends the question and bounded prior visible text, without tools. Neither choice takes effect until separately reviewed, saved, and the server restarted.</p>"#,escape(saved_label)));
+    if eligible{
+        content.push_str(&format!(r#"<form method="post" action="/native/settings/model/conversation-review"><input type="hidden" name="conversation_intent" value="{}"><button type="submit" name="conversation_choice" value="agent_default"{}>Review Agent default (recommended)</button><button type="submit" name="conversation_choice" value="chat_only"{}>Review Chat only</button></form>"#,escape(id),if saved_mode==Some(ConversationMode::AgentDefault){" disabled"}else{""},if saved_mode==Some(ConversationMode::ChatOnly){" disabled"}else{""}));
+    }else{content.push_str("<p>Configure a compatible keyless local model before choosing this preference.</p>");}
+    content.push_str("</section>");
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConversationReviewForm{conversation_intent:String,conversation_choice:String}
+async fn review_conversation(State(state):State<HttpServerState>,Form(form):Form<ConversationReviewForm>)->Response{
+    if !available(&state){return absent();}
+    if !token_ok(&form.conversation_intent){return conflict();}
+    let choice=match form.conversation_choice.as_str(){"agent_default"=>ConversationChoice::AgentDefault,"chat_only"=>ConversationChoice::ChatOnly,_=>return conflict()};
+    let Ok(mut flow)=state.native_model_setup.lock()else{return conflict();};
+    if !flow.accepts(&form.conversation_intent,&state,false){return conflict();}
+    let Some(pending)=flow.pending.take()else{return conflict();};
+    let reviewed=match local_model_setup::review_conversation_default(&state.nero_home,choice){Ok(r)=>r,Err(err)=>return error(err)};
+    if pending.expires<=Instant::now()||Scope::current(&state).is_none_or(|s|s!=pending.scope){return conflict();}
+    let id=uuid::Uuid::new_v4().to_string();
+    let (label,detail)=if choice==ConversationChoice::AgentDefault{("Agent default (recommended)","After restart, the main composer sends only the exact question and fixed instructions to this local destination. Aggregate project counts require a separate approval. If reviewed conversation history is enabled or stale, the question-only composer is unavailable until you explicitly review its setting; Nero never silently omits requested history. No general file, command, memory or worker access.")}else{("Chat only","After restart, the main composer sends this message and bounded prior visible text to the configured model. No Agent tools. This explicit choice clears the reviewed Agent history preference.")};
+    let content=format!(r#"<section class="card model-setup-card"><h2>Review exact conversation default</h2><p><strong>{}</strong></p><dl><dt>Model</dt><dd>{}</dd><dt>Default route</dt><dd>{}</dd><dt>Endpoint</dt><dd>{}</dd></dl><p>{} The local endpoint may relay requests. No message or tool is run by setup. Save only if you approve this exact profile and destination. Restart the local Nero server before the change is used.</p><form method="post" action="/native/settings/model/save"><input type="hidden" name="model_save_token" value="{}"><button type="submit">Save reviewed conversation default</button></form><p><a href="/native/settings/model">Cancel</a></p></section>"#,label,escape(reviewed.model()),escape(&reviewed.route()),escape(&reviewed.endpoint()),detail,escape(&id));
+    let expires=pending.expires.min(reviewed.expires());flow.pending=Some(Pending{id,expires,scope:pending.scope,phase:Phase::Save(reviewed)});drop(flow);frame(&state,&content)
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -156,6 +187,7 @@ async fn review(State(state):State<HttpServerState>,Form(form):Form<ReviewForm>)
 struct AgentReviewForm{agent_intent:String,agent_action:String}
 async fn review_agent(State(state):State<HttpServerState>,Form(form):Form<AgentReviewForm>)->Response{
     if !available(&state){return absent();}
+    if !matches!(local_model_setup::conversation_mode_status(&state.nero_home),Some(ConversationMode::LegacyChatOnly|ConversationMode::OnDemand)){return conflict();}
     if !token_ok(&form.agent_intent){return conflict();}
     let enabled=match form.agent_action.as_str(){"enable"=>true,"disable"=>false,_=>return conflict()};
     let Ok(mut flow)=state.native_model_setup.lock()else{return conflict();};
@@ -228,6 +260,7 @@ async fn save(State(state):State<HttpServerState>,Form(form):Form<SaveForm>)->Re
     state.model_restart_latch.store(true,std::sync::atomic::Ordering::Release);
     let agent_setting=reviewed.agent_enabled().is_some();
     let history_setting=reviewed.history_enabled().is_some();
+    let conversation_setting=reviewed.conversation_choice().is_some();
     let result=local_model_setup::save(&state.nero_home,reviewed);
     drop(tx); // no DB mutations were made
     drop(conn);
@@ -236,6 +269,7 @@ async fn save(State(state):State<HttpServerState>,Form(form):Form<SaveForm>)->Re
     state.native_approvals.cancel_all();
     native_web::clear_panels(&state);
     match result{
+        Ok(saved) if conversation_setting&&saved.still_current(&state.nero_home)=>frame(&state,r#"<section class="card model-setup-card"><h2>Conversation default saved</h2><p>No message has been sent. Restart the local Nero server using its existing launcher. Refreshing alone does not reload settings. Model sending remains disabled until restart.</p><p><a href="/native/settings">Return to Settings</a></p></section>"#),
         Ok(saved) if history_setting&&saved.still_current(&state.nero_home)=>frame(&state,r#"<section class="card model-setup-card"><h2>History preference saved</h2><p>No message has been sent. Restart the local Nero server using its existing launcher. Refreshing alone does not reload settings. Model sending remains disabled until restart. Each history transfer requires a separate owner review.</p><p><a href="/native/settings">Return to Settings</a></p></section>"#),
         Ok(saved) if agent_setting&&saved.still_current(&state.nero_home)=>frame(&state,r#"<section class="card model-setup-card"><h2>Agent setting saved</h2><p>No message has been sent. Restart the local Nero server using its existing launcher, then reopen the browser. Refreshing alone does not reload settings. Native and legacy model sending remains disabled until restart. Other running clients may also need a restart.</p><p><a href="/native/settings">Return to Settings</a></p></section>"#),
         Ok(saved) if saved.still_current(&state.nero_home)=>frame(&state,

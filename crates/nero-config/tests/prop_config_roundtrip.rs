@@ -115,9 +115,16 @@ fn arb_gateway_config() -> impl Strategy<Value = GatewayConfig> {
                 endpoint: format!("http://127.0.0.1:{port}/v1"),
             }
         })),
+        proptest::option::of(("[a-z0-9-]{3,12}",1024u16..49151,any::<bool>()).prop_map(|(model,port,agent)|{
+            nero_config::config::ReviewedConversationPreference{
+                choice:if agent{nero_config::config::ConversationChoice::AgentDefault}else{nero_config::config::ConversationChoice::ChatOnly},
+                route:format!("nero-local:{model}"),model,endpoint:format!("http://127.0.0.1:{port}/v1"),
+                profile_binding:format!("sha256:{}","a".repeat(64)),
+            }
+        })),
     )
         .prop_map(
-            |(model, personality, max_turns, session, streaming, native_utc_pilot, native_utc_reply_pilot, native_reviewed_agent, native_reviewed_history)| GatewayConfig {
+            |(model, personality, max_turns, session, streaming, native_utc_pilot, native_utc_reply_pilot, native_reviewed_agent, native_reviewed_history,native_conversation_default)| GatewayConfig {
                 model,
                 personality,
                 max_turns,
@@ -131,6 +138,7 @@ fn arb_gateway_config() -> impl Strategy<Value = GatewayConfig> {
                 native_utc_reply_pilot,
                 native_reviewed_agent,
                 native_reviewed_history,
+                native_conversation_default,
                 terminal: TerminalConfig::default(),
                 web: ToolCapabilityConfig::default(),
                 image_gen: ToolCapabilityConfig::default(),

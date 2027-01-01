@@ -3,6 +3,7 @@
 //! edit changes only the default model and the reserved local provider entry;
 //! YAML formatting/comments may be normalized. Other values are preserved.
 use std::{path::{Path,PathBuf},time::{Duration,Instant}};
+pub use crate::config::ConversationChoice;
 
 pub const ROUTE: &str = "nero-local";
 pub const DEFAULT_OLLAMA_PORT: u16 = 11434;
@@ -50,6 +51,7 @@ pub struct LocalModelReview {
     port: u16,
     agent_enabled: Option<bool>,
     history_enabled:Option<bool>,
+    conversation_choice:Option<ConversationChoice>,
     expires: Instant,
     #[cfg(unix)]
     revision: crate::private_file::ProfileConfigRevision,
@@ -60,6 +62,7 @@ impl LocalModelReview {
     pub fn endpoint(&self)->String{self.endpoint.clone()}
     pub fn agent_enabled(&self)->Option<bool>{self.agent_enabled}
     pub fn history_enabled(&self)->Option<bool>{self.history_enabled}
+    pub fn conversation_choice(&self)->Option<ConversationChoice>{self.conversation_choice}
     pub fn expires(&self)->Instant{self.expires}
 }
 
@@ -124,7 +127,7 @@ pub fn review(home:&Path,model:&str,port:u16)->Result<LocalModelReview,SetupErro
         let (raw,revision)=crate::private_file::read_reviewed_profile_config(home).map_err(|_|SetupError::Unavailable)?;
         // Do not retain raw proposal (which may contain unrelated private data).
         let _=build(raw.as_deref(),model,port)?;
-        Ok(LocalModelReview{home:home.to_path_buf(),model:model.into(),route:format!("{ROUTE}:{model}"),endpoint:format!("http://127.0.0.1:{port}/v1"),port,agent_enabled:None,history_enabled:None,expires:Instant::now()+REVIEW_TTL,revision})
+        Ok(LocalModelReview{home:home.to_path_buf(),model:model.into(),route:format!("{ROUTE}:{model}"),endpoint:format!("http://127.0.0.1:{port}/v1"),port,agent_enabled:None,history_enabled:None,conversation_choice:None,expires:Instant::now()+REVIEW_TTL,revision})
     }
     #[cfg(not(unix))] {let _=home;Err(SetupError::Unavailable)}
 }
@@ -143,6 +146,7 @@ fn build_agent(raw:Option<&[u8]>,enabled:bool)->Result<(Vec<u8>,crate::reviewed_
     if !valid_model(&destination.model){return Err(SetupError::Incompatible);}
     let map=root.as_mapping_mut().ok_or(SetupError::Incompatible)?;
     map.insert(serde_yaml::Value::String("native_reviewed_agent".into()),serde_yaml::Value::Bool(enabled));
+    map.remove(&serde_yaml::Value::String("native_conversation_default".into()));
     if !enabled{map.remove(&serde_yaml::Value::String("native_reviewed_history".into()));}
     let output=serde_yaml::to_string(&root).map_err(|_|SetupError::Incompatible)?.into_bytes();
     let after:crate::GatewayConfig=serde_yaml::from_slice(&output).map_err(|_|SetupError::Incompatible)?;
@@ -165,7 +169,7 @@ pub fn review_agent_mode(home:&Path,enabled:bool)->Result<LocalModelReview,Setup
         let (_,destination,previous)=build_agent(raw.as_deref(),enabled)?;
         if previous==enabled{return Err(SetupError::Changed);}
         Ok(LocalModelReview{home:home.to_path_buf(),model:destination.model,route:destination.route,endpoint:destination.base,
-            port:0,agent_enabled:Some(enabled),history_enabled:None,expires:Instant::now()+REVIEW_TTL,revision})
+            port:0,agent_enabled:Some(enabled),history_enabled:None,conversation_choice:None,expires:Instant::now()+REVIEW_TTL,revision})
     }
     #[cfg(not(unix))]{let _=(home,enabled);Err(SetupError::Unavailable)}
 }
@@ -188,7 +192,7 @@ pub fn history_mode_status(home:&Path)->Option<bool>{
     #[cfg(not(unix))]{let _=home;None}
 }
 #[cfg(unix)]
-fn build_history(raw:Option<&[u8]>,enabled:bool)->Result<(Vec<u8>,crate::reviewed_local::ReviewedLocalDestination,bool),SetupError>{
+fn build_history(raw:Option<&[u8]>,enabled:bool)->Result<(Vec<u8>,crate::reviewed_local::ReviewedLocalDestination,bool,bool),SetupError>{
     let raw=raw.ok_or(SetupError::Incompatible)?;
     let mut root:serde_yaml::Value=serde_yaml::from_slice(raw).map_err(|_|SetupError::Incompatible)?;
     let config:crate::GatewayConfig=serde_yaml::from_slice(raw).map_err(|_|SetupError::Incompatible)?;
@@ -196,6 +200,7 @@ fn build_history(raw:Option<&[u8]>,enabled:bool)->Result<(Vec<u8>,crate::reviewe
     let destination=crate::reviewed_local::reviewed_local_destination(&config).ok_or(SetupError::Incompatible)?;
     if !valid_model(&destination.model){return Err(SetupError::Incompatible);}
     let previous=history_preference(&config).ok_or(SetupError::Incompatible)?;
+    let had_metadata=config.native_reviewed_history.is_some();
     let map=root.as_mapping_mut().ok_or(SetupError::Incompatible)?;
     let key=serde_yaml::Value::String("native_reviewed_history".into());
     if enabled{
@@ -205,17 +210,149 @@ fn build_history(raw:Option<&[u8]>,enabled:bool)->Result<(Vec<u8>,crate::reviewe
     let output=serde_yaml::to_string(&root).map_err(|_|SetupError::Incompatible)?.into_bytes();
     let after:crate::GatewayConfig=serde_yaml::from_slice(&output).map_err(|_|SetupError::Incompatible)?;
     if history_preference(&after)!=Some(enabled)||output.len()>2*1024*1024{return Err(SetupError::Incompatible);}
-    Ok((output,destination,previous))
+    Ok((output,destination,previous,had_metadata))
+}
+/// Exact current private metadata status for an explicit Settings review.
+/// A stale present preference is not the same as absent/off. No authority.
+pub fn stale_history_preference(home:&Path)->bool{
+    #[cfg(unix)]{
+        let Ok((Some(raw),_))=crate::private_file::read_reviewed_profile_config(home)else{return false;};
+        let Ok(config)=serde_yaml::from_slice::<crate::GatewayConfig>(&raw)else{return false;};
+        crate::validate_config(&config).is_ok()&&config.native_reviewed_history.is_some()&&history_preference(&config)==Some(false)
+    }
+    #[cfg(not(unix))]{let _=home;false}
 }
 pub fn review_history_mode(home:&Path,enabled:bool)->Result<LocalModelReview,SetupError>{
     #[cfg(unix)]{
         let(raw,revision)=crate::private_file::read_reviewed_profile_config(home).map_err(|_|SetupError::Unavailable)?;
-        let(_,destination,previous)=build_history(raw.as_deref(),enabled)?;
-        if previous==enabled{return Err(SetupError::Changed);}
+        let(_,destination,previous,had_metadata)=build_history(raw.as_deref(),enabled)?;
+        // Explicit OFF may remove stale retained metadata for this exact
+        // eligible selected route. Absence already OFF remains a no-op.
+        if previous==enabled&&(enabled||!had_metadata){return Err(SetupError::Changed);}
         Ok(LocalModelReview{home:home.to_path_buf(),model:destination.model,route:destination.route,endpoint:destination.base,
-            port:0,agent_enabled:None,history_enabled:Some(enabled),expires:Instant::now()+REVIEW_TTL,revision})
+            port:0,agent_enabled:None,history_enabled:Some(enabled),conversation_choice:None,expires:Instant::now()+REVIEW_TTL,revision})
     }
     #[cfg(not(unix))]{let _=(home,enabled);Err(SetupError::Unavailable)}
+}
+
+/// Selected-profile conversation preference status. Legacy configurations
+/// retain their exact previous behavior; an invalidated explicit choice must
+/// be reviewed again rather than silently selecting a different mode.
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub enum ConversationMode{LegacyChatOnly,OnDemand,AgentDefault,ChatOnly,ReviewRequired}
+
+fn conversation_destination(config:&crate::GatewayConfig)->Option<crate::reviewed_local::ReviewedLocalDestination>{
+    // Evaluate the same keyless local admission contract even when reviewing
+    // ChatOnly or an opt-in from an old disabled profile. No mutation of the
+    // active config or provider context; this clone only checks eligibility.
+    let mut eligible=config.clone();
+    eligible.native_reviewed_agent=true;
+    let destination=crate::reviewed_local::reviewed_local_destination(&eligible)?;
+    valid_model(&destination.model).then_some(destination)
+}
+fn conversation_mode(config:&crate::GatewayConfig,binding:&str)->ConversationMode{
+    let Some(preference)=&config.native_conversation_default else{
+        return if config.native_reviewed_agent{ConversationMode::OnDemand}else{ConversationMode::LegacyChatOnly};
+    };
+    let Some(destination)=conversation_destination(config)else{return ConversationMode::ReviewRequired;};
+    if preference.profile_binding!=binding||preference.route!=destination.route||preference.model!=destination.model
+        ||preference.endpoint!=destination.base{return ConversationMode::ReviewRequired;}
+    match (preference.choice,config.native_reviewed_agent){
+        (ConversationChoice::AgentDefault,true)=>ConversationMode::AgentDefault,
+        (ConversationChoice::ChatOnly,false)=>ConversationMode::ChatOnly,
+        _=>ConversationMode::ReviewRequired,
+    }
+}
+#[cfg(unix)]
+fn conversation_mode_from_value(config:&crate::GatewayConfig,binding:&str,value:&serde_yaml::Value)->ConversationMode{
+    // Option deserialization intentionally accepts explicit YAML null, but
+    // native admission must distinguish invalid present metadata from a
+    // genuinely pre-choice legacy profile. Only explicit review may replace it.
+    if config.native_conversation_default.is_none()&&value.as_mapping().is_some_and(|map|
+        map.contains_key(&serde_yaml::Value::String("native_conversation_default".into()))){
+        return ConversationMode::ReviewRequired;
+    }
+    conversation_mode(config,binding)
+}
+/// Read exact selected private config only. This does not select a provider,
+/// make an Agent intent or grant any action. A stale explicit choice is
+/// ReviewRequired, not text fallback; None means no readable valid config.
+pub fn conversation_mode_status(home:&Path)->Option<ConversationMode>{
+    #[cfg(unix)]{
+        let(raw,revision)=crate::private_file::read_reviewed_profile_config(home).ok()?;
+        let raw=raw.as_deref()?;
+        let value:serde_yaml::Value=serde_yaml::from_slice(raw).ok()?;
+        value.as_mapping()?;
+        let config:crate::GatewayConfig=serde_yaml::from_slice(raw).ok()?;
+        crate::validate_config(&config).ok()?;
+        Some(conversation_mode_from_value(&config,&revision.conversation_binding(home),&value))
+    }
+    #[cfg(not(unix))]{let _=home;None}
+}
+/// Legacy generic HTTP/WS AgentService admission only. Explicit modern
+/// choices (including ChatOnly), stale/unknown/unreadable settings, or a
+/// loaded/current legacy capability mismatch cannot fall through to the
+/// broad generic tool runtime. Existing truly absent private config is
+/// supported only for pre-choice disabled-agent legacy profiles.
+pub fn legacy_generic_dispatch_allowed(home:&Path,loaded:&crate::GatewayConfig)->bool{
+    if loaded.native_conversation_default.is_some(){return false;}
+    #[cfg(unix)]{
+        match crate::private_file::read_reviewed_profile_config(home){
+            Ok((Some(raw),_))=>{
+                let Ok(value)=serde_yaml::from_slice::<serde_yaml::Value>(&raw)else{return false;};
+                // Missing is legacy; even a present null/unknown choice is
+                // not proof of a genuinely absent reviewed preference.
+                let Some(map)=value.as_mapping()else{return false;};
+                if map.contains_key(&serde_yaml::Value::String("native_conversation_default".into())){return false;}
+                let Ok(current)=serde_yaml::from_value::<crate::GatewayConfig>(value)else{return false;};
+                crate::validate_config(&current).is_ok()&&current.native_conversation_default.is_none()
+                    &&current.native_reviewed_agent==loaded.native_reviewed_agent
+            }
+            Ok((None,_))=>!loaded.native_reviewed_agent,
+            Err(_)=>false,
+        }
+    }
+    #[cfg(not(unix))]{let _=home;false}
+}
+
+#[cfg(unix)]
+fn build_conversation(raw:Option<&[u8]>,binding:&str,choice:ConversationChoice)->Result<(Vec<u8>,crate::reviewed_local::ReviewedLocalDestination,ConversationMode),SetupError>{
+    let raw=raw.ok_or(SetupError::Incompatible)?;
+    let mut root:serde_yaml::Value=serde_yaml::from_slice(raw).map_err(|_|SetupError::Incompatible)?;
+    let config:crate::GatewayConfig=serde_yaml::from_slice(raw).map_err(|_|SetupError::Incompatible)?;
+    crate::validate_config(&config).map_err(|_|SetupError::Incompatible)?;
+    let destination=conversation_destination(&config).ok_or(SetupError::Incompatible)?;
+    let previous=conversation_mode_from_value(&config,binding,&root);
+    let enabled=choice==ConversationChoice::AgentDefault;
+    let preference=crate::config::ReviewedConversationPreference{choice,route:destination.route.clone(),model:destination.model.clone(),
+        endpoint:destination.base.clone(),profile_binding:binding.into()};
+    let map=root.as_mapping_mut().ok_or(SetupError::Incompatible)?;
+    let key=|s:&str|serde_yaml::Value::String(s.into());
+    map.insert(key("native_reviewed_agent"),serde_yaml::Value::Bool(enabled));
+    map.insert(key("native_conversation_default"),serde_yaml::to_value(preference).map_err(|_|SetupError::Incompatible)?);
+    // AgentDefault selection is not an explicit history change. Preserve
+    // the exact existing preference, including stale metadata that must
+    // block until its own review/clear. Only the separately disclosed
+    // ChatOnly choice revokes Agent-history behavior here.
+    if !enabled{map.remove(&key("native_reviewed_history"));}
+    let output=serde_yaml::to_string(&root).map_err(|_|SetupError::Incompatible)?.into_bytes();
+    let after:crate::GatewayConfig=serde_yaml::from_slice(&output).map_err(|_|SetupError::Incompatible)?;
+    crate::validate_config(&after).map_err(|_|SetupError::Incompatible)?;
+    let expected=if enabled{ConversationMode::AgentDefault}else{ConversationMode::ChatOnly};
+    if conversation_mode(&after,binding)!=expected||output.len()>2*1024*1024{return Err(SetupError::Incompatible);}
+    Ok((output,destination,previous))
+}
+/// Opaque exact owner review only; no config write, reload, model or tool.
+pub fn review_conversation_default(home:&Path,choice:ConversationChoice)->Result<LocalModelReview,SetupError>{
+    #[cfg(unix)]{
+        let(raw,revision)=crate::private_file::read_reviewed_profile_config(home).map_err(|_|SetupError::Unavailable)?;
+        let(_,destination,previous)=build_conversation(raw.as_deref(),&revision.conversation_binding(home),choice)?;
+        let expected=if choice==ConversationChoice::AgentDefault{ConversationMode::AgentDefault}else{ConversationMode::ChatOnly};
+        if previous==expected{return Err(SetupError::Changed);}
+        Ok(LocalModelReview{home:home.to_path_buf(),model:destination.model,route:destination.route,endpoint:destination.base,
+            port:0,agent_enabled:None,history_enabled:None,conversation_choice:Some(choice),expires:Instant::now()+REVIEW_TTL,revision})
+    }
+    #[cfg(not(unix))]{let _=(home,choice);Err(SetupError::Unavailable)}
 }
 
 /// A saved exact config awaiting explicit reload. This receipt is opaque and
@@ -246,10 +383,11 @@ pub fn save(home:&Path,review:LocalModelReview)->Result<LocalModelSaved,SetupErr
         use sha2::{Digest,Sha256};
         let expected=crate::private_file::update_reviewed_profile_config(home,&review.revision,|raw|{
             if Instant::now()>=review.expires{return Err(std::io::Error::other("Model review expired"));}
-            let output=match (review.agent_enabled,review.history_enabled){
-                (Some(enabled),None)=>build_agent(raw.as_deref(),enabled).map(|(bytes,_,_)|bytes),
-                (None,Some(enabled))=>build_history(raw.as_deref(),enabled).map(|(bytes,_,_)|bytes),
-                (None,None)=>build(raw.as_deref(),&review.model,review.port),
+            let output=match (review.agent_enabled,review.history_enabled,review.conversation_choice){
+                (Some(enabled),None,None)=>build_agent(raw.as_deref(),enabled).map(|(bytes,_,_)|bytes),
+                (None,Some(enabled),None)=>build_history(raw.as_deref(),enabled).map(|(bytes,_,_,_)|bytes),
+                (None,None,Some(choice))=>build_conversation(raw.as_deref(),&review.revision.conversation_binding(home),choice).map(|(bytes,_,_)|bytes),
+                (None,None,None)=>build(raw.as_deref(),&review.model,review.port),
                 _=>Err(SetupError::Incompatible),
             }
                 .map_err(|_|std::io::Error::other("Reviewed model settings not accepted"))?;
@@ -278,6 +416,194 @@ mod tests{
     fn write(home:&Path,bytes:&[u8]){
         crate::private_file::write_private_file(&home.join("config.yaml"),bytes).unwrap();
     }
+    const CONVERSATION_CONFIG:&[u8]=b"model: 'nero-local:qwen3.5:0.8b'\nllm_providers:\n  nero-local: {base_url: 'http://127.0.0.1:11434/v1'}\n  other: {api_key: 'SYNTHETIC_NOT_A_REAL_KEY'}\nunknown_future_value: {hello: [1, 2]}\n";
+    #[test]
+    fn legacy_generic_dispatch_requires_matching_legacy_private_config_or_genuinely_absent(){
+        let temp=private();let home=temp.path().canonicalize().unwrap();let path=home.join("config.yaml");
+        let mut loaded=crate::GatewayConfig::default();
+        assert!(legacy_generic_dispatch_allowed(&home,&loaded));
+        loaded.native_reviewed_agent=true;
+        assert!(!legacy_generic_dispatch_allowed(&home,&loaded));
+        loaded.native_reviewed_agent=false;
+        write(&home,CONVERSATION_CONFIG);
+        assert!(legacy_generic_dispatch_allowed(&home,&loaded));
+        save(&home,review_agent_mode(&home,true).unwrap()).unwrap();
+        assert!(!legacy_generic_dispatch_allowed(&home,&loaded));
+        loaded.native_reviewed_agent=true;
+        assert!(legacy_generic_dispatch_allowed(&home,&loaded));
+        save(&home,review_conversation_default(&home,ConversationChoice::AgentDefault).unwrap()).unwrap();
+        assert!(!legacy_generic_dispatch_allowed(&home,&loaded));
+        let explicit:crate::GatewayConfig=serde_yaml::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(!legacy_generic_dispatch_allowed(&home,&explicit));
+        save(&home,review_conversation_default(&home,ConversationChoice::ChatOnly).unwrap()).unwrap();
+        loaded.native_reviewed_agent=false;
+        assert!(!legacy_generic_dispatch_allowed(&home,&loaded));
+        let explicit:crate::GatewayConfig=serde_yaml::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(!legacy_generic_dispatch_allowed(&home,&explicit));
+        write(&home,b"invalid: [");
+        assert!(!legacy_generic_dispatch_allowed(&home,&loaded));
+        write(&home,b"native_conversation_default: null\n");
+        assert!(!legacy_generic_dispatch_allowed(&home,&loaded));
+        write(&home,CONVERSATION_CONFIG);
+        std::fs::set_permissions(&path,std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(!legacy_generic_dispatch_allowed(&home,&loaded));
+    }
+    #[test]
+    fn conversation_default_present_null_requires_explicit_review_not_native_fallback(){
+        let temp=private();let home=temp.path().canonicalize().unwrap();let path=home.join("config.yaml");
+        for enabled in [false,true]{
+            let mut raw=CONVERSATION_CONFIG.to_vec();
+            raw.extend_from_slice(format!("native_reviewed_agent: {enabled}\nnative_conversation_default: null\n").as_bytes());
+            write(&home,&raw);
+            assert_eq!(conversation_mode_status(&home),Some(ConversationMode::ReviewRequired));
+            assert_eq!(std::fs::read(&path).unwrap(),raw,"status must not migrate invalid metadata");
+            let loaded:crate::GatewayConfig=serde_yaml::from_slice(&raw).unwrap();
+            assert!(!legacy_generic_dispatch_allowed(&home,&loaded));
+            let review=review_conversation_default(&home,ConversationChoice::AgentDefault).unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(),raw,"review must not change invalid metadata");
+            save(&home,review).unwrap();
+            assert_eq!(conversation_mode_status(&home),Some(ConversationMode::AgentDefault));
+        }
+        let mut raw=CONVERSATION_CONFIG.to_vec();
+        raw.extend_from_slice(b"native_conversation_default: {choice: unknown}\n");
+        write(&home,&raw);
+        assert_eq!(conversation_mode_status(&home),None);
+        write(&home,b"invalid: [");
+        assert_eq!(conversation_mode_status(&home),None);
+        write(&home,CONVERSATION_CONFIG);
+        std::fs::set_permissions(&path,std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(conversation_mode_status(&home),None);
+    }
+    #[test]
+    fn conversation_default_old_configs_stay_legacy_or_on_demand_explicit_choices_only(){
+        let temp=private();let home=temp.path().canonicalize().unwrap();let path=home.join("config.yaml");
+        let defaults=crate::GatewayConfig::default();
+        assert!(!defaults.native_reviewed_agent&&defaults.native_conversation_default.is_none());
+        write(&home,CONVERSATION_CONFIG);
+        assert_eq!(conversation_mode_status(&home),Some(ConversationMode::LegacyChatOnly));
+        assert_eq!(agent_mode_status(&home),Some(false));
+        // The existing on-demand flag is not equivalent to a reviewed default.
+        save(&home,review_agent_mode(&home,true).unwrap()).unwrap();
+        assert_eq!(conversation_mode_status(&home),Some(ConversationMode::OnDemand));
+        let before=std::fs::read(&path).unwrap();
+        let review=review_conversation_default(&home,ConversationChoice::AgentDefault).unwrap();
+        assert_eq!(review.conversation_choice(),Some(ConversationChoice::AgentDefault));
+        assert_eq!(review.route(),"nero-local:qwen3.5:0.8b");
+        assert_eq!(review.endpoint(),"http://127.0.0.1:11434/v1");
+        assert_eq!(std::fs::read(&path).unwrap(),before);
+        let stale=review_conversation_default(&home,ConversationChoice::AgentDefault).unwrap();
+        let saved=save(&home,review).unwrap();
+        assert!(saved.still_current(&home));
+        assert!(matches!(save(&home,stale),Err(SetupError::Changed)));
+        assert_eq!(conversation_mode_status(&home),Some(ConversationMode::AgentDefault));
+        assert_eq!(history_mode_status(&home),Some(false));
+        let actual:serde_yaml::Value=serde_yaml::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let old:serde_yaml::Value=serde_yaml::from_slice(&before).unwrap();
+        for name in ["model","llm_providers","unknown_future_value","native_reviewed_agent"]{assert_eq!(actual[name],old[name]);}
+        assert_eq!(actual["native_conversation_default"]["choice"],"agent_default");
+        assert!(actual["native_conversation_default"]["profile_binding"].as_str().unwrap().starts_with("sha256:"));
+        save(&home,review_history_mode(&home,true).unwrap()).unwrap();
+        assert_eq!(conversation_mode_status(&home),Some(ConversationMode::AgentDefault));
+        save(&home,review_conversation_default(&home,ConversationChoice::ChatOnly).unwrap()).unwrap();
+        assert_eq!(conversation_mode_status(&home),Some(ConversationMode::ChatOnly));
+        assert_eq!(agent_mode_status(&home),Some(false));assert_eq!(history_mode_status(&home),None);
+        let actual:serde_yaml::Value=serde_yaml::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(actual.get("native_reviewed_history").is_none());
+        for name in ["model","llm_providers","unknown_future_value"]{assert_eq!(actual[name],old[name]);}
+        // Explicit old capability toggle remains compatible, selecting only
+        // on-demand; it cannot resurrect the old default or history.
+        save(&home,review_agent_mode(&home,true).unwrap()).unwrap();
+        assert_eq!(conversation_mode_status(&home),Some(ConversationMode::OnDemand));
+        assert_eq!(history_mode_status(&home),Some(false));
+    }
+    #[test]
+    fn conversation_default_stale_destination_and_profile_requires_new_review(){
+        let temp=private();let home=temp.path().canonicalize().unwrap();let path=home.join("config.yaml");
+        write(&home,CONVERSATION_CONFIG);
+        save(&home,review_conversation_default(&home,ConversationChoice::AgentDefault).unwrap()).unwrap();
+        save(&home,review_history_mode(&home,true).unwrap()).unwrap();
+        let bytes=std::fs::read(&path).unwrap();
+        let other=private();let other_home=other.path().canonicalize().unwrap();
+        write(&other_home,&bytes);
+        assert_eq!(conversation_mode_status(&other_home),Some(ConversationMode::ReviewRequired));
+        let fresh=review_conversation_default(&other_home,ConversationChoice::AgentDefault).unwrap();
+        assert!(matches!(save(&home,fresh),Err(SetupError::Changed)));
+        save(&other_home,review_conversation_default(&other_home,ConversationChoice::AgentDefault).unwrap()).unwrap();
+        assert_eq!(conversation_mode_status(&other_home),Some(ConversationMode::AgentDefault));
+        assert_eq!(history_mode_status(&other_home),Some(true),"rebind must preserve existing history preference; each send still requires exact review");
+        let copied:serde_yaml::Value=serde_yaml::from_slice(&std::fs::read(other_home.join("config.yaml")).unwrap()).unwrap();
+        let original:serde_yaml::Value=serde_yaml::from_slice(&bytes).unwrap();
+        assert_eq!(copied["native_reviewed_history"],original["native_reviewed_history"]);
+        assert_eq!(std::fs::read(&path).unwrap(),bytes);
+        let original:serde_yaml::Value=serde_yaml::from_slice(&bytes).unwrap();
+        for (model,base) in [("nero-local:other","http://127.0.0.1:11434/v1"),("nero-local:qwen3.5:0.8b","http://127.0.0.1:11435/v1")]{
+            let mut changed=original.clone();changed["model"]=serde_yaml::Value::String(model.into());
+            changed["llm_providers"]["nero-local"]["base_url"]=serde_yaml::Value::String(base.into());
+            write(&home,serde_yaml::to_string(&changed).unwrap().as_bytes());
+            assert_eq!(conversation_mode_status(&home),Some(ConversationMode::ReviewRequired));
+        }
+        // Same model but different route is not the reviewed choice.
+        let mut changed=original.clone();
+        changed["model"]=serde_yaml::Value::String("alternate:qwen3.5:0.8b".into());
+        changed["llm_providers"]["alternate"]=original["llm_providers"]["nero-local"].clone();
+        write(&home,serde_yaml::to_string(&changed).unwrap().as_bytes());
+        assert_eq!(conversation_mode_status(&home),Some(ConversationMode::ReviewRequired));
+        write(&home,&bytes);
+        // Existing reviewed model edit preserves the invalidated preference;
+        // it does not silently fallback or select a new default.
+        save(&home,review(&home,"other",11435).unwrap()).unwrap();
+        assert_eq!(conversation_mode_status(&home),Some(ConversationMode::ReviewRequired));
+        let reviewed=review_conversation_default(&home,ConversationChoice::ChatOnly).unwrap();
+        assert_eq!(reviewed.route(),"nero-local:other");
+        save(&home,reviewed).unwrap();assert_eq!(conversation_mode_status(&home),Some(ConversationMode::ChatOnly));
+    }
+
+    #[test]
+    fn agent_default_rebind_preserves_stale_history_until_separate_explicit_choice(){
+        let temp=private();let home=temp.path().canonicalize().unwrap();let path=home.join("config.yaml");
+        write(&home,CONVERSATION_CONFIG);
+        save(&home,review_agent_mode(&home,true).unwrap()).unwrap();
+        save(&home,review_history_mode(&home,true).unwrap()).unwrap();
+        let mut stale:serde_yaml::Value=serde_yaml::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        stale["native_reviewed_history"]["model"]="stale-other-model".into();
+        write(&home,serde_yaml::to_string(&stale).unwrap().as_bytes());
+        assert!(stale_history_preference(&home));
+        save(&home,review_conversation_default(&home,ConversationChoice::AgentDefault).unwrap()).unwrap();
+        let actual:serde_yaml::Value=serde_yaml::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(actual["native_reviewed_history"],stale["native_reviewed_history"]);
+        assert!(stale_history_preference(&home));
+        assert_eq!(conversation_mode_status(&home),Some(ConversationMode::AgentDefault));
+        save(&home,review_history_mode(&home,false).unwrap()).unwrap();
+        assert!(!stale_history_preference(&home));
+        assert_eq!(history_mode_status(&home),Some(false));
+    }
+
+    #[test]
+    fn conversation_default_refuses_ineligible_route_and_stale_exact_settings(){
+        let temp=private();let home=temp.path().canonicalize().unwrap();let path=home.join("config.yaml");
+        for bad in [
+            "model: 'local:m'\nllm_providers: {local: {base_url: 'http://127.0.0.1:11434/v1', api_key: 'SYNTHETIC'}}\n",
+            "model: 'local:m'\nllm_providers: {local: {base_url: 'https://example.invalid/v1'}}\n",
+            "model: 'local:m'\nllm_providers: {local: {base_url: 'http://127.0.0.1:11434/v1'}}\nstreaming: {enabled: true}\n",
+        ]{
+            write(&home,bad.as_bytes());
+            assert!(review_conversation_default(&home,ConversationChoice::AgentDefault).is_err());
+            assert!(review_conversation_default(&home,ConversationChoice::ChatOnly).is_err());
+            assert_eq!(std::fs::read(&path).unwrap(),bad.as_bytes());
+            assert_eq!(conversation_mode_status(&home),Some(ConversationMode::LegacyChatOnly));
+        }
+        write(&home,CONVERSATION_CONFIG);
+        let stale=review_conversation_default(&home,ConversationChoice::AgentDefault).unwrap();
+        let replacement=home.join("replacement.yaml");
+        crate::private_file::write_private_file(&replacement,CONVERSATION_CONFIG).unwrap();
+        std::fs::rename(&replacement,&path).unwrap();
+        assert!(matches!(save(&home,stale),Err(SetupError::Changed)));
+        assert_eq!(conversation_mode_status(&home),Some(ConversationMode::LegacyChatOnly));
+        let mut expired=review_conversation_default(&home,ConversationChoice::AgentDefault).unwrap();
+        expired.expires=Instant::now();assert!(matches!(save(&home,expired),Err(SetupError::Expired)));
+        assert_eq!(std::fs::read(&path).unwrap(),CONVERSATION_CONFIG);
+    }
+
     #[test]
     fn history_preference_default_off_exact_destination_revoke_and_stale_cas(){
         let temp=private();let home=temp.path().canonicalize().unwrap();
@@ -304,6 +630,35 @@ mod tests{
         save(&home,review(&home,"other",11434).unwrap()).unwrap();assert_eq!(history_mode_status(&home),Some(false));
     }
 
+    #[test]
+    fn stale_explicit_history_can_only_be_cleared_by_current_owner_review(){
+        let temp=private();let home=temp.path().canonicalize().unwrap();let path=home.join("config.yaml");
+        write(&home,CONVERSATION_CONFIG);
+        save(&home,review_conversation_default(&home,ConversationChoice::AgentDefault).unwrap()).unwrap();
+        assert_eq!(history_mode_status(&home),Some(false));
+        assert!(!stale_history_preference(&home));
+        assert!(matches!(review_history_mode(&home,false),Err(SetupError::Changed)));
+        save(&home,review_history_mode(&home,true).unwrap()).unwrap();
+        let mut stale:serde_yaml::Value=serde_yaml::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        stale["native_reviewed_history"]["model"]="stale".into();
+        let bytes=serde_yaml::to_string(&stale).unwrap().into_bytes();write(&home,&bytes);
+        assert_eq!(history_mode_status(&home),Some(false));
+        assert!(stale_history_preference(&home));
+        assert_eq!(conversation_mode_status(&home),Some(ConversationMode::AgentDefault));
+        let first=review_history_mode(&home,false).unwrap();
+        let replay=review_history_mode(&home,false).unwrap();
+        assert_eq!(first.history_enabled(),Some(false));
+        assert_eq!(first.route(),"nero-local:qwen3.5:0.8b");
+        assert_eq!(std::fs::read(&path).unwrap(),bytes);
+        let saved=save(&home,first).unwrap();assert!(saved.still_current(&home));
+        assert!(matches!(save(&home,replay),Err(SetupError::Changed)));
+        let mut expected=stale;expected.as_mapping_mut().unwrap().remove(&serde_yaml::Value::String("native_reviewed_history".into()));
+        let actual:serde_yaml::Value=serde_yaml::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(actual,expected,"only stale explicit history removed");
+        assert_eq!(history_mode_status(&home),Some(false));assert!(!stale_history_preference(&home));
+        assert_eq!(conversation_mode_status(&home),Some(ConversationMode::AgentDefault));
+        assert!(matches!(review_history_mode(&home,false),Err(SetupError::Changed)));
+    }
     #[test]
     fn agent_mode_exact_review_changes_only_flag_and_rejects_stale_or_incompatible(){
         let temp=private();let home=temp.path().canonicalize().unwrap();let path=home.join("config.yaml");
