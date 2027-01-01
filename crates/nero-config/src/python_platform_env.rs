@@ -27,6 +27,18 @@ fn set_extra(pc: &mut PlatformConfig, key: &str, val: Value) {
 }
 
 fn apply_weixin_env(config: &mut GatewayConfig) {
+    // No ambient environment override is not a platform configuration.
+    // Keep a configured entry unchanged; never synthesize absent entries.
+    // Exact reviewed native listeners compare their private config to the
+    // actual loaded config, so phantom defaults would disable real sends.
+    if ![
+        "WEIXIN_TOKEN", "WEIXIN_ACCOUNT_ID", "WEIXIN_BASE_URL",
+        "WEIXIN_CDN_BASE_URL", "WEIXIN_DM_POLICY", "WEIXIN_GROUP_POLICY",
+        "WEIXIN_ALLOWED_USERS", "WEIXIN_GROUP_ALLOWED_USERS",
+        "WEIXIN_HOME_CHANNEL", "WEIXIN_HOME_CHANNEL_NAME", "WEIXIN_ALLOW_ALL_USERS",
+    ].iter().any(|name|env_nonempty(name).is_some()) {
+        return;
+    }
     let wx = config.platforms.entry("weixin".into()).or_default();
 
     if let Some(t) = env_nonempty("WEIXIN_TOKEN") {
@@ -68,6 +80,10 @@ fn apply_weixin_env(config: &mut GatewayConfig) {
 }
 
 fn apply_dingtalk_env(config: &mut GatewayConfig) {
+    if !["DINGTALK_CLIENT_ID","DINGTALK_CLIENT_SECRET","DINGTALK_OPENAPI_ENDPOINT"]
+        .iter().any(|name|env_nonempty(name).is_some()) {
+        return;
+    }
     let dt = config.platforms.entry("dingtalk".into()).or_default();
 
     if let Some(v) = env_nonempty("DINGTALK_CLIENT_ID") {
