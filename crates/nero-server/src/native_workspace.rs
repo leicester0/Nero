@@ -791,7 +791,7 @@ fn agent_preview_fields(tabs:&PreviewTabs)->String{
     out
 }
 fn reviewed_agent_composer(session:&str,tabs:&PreviewTabs,view:&crate::reviewed_agent_ui::AgentView)->String{
-    use crate::reviewed_agent_ui::{AgentView,DISCLOSURE,SKILL_DISCLOSURE,PROJECT_CONTEXT_DISCLOSURE,MEMORY_CONTEXT_DISCLOSURE,HISTORY_DISCLOSURE};
+    use crate::reviewed_agent_ui::{AgentView,DISCLOSURE,SKILL_DISCLOSURE,PROJECT_CONTEXT_DISCLOSURE,MEMORY_CONTEXT_DISCLOSURE,HISTORY_DISCLOSURE,SCOPED_SCOPE_DISCLOSURE,SCOPED_TOOL_DISCLOSURE};
     let session=escape(session);let fields=agent_preview_fields(tabs);
     let mut out=String::from(r#"<section class="reviewed-agent-composer"><header><strong>Agent mode</strong><span>Reviewed local agent</span></header>"#);
     let refresh=|label:&str|format!(r#"<a href="{}">{}</a>"#,escape(&tabs.href(&session)),escape(label));
@@ -804,6 +804,12 @@ fn reviewed_agent_composer(session:&str,tabs:&PreviewTabs,view:&crate::reviewed_
                 options.push_str(r#"<optgroup label="Projects">"#);
                 for project in project_ids{let _=write!(options,r#"<option value="project:{}">{}</option>"#,escape(project),escape(project));}
                 options.push_str("</optgroup>");
+                options.push_str(r#"<optgroup label="Scoped project review">"#);
+                for project in project_ids{
+                    let _=write!(options,r#"<option value="scope:{}">Review: {}</option>"#,escape(project),escape(project));
+                    if *history_enabled{let _=write!(options,r#"<option value="scope-history:{}">Review with history: {}</option>"#,escape(project),escape(project));}
+                }
+                options.push_str("</optgroup>");
             }
             options.push_str(r#"<optgroup label="Persistent notes"><option value="memory">Memory notes (MEMORY.md)</option><option value="user">User notes (USER.md)</option></optgroup>"#);
             let send=format!(r#"<button class="agent-send-action" type="submit" name="action" value="send" aria-label="Send question without added context">{}<span>Send</span></button>"#,icon("send"));
@@ -812,7 +818,7 @@ fn reviewed_agent_composer(session:&str,tabs:&PreviewTabs,view:&crate::reviewed_
             // default context's correct action first. Wrong combinations
             // (including implicit Enter) still fail closed on the server.
             let actions=if *history_enabled{format!("{review}{send}")}else{format!("{send}{review}")};
-            let _=write!(out,r#"<p class="composer-status">Local model: <strong>{}</strong></p><p class="agent-disclosure">{}</p><form class="chat-composer compact-agent-composer" action="/native/chat/{}/agent/compose" method="post"><input type="hidden" name="agent_id" value="{}">{}<div class="agent-context-bar"><label for="agent-context">Add context (one only)</label><select id="agent-context" name="context">{}</select></div><div class="agent-skill-field"><label for="agent-skill-id">Exact reusable skill ID</label><input id="agent-skill-id" name="skill_id" maxlength="256" placeholder="review/advisory" autocomplete="off"><small>Skill ID is only for reusable skill. Clear it before choosing another context.</small></div><label for="agent-question">Message Nero in Agent mode</label><textarea id="agent-question" name="question" maxlength="8192" placeholder="Message Nero" required></textarea><div class="agent-composer-actions">{}</div><small class="agent-context-note">Review selected context before sending; its text may appear in the saved reply.</small></form><details class="agent-mode-details"><summary>About Agent mode</summary><p>{}</p></details>"#,escape(destination),if *history_enabled{"Review conversation history before sending; other selected contexts omit history. Local service may relay requests. Replies are saved; project counts need separate approval."}else{"No saved chat history. Local service may relay requests. Replies are saved; project counts need separate approval."},session,escape(id),fields,options,actions,escape(DISCLOSURE));
+            let _=write!(out,r#"<p class="composer-status">Local model: <strong>{}</strong></p><p class="agent-disclosure">{}</p><form class="chat-composer compact-agent-composer" action="/native/chat/{}/agent/compose" method="post"><input type="hidden" name="agent_id" value="{}">{}<div class="agent-context-bar"><label for="agent-context">Add context (one only)</label><select id="agent-context" name="context">{}</select></div><div class="agent-skill-field"><label for="agent-skill-id">Exact reusable skill ID</label><input id="agent-skill-id" name="skill_id" maxlength="256" placeholder="review/advisory" autocomplete="off"><small>Required for reusable skill or scoped project review. Clear it before choosing another context.</small></div><label for="agent-question">Message Nero in Agent mode</label><textarea id="agent-question" name="question" maxlength="8192" placeholder="Message Nero" required></textarea><div class="agent-composer-actions">{}</div><small class="agent-context-note">Review selected context before sending; its text may appear in the saved reply.</small></form><details class="agent-mode-details"><summary>About Agent mode</summary><p>{}</p></details>"#,escape(destination),if *history_enabled{"Review conversation history before sending. Scoped project review can include explicitly reviewed history. Local service may relay requests. Replies are saved; tool reads require separate approval."}else{"No saved chat history. Local service may relay requests. Replies are saved; tool reads require separate approval."},session,escape(id),fields,options,actions,escape(DISCLOSURE));
         }
         AgentView::SkillReview{review,session:chosen,..}=>{
             let _=write!(out,r#"<section class="agent-inline-review agent-skill-review"><h3>Review exact skill and question</h3><p>{}</p><dl><dt>Conversation</dt><dd>{}</dd><dt>Skill ID</dt><dd>{}</dd><dt>Declared version</dt><dd>{}</dd><dt>Revision</dt><dd>{}</dd><dt>Model route</dt><dd>{}</dd><dt>Destination</dt><dd>{}</dd></dl><h4>Exact question</h4><div class="agent-skill-literal" tabindex="0" aria-label="Exact question">{}</div><h4>Full skill body</h4><div class="agent-skill-literal" tabindex="0" aria-label="Full reviewed skill body">{}</div><p>One-use owner review, expires within 60 seconds. Nothing has been sent yet.</p><form method="post" action="/native/chat/{}/agent/skill-decision"><input type="hidden" name="agent_id" value="{}">{}<button type="submit" name="decision" value="approve_skill_context">Approve sending exact skill and question</button><button type="submit" name="decision" value="deny_skill_context">Deny</button></form></section>"#,escape(SKILL_DISCLOSURE),escape(chosen),escape(&review.skill_id),escape(review.declared_version.as_deref().unwrap_or("Not specified")),escape(&review.revision),escape(&review.route),escape(&review.destination),escape(&review.question),escape(&review.body),session,escape(&review.id),fields);
@@ -832,6 +838,21 @@ fn reviewed_agent_composer(session:&str,tabs:&PreviewTabs,view:&crate::reviewed_
             }
             let _=write!(out,r#"</div><h4>Exact question</h4><div class="agent-skill-literal" tabindex="0" aria-label="Exact question">{}</div><p>One-use owner review, expires within 60 seconds. Nothing has been sent yet.</p><form method="post" action="/native/chat/{}/agent/history-decision"><input type="hidden" name="agent_id" value="{}">{}<button type="submit" name="decision" value="approve_history">Approve sending exact history and question</button><button type="submit" name="decision" value="deny_history">Deny</button></form></section>"#,escape(&review.question),session,escape(&review.id),fields);
         }
+        AgentView::ScopedScopeReview{review,session:chosen,..}=>{
+            let _=write!(out,r#"<section class="agent-inline-review agent-skill-review"><h3>Review selected project scope and question</h3><p>{}</p><dl><dt>Conversation</dt><dd>{}</dd><dt>Project ID</dt><dd>{}</dd><dt>Registered folder</dt><dd>{}</dd><dt>Selected portable skill IDs</dt><dd>{}</dd><dt>Model route</dt><dd>{}</dd><dt>Destination</dt><dd>{}</dd></dl>"#,escape(SCOPED_SCOPE_DISCLOSURE),escape(chosen),escape(&review.project_id),escape(&review.folder.to_string_lossy()),escape(&review.skills.join(", ")),escape(&review.route),escape(&review.destination));
+            if let Some(history)=&review.history{
+                let _=write!(out,r#"<h4>Prior visible messages ({})</h4><div class="agent-skill-literal" tabindex="0" aria-label="Full reviewed conversation history">"#,history.len());
+                for message in history{
+                    let role=match message.role{nero_core::MessageRole::User=>"You",nero_core::MessageRole::Assistant=>"Nero",_=>""};
+                    let _=write!(out,r#"<p><strong>{}</strong></p><div>{}</div>"#,role,escape(message.content.as_deref().unwrap_or("")));
+                }
+                out.push_str("</div>");
+            }else{out.push_str("<p>No prior conversation will be sent.</p>");}
+            let _=write!(out,r#"<h4>Exact question</h4><div class="agent-skill-literal" tabindex="0" aria-label="Exact question">{}</div><p>One-use owner review, expires within 60 seconds. Nothing has been sent yet.</p><form method="post" action="/native/chat/{}/agent/scoped-decision"><input type="hidden" name="agent_id" value="{}">{}<button type="submit" name="decision" value="approve_scoped">Approve scope and start</button><button type="submit" name="decision" value="deny_scoped">Deny</button></form></section>"#,escape(&review.question),session,escape(&review.id),fields);
+        }
+        AgentView::ScopedToolReview{id,destination,review}=>{
+            let _=write!(out,r#"<section class="agent-inline-review agent-skill-review"><h3>Review exact tool content</h3><p>{}</p><dl><dt>Tool</dt><dd>{}</dd><dt>Selected name</dt><dd>{}</dd><dt>Revision</dt><dd>{}</dd><dt>Destination</dt><dd>{}</dd><dt>Model</dt><dd>{}</dd></dl><h4>Full reviewed body</h4><div class="agent-skill-literal" tabindex="0" aria-label="Full reviewed tool content">{}</div><form method="post" action="/native/chat/{}/agent/scoped-tool-decision"><input type="hidden" name="agent_id" value="{}"><input type="hidden" name="review_id" value="{}">{}<button type="submit" name="decision" value="approve_scoped_content">Send exact content to local model</button><button type="submit" name="decision" value="deny_scoped_content">Deny and stop turn</button></form></section>"#,escape(SCOPED_TOOL_DISCLOSURE),escape(review.tool),escape(&review.name),escape(&review.revision),escape(&review.destination),escape(destination),escape(&review.body),session,escape(id),escape(&review.id),fields);
+        }
         AgentView::Running{destination,..}=>{
             let _=write!(out,r#"<p>Agent is working on the submitted question.</p><p class="composer-status">Model: {}</p>{}"#,escape(destination),refresh("Refresh agent status"));
         }
@@ -841,10 +862,10 @@ fn reviewed_agent_composer(session:&str,tabs:&PreviewTabs,view:&crate::reviewed_
         AgentView::Cancelling{..}|AgentView::ClosingPrior=>{
             let _=write!(out,r#"<p>Closing the previous agent turn. Wait for it to finish before sending another message.</p>{}"#,refresh("Refresh agent status"));
         }
-        AgentView::Failed{..}=>out.push_str("<p>Agent turn did not report a completed save. Inspect the conversation before retrying. The local model may have received the question or approved counts.</p>"),
+        AgentView::Failed{..}=>out.push_str("<p>Agent turn did not report a completed save. Inspect the conversation before retrying. The local model may have received the question or previously approved content.</p>"),
     }
     if let Some(id)=view.active_id(){
-        let label=match view{AgentView::Running{..}|AgentView::Review{..}|AgentView::Cancelling{..}=>"Cancel agent and return to text",_=>"Return to text mode"};
+        let label=match view{AgentView::Running{..}|AgentView::Review{..}|AgentView::ScopedToolReview{..}|AgentView::Cancelling{..}=>"Cancel agent and return to text",_=>"Return to text mode"};
         let _=write!(out,r#"<form method="post" action="/native/chat/{}/agent/exit"><input type="hidden" name="agent_id" value="{}">{}<button type="submit">{label}</button></form>"#,session,escape(id),fields);
     }
     out.push_str("</section>");out

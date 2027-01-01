@@ -2,19 +2,23 @@
 //! web use the same controller so mode/intent/review/cancel semantics cannot
 //! drift. No provider, registry, credentials, prompt history or raw grant
 //! enters this presentation adapter.
-use crate::native_chat::reviewed_agent::{NativeReviewedAgentHost,ReviewedAgentStatus,ReviewedSkillIntent,ReviewedProjectContextIntent,ReviewedMemoryContextIntent,ReviewedHistoryIntent};
-use nero_agent::approval_broker::{ApprovalReview,ReviewDecision};
+use crate::native_chat::reviewed_agent::{NativeReviewedAgentHost,ReviewedAgentStatus,ReviewedSkillIntent,ReviewedProjectContextIntent,ReviewedMemoryContextIntent,ReviewedHistoryIntent,ReviewedScopedIntent};
+use nero_agent::approval_broker::{ApprovalReview,ReviewDecision,ScopedReadReview};
 use std::{path::PathBuf,sync::Arc,time::{Duration,Instant}};
 
 pub const SKILL_DISCLOSURE:&str="Approval sends this exact question and reviewed skill body as advisory context, without saved chat history, to the shown local model. The endpoint may relay requests and the model may echo skill text into its saved answer. Project counts, if requested, still require a separate owner approval. No scripts, plugins, supporting files, additional tools, or work execution.";
 pub const MEMORY_CONTEXT_DISCLOSURE:&str="Approval sends this exact question and reviewed persistent notes as advisory context, without saved chat history, to the shown local model. The endpoint may relay requests; the model may echo memory text into its saved answer. Project counts still require separate owner approval. No automatic retrieval, memory writes, skill, project file or extra tool access.";
 pub const PROJECT_CONTEXT_DISCLOSURE:&str="Approval sends this exact question and the reviewed project instruction body as advisory context, without saved chat history, to the shown local model. The endpoint may relay requests; the model may echo context into its saved answer. Project counts still require a separate owner approval. It does not grant file, command, skill, or additional tool access.";
 pub const HISTORY_DISCLOSURE:&str="Approval sends only the exact prior visible user/assistant pairs shown here, the new question, and fixed instructions to this local model. Up to 25 whole pairs or 48 KiB; older omitted pairs and hidden system/tool rows are not sent. Previously approved private content may be echoed into saved answers. The local service may relay requests. Project counts still require separate owner approval.";
+pub const SCOPED_SCOPE_DISCLOSURE:&str="Approval sends the exact question, selected portable skill IDs and the reviewed prior visible conversation only if shown below, to the selected local model. It permits Nero to prepare local reads of one selected portable skill and one bounded immediate text file in the registered project. Each exact body requires a separate approval before it is sent to the local model. No command execution, file changes, tests, plugins, or arbitrary paths. Local service may relay requests. Final replies are saved and can echo approved content; raw read bodies are omitted from saved tool records.";
+pub const SCOPED_TOOL_DISCLOSURE:&str="This exact local read has been prepared for your review; its body has not yet been sent for this tool call. Approve only if you want this literal content sent to the shown local model. Local service may relay requests; the model may echo this content in its saved answer. Raw read body is omitted from saved tool records. Deny stops this turn.";
 pub const DISCLOSURE:&str="Sends only this question and fixed instructions to the shown local model, not saved chat history. The model may request aggregate project counts once; only your separate approval allows reading and sending the counts. No project names, paths, file contents, other tools or work execution. A successful reviewed turn is saved in this conversation. The loopback service may relay requests elsewhere.";
 #[derive(Clone)]
 pub enum AgentView {
     Ready { id:String,destination:String, project_ids:Vec<String>,history_enabled:bool },
     HistoryReview { review:Arc<ReviewedHistoryIntent>,session:String,expires:Instant },
+    ScopedScopeReview { review:Arc<ReviewedScopedIntent>,session:String,expires:Instant },
+    ScopedToolReview { id:String,destination:String,review:ScopedReadReview },
     MemoryContextReview { review:Arc<ReviewedMemoryContextIntent>, session:String, expires:Instant },
     ProjectContextReview { review:Arc<ReviewedProjectContextIntent>, session:String, expires:Instant },
     SkillReview { review:Arc<ReviewedSkillIntent>, session:String, expires:Instant },
@@ -27,11 +31,11 @@ pub enum AgentView {
 }
 impl AgentView {
     pub fn active_id(&self)->Option<&str>{
-        match self{Self::Ready{id,..}|Self::Running{id,..}|Self::Review{id,..}|Self::Cancelling{id,..}|Self::Saved{id,..}|Self::Failed{id}=>Some(id),Self::SkillReview{review,..}=>Some(&review.id),Self::ProjectContextReview{review,..}=>Some(&review.id),Self::MemoryContextReview{review,..}=>Some(&review.id),Self::HistoryReview{review,..}=>Some(&review.id),Self::ClosingPrior=>None}
+        match self{Self::Ready{id,..}|Self::Running{id,..}|Self::Review{id,..}|Self::ScopedToolReview{id,..}|Self::Cancelling{id,..}|Self::Saved{id,..}|Self::Failed{id}=>Some(id),Self::SkillReview{review,..}=>Some(&review.id),Self::ProjectContextReview{review,..}=>Some(&review.id),Self::MemoryContextReview{review,..}=>Some(&review.id),Self::HistoryReview{review,..}=>Some(&review.id),Self::ScopedScopeReview{review,..}=>Some(&review.id),Self::ClosingPrior=>None}
     }
 }
 struct Chosen{session:String,id:String,destination:String}
-enum Attachment{Skill(Arc<ReviewedSkillIntent>),Project(Arc<ReviewedProjectContextIntent>),Memory(Arc<ReviewedMemoryContextIntent>),History(Arc<ReviewedHistoryIntent>)}
+enum Attachment{Skill(Arc<ReviewedSkillIntent>),Project(Arc<ReviewedProjectContextIntent>),Memory(Arc<ReviewedMemoryContextIntent>),History(Arc<ReviewedHistoryIntent>),Scoped(Arc<ReviewedScopedIntent>)}
 struct Ready{chosen:Chosen,expires:Instant,attachment:Option<Attachment>}
 struct Running{chosen:Chosen,visible:bool}
 pub struct ReviewedAgentUi {
@@ -247,6 +251,49 @@ impl ReviewedAgentUi{
         if !current{self.ready=None;self.host.cancel(session,id);}
         current
     }
+    /// Convert only the exact ordinary Ready scope, using the same snapshot
+    /// across replacement. No model call or local file body is read here.
+    pub fn review_scoped(&mut self,session:&str,id:&str,project_id:&str,skills:Vec<String>,question:String,include_history:bool)->bool{
+        if (include_history&&!self.history_enabled())||!self.project_ids().iter().any(|p|p==project_id){return false;}
+        let Some((resolved,snapshot))=self.ready_id(session,id)else{return false;};let id=resolved.as_str();
+        if self.destination().is_none()||self.active.is_some()||!self.ready.as_ref().is_some_and(|r|
+            r.attachment.is_none()&&r.chosen.session==session&&r.chosen.id==id&&r.expires>Instant::now()){return false;}
+        self.ready=None;self.host.cancel(session,id);
+        match self.host.issue_scoped(session,project_id,skills,question,include_history){
+            Ok(review)=>{
+                if !self.host.scoped_intent_current(session,&review.id,Some(&snapshot))
+                    ||(include_history&&!self.history_enabled()){
+                    self.host.cancel(session,&review.id);return false;
+                }
+                let chosen=Chosen{session:session.into(),id:review.id.clone(),destination:format!("{} · {}",review.destination,review.route)};
+                self.ready=Some(Ready{chosen,attachment:Some(Attachment::Scoped(Arc::new(review))),expires:Instant::now()+Duration::from_secs(60)});
+                true
+            }
+            Err(_)=>{self.host.leave_view();false}
+        }
+    }
+    pub fn scoped_review_current(&mut self,session:&str,id:&str,snapshot:Option<&nero_agent::session_scope::HttpSessionSnapshot>)->bool{
+        let Some(ready)=self.ready.as_ref().filter(|r|r.chosen.session==session&&r.chosen.id==id)else{return false;};
+        let Some(Attachment::Scoped(review))=ready.attachment.as_ref()else{return false;};
+        let current=(review.history.is_none()||self.history_enabled())&&ready.expires>Instant::now()
+            &&self.host.scoped_intent_current(session,id,snapshot);
+        if !current{self.ready=None;self.host.cancel(session,id);}
+        current
+    }
+    pub fn decide_scoped(&mut self,session:&str,id:&str,decision:ReviewDecision)->bool{
+        if self.active.is_some()||!self.scoped_review_current(session,id,None){return false;}
+        let Some(ready)=self.ready.take()else{return false;};
+        if self.host.decide_scoped(session,id,decision).is_err(){self.host.cancel(session,id);return false;}
+        if decision==ReviewDecision::Approve{self.active=Some(Running{chosen:ready.chosen,visible:true});}
+        true
+    }
+    pub fn scoped_tool_review_current(&mut self,session:&str,id:&str,review_id:&str,snapshot:Option<&nero_agent::session_scope::HttpSessionSnapshot>)->bool{
+        self.active.as_ref().is_some_and(|a|a.visible&&a.chosen.session==session&&a.chosen.id==id)
+            &&self.host.scoped_tool_review_current(session,id,review_id,snapshot)
+    }
+    pub fn decide_scoped_tool(&mut self,session:&str,id:&str,review_id:&str,decision:ReviewDecision)->bool{
+        self.scoped_tool_review_current(session,id,review_id,None)&&self.host.decide_scoped_tool(session,id,review_id,decision)
+    }
     pub fn saved_matches(&mut self,session:&str,id:&str,snapshot:&nero_agent::session_scope::HttpSessionSnapshot)->bool{
         self.active.as_ref().is_some_and(|a|a.visible&&a.chosen.session==session&&a.chosen.id==id)
             &&self.host.saved_matches(session,id,snapshot)
@@ -315,12 +362,16 @@ impl ReviewedAgentUi{
         if let Some(id)=self.ready.as_ref().filter(|r|matches!(r.attachment,Some(Attachment::History(_)))).map(|r|r.chosen.id.clone()){
             if !self.history_review_current(session,&id,None){return None;}
         }
+        if let Some(id)=self.ready.as_ref().filter(|r|matches!(r.attachment,Some(Attachment::Scoped(_)))).map(|r|r.chosen.id.clone()){
+            if !self.scoped_review_current(session,&id,None){return None;}
+        }
         if let Some(r)=self.ready.as_ref(){
             return Some(match r.attachment.as_ref(){
                 Some(Attachment::Skill(review))=>AgentView::SkillReview{review:review.clone(),session:r.chosen.session.clone(),expires:r.expires},
                 Some(Attachment::Project(review))=>AgentView::ProjectContextReview{review:review.clone(),session:r.chosen.session.clone(),expires:r.expires},
                 Some(Attachment::Memory(review))=>AgentView::MemoryContextReview{review:review.clone(),session:r.chosen.session.clone(),expires:r.expires},
                 Some(Attachment::History(review))=>AgentView::HistoryReview{review:review.clone(),session:r.chosen.session.clone(),expires:r.expires},
+                Some(Attachment::Scoped(review))=>AgentView::ScopedScopeReview{review:review.clone(),session:r.chosen.session.clone(),expires:r.expires},
                 None=>AgentView::Ready{id:r.chosen.id.clone(),destination:r.chosen.destination.clone(),project_ids:self.project_ids(),history_enabled:self.history_enabled()},
             });
         }
@@ -331,7 +382,10 @@ impl ReviewedAgentUi{
         let id=active.chosen.id.clone();
         let destination=active.chosen.destination.clone();
         match self.host.poll(session,&id){
-            Ok(ReviewedAgentStatus::Running)=>Some(AgentView::Running{id,destination}),
+            Ok(ReviewedAgentStatus::Running)=>match self.host.scoped_tool_review(session,&id){
+                Some(review) if self.host.scoped_tool_review_current(session,&id,&review.id,None)=>Some(AgentView::ScopedToolReview{id,destination,review}),
+                _=>Some(AgentView::Running{id,destination}),
+            },
             Ok(ReviewedAgentStatus::Review(review))=>Some(AgentView::Review{id,destination,review}),
             Ok(ReviewedAgentStatus::Cancelling)=>Some(AgentView::Cancelling{id}),
             Ok(ReviewedAgentStatus::Saved{message_count})=>Some(AgentView::Saved{id,message_count,destination,project_ids:self.project_ids(),history_enabled:self.history_enabled()}),

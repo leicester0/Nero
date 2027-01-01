@@ -669,9 +669,20 @@ impl NativeReviewedAgentHost {
         self.context.stamp().ok()?;
         let state=self.state.lock().ok()?;
         let active=state.active.as_ref().filter(|a|a.session==session&&a.id==id&&a.worker.is_some())?;
-        let review=active.scoped.as_ref()?.review()?;
+        let scoped=active.scoped.as_ref()?;
+        if !scoped.still_current(){active.cancel();return None;}
+        let review=scoped.review()?;
         self.context.stamp().ok()?;
         Some(review)
+    }
+    /// Exact selected-session projection recheck, not a new read or grant.
+    /// A stale old review ID does not cancel a newer legitimate tool review.
+    pub fn scoped_tool_review_current(&self,session:&str,id:&str,review_id:&str,snapshot:Option<&HttpSessionSnapshot>)->bool{
+        let Ok(state)=self.state.lock()else{return false;};
+        let Some(active)=state.active.as_ref().filter(|a|a.session==session&&a.id==id&&a.worker.is_some())else{return false;};
+        let Some(scoped)=active.scoped.as_ref()else{return false;};
+        if self.context.stamp().is_err()||!scoped.still_current(){active.cancel();return false;}
+        scoped.review_matches(review_id,snapshot)&&self.context.stamp().is_ok()
     }
     pub fn decide_scoped_tool(&self,session:&str,id:&str,review_id:&str,decision:ReviewDecision)->bool{
         let Ok(state)=self.state.lock()else{return false;};

@@ -488,6 +488,13 @@ impl ScopedToolController {
             .scoped_review(&self.0.binding.scope.home, &self.0.binding.scope.session)?;
         self.0.current().then_some(review)
     }
+    /// Bind a literal pending projection to the exact conversation snapshot
+    /// the owner UI will display. No new data read or grant is issued here.
+    pub fn review_matches(&self,id:&str,snapshot:Option<&crate::session_scope::HttpSessionSnapshot>)->bool{
+        let scope=&self.0.binding.scope;
+        if snapshot.is_some_and(|s|s.identity!=scope.identity||s.revision!=scope.revision){return false;}
+        self.review().is_some_and(|r|r.id==id)
+    }
     pub fn decide(&self, id: &str, decision: ReviewDecision) -> bool {
         if !self.0.current() {
             self.0.interrupt.interrupt(None);

@@ -446,7 +446,7 @@ nav .disabled-nav{display:flex;align-items:center;gap:8px;padding:5px 8px;min-he
 .agent-mode-details{margin:4px;font-size:12px;color:var(--muted)}
 .agent-mode-details summary{cursor:pointer}
 @supports selector(:has(*)){
-    .compact-agent-composer:not(:has(#agent-context option[value="skill"]:checked)) .agent-skill-field:has(input:placeholder-shown){display:none}
+    .compact-agent-composer:not(:has(#agent-context option[value="skill"]:checked,#agent-context option[value^="scope:"]:checked,#agent-context option[value^="scope-history:"]:checked)) .agent-skill-field:has(input:placeholder-shown){display:none}
     .compact-agent-composer:has(#agent-context option[value="none"]:checked) .agent-review-action,
     .compact-agent-composer:has(#agent-context option[value="none"]:checked) .agent-context-note{display:none}
     .compact-agent-composer:not(:has(#agent-context option[value="none"]:checked)) .agent-send-action{display:none}

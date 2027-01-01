@@ -19,6 +19,8 @@ pub(crate) fn router()->Router<HttpServerState>{
         .route("/native/chat/{session}/agent/memory-context-decision",post(memory_context_decision))
         .route("/native/chat/{session}/agent/history-review",post(history_review))
         .route("/native/chat/{session}/agent/history-decision",post(history_decision))
+        .route("/native/chat/{session}/agent/scoped-decision",post(scoped_decision))
+        .route("/native/chat/{session}/agent/scoped-tool-decision",post(scoped_tool_decision))
         .route("/native/chat/{session}/agent/decide",post(decide))
         .route("/native/chat/{session}/agent/exit",post(exit))
 }
@@ -56,6 +58,14 @@ pub(crate) fn history_review_matches(state:&HttpServerState,session:&str,id:&str
     !crate::native_model_setup_web::restart_required(state)&&state.native_reviewed_agent.lock().is_ok_and(|mut slot|
         slot.as_mut().is_some_and(|agent|agent.history_review_current(session,id,Some(snapshot))))
 }
+pub(crate) fn scoped_review_matches(state:&HttpServerState,session:&str,id:&str,snapshot:&nero_agent::session_scope::HttpSessionSnapshot)->bool{
+    !crate::native_model_setup_web::restart_required(state)&&state.native_reviewed_agent.lock().is_ok_and(|mut slot|
+        slot.as_mut().is_some_and(|agent|agent.scoped_review_current(session,id,Some(snapshot))))
+}
+pub(crate) fn scoped_tool_review_matches(state:&HttpServerState,session:&str,id:&str,review_id:&str,snapshot:&nero_agent::session_scope::HttpSessionSnapshot)->bool{
+    !crate::native_model_setup_web::restart_required(state)&&state.native_reviewed_agent.lock().is_ok_and(|mut slot|
+        slot.as_mut().is_some_and(|agent|agent.scoped_tool_review_current(session,id,review_id,Some(snapshot))))
+}
 pub(crate) fn saved_matches(state:&HttpServerState,session:&str,id:&str,snapshot:&nero_agent::session_scope::HttpSessionSnapshot)->bool{
     !crate::native_model_setup_web::restart_required(state)&&state.native_reviewed_agent.lock().is_ok_and(|mut slot|
         slot.as_mut().is_some_and(|agent|agent.saved_matches(session,id,snapshot)))
@@ -87,7 +97,7 @@ struct ComposeForm{
 async fn compose(State(state):State<HttpServerState>,Path(session):Path<String>,Form(form):Form<ComposeForm>)->Response{
     let ComposeForm{agent_id,question,context,action,skill_id,tabs,active}=form;
     let skill_id=skill_id.unwrap_or_default();
-    if question.trim().is_empty()||question.len()>crate::native_chat::MAX_PROMPT_BYTES||context.len()>72{return conflict();}
+    if question.trim().is_empty()||question.len()>crate::native_chat::MAX_PROMPT_BYTES||context.len()>80{return conflict();}
     match (action.as_str(),context.as_str()){
         ("send","none") if skill_id.is_empty()=>{
             start(State(state),Path(session),Form(StartForm{agent_id,question,tabs,active})).await
@@ -100,6 +110,12 @@ async fn compose(State(state):State<HttpServerState>,Path(session):Path<String>,
         }
         ("review",target @ ("memory"|"user")) if skill_id.is_empty()=>{
             memory_context_review(State(state),Path(session),Form(MemoryContextReviewForm{agent_id,target:target.into(),question,tabs,active})).await
+        }
+        ("review",context) if !skill_id.is_empty()&&skill_id.len()<=256&&(context.starts_with("scope:")||context.starts_with("scope-history:"))=>{
+            let (include_history,project_id)=if let Some(p)=context.strip_prefix("scope-history:"){(true,p)}else if let Some(p)=context.strip_prefix("scope:"){(false,p)}else{return conflict();};
+            if project_id.is_empty()||project_id.len()>64||!project_id.as_bytes()[0].is_ascii_lowercase()
+                ||!project_id.bytes().all(|b|b.is_ascii_lowercase()||b.is_ascii_digit()||b==b'-'){return conflict();}
+            scoped_review(state,session,agent_id,project_id.into(),skill_id,question,include_history,tabs,active).await
         }
         ("review",context) if skill_id.is_empty()&&context.starts_with("project:")=>{
             let project_id=&context["project:".len()..];
@@ -251,6 +267,46 @@ async fn history_decision(State(state):State<HttpServerState>,Path(session):Path
     }
     let Ok(mut slot)=state.native_reviewed_agent.lock()else{return conflict();};
     if slot.as_mut().is_some_and(|agent|agent.decide_history(&session,&form.agent_id,decision)){
+        Redirect::to(&href).into_response()
+    }else{conflict()}
+}
+async fn scoped_review(state:HttpServerState,session:String,agent_id:String,project_id:String,skill_id:String,question:String,include_history:bool,tabs:Option<String>,active:Option<i64>)->Response{
+    if !available(&state){return absent();}
+    if !uuid_ok(&agent_id)||state.native_approvals.review(&state.nero_home,&session).is_some(){return conflict();}
+    let Ok(href)=native_web::reviewed_agent_href(&state,&session,tabs,active)else{return conflict();};
+    let _admission=match crate::native_mode_admission::lock(&state){Ok(guard)=>guard,Err(response)=>return response};
+    if !crate::native_mode_admission::agent_start_allowed(&state){return crate::native_mode_admission::conflict();}
+    let Ok(mut slot)=state.native_reviewed_agent.lock()else{return conflict();};
+    if slot.as_mut().is_some_and(|agent|agent.review_scoped(&session,&agent_id,&project_id,vec![skill_id],question,include_history)){
+        Redirect::to(&href).into_response()
+    }else{conflict()}
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ScopedDecisionForm{agent_id:String,decision:String,tabs:Option<String>,active:Option<i64>}
+async fn scoped_decision(State(state):State<HttpServerState>,Path(session):Path<String>,Form(form):Form<ScopedDecisionForm>)->Response{
+    if !available(&state){return absent();}
+    if !uuid_ok(&form.agent_id){return conflict();}
+    let decision=match form.decision.as_str(){"approve_scoped"=>ReviewDecision::Approve,"deny_scoped"=>ReviewDecision::Deny,_=>return conflict()};
+    let Ok(href)=native_web::reviewed_agent_href(&state,&session,form.tabs,form.active)else{return conflict();};
+    let _admission=match crate::native_mode_admission::lock(&state){Ok(guard)=>guard,Err(response)=>return response};
+    if decision==ReviewDecision::Approve&&(!crate::native_mode_admission::agent_start_allowed(&state)||state.native_approvals.review(&state.nero_home,&session).is_some()){
+        return crate::native_mode_admission::conflict();
+    }
+    let Ok(mut slot)=state.native_reviewed_agent.lock()else{return conflict();};
+    if slot.as_mut().is_some_and(|agent|agent.decide_scoped(&session,&form.agent_id,decision)){
+        Redirect::to(&href).into_response()
+    }else{conflict()}
+}
+async fn scoped_tool_decision(State(state):State<HttpServerState>,Path(session):Path<String>,Form(form):Form<DecisionForm>)->Response{
+    if !available(&state){return absent();}
+    if !uuid_ok(&form.agent_id)||!uuid_ok(&form.review_id){return conflict();}
+    let decision=match form.decision.as_str(){"approve_scoped_content"=>ReviewDecision::Approve,"deny_scoped_content"=>ReviewDecision::Deny,_=>return conflict()};
+    let Ok(href)=native_web::reviewed_agent_href(&state,&session,form.tabs,form.active)else{return conflict();};
+    let _admission=match crate::native_mode_admission::lock(&state){Ok(guard)=>guard,Err(response)=>return response};
+    if !crate::native_mode_admission::utc_idle(&state)||crate::native_model_setup_web::restart_required(&state){return crate::native_mode_admission::conflict();}
+    let Ok(mut slot)=state.native_reviewed_agent.lock()else{return conflict();};
+    if slot.as_mut().is_some_and(|agent|agent.decide_scoped_tool(&session,&form.agent_id,&form.review_id,decision)){
         Redirect::to(&href).into_response()
     }else{conflict()}
 }

@@ -13,7 +13,7 @@ use nero_agent::project_files::{FilesReview, ProjectFilesPanel, FilesTextReview,
 use nero_config::local_model_setup::{self,LocalModelReview,LocalModelSaved};
 use nero_config::project_registry::{ProjectEntry, ProjectEntryKind, ProjectStatus, ProjectStore, ProjectSummary};
 use nero_server::native_settings::NativeSettings;
-use nero_server::reviewed_agent_ui::{ReviewedAgentUi,AgentView,DISCLOSURE,SKILL_DISCLOSURE,PROJECT_CONTEXT_DISCLOSURE,MEMORY_CONTEXT_DISCLOSURE,HISTORY_DISCLOSURE};
+use nero_server::reviewed_agent_ui::{ReviewedAgentUi,AgentView,DISCLOSURE,SKILL_DISCLOSURE,PROJECT_CONTEXT_DISCLOSURE,MEMORY_CONTEXT_DISCLOSURE,HISTORY_DISCLOSURE,SCOPED_SCOPE_DISCLOSURE,SCOPED_TOOL_DISCLOSURE};
 use nero_server::desktop_utc::{DesktopUtcDecision,DesktopUtcOutcome,DesktopUtcPilot,DesktopUtcReview,DesktopUtcReplyReadDecision,DesktopUtcForwardReview,DesktopUtcForwardDecision,DesktopUtcReplyOutcome};
 use nero_server::native_skill_compat::{DescriptionReport,DescriptionSelection,SkillSelection,SkillReport,SkillReview};
 use nero_server::native_rename::{self,RenameReview,MAX_TITLE_CHARS};
@@ -43,6 +43,7 @@ enum AgentContextChoice {
     History,
     Skill(String),
     Project(String),
+    ScopedProject{project:String,skill:String,history:bool},
     Memory(nero_config::curated_memory::Target),
 }
 impl AgentContextChoice {
@@ -54,6 +55,7 @@ impl AgentContextChoice {
             Self::History=>"Conversation history".into(),
             Self::Skill(_)=>"Reusable skill".into(),
             Self::Project(id)=>format!("Project: {id}"),
+            Self::ScopedProject{project,history,..}=>if *history{format!("Review {project} + history")}else{format!("Review project: {project}")},
             Self::Memory(Target::Memory)=>"Memory notes".into(),
             Self::Memory(Target::User)=>"User notes".into(),
         }
@@ -88,6 +90,7 @@ pub struct LayoutProof {
     pub agent_start_button:Option<Rect>,
     pub agent_context_picker:Option<Rect>,
     pub agent_context_options:Vec<(String,Rect)>,
+    pub agent_context_menu_clip:Option<Rect>,
     pub agent_context_skill_input:Option<Rect>,
     pub agent_question_rect:Option<Rect>,
     pub agent_ready_footer:Option<Rect>,
@@ -109,6 +112,14 @@ pub struct LayoutProof {
     pub agent_history_approve_button:Option<Rect>,
     pub agent_history_deny_button:Option<Rect>,
     pub agent_history_review_visible:bool,
+    pub agent_scoped_skill_input:Option<Rect>,
+    pub agent_scoped_review_button:Option<Rect>,
+    pub agent_scoped_scope_visible:bool,
+    pub agent_scoped_scope_approve:Option<Rect>,
+    pub agent_scoped_scope_deny:Option<Rect>,
+    pub agent_scoped_tool_visible:bool,
+    pub agent_scoped_tool_approve:Option<Rect>,
+    pub agent_scoped_tool_deny:Option<Rect>,
     pub agent_approve_button:Option<Rect>,
     pub agent_deny_button:Option<Rect>,
     pub agent_exit_button:Option<Rect>,
@@ -1003,6 +1014,63 @@ impl Desktop {
         self.agent_context=AgentContextChoice::None;
         self.agent_view=self.reviewed_agent.as_mut().and_then(|a|a.view(&session));
     }
+    fn review_agent_scoped(&mut self,id:&str){
+        if self.pending.is_some()||self.utc_turn.is_some()||!self.retired_agents.is_empty()||self.model_reload_required
+            ||self.show_settings||self.search_open||self.draft.trim().is_empty()||self.draft.len()>MAX_PROMPT_BYTES{return;}
+        let AgentContextChoice::ScopedProject{project,skill,history}=&self.agent_context else{return;};
+        if project.is_empty()||skill.is_empty()||skill.len()>256{return;}
+        let Some(session)=self.selected.as_ref().map(|s|s.id.clone())else{return;};
+        if !self.reviewed_agent.as_mut().is_some_and(|a|a.review_scoped(&session,id,project,vec![skill.clone()],self.draft.clone(),*history)){
+            self.notice=Some("Selected project or skill scope unavailable or changed. No model request was made.".into());
+        }
+        self.agent_view=self.reviewed_agent.as_mut().and_then(|a|a.view(&session));
+        if self.agent_view.is_none(){self.agent_context=AgentContextChoice::None;self.composer=None;}
+    }
+    fn decide_agent_scoped(&mut self,id:&str,decision:ReviewDecision){
+        if self.pending.is_some()||self.utc_turn.is_some()||!self.retired_agents.is_empty()||self.model_reload_required||self.show_settings||self.search_open{return;}
+        let Some(session)=self.selected.as_ref().map(|s|s.id.clone())else{return;};
+        let question=match self.agent_view.as_ref(){
+            Some(AgentView::ScopedScopeReview{review,session:chosen,..}) if review.id==id&&chosen==&session=>review.question.clone(),_=>return,
+        };
+        if self.reviewed_agent.as_mut().is_some_and(|a|a.decide_scoped(&session,id,decision)){
+            if decision==ReviewDecision::Approve{self.agent_sent_draft=Some(question);self.draft.clear();}
+            else{self.composer=None;self.notice=Some("Project scope denied. No model request was made. Select Agent mode again or reopen the conversation; the unsent draft is unchanged.".into());}
+        }else{self.draft.clear();self.composer=None;self.notice=Some("Project scope review expired or changed. No approval was accepted.".into());}
+        self.agent_context=AgentContextChoice::None;
+        self.agent_view=self.reviewed_agent.as_mut().and_then(|a|a.view(&session));
+    }
+    fn discard_scoped_tool_view(&mut self,session:&str,id:&str){
+        if let Some(agent)=self.reviewed_agent.as_mut(){agent.cancel(session,id);}
+        self.agent_view=None;self.agent_sent_draft=None;self.composer=None;self.agent_context=AgentContextChoice::None;
+        self.notice=Some("Scoped read changed or expired. The model may have received the question or previously approved reads; inspect the original conversation before retrying.".into());
+    }
+    fn refresh_scoped_after_refusal(&mut self,session:&str,id:&str,review_id:&str){
+        // The shared host cancels genuinely stale scope/content. A stale
+        // click on an older review ID must not cancel a newer valid review.
+        let next=self.reviewed_agent.as_mut().and_then(|a|a.view(session));
+        if matches!(next.as_ref(),Some(AgentView::ScopedToolReview{id:next_id,review,..}) if next_id==id&&review.id==review_id){
+            // No verified replacement projection: fail closed.
+            self.discard_scoped_tool_view(session,id);
+        }else{
+            if next.is_none(){self.composer=None;self.agent_sent_draft=None;self.agent_context=AgentContextChoice::None;}
+            self.agent_view=next;
+            self.notice=Some("Scoped read was not accepted or changed. Inspect the current review before retrying.".into());
+        }
+    }
+    fn decide_agent_scoped_tool(&mut self,id:&str,review_id:&str,decision:ReviewDecision){
+        if self.pending.is_some()||self.utc_turn.is_some()||!self.retired_agents.is_empty()||self.model_reload_required||self.show_settings||self.search_open{return;}
+        let Some(session)=self.selected.as_ref().map(|s|s.id.clone())else{return;};
+        if !matches!(self.agent_view.as_ref(),Some(AgentView::ScopedToolReview{id:chosen,review,..}) if chosen==id&&review.id==review_id){return;}
+        if !self.reviewed_agent.as_mut().is_some_and(|a|a.decide_scoped_tool(&session,id,review_id,decision)){
+            self.refresh_scoped_after_refusal(&session,id,review_id);return;
+        }
+        if decision==ReviewDecision::Deny{
+            self.discard_scoped_tool_view(&session,id);
+            self.notice=Some("Read denied; the scoped turn is cancelled. The model may have received the question or previously approved reads. No new read was approved.".into());
+        }else{
+            self.agent_view=self.reviewed_agent.as_mut().and_then(|a|a.view(&session));
+        }
+    }
     fn decide_agent(&mut self,id:&str,review_id:&str,decision:ReviewDecision){
         if let Some(session)=self.selected.as_ref().map(|s|s.id.clone()){
             if !self.reviewed_agent.as_mut().is_some_and(|a|a.decide(&session,id,review_id,decision)){
@@ -1044,15 +1112,30 @@ impl Desktop {
                     self.reviewed_agent.as_mut().is_some_and(|a|a.history_review_current(&session,&review.id,Some(&snapshot))));
                 if !valid{if let Some(a)=self.reviewed_agent.as_mut(){a.cancel(&session,&review.id);}self.agent_view=None;}
             }
+            if let Some(AgentView::ScopedScopeReview{review,..})=self.agent_view.as_ref(){
+                let valid=self.store.as_ref().and_then(|s|s.load_snapshot(&session).ok()).is_some_and(|(_,_,snapshot)|
+                    self.reviewed_agent.as_mut().is_some_and(|a|a.scoped_review_current(&session,&review.id,Some(&snapshot))));
+                if !valid{if let Some(a)=self.reviewed_agent.as_mut(){a.cancel(&session,&review.id);}self.agent_view=None;}
+            }
+            if let Some(AgentView::ScopedToolReview{id,review,..})=self.agent_view.as_ref(){
+                let id=id.clone();let review_id=review.id.clone();
+                let valid=self.store.as_ref().and_then(|s|s.load_snapshot(&session).ok()).is_some_and(|(_,_,snapshot)|
+                    self.reviewed_agent.as_mut().is_some_and(|a|a.scoped_tool_review_current(&session,&id,&review.id,Some(&snapshot))));
+                if !valid{self.refresh_scoped_after_refusal(&session,&id,&review_id);}
+            }
             if matches!(previous,Some(AgentView::Ready{..}|AgentView::Saved{..}))&&self.agent_view.is_none(){
                 self.agent_context=AgentContextChoice::None;self.composer=None;
                 self.notice=Some("Agent mode expired or changed. Select Agent mode again or reopen this conversation; your unsent draft is unchanged.".into());
             }
-            if matches!(previous,Some(AgentView::SkillReview{..}|AgentView::ProjectContextReview{..}|AgentView::MemoryContextReview{..}|AgentView::HistoryReview{..}))&&self.agent_view.is_none(){
+            if matches!(previous,Some(AgentView::SkillReview{..}|AgentView::ProjectContextReview{..}|AgentView::MemoryContextReview{..}|AgentView::HistoryReview{..}|AgentView::ScopedScopeReview{..}))&&self.agent_view.is_none(){
                 // Never move an old reviewed question into a replacement or
                 // changed session's ordinary composer. No private projection.
                 self.draft.clear();self.agent_context=AgentContextChoice::None;self.composer=None;
                 self.notice=Some("Context review expired or changed. Reopen the selected conversation to review again.".into());
+            }
+            if matches!(previous,Some(AgentView::ScopedToolReview{..}))&&self.agent_view.is_none(){
+                self.agent_sent_draft=None;self.composer=None;self.agent_context=AgentContextChoice::None;
+                self.notice=Some("Scoped read no longer available. Inspect the original conversation before retrying.".into());
             }
             if let Some(AgentView::Saved{id,history_enabled,..})=self.agent_view.clone(){
                 if !matches!(previous,Some(AgentView::Saved{..})){
@@ -1102,7 +1185,13 @@ impl Desktop {
                         let mut chosen=None;
                         let picker=egui::ComboBox::from_id_salt(("agent-add-context",id))
                             .selected_text(clip_title(&label,28)).width(ui.available_width().min(220.))
+                            // The egui default 200pt clips the fixed memory
+                            // choices once scoped project rows are present.
+                            // Use a bounded, window-relative popup with its
+                            // own scrolling for larger registered lists.
+                            .height((ui.ctx().screen_rect().height()*0.52).clamp(140.,420.))
                             .show_ui(ui,|ui|{
+                                self.last_layout.agent_context_menu_clip=Some(ui.clip_rect());
                                 let none=ui.selectable_label(self.agent_context.none(),if *history_enabled{"No prior conversation"}else{"No context"});
                                 self.last_layout.agent_context_options.push(("none".into(),none.rect));
                                 if none.clicked(){chosen=Some(AgentContextChoice::None);}
@@ -1120,6 +1209,22 @@ impl Desktop {
                                     self.last_layout.agent_context_options.push((format!("project:{project}"),option.rect));
                                     if option.clicked(){chosen=Some(AgentContextChoice::Project(project.clone()));}
                                 }
+                                if !project_ids.is_empty(){
+                                    ui.separator();ui.label(RichText::new("Read-only project review").small().color(p.muted));
+                                    for project in project_ids{
+                                        for history in [false,true]{
+                                            if history&&!*history_enabled{continue;}
+                                            let option=ui.selectable_label(matches!(&self.agent_context,AgentContextChoice::ScopedProject{project:id,history:selected,..} if id==project&&*selected==history),
+                                                if history{format!("{project} + history")}else{format!("Review {project}")});
+                                            self.last_layout.agent_context_options.push((format!("{}:{project}",if history{"scoped-history"}else{"scoped"}),option.rect));
+                                            if option.clicked(){
+                                                if !matches!(&self.agent_context,AgentContextChoice::ScopedProject{project:id,history:selected,..} if id==project&&*selected==history){
+                                                    chosen=Some(AgentContextChoice::ScopedProject{project:project.clone(),skill:String::new(),history});
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                                 ui.separator();
                                 for (target,label,key) in [(Target::Memory,"Memory notes (MEMORY.md)","memory"),(Target::User,"User notes (USER.md)","user")]{
                                     let option=ui.selectable_label(matches!(self.agent_context,AgentContextChoice::Memory(t) if t==target),label);
@@ -1135,6 +1240,11 @@ impl Desktop {
                             let input=ui.add(egui::TextEdit::singleline(skill_id).char_limit(256).hint_text("review/advisory").desired_width((ui.available_width()-8.).max(24.)));
                             self.last_layout.agent_context_skill_input=Some(input.rect);
                         }
+                        if let AgentContextChoice::ScopedProject{skill,..}=&mut self.agent_context{
+                            ui.label(RichText::new("Permitted portable skill ID (required)").small().color(p.muted));
+                            let input=ui.add(egui::TextEdit::singleline(skill).char_limit(256).hint_text("review/advisory").desired_width((ui.available_width()-8.).max(24.)));
+                            self.last_layout.agent_scoped_skill_input=Some(input.rect);
+                        }
                         ui.horizontal(|ui|{
                             let margin=egui::Margin::symmetric(4,2);
                             let action_width=if self.agent_context.none(){SEND_DIAMETER}else{64.};
@@ -1148,6 +1258,7 @@ impl Desktop {
                                 AgentContextChoice::History=>*history_enabled,
                                 AgentContextChoice::Skill(id)=>!id.is_empty()&&id.len()<=256,
                                 AgentContextChoice::Project(id)=>project_ids.contains(id),
+                                AgentContextChoice::ScopedProject{project,skill,history}=>project_ids.contains(project)&&!skill.is_empty()&&skill.len()<=256&&(!*history||*history_enabled),
                             };
                             let button=if self.agent_context.none(){
                                 let button=send_button(ui,enabled,p).on_hover_text("Send reviewed agent question without added context");
@@ -1161,6 +1272,7 @@ impl Desktop {
                                     AgentContextChoice::History=>self.last_layout.agent_history_review_button=Some(button.rect),
                                     AgentContextChoice::Skill(_)=>self.last_layout.agent_skill_review_button=Some(button.rect),
                                     AgentContextChoice::Project(_)=>self.last_layout.agent_project_review_button=Some(button.rect),
+                                    AgentContextChoice::ScopedProject{..}=>self.last_layout.agent_scoped_review_button=Some(button.rect),
                                     AgentContextChoice::Memory(_)=>self.last_layout.agent_memory_review_button=Some(button.rect),
                                     AgentContextChoice::None=>{}
                                 }
@@ -1178,6 +1290,7 @@ impl Desktop {
                             AgentContextChoice::History=>self.review_agent_history(id),
                             AgentContextChoice::Skill(_)=>self.review_agent_skill(id),
                             AgentContextChoice::Project(_)=>self.review_agent_project_context(id),
+                            AgentContextChoice::ScopedProject{..}=>self.review_agent_scoped(id),
                             AgentContextChoice::Memory(_)=>self.review_agent_memory_context(id),
                         }
                     }
@@ -1309,6 +1422,64 @@ impl Desktop {
                 }
                 if let Some(decision)=decision{self.decide_agent_history(&review.id,decision);}
             }
+            AgentView::ScopedScopeReview{review,session,expires}=>{
+                let current=self.store.as_ref().and_then(|s|s.load_snapshot(session).ok()).is_some_and(|(_,_,snapshot)|
+                    self.reviewed_agent.as_mut().is_some_and(|a|a.scoped_review_current(session,&review.id,Some(&snapshot))));
+                if !current{if let Some(a)=self.reviewed_agent.as_mut(){a.cancel(session,&review.id);}self.agent_view=None;self.draft.clear();self.composer=None;self.agent_context=AgentContextChoice::None;return;}
+                self.last_layout.agent_scoped_scope_visible=true;
+                ui.ctx().request_repaint_after(expires.saturating_duration_since(std::time::Instant::now()));
+                Frame::new().fill(p.panel).stroke(egui::Stroke::new(1_f32,p.line)).corner_radius(egui::CornerRadius::same(14)).inner_margin(egui::Margin::same(10)).show(ui,|ui|{
+                    ui.label(RichText::new("Review exact read-only project scope").strong());
+                    ScrollArea::vertical().id_salt(("agent-scoped-initial-review",&review.id)).max_height((ui.available_height()-80.).clamp(60.,250.)).auto_shrink([false,true]).show(ui,|ui|{
+                        ui.add(egui::Label::new(SCOPED_SCOPE_DISCLOSURE).wrap());
+                        for line in [format!("Conversation: {session}"),format!("Project: {}",review.project_id),format!("Registered folder: {}",review.folder.display()),format!("Permitted skill IDs: {}",review.skills.join(", ")),format!("Model route: {}",review.route),format!("Destination: {}",review.destination)]{ui.add(egui::Label::new(line).wrap().selectable(true));}
+                        if let Some(history)=&review.history{
+                            ui.label(RichText::new("Exact prior visible conversation pairs").strong());
+                            for message in history{let role=match message.role{nero_core::MessageRole::User=>"You",nero_core::MessageRole::Assistant=>"Nero",_=>""};
+                                ui.label(RichText::new(role).strong());ui.add(egui::Label::new(message.content.as_deref().unwrap_or("")).wrap().selectable(true));}
+                        }else{ui.label("No prior conversation history will be sent.");}
+                        ui.label(RichText::new("Exact question").strong());ui.add(egui::Label::new(&review.question).wrap().selectable(true));
+                    });
+                    ui.label(RichText::new("One-use scope review; nothing has been sent yet.").small().color(p.muted));
+                    let mut decision=None;
+                    ui.horizontal_wrapped(|ui|{
+                        let approve=ui.button("Approve scoped question and read preparation");self.last_layout.agent_scoped_scope_approve=Some(approve.rect);
+                        if approve.clicked(){decision=Some(ReviewDecision::Approve);}
+                        let deny=ui.button("Deny");self.last_layout.agent_scoped_scope_deny=Some(deny.rect);
+                        if deny.clicked(){decision=Some(ReviewDecision::Deny);}
+                    });
+                    let current=self.store.as_ref().and_then(|s|s.load_snapshot(session).ok()).is_some_and(|(_,_,snapshot)|
+                        self.reviewed_agent.as_mut().is_some_and(|a|a.scoped_review_current(session,&review.id,Some(&snapshot))));
+                    if !current{if let Some(a)=self.reviewed_agent.as_mut(){a.cancel(session,&review.id);}self.agent_view=None;self.draft.clear();self.composer=None;self.agent_context=AgentContextChoice::None;self.last_layout.agent_scoped_scope_visible=false;ui.ctx().request_repaint();return;}
+                    if let Some(decision)=decision{self.decide_agent_scoped(&review.id,decision);}
+                });
+            }
+            AgentView::ScopedToolReview{id,destination,review}=>{
+                let Some(session)=self.selected.as_ref().map(|s|s.id.clone())else{return;};
+                let current=self.store.as_ref().and_then(|s|s.load_snapshot(&session).ok()).is_some_and(|(_,_,snapshot)|
+                    self.reviewed_agent.as_mut().is_some_and(|a|a.scoped_tool_review_current(&session,id,&review.id,Some(&snapshot))));
+                if !current{self.refresh_scoped_after_refusal(&session,id,&review.id);ui.ctx().request_repaint();return;}
+                self.last_layout.agent_scoped_tool_visible=true;
+                Frame::new().fill(p.panel).stroke(egui::Stroke::new(1_f32,p.line)).corner_radius(egui::CornerRadius::same(14)).inner_margin(egui::Margin::same(10)).show(ui,|ui|{
+                    ui.label(RichText::new("Review exact prepared read").strong());
+                    ScrollArea::vertical().id_salt(("agent-scoped-read-review",&review.id)).max_height((ui.available_height()-80.).clamp(60.,250.)).auto_shrink([false,true]).show(ui,|ui|{
+                        ui.add(egui::Label::new(SCOPED_TOOL_DISCLOSURE).wrap());
+                        for line in [format!("Tool: {}",review.tool),format!("Name: {}",review.name),format!("Revision: {}",review.revision),format!("Model: {destination}"),format!("Destination: {}",review.destination)]{ui.add(egui::Label::new(line).wrap().selectable(true));}
+                        ui.label(RichText::new("Exact prepared body").strong());ui.add(egui::Label::new(RichText::new(&review.body).monospace()).wrap().selectable(true));
+                    });
+                    let mut decision=None;
+                    ui.horizontal_wrapped(|ui|{
+                        let approve=ui.button("Approve sending exact read");self.last_layout.agent_scoped_tool_approve=Some(approve.rect);
+                        if approve.clicked(){decision=Some(ReviewDecision::Approve);}
+                        let deny=ui.button("Deny and cancel turn");self.last_layout.agent_scoped_tool_deny=Some(deny.rect);
+                        if deny.clicked(){decision=Some(ReviewDecision::Deny);}
+                    });
+                    let current=self.store.as_ref().and_then(|s|s.load_snapshot(&session).ok()).is_some_and(|(_,_,snapshot)|
+                        self.reviewed_agent.as_mut().is_some_and(|a|a.scoped_tool_review_current(&session,id,&review.id,Some(&snapshot))));
+                    if !current{self.refresh_scoped_after_refusal(&session,id,&review.id);self.last_layout.agent_scoped_tool_visible=false;ui.ctx().request_repaint();return;}
+                    if let Some(decision)=decision{self.decide_agent_scoped_tool(id,&review.id,decision);}
+                });
+            }
             AgentView::Running{destination,..}=>{
                 ui.label("Agent is working on the submitted question.");
                 ui.label(RichText::new(format!("Model: {destination}")).small().color(p.muted));
@@ -1333,7 +1504,7 @@ impl Desktop {
             AgentView::Failed{..}=>{ui.label("Agent did not report a completed save. Inspect the conversation before retrying. The local model may have received the question or approved counts.");}
         }
         if let Some(id)=view.active_id(){
-            let label=if matches!(view,AgentView::Running{..}|AgentView::Review{..}|AgentView::Cancelling{..}){"Cancel agent and return to text"}else{"Return to text mode"};
+            let label=if matches!(view,AgentView::Running{..}|AgentView::Review{..}|AgentView::ScopedToolReview{..}|AgentView::Cancelling{..}){"Cancel agent and return to text"}else{"Return to text mode"};
             let exit=ui.button(label);self.last_layout.agent_exit_button=Some(exit.rect);
             if exit.clicked(){self.exit_agent(id);}
         }
@@ -2165,8 +2336,8 @@ impl Desktop {
         let mut scroll=ScrollArea::vertical()
             .id_salt(("chat-messages",self.profile_generation,self.view_generation))
             .stick_to_bottom(true)
-            .max_height((available - if matches!(self.agent_view,Some(AgentView::SkillReview{..}|AgentView::ProjectContextReview{..}|AgentView::MemoryContextReview{..}|AgentView::HistoryReview{..})){360.}else if matches!(self.agent_view,Some(AgentView::Ready{..}|AgentView::Saved{..})){
-                let base=if matches!(self.agent_context,AgentContextChoice::Skill(_)){232.}else if self.agent_context.none(){182.}else{208.};
+            .max_height((available - if matches!(self.agent_view,Some(AgentView::SkillReview{..}|AgentView::ProjectContextReview{..}|AgentView::MemoryContextReview{..}|AgentView::HistoryReview{..}|AgentView::ScopedScopeReview{..}|AgentView::ScopedToolReview{..})){360.}else if matches!(self.agent_view,Some(AgentView::Ready{..}|AgentView::Saved{..})){
+                let base=if matches!(self.agent_context,AgentContextChoice::Skill(_)|AgentContextChoice::ScopedProject{..}){232.}else if self.agent_context.none(){182.}else{208.};
                 base+if ui.available_width()<420.{42.}else{0.}
             }else if self.agent_view.is_some(){220.}else if self.agent_eligible(){138.}else{108.}).max(if matches!(self.agent_view,Some(AgentView::Ready{..}|AgentView::Saved{..})){8.}else{50.}))
             .auto_shrink([false, false]);
@@ -3799,6 +3970,7 @@ mod native_desktop_text_tests {
         UtcReplyBlocked,
         ReviewedAgent,
         SkillAdvisory,
+        Scoped,
     }
 
     struct Endpoint {
@@ -3842,6 +4014,8 @@ mod native_desktop_text_tests {
                             model_headers.lock().unwrap().push(header);
                             let is_forward=value.get("messages").and_then(Value::as_array).is_some_and(|v|v.len()==3);
                             let agent_followup=value.get("messages").and_then(Value::as_array).is_some_and(|v|matches!(v.len(),4|5)&&v.last().is_some_and(|m|m["role"]=="tool"));
+                            let scoped_calls=value.get("messages").and_then(Value::as_array).map(|v|v.iter().filter(|m|m["role"]=="tool").count()).unwrap_or(0);
+                            let scoped_invalid=value.get("messages").and_then(Value::as_array).is_some_and(|v|v.iter().any(|m|m["role"]=="user"&&m["content"].as_str().is_some_and(|s|s=="Scoped traversal fixture")));
                             model_requests.lock().unwrap().push(value);
                             if matches!(mode, Mode::Blocked|Mode::UtcBlocked) || (matches!(mode,Mode::UtcReplyBlocked)&&is_forward) {
                                 let (ready, cv) = &*model_release;
@@ -3854,6 +4028,13 @@ mod native_desktop_text_tests {
                             }
                             let (status, body) = if matches!(mode, Mode::Failure) {
                                 ("502 Bad Gateway", "SYNTHETIC_PRIVATE_PROVIDER_FAILURE")
+                            } else if matches!(mode,Mode::Scoped){
+                                match scoped_calls{
+                                    0 if scoped_invalid=>("200 OK",r#"{"model":"fixture-model","choices":[{"index":0,"finish_reason":"tool_calls","message":{"role":"assistant","content":null,"tool_calls":[{"id":"scoped-file","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"../outside.rs\"}"}}]}}]}"#),
+                                    0=>("200 OK",r#"{"model":"fixture-model","choices":[{"index":0,"finish_reason":"tool_calls","message":{"role":"assistant","content":null,"tool_calls":[{"id":"scoped-skill","type":"function","function":{"name":"skill_view","arguments":"{\"name\":\"review/advisory\"}"}}]}}]}"#),
+                                    1=>("200 OK",r#"{"model":"fixture-model","choices":[{"index":0,"finish_reason":"tool_calls","message":{"role":"assistant","content":null,"tool_calls":[{"id":"scoped-file","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"fixture.rs\"}"}}]}}]}"#),
+                                    _=>("200 OK",r#"{"model":"fixture-model","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"Advisory: verify owner guard; tests not run."}}]}"#),
+                                }
                             } else if matches!(mode,Mode::SkillAdvisory){
                                 ("200 OK",r#"{"model":"fixture-model","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"Advisory: unconditional access needs owner review. Tests not run."}}]}"#)
                             } else if matches!(mode,Mode::ReviewedAgent){
@@ -4128,6 +4309,8 @@ mod native_desktop_text_tests {
         let choose=|app:&mut Desktop,key:&str|{
             let picker=app.last_layout.agent_context_picker.unwrap();click(app,&ctx,picker);paint(app,&ctx,vec![]);
             let option=app.last_layout.agent_context_options.iter().find(|(value,_)|value==key).expect("visible exact context choice").1;
+            let clip=app.last_layout.agent_context_menu_clip.unwrap();
+            assert!(clip.contains(option.center()),"context row {key} clipped: row={option:?}, clip={clip:?}");
             click(app,&ctx,option);paint(app,&ctx,vec![]);paint(app,&ctx,vec![]);
             assert_eq!(app.draft,"Keep this draft across context changes");
             assert_eq!(ep.count(),0);
@@ -4509,6 +4692,122 @@ mod native_desktop_text_tests {
             wait_agent_close(&mut app,&ctx);
             assert_eq!(rows(&home,"native-one"),before);assert_eq!(ep.count(),1);
             assert!(!app.last_layout.agent_review_pending&&!app.last_layout.agent_saved);
+        }
+    }
+
+    const SCOPED_SKILL_BODY:&str="# SCOPED_SKILL_BODY: review observed access.";
+    const SCOPED_SOURCE_BODY:&str="// SCOPED_SOURCE_BODY: synthetic owner guard";
+    fn scoped_agent_fixture(ep:&Endpoint,history:bool)->(tempfile::TempDir,tempfile::TempDir,tempfile::TempDir){
+        let(home,project)=reviewed_agent_home(ep);
+        // Preserve the hidden system fixture but remove malformed dangling tool
+        // row so selected visible pair replay is valid.
+        rusqlite::Connection::open(home.path().join("sessions.db")).unwrap().execute("DELETE FROM messages WHERE session_id='native-one' AND role='tool'",[]).unwrap();
+        write_advisory_skill(&home,SCOPED_SKILL_BODY);
+        std::fs::write(project.path().join("fixture.rs"),SCOPED_SOURCE_BODY).unwrap();
+        let other=tempfile::tempdir().unwrap();std::fs::write(other.path().join("fixture.rs"),"UNSELECTED_PROJECT_FIXTURE").unwrap();
+        let store=ProjectStore::open(home.path()).unwrap();
+        store.register_reviewed(store.review("other-project","Other project",&other.path().canonicalize().unwrap()).unwrap()).unwrap();
+        if history{local_model_setup::save(home.path(),local_model_setup::review_history_mode(home.path(),true).unwrap()).unwrap();}
+        (home,project,other)
+    }
+    fn open_scoped_agent_review(app:&mut Desktop,ctx:&Context,history:bool,question:&str){
+        paint(app,ctx,vec![]);paint(app,ctx,vec![]);let mode=app.last_layout.agent_mode_button.unwrap();click(app,ctx,mode);
+        app.draft=question.into();paint(app,ctx,vec![]);paint(app,ctx,vec![]);
+        let picker=app.last_layout.agent_context_picker.unwrap();click(app,ctx,picker);paint(app,ctx,vec![]);
+        let key=if history{"scoped-history:agent-project"}else{"scoped:agent-project"};
+        if !history{assert!(!app.last_layout.agent_context_options.iter().any(|(name,_)|name=="scoped-history:agent-project"));}
+        let option=app.last_layout.agent_context_options.iter().find(|(name,_)|name==key).unwrap().1;
+        click(app,ctx,option);paint(app,ctx,vec![]);paint(app,ctx,vec![]);
+        assert!(app.last_layout.agent_scoped_skill_input.is_some());
+        if let AgentContextChoice::ScopedProject{project,skill,history:include}=&mut app.agent_context{
+            assert_eq!(project,"agent-project");assert_eq!(*include,history);*skill="review/advisory".into();
+        }else{panic!("exact selected scope");}
+        paint(app,ctx,vec![]);paint(app,ctx,vec![]);
+        let button=app.last_layout.agent_scoped_review_button.unwrap();click(app,ctx,button);paint(app,ctx,vec![]);
+        assert!(app.last_layout.agent_scoped_scope_visible&&!app.can_send()&&!app.can_rename());
+    }
+    fn wait_scoped_agent_tool(app:&mut Desktop,ctx:&Context){
+        let end=Instant::now()+Duration::from_secs(7);
+        while !app.last_layout.agent_scoped_tool_visible&&Instant::now()<end{paint(app,ctx,vec![]);thread::sleep(Duration::from_millis(10));}
+        assert!(app.last_layout.agent_scoped_tool_visible,"expected exact prepared scoped read");
+    }
+    #[test]
+    fn scoped_agent_actual_desktop_three_model_calls_separate_approved_skill_and_file(){
+        let ep=Endpoint::new(Mode::Scoped);let(home,project,_other)=scoped_agent_fixture(&ep,true);
+        let before=rows(&home,"native-one");let mut app=Desktop::from_store(Store::new(home.path().to_path_buf()));app.select("native-one");
+        let preview=app.messages.iter().find(|m|m.assistant).unwrap().id;app.open_preview(preview);
+        let ctx=Context::default();open_scoped_agent_review(&mut app,&ctx,true,"Scoped reviewer fixture with history");
+        let id=match app.agent_view.as_ref().unwrap(){AgentView::ScopedScopeReview{review,session,..}=>{
+            assert_eq!(session,"native-one");assert_eq!(review.project_id,"agent-project");assert_eq!(review.folder,project.path().canonicalize().unwrap());
+            assert_eq!(review.skills,vec!["review/advisory"]);assert_eq!(review.history.as_ref().unwrap().len(),2);
+            assert_eq!(review.question,"Scoped reviewer fixture with history");assert_eq!(review.route,"fixture:fixture-model");
+            assert_eq!(review.destination,format!("http://{}/v1",ep.addr));review.id.clone()
+        },_=>panic!("exact scope")};
+        assert_eq!(ep.count(),0);assert_eq!(rows(&home,"native-one"),before);
+        let dock=app.last_layout.dock.unwrap();assert!(app.last_layout.chat.unwrap().right()<=dock.left()+1.);
+        let approve=app.last_layout.agent_scoped_scope_approve.unwrap();click(&mut app,&ctx,approve);wait_scoped_agent_tool(&mut app,&ctx);
+        let first=match app.agent_view.as_ref().unwrap(){AgentView::ScopedToolReview{id:turn,review,..}=>{
+            assert_eq!(turn,&id);assert_eq!((review.tool,review.name.as_str(),review.body.as_str()),("skill_view","review/advisory",SCOPED_SKILL_BODY));
+            assert!(review.revision.starts_with("sha256:"));review.id.clone()
+        },_=>panic!("skill review")};
+        assert_eq!(ep.count(),1);assert_eq!(rows(&home,"native-one"),before);
+        assert!(!ep.requests.lock().unwrap()[0].to_string().contains("SCOPED_SKILL_BODY"));
+        assert!(!app.reviewed_agent.as_mut().unwrap().decide("native-one",&id,&first,ReviewDecision::Approve));
+        let approve=app.last_layout.agent_scoped_tool_approve.unwrap();click(&mut app,&ctx,approve);
+        let end=Instant::now()+Duration::from_secs(7);
+        while !matches!(app.agent_view.as_ref(),Some(AgentView::ScopedToolReview{review,..}) if review.id!=first)&&Instant::now()<end{paint(&mut app,&ctx,vec![]);thread::sleep(Duration::from_millis(10));}
+        let second=match app.agent_view.as_ref().unwrap(){AgentView::ScopedToolReview{review,..}=>{
+            assert_eq!((review.tool,review.name.as_str(),review.body.as_str()),("read_file","fixture.rs",SCOPED_SOURCE_BODY));review.id.clone()
+        },_=>panic!("file review")};
+        assert_ne!(first,second);assert_eq!(ep.count(),2);assert_eq!(rows(&home,"native-one"),before);
+        let requests=ep.requests.lock().unwrap();assert!(requests[1].to_string().contains("SCOPED_SKILL_BODY")&&!requests[1].to_string().contains("SCOPED_SOURCE_BODY"));drop(requests);
+        assert!(!app.reviewed_agent.as_mut().unwrap().decide_scoped_tool("native-one",&id,&first,ReviewDecision::Approve));
+        paint(&mut app,&ctx,vec![]);let approve=app.last_layout.agent_scoped_tool_approve.unwrap();click(&mut app,&ctx,approve);
+        let end=Instant::now()+Duration::from_secs(7);
+        while !app.last_layout.agent_saved&&Instant::now()<end{paint(&mut app,&ctx,vec![]);thread::sleep(Duration::from_millis(10));}
+        assert!(app.last_layout.agent_saved);assert_eq!(ep.count(),3);
+        let current=app.last_layout.dock.unwrap();assert!((current.min-dock.min).length()<=1.&&(current.max-dock.max).length()<=1.);
+        let calls=ep.requests.lock().unwrap();
+        assert_eq!(calls[0]["tools"].as_array().unwrap().len(),2);
+        assert_eq!(calls[0]["messages"][1]["content"],"ordinary saved context question native-one");
+        assert_eq!(calls[0]["messages"][2]["content"],"ordinary saved context answer native-one");
+        assert!(!calls[0].to_string().contains("PRIVATE_SYSTEM_FIXTURE"));
+        assert!(calls[2].to_string().contains("SCOPED_SOURCE_BODY")&&!calls[2].to_string().contains("UNSELECTED_PROJECT_FIXTURE"));drop(calls);
+        let after=rows(&home,"native-one");assert_eq!(after.len(),before.len()+6);assert_eq!(&after[..before.len()],before.as_slice());
+        assert_eq!(after.last().unwrap().2.as_deref(),Some("Advisory: verify owner guard; tests not run."));
+        assert!(after[before.len()..].iter().all(|r|!r.2.as_deref().unwrap_or("").contains("SCOPED_SKILL_BODY")&&!r.2.as_deref().unwrap_or("").contains("SCOPED_SOURCE_BODY")));
+        let snapshot=snapshot_http_session(home.path(),"native-one").unwrap();
+        assert!(snapshot.messages[before.len()..].iter().all(|row|!row.tool_calls.as_deref().unwrap_or("").contains("fixture.rs")&&!row.tool_calls.as_deref().unwrap_or("").contains("review/advisory")));
+    }
+
+    #[test]
+    fn scoped_agent_actual_desktop_deny_stale_scope_or_read_and_traversal_refuse_output(){
+        for kind in 0..6{
+            let ep=Endpoint::new(Mode::Scoped);let(home,project,_other)=scoped_agent_fixture(&ep,false);
+            let before=rows(&home,"native-one");let mut app=Desktop::from_store(Store::new(home.path().to_path_buf()));app.select("native-one");
+            let ctx=Context::default();open_scoped_agent_review(&mut app,&ctx,false,if kind==4{"Scoped traversal fixture"}else{"Scoped reviewer fixture"});
+            let id=app.agent_view.as_ref().unwrap().active_id().unwrap().to_owned();
+            if kind==0{let deny=app.last_layout.agent_scoped_scope_deny.unwrap();click(&mut app,&ctx,deny);paint(&mut app,&ctx,vec![]);
+                assert!(app.agent_view.is_none()&&!app.can_send());assert_eq!(ep.count(),0);assert_eq!(rows(&home,"native-one"),before);continue;}
+            if kind==1{nero_agent::session_scope::delete_http_session(home.path(),"native-one").unwrap();nero_agent::session_scope::create_http_session(home.path(),"native-one","Replacement",None).unwrap();
+                app.decide_agent_scoped(&id,ReviewDecision::Approve);paint(&mut app,&ctx,vec![]);
+                assert!(!app.last_layout.agent_scoped_scope_visible&&!app.can_send());assert_eq!(ep.count(),0);continue;}
+            let approve=app.last_layout.agent_scoped_scope_approve.unwrap();click(&mut app,&ctx,approve);
+            if kind==4{
+                let end=Instant::now()+Duration::from_secs(7);
+                while !matches!(app.agent_view,Some(AgentView::Failed{..}))&&Instant::now()<end{paint(&mut app,&ctx,vec![]);thread::sleep(Duration::from_millis(10));}
+                assert!(matches!(app.agent_view,Some(AgentView::Failed{..})));assert!(!app.last_layout.agent_scoped_tool_visible);
+            }else{
+                wait_scoped_agent_tool(&mut app,&ctx);
+                let review_id=match app.agent_view.as_ref().unwrap(){AgentView::ScopedToolReview{review,..}=>review.id.clone(),_=>panic!("read")};
+                if kind==2{let deny=app.last_layout.agent_scoped_tool_deny.unwrap();click(&mut app,&ctx,deny);}
+                else if kind==5{let exit=app.last_layout.agent_exit_button.unwrap();click(&mut app,&ctx,exit);}
+                else{write_advisory_skill(&home,"# Changed scoped skill");std::fs::write(project.path().join("fixture.rs"),"Changed source").unwrap();app.decide_agent_scoped_tool(&id,&review_id,ReviewDecision::Approve);}
+                let end=Instant::now()+Duration::from_secs(7);
+                while app.reviewed_agent.as_mut().is_some_and(|a|a.busy())&&Instant::now()<end{paint(&mut app,&ctx,vec![]);thread::sleep(Duration::from_millis(10));}
+                paint(&mut app,&ctx,vec![]);assert!(!app.last_layout.agent_scoped_tool_visible);assert!(!app.can_send());
+            }
+            assert_eq!(ep.count(),1);assert_eq!(rows(&home,"native-one"),before);
         }
     }
 

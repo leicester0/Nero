@@ -247,7 +247,7 @@ mod native_send {
                 .get(header::AUTHORIZATION)
                 .and_then(|v| v.to_str().ok())
                 .map(str::to_owned),
-            body,
+            body.clone(),
         ));
         let mode = model.mode.load(Ordering::SeqCst);
         model.started.notify_one();
@@ -269,6 +269,33 @@ mod native_send {
                 return Json(json!({"model":"fixture-model","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"One ready project."}}]})).into_response();
             }
             return Json(json!({"model":"fixture-model","choices":[{"index":0,"finish_reason":"tool_calls","message":{"role":"assistant","content":null,"tool_calls":[{"id":"agent-call","type":"function","function":{"name":"project_summary","arguments":"{}"}}]}}]})).into_response();
+        }
+        if mode==18{
+            assert_eq!(body["tools"].as_array().map(Vec::len),Some(2));
+            assert!(!headers.contains_key(header::AUTHORIZATION));
+            let messages=body["messages"].as_array().unwrap();
+            let calls=messages.iter().filter(|m|m["role"]=="tool").collect::<Vec<_>>();
+            assert!(!body.to_string().contains("UNSELECTED_SCOPED_PRIVATE"));
+            assert!(!body.to_string().contains("SYNTHETIC_SYSTEM_PRIVATE"));
+            assert!(!body.to_string().contains("SYNTHETIC_TOOL_PRIVATE"));
+            let emit=|id:&str,name:&str,args:Value|Json(json!({"model":"fixture-model","choices":[{"index":0,"finish_reason":"tool_calls","message":{"role":"assistant","content":null,"tool_calls":[{"id":id,"type":"function","function":{"name":name,"arguments":args.to_string()}}]}}]})).into_response();
+            match calls.len(){
+                0=>{assert!(!body.to_string().contains("SCOPED_WEB_SKILL_BODY"));return emit("web-skill","skill_view",json!({"name":"review/advisory"}));},
+                1=>{
+                    assert_eq!(calls[0]["tool_call_id"],"web-skill");
+                    let result:Value=serde_json::from_str(calls[0]["content"].as_str().unwrap()).unwrap();
+                    assert_eq!(result["content"],SCOPED_WEB_SKILL);
+                    assert!(!body.to_string().contains("SCOPED_WEB_SOURCE_BODY"));
+                    return emit("web-file","read_file",json!({"path":"fixture.rs"}));
+                },
+                2=>{
+                    assert_eq!(calls[1]["tool_call_id"],"web-file");
+                    let result:Value=serde_json::from_str(calls[1]["content"].as_str().unwrap()).unwrap();
+                    assert_eq!(result["content"],SCOPED_WEB_SOURCE);
+                    return Json(json!({"model":"fixture-model","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"Scoped review: verify owner guard; tests not run."}}]})).into_response();
+                },
+                _=>panic!("unexpected scoped call count"),
+            }
         }
         if mode >= 4 {
             return sse_fixture(model, mode);
@@ -1085,6 +1112,145 @@ mod native_send {
         (f,project)
     }
 
+    const SCOPED_WEB_SKILL:&str="# SCOPED_WEB_SKILL_BODY <sample>\n- Review observed access.";
+    const SCOPED_WEB_SOURCE:&str="// SCOPED_WEB_SOURCE_BODY <sample>: owner guard";
+    fn prepare_scoped_web_fixture(f:&Fixture,project:&tempfile::TempDir)->tempfile::TempDir{
+        f.model.mode.store(18,Ordering::SeqCst);
+        write_advisory_skill(f,SCOPED_WEB_SKILL);
+        std::fs::write(project.path().join("fixture.rs"),SCOPED_WEB_SOURCE).unwrap();
+        let other=tempfile::tempdir().unwrap();
+        std::fs::write(other.path().join("fixture.rs"),"UNSELECTED_SCOPED_PRIVATE").unwrap();
+        let store=nero_config::project_registry::ProjectStore::open(&f.state.nero_home).unwrap();
+        store.register_reviewed(store.review("other-project","Other project",&other.path().canonicalize().unwrap()).unwrap()).unwrap();
+        other
+    }
+    async fn open_scoped_web_review(f:&Fixture,ready:&str,context:&str)->String{
+        let path="/native/chat/native-one/agent/compose";
+        let fields=[("agent_id",ready),("context",context),("action","review"),("skill_id","review/advisory"),("question","Review the synthetic owner guard.")];
+        assert_eq!(body(&f.app,post_model(path,Some("http://wrong.local"),&fields)).await.0,StatusCode::FORBIDDEN);
+        assert_eq!(body(&f.app,post_model(path,ORIGIN,&fields)).await.0,StatusCode::SEE_OTHER);
+        let(status,review)=body(&f.app,get("/native/chat/native-one")).await;
+        assert_eq!(status,StatusCode::OK);
+        assert!(review.contains("Review selected project scope and question")&&review.contains("review/advisory")&&review.contains("agent-project")&&review.contains("custom:fixture-model"));
+        assert!(!review.contains("SCOPED_WEB_SKILL_BODY")&&!review.contains("SCOPED_WEB_SOURCE_BODY"));
+        assert_eq!(f.model.count(),0);
+        agent_token(&review,"/native/chat/native-one/agent/scoped-decision","agent_id")
+    }
+    async fn start_scoped_web(f:&Fixture,token:&str){
+        assert_eq!(body(&f.app,post_model("/native/chat/native-one/agent/scoped-decision",ORIGIN,&[("agent_id",token),("decision","approve_scoped")])).await.0,StatusCode::SEE_OTHER);
+    }
+    async fn scoped_tool_page(f:&Fixture,marker:&str)->String{
+        wait_native_agent(f,"/native/chat/native-one",marker).await
+    }
+    #[tokio::test]
+    async fn scoped_agent_actual_native_http_two_tool_reviews_and_visible_history(){
+        let(f,project)=history_preference_listener().await;let _other=prepare_scoped_web_fixture(&f,&project);
+        let before=rows(&f,"native-one");let query="/native/chat/native-one";
+        assert_eq!(body(&f.app,post_model("/native/chat/native-one/agent/prepare",ORIGIN,&[])).await.0,StatusCode::SEE_OTHER);
+        let(_,ready_page)=body(&f.app,get(query)).await;
+        assert!(ready_page.contains("scope-history:agent-project")&&ready_page.contains("scope:agent-project"));
+        assert_eq!(ready_page.matches("name=\"question\"").count(),1);
+        let ready=agent_token(&ready_page,"/native/chat/native-one/agent/compose","agent_id");
+        let token=open_scoped_web_review(&f,&ready,"scope-history:agent-project").await;
+        let(_,review)=body(&f.app,get(query)).await;
+        assert!(review.contains("visible previous answer")&&review.contains("Full reviewed conversation history"));
+        assert_eq!(body(&f.app,post_model("/native/chat/native-one/agent/history-decision",ORIGIN,&[("agent_id",&token),("decision","approve_history")])).await.0,StatusCode::CONFLICT);
+        start_scoped_web(&f,&token).await;
+        let first=scoped_tool_page(&f,"SCOPED_WEB_SKILL_BODY").await;
+        assert!(first.contains("Review exact tool content")&&first.contains("&lt;sample&gt;")&&!first.contains("<sample>"));
+        assert!(!first.contains("SCOPED_WEB_SOURCE_BODY"));
+        assert_eq!(f.model.count(),1);assert_eq!(rows(&f,"native-one"),before);
+        let path="/native/chat/native-one/agent/scoped-tool-decision";
+        let one=agent_token(&first,path,"review_id");
+        assert_eq!(body(&f.app,post_model("/native/chat/native-one/agent/decide",ORIGIN,&[("agent_id",&token),("review_id",&one),("decision","approve_project_counts")])).await.0,StatusCode::CONFLICT);
+        let fields=[("agent_id",token.as_str()),("review_id",one.as_str()),("decision","approve_scoped_content")];
+        assert_eq!(body(&f.app,post_model(path,Some("http://wrong.local"),&fields)).await.0,StatusCode::FORBIDDEN);
+        assert_eq!(body(&f.app,post_model("/native/chat/native-two/agent/scoped-tool-decision",ORIGIN,&fields)).await.0,StatusCode::CONFLICT);
+        assert_eq!(body(&f.app,post_model(path,ORIGIN,&fields)).await.0,StatusCode::SEE_OTHER);
+        let second=scoped_tool_page(&f,"SCOPED_WEB_SOURCE_BODY").await;
+        assert!(second.contains("fixture.rs")&&second.contains("&lt;sample&gt;")&&!second.contains("SCOPED_WEB_SKILL_BODY"));
+        assert_eq!(f.model.count(),2);
+        assert_eq!(body(&f.app,post_model(path,ORIGIN,&fields)).await.0,StatusCode::CONFLICT);
+        let two=agent_token(&second,path,"review_id");assert_ne!(one,two);
+        assert_eq!(body(&f.app,post_model(path,ORIGIN,&[("agent_id",&token),("review_id",&two),("decision","approve_scoped_content")])).await.0,StatusCode::SEE_OTHER);
+        let saved=wait_native_agent(&f,query,"Agent reply saved to this conversation.").await;
+        assert!(saved.contains("Scoped review: verify owner guard; tests not run.")&&!saved.contains("SCOPED_WEB_SOURCE_BODY")&&!saved.contains("SCOPED_WEB_SKILL_BODY"));
+        let after=rows(&f,"native-one");assert_eq!(after.len(),before.len()+6);assert_eq!(&after[..before.len()],before.as_slice());
+        assert!(after.iter().all(|r|r.2.as_deref().is_none_or(|s|!s.contains("SCOPED_WEB_SOURCE_BODY")&&!s.contains("SCOPED_WEB_SKILL_BODY"))));
+        assert_eq!(f.model.count(),3);
+        let requests=f.model.requests.lock().unwrap();
+        let first=requests[0].1["messages"].as_array().unwrap();
+        assert_eq!(first[1]["content"],"visible question");assert_eq!(first[2]["content"],"visible previous answer");
+        assert!(requests.iter().all(|(auth,_)|auth.is_none()));drop(requests);
+        let saved_key=agent_token(&saved,"/native/chat/native-one/agent/compose","agent_id");
+        assert_eq!(body(&f.app,post_model("/native/chat/native-one/agent/compose",ORIGIN,&[("agent_id",&saved_key),("context","history"),("action","review"),("question","Next question")])).await.0,StatusCode::SEE_OTHER);
+        let(_,next)=body(&f.app,get(query)).await;
+        assert!(next.contains("Scoped review: verify owner guard; tests not run.")&&!next.contains("SCOPED_WEB_SOURCE_BODY")&&!next.contains("SCOPED_WEB_SKILL_BODY"));
+        assert_eq!(f.model.count(),3);
+    }
+
+    #[tokio::test]
+    async fn scoped_agent_actual_http_stale_ready_history_off_initial_deny(){
+        let(f,project)=reviewed_agent_listener().await;let _other=prepare_scoped_web_fixture(&f,&project);
+        let ready=prepare_native_agent(&f,"/native/chat/native-one",&[]).await;
+        let(_,page)=body(&f.app,get("/native/chat/native-one")).await;
+        assert!(page.contains("scope:agent-project")&&!page.contains("scope-history:agent-project"));
+        let path="/native/chat/native-one/agent/compose";
+        let fields=[("agent_id",ready.as_str()),("context","scope-history:agent-project"),("action","review"),("skill_id","review/advisory"),("question","Refuse history when off")];
+        assert_eq!(body(&f.app,post_model(path,ORIGIN,&fields)).await.0,StatusCode::CONFLICT);
+        rename_http_session(&f.state.nero_home,"native-one","Changed title").unwrap();
+        assert_eq!(body(&f.app,post_model(path,ORIGIN,&[("agent_id",&ready),("context","scope:agent-project"),("action","review"),("skill_id","review/advisory"),("question","Stale Ready")])).await.0,StatusCode::CONFLICT);
+        let ready=prepare_native_agent(&f,"/native/chat/native-one",&[]).await;
+        let token=open_scoped_web_review(&f,&ready,"scope:agent-project").await;
+        assert_eq!(body(&f.app,post_model("/native/chat/native-one/agent/scoped-decision",ORIGIN,&[("agent_id",&token),("decision","deny_scoped")])).await.0,StatusCode::SEE_OTHER);
+        assert_eq!(f.model.count(),0);
+    }
+
+    #[tokio::test]
+    async fn scoped_agent_actual_http_body_denial_stale_change_and_navigation_stop(){
+        for mode in 0..4{
+            let(f,project)=reviewed_agent_listener().await;let _other=prepare_scoped_web_fixture(&f,&project);
+            let before=rows(&f,"native-one");
+            let ready=prepare_native_agent(&f,"/native/chat/native-one",&[]).await;
+            let token=open_scoped_web_review(&f,&ready,"scope:agent-project").await;
+            start_scoped_web(&f,&token).await;
+            let first=scoped_tool_page(&f,"SCOPED_WEB_SKILL_BODY").await;
+            let path="/native/chat/native-one/agent/scoped-tool-decision";
+            let one=agent_token(&first,path,"review_id");
+            let forged=body(&f.app,post_model(path,ORIGIN,&[("agent_id",&token),("review_id",&one),("decision","approve_scoped_content"),("body","forged")])).await.0;
+            assert!(forged.is_client_error());assert_eq!(f.model.count(),1);
+            match mode{
+                0=>{assert_eq!(body(&f.app,post_model(path,ORIGIN,&[("agent_id",&token),("review_id",&one),("decision","deny_scoped_content")])).await.0,StatusCode::SEE_OTHER);},
+                1=>{
+                    write_advisory_skill(&f,"# Changed synthetic skill");
+                    let(_,page)=body(&f.app,get("/native/chat/native-one")).await;
+                    assert!(!page.contains("SCOPED_WEB_SKILL_BODY"));
+                    assert_eq!(body(&f.app,post_model(path,ORIGIN,&[("agent_id",&token),("review_id",&one),("decision","approve_scoped_content")])).await.0,StatusCode::CONFLICT);
+                },
+                2=>{
+                    let(_,page)=body(&f.app,get("/native/chat/native-two")).await;assert!(!page.contains("SCOPED_WEB_SKILL_BODY"));
+                    assert_eq!(body(&f.app,post_model(path,ORIGIN,&[("agent_id",&token),("review_id",&one),("decision","approve_scoped_content")])).await.0,StatusCode::CONFLICT);
+                },
+                _=>{
+                    assert_eq!(body(&f.app,post_model(path,ORIGIN,&[("agent_id",&token),("review_id",&one),("decision","approve_scoped_content")])).await.0,StatusCode::SEE_OTHER);
+                    let second=scoped_tool_page(&f,"SCOPED_WEB_SOURCE_BODY").await;
+                    let two=agent_token(&second,path,"review_id");
+                    std::fs::write(project.path().join("fixture.rs"),"Changed synthetic source").unwrap();
+                    let(_,page)=body(&f.app,get("/native/chat/native-one")).await;
+                    assert!(!page.contains("SCOPED_WEB_SOURCE_BODY"));
+                    assert_eq!(body(&f.app,post_model(path,ORIGIN,&[("agent_id",&token),("review_id",&two),("decision","approve_scoped_content")])).await.0,StatusCode::CONFLICT);
+                }
+            }
+            let deadline=std::time::Instant::now()+Duration::from_secs(7);
+            loop{
+                let(status,page)=body(&f.app,get("/native/chat/native-one")).await;
+                if status==StatusCode::OK&&(page.contains("Agent turn did not report a completed save")||page.contains("/native/chat/native-one/send")){break;}
+                assert!(std::time::Instant::now()<deadline);
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(f.model.count(),if mode==3{2}else{1});assert_eq!(rows(&f,"native-one"),before);
+        }
+    }
     #[tokio::test]
     async fn reviewed_history_actual_native_http_continue_same_composer_and_policy(){
         let(f,_project)=history_preference_listener().await;let before=rows(&f,"native-one");
