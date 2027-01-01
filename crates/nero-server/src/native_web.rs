@@ -352,6 +352,18 @@ pub(crate) fn render_reviewed_artifact(state:&HttpServerState,scope:&native_file
     if !current(){return Err(StatusCode::CONFLICT);}
     Ok(result)
 }
+// Terminal outcomes are polled/joined after the initial conversation
+// snapshot. A receipt confirming a chat commit must not be rendered beside
+// the pre-commit transcript. Retrying the GET leaves the receipt retained.
+fn require_current_chat_snapshot(
+    home:&std::path::Path,session:&str,expected:&nero_agent::session_scope::HttpSessionSnapshot,
+)->Result<(),StatusCode>{
+    let current=snapshot_http_session(home,session).map_err(scope_status)?;
+    if current.identity!=expected.identity||current.revision!=expected.revision{
+        return Err(StatusCode::CONFLICT);
+    }
+    Ok(())
+}
 fn render_chat_page_artifact(
     state:&HttpServerState,session_id:String,requested:Vec<i64>,active:Option<i64>,files:Option<view::FilesView>,tasks:Option<native_tasks::TaskView>,show_settings:bool,skill:Option<native_skill_compat::SkillView>,
     artifact:Option<&nero_config::project_registry::ReviewedProjectText>,
@@ -373,6 +385,12 @@ fn render_chat_page_artifact(
     }
     if let Some(crate::reviewed_agent_ui::AgentView::HistoryReview{review,..})=&agent_view{
         if !crate::native_reviewed_agent_web::history_review_matches(state,&session_id,&review.id,&snapshot){agent_view=None;}
+    }
+    if let Some(crate::reviewed_agent_ui::AgentView::SelectedFilesScopeReview{review,..})=&agent_view{
+        if !crate::native_reviewed_agent_web::selected_files_scope_matches(state,&session_id,&review.id,&snapshot){agent_view=None;}
+    }
+    if let Some(crate::reviewed_agent_ui::AgentView::SelectedFilesToolReview{id,review,..})=&agent_view{
+        if !crate::native_reviewed_agent_web::selected_files_tool_matches(state,&session_id,id,&review.id,&snapshot){agent_view=None;}
     }
     if let Some(crate::reviewed_agent_ui::AgentView::ScopedSkillPatchScopeReview{review,..})=&agent_view{
         if !crate::native_reviewed_agent_web::skill_patch_scope_matches(state,&session_id,&review.id,&snapshot){agent_view=None;}
@@ -437,6 +455,12 @@ fn render_chat_page_artifact(
     data.memory_receipt=crate::native_reviewed_agent_web::memory_receipt(state);
     data.skill_receipt=crate::native_reviewed_agent_web::skill_receipt(state);
     data.skill_patch_receipt=crate::native_reviewed_agent_web::skill_patch_receipt(state);
+    let receipt_confirms_chat=data.memory_receipt.as_ref().is_some_and(|r|r.chat_saved)
+        ||data.skill_receipt.as_ref().is_some_and(|r|r.chat_saved)
+        ||data.skill_patch_receipt.as_ref().is_some_and(|r|r.chat_saved);
+    if receipt_confirms_chat{
+        require_current_chat_snapshot(&state.nero_home,&session_id,&snapshot)?;
+    }
     // A held patch intentionally stops after publication instead of replaying
     // a stale source artifact; the exact receipt, not a generic chat-failure
     // card, is the primary result.
@@ -515,6 +539,12 @@ fn render_chat_page_artifact(
     if let Some(crate::reviewed_agent_ui::AgentView::HistoryReview{review,..})=&data.reviewed_agent_view {
         if !crate::native_reviewed_agent_web::history_review_matches(state,&session_id,&review.id,&snapshot){return Err(StatusCode::CONFLICT);}
     }
+    if let Some(crate::reviewed_agent_ui::AgentView::SelectedFilesScopeReview{review,..})=&data.reviewed_agent_view{
+        if !crate::native_reviewed_agent_web::selected_files_scope_matches(state,&session_id,&review.id,&snapshot){return Err(StatusCode::CONFLICT);}
+    }
+    if let Some(crate::reviewed_agent_ui::AgentView::SelectedFilesToolReview{id,review,..})=&data.reviewed_agent_view{
+        if !crate::native_reviewed_agent_web::selected_files_tool_matches(state,&session_id,id,&review.id,&snapshot){return Err(StatusCode::CONFLICT);}
+    }
     if let Some(crate::reviewed_agent_ui::AgentView::ScopedSkillPatchScopeReview{review,..})=&data.reviewed_agent_view{
         if !crate::native_reviewed_agent_web::skill_patch_scope_matches(state,&session_id,&review.id,&snapshot){return Err(StatusCode::CONFLICT);}
     }
@@ -544,6 +574,11 @@ fn render_chat_page_artifact(
     }
     if let Some(expected)=&data.skill_patch_receipt{
         if crate::native_reviewed_agent_web::skill_patch_receipt(state).as_ref()!=Some(expected){return Err(StatusCode::CONFLICT);}
+    }
+    // Recheck after rendering and after receipt polling. No receipt is
+    // consumed on conflict; refresh obtains the coherent committed transcript.
+    if receipt_confirms_chat{
+        require_current_chat_snapshot(&state.nero_home,&session_id,&snapshot)?;
     }
     Ok(Html(rendered))
 }
@@ -844,6 +879,27 @@ async fn send_chat(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    #[test]
+    fn confirmed_chat_receipt_rejects_precommit_transcript_snapshot(){
+        use nero_agent::session_scope::{initialize_http_db,append_http_turn};
+        let fixture=tempfile::tempdir().unwrap();
+        let home=fixture.path().canonicalize().unwrap();
+        initialize_http_db(&home).unwrap();
+        create_http_session(&home,"owned","Selected fixture",None).unwrap();
+        let precommit=snapshot_http_session(&home,"owned").unwrap();
+        assert!(require_current_chat_snapshot(&home,"owned",&precommit).is_ok());
+        // Deterministically commit between capturing messages and joining
+        // the worker receipt (the race in the actual browser fixture).
+        append_http_turn(&home,"owned",&precommit.identity,&precommit.revision,
+            "Synthetic question","Synthetic committed reply",None).unwrap();
+        assert_eq!(require_current_chat_snapshot(&home,"owned",&precommit),Err(StatusCode::CONFLICT));
+        assert!(precommit.messages.is_empty());
+        let committed=snapshot_http_session(&home,"owned").unwrap();
+        assert_eq!(committed.messages.len(),2);
+        assert_eq!(committed.messages[1].content.as_deref(),Some("Synthetic committed reply"));
+        assert!(require_current_chat_snapshot(&home,"owned",&committed).is_ok());
+    }
     #[test]
     fn tab_query_bounds() {
         assert!(requested_tabs(&ChatQuery {

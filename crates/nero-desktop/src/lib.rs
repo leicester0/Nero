@@ -15,7 +15,7 @@ use nero_config::config::ConversationChoice;
 use nero_server::native_chat::reviewed_agent::DefaultAgentComposer;
 use nero_config::project_registry::{ProjectEntry, ProjectEntryKind, ProjectStatus, ProjectStore, ProjectSummary};
 use nero_server::native_settings::NativeSettings;
-use nero_server::reviewed_agent_ui::{ReviewedAgentUi,SkillCreateReceiptInbox,AgentView,DISCLOSURE,SKILL_DISCLOSURE,PROJECT_CONTEXT_DISCLOSURE,MEMORY_CONTEXT_DISCLOSURE,HISTORY_DISCLOSURE,SCOPED_SCOPE_DISCLOSURE,SCOPED_TOOL_DISCLOSURE,SCOPED_MEMORY_WRITE_SCOPE_DISCLOSURE,SCOPED_MEMORY_WRITE_DISCLOSURE,MEMORY_RECEIPT_LIFETIME,MEMORY_RECEIPT_PARTIAL,SCOPED_SKILL_CREATE_SCOPE_DISCLOSURE,SCOPED_SKILL_CREATE_DISCLOSURE,SKILL_RECEIPT_LIFETIME,SKILL_RECEIPT_PARTIAL,SCOPED_SKILL_PATCH_SCOPE_DISCLOSURE,SCOPED_SKILL_PATCH_DISCLOSURE,SKILL_PATCH_RECEIPT_PARTIAL};
+use nero_server::reviewed_agent_ui::{ReviewedAgentUi,SkillCreateReceiptInbox,AgentView,DISCLOSURE,SKILL_DISCLOSURE,PROJECT_CONTEXT_DISCLOSURE,MEMORY_CONTEXT_DISCLOSURE,HISTORY_DISCLOSURE,SCOPED_SCOPE_DISCLOSURE,SCOPED_TOOL_DISCLOSURE,SCOPED_MEMORY_WRITE_SCOPE_DISCLOSURE,SCOPED_MEMORY_WRITE_DISCLOSURE,MEMORY_RECEIPT_LIFETIME,MEMORY_RECEIPT_PARTIAL,SCOPED_SKILL_CREATE_SCOPE_DISCLOSURE,SCOPED_SKILL_CREATE_DISCLOSURE,SKILL_RECEIPT_LIFETIME,SKILL_RECEIPT_PARTIAL,SCOPED_SKILL_PATCH_SCOPE_DISCLOSURE,SCOPED_SKILL_PATCH_DISCLOSURE,SKILL_PATCH_RECEIPT_PARTIAL,SELECTED_FILES_SCOPE_DISCLOSURE};
 use nero_server::native_chat::reviewed_agent::{ScopedMemoryTerminalReceipt,MemoryTerminalPublication,SkillTerminalPublication};
 use nero_server::desktop_utc::{DesktopUtcDecision,DesktopUtcOutcome,DesktopUtcPilot,DesktopUtcReview,DesktopUtcReplyReadDecision,DesktopUtcForwardReview,DesktopUtcForwardDecision,DesktopUtcReplyOutcome};
 use nero_server::native_skill_compat::{DescriptionReport,DescriptionSelection,SkillSelection,SkillReport,SkillReview};
@@ -46,8 +46,20 @@ enum AgentContextChoice {
     History,
     Skill(String),
     Project(String),
-    ScopedProject{project:String,skill:String,history:bool,memory:Option<nero_config::curated_memory::Target>,write:Option<nero_config::curated_memory::Target>,create_skill:Option<String>,patch_skill:bool},
+    ScopedProject{project:String,skill:String,history:bool,memory:Option<nero_config::curated_memory::Target>,write:Option<nero_config::curated_memory::Target>,create_skill:Option<String>,patch_skill:bool,selected_files:Option<[String;3]>},
     Memory(nero_config::curated_memory::Target),
+}
+// Preserve exact typed relative names. This is a lexical UI filter only;
+// the reviewed registry/host performs authoritative metadata and identity
+// checks. No filesystem read, normalization, glob or discovery here.
+fn selected_file_paths(fields:&[String;3])->Option<Vec<String>>{
+    if fields[0].is_empty()||fields[1].is_empty(){return None;}
+    let paths=fields.iter().filter(|p|!p.is_empty()).collect::<Vec<_>>();
+    if paths.iter().enumerate().any(|(i,path)|path.len()>384||!(1..=3).contains(&path.split('/').count())
+        ||paths[..i].contains(path)
+        ||!path.split('/').all(|c|!c.is_empty()&&c.len()<=128&&!c.starts_with('.')&&!c.ends_with('.')
+            &&c.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'_'|b'-'|b'.')))){return None;}
+    Some(paths.into_iter().cloned().collect())
 }
 fn patch_skill_id_candidate(id:&str)->bool{
     !id.is_empty()&&id.len()<=64&&id!="nero-agent"
@@ -191,6 +203,12 @@ pub struct LayoutProof {
     pub agent_scoped_create_deny:Option<Rect>,
     pub skill_receipt_status:Option<&'static str>,
     pub skill_receipt_chat_saved:Option<bool>,
+    pub agent_selected_files_option:Option<Rect>,
+    pub agent_selected_files_inputs:Vec<Rect>,
+    pub agent_selected_files_scope_visible:bool,
+    pub agent_selected_files_tool_visible:bool,
+    pub agent_selected_files_tool_approve:Option<Rect>,
+    pub agent_selected_files_tool_deny:Option<Rect>,
     pub agent_scoped_patch_option:Option<Rect>,
     pub agent_scoped_patch_scope_visible:bool,
     pub agent_scoped_patch_review_visible:bool,
@@ -1623,10 +1641,15 @@ impl Desktop {
         if self.skill_receipt_blocked(){return;}
         if self.pending.is_some()||self.utc_turn.is_some()||!self.retired_agents.is_empty()||self.model_reload_required
             ||self.show_settings||self.search_open||self.draft.trim().is_empty()||self.draft.len()>MAX_PROMPT_BYTES{return;}
-        let AgentContextChoice::ScopedProject{project,skill,history,memory,write,create_skill,patch_skill}=&self.agent_context else{return;};
+        let AgentContextChoice::ScopedProject{project,skill,history,memory,write,create_skill,patch_skill,selected_files}=&self.agent_context else{return;};
         if project.is_empty()||skill.is_empty()||skill.len()>256{return;}
         let Some(session)=self.selected.as_ref().map(|s|s.id.clone())else{return;};
-        let project=project.clone();let skill=skill.clone();let history=*history;let memory=*memory;let write=*write;let create_skill=create_skill.clone();let patch_skill=*patch_skill;
+        let project=project.clone();let skill=skill.clone();let history=*history;let memory=*memory;let write=*write;let create_skill=create_skill.clone();let patch_skill=*patch_skill;let selected_files=selected_files.clone();
+        let paths=if let Some(fields)=selected_files.as_ref(){
+            if !self.default_mode()||!self.conversation_mode_current()||write.is_some()||create_skill.is_some()||patch_skill||self.memory_write_blocked(){return;}
+            let Some(paths)=selected_file_paths(fields)else{self.notice=Some("Choose two or three distinct exact relative text file paths. No model request was made.".into());return;};
+            Some(paths)
+        }else{None};
         if patch_skill&&(!self.default_mode()||!self.conversation_mode_current()||!patch_skill_id_candidate(&skill)||write.is_some()||create_skill.is_some()||self.memory_write_blocked()){self.notice=Some("Select one existing root portable skill for an edit. No model request was made.".into());return;}
         if create_skill.as_ref().is_some_and(|name|name.is_empty()||name.len()>64)||create_skill.is_some()&&(!self.default_mode()||write.is_some()||self.memory_write_blocked()){return;}
         if write.is_some()&&(write==memory||self.memory_write_blocked()){self.notice=Some("Choose a distinct write target and acknowledge any pending memory result first. No model request was made.".into());return;}
@@ -1635,11 +1658,12 @@ impl Desktop {
                 self.clear_scoped_skill_roster();self.notice=Some("Selected local skill changed. Find again or enter an exact ID. No model request was made.".into());return;
             }
         }
-        if !self.reviewed_agent.as_mut().is_some_and(|a|match (write,create_skill,patch_skill){
-            (None,Some(name),false)=>a.review_scoped_with_skill_create(&session,id,&project,vec![skill],self.draft.clone(),history,memory,name).is_some(),
-            (Some(target),None,false)=>a.review_scoped_with_memory_add(&session,id,&project,vec![skill],self.draft.clone(),history,memory,target),
-            (None,None,true)=>a.review_scoped_with_skill_patch(&session,id,&project,vec![skill.clone()],self.draft.clone(),history,memory,skill).is_some(),
-            (None,None,false)=>a.review_scoped(&session,id,&project,vec![skill],self.draft.clone(),history,memory),
+        if !self.reviewed_agent.as_mut().is_some_and(|a|match (write,create_skill,patch_skill,paths){
+            (None,Some(name),false,None)=>a.review_scoped_with_skill_create(&session,id,&project,vec![skill],self.draft.clone(),history,memory,name).is_some(),
+            (Some(target),None,false,None)=>a.review_scoped_with_memory_add(&session,id,&project,vec![skill],self.draft.clone(),history,memory,target),
+            (None,None,true,None)=>a.review_scoped_with_skill_patch(&session,id,&project,vec![skill.clone()],self.draft.clone(),history,memory,skill).is_some(),
+            (None,None,false,Some(paths))=>a.review_scoped_selected_files(&session,id,&project,vec![skill],self.draft.clone(),history,memory,paths).is_some(),
+            (None,None,false,None)=>a.review_scoped(&session,id,&project,vec![skill],self.draft.clone(),history,memory),
             _=>false,
         }){
             self.notice=Some("Selected project or skill scope unavailable or changed. No model request was made.".into());
@@ -1773,6 +1797,59 @@ impl Desktop {
             if let Some(a)=self.reviewed_agent.as_mut(){a.cancel(&session,id);}
             self.agent_view=None;
             self.notice=Some("Skill edit denied; the turn is closing. Inspect its terminal result before retrying.".into());
+        }else{self.agent_view=self.reviewed_agent.as_mut().and_then(|a|a.view(&session));}
+    }
+    fn selected_files_scope_current(&mut self,session:&str,id:&str)->bool{
+        self.default_mode()&&self.conversation_mode_current()&&self.selected.as_ref().is_some_and(|s|s.id==session)
+            &&self.store.as_ref().and_then(|s|s.load_snapshot(session).ok()).is_some_and(|(_,_,snapshot)|
+                self.reviewed_agent.as_mut().is_some_and(|a|a.selected_files_scope_review(session,id,Some(&snapshot)).is_some()))
+    }
+    fn discard_selected_files_scope(&mut self,session:&str,id:&str){
+        if let Some(a)=self.reviewed_agent.as_mut(){a.cancel(session,id);}
+        self.agent_view=None;self.composer=None;self.default_composer=None;self.agent_context=AgentContextChoice::None;self.draft.clear();
+        self.notice=Some("Selected file scope changed or expired. No approval accepted. Reopen this conversation.".into());
+    }
+    fn decide_agent_selected_files_scope(&mut self,id:&str,decision:ReviewDecision){
+        if !self.default_mode()||self.pending.is_some()||self.utc_turn.is_some()||!self.retired_agents.is_empty()||self.model_reload_required||self.show_settings||self.search_open{return;}
+        if decision==ReviewDecision::Approve&&(self.skill_receipt_blocked()||self.memory_write_blocked()){return;}
+        let Some(session)=self.selected.as_ref().map(|s|s.id.clone())else{return;};
+        if !matches!(self.agent_view.as_ref(),Some(AgentView::SelectedFilesScopeReview{review,session:chosen,..}) if review.id==id&&chosen==&session&&review.selected_files.is_some()){return;}
+        if !self.selected_files_scope_current(&session,id){self.discard_selected_files_scope(&session,id);return;}
+        if !self.reviewed_agent.as_mut().is_some_and(|a|a.decide_selected_files_scope(&session,id,decision)){
+            self.discard_selected_files_scope(&session,id);return;
+        }
+        // Once the question may have been relayed, do not automatically
+        // restore it into an ordinary composer after denial or failure.
+        self.agent_sent_draft=None;self.composer=None;self.default_composer=None;
+        if decision==ReviewDecision::Approve{self.draft.clear();}
+        else{self.notice=Some("Selected file scope denied. Nothing was sent. Reopen to review again; unsent draft kept.".into());}
+        self.agent_context=AgentContextChoice::None;self.agent_view=self.reviewed_agent.as_mut().and_then(|a|a.view(&session));
+    }
+    fn selected_files_tool_current(&mut self,session:&str,id:&str,review_id:&str)->bool{
+        self.selected.as_ref().is_some_and(|s|s.id==session)
+            &&self.store.as_ref().and_then(|s|s.load_snapshot(session).ok()).is_some_and(|(_,_,snapshot)|
+                self.reviewed_agent.as_mut().is_some_and(|a|a.selected_files_tool_review_current(session,id,review_id,Some(&snapshot))))
+    }
+    fn refresh_selected_files_after_refusal(&mut self,session:&str,id:&str,review_id:&str){
+        let next=self.reviewed_agent.as_mut().and_then(|a|a.view(session));
+        if matches!(next.as_ref(),Some(AgentView::SelectedFilesToolReview{id:active,review,..}) if active==id&&review.id==review_id){
+            if let Some(a)=self.reviewed_agent.as_mut(){a.cancel(session,id);}self.agent_view=None;
+        }else{self.agent_view=next;}
+        self.composer=None;self.default_composer=None;self.agent_sent_draft=None;self.agent_context=AgentContextChoice::None;
+        self.notice=Some("Selected file read changed or was not accepted. The turn cannot save a partial reply; inspect its status before retrying.".into());
+    }
+    fn decide_agent_selected_files_tool(&mut self,id:&str,review_id:&str,decision:ReviewDecision){
+        if self.pending.is_some()||self.utc_turn.is_some()||!self.retired_agents.is_empty()||self.model_reload_required||self.show_settings||self.search_open{return;}
+        if decision==ReviewDecision::Approve&&self.skill_receipt_blocked(){return;}
+        let Some(session)=self.selected.as_ref().map(|s|s.id.clone())else{return;};
+        if !matches!(self.agent_view.as_ref(),Some(AgentView::SelectedFilesToolReview{id:chosen,review,..}) if chosen==id&&review.id==review_id){return;}
+        if !self.selected_files_tool_current(&session,id,review_id)||!self.reviewed_agent.as_mut().is_some_and(|a|a.decide_selected_files_tool(&session,id,review_id,decision)){
+            self.refresh_selected_files_after_refusal(&session,id,review_id);return;
+        }
+        self.agent_sent_draft=None;self.composer=None;self.default_composer=None;
+        if decision==ReviewDecision::Deny{
+            if let Some(a)=self.reviewed_agent.as_mut(){a.cancel(&session,id);}self.agent_view=None;
+            self.notice=Some("Selected read denied; the turn is closing without a partial chat save. The model may have received previously approved content.".into());
         }else{self.agent_view=self.reviewed_agent.as_mut().and_then(|a|a.view(&session));}
     }
     fn discard_scoped_tool_view(&mut self,session:&str,id:&str){
@@ -1917,6 +1994,14 @@ impl Desktop {
                 let id=id.clone();let review_id=review.id.clone();
                 if !self.skill_patch_proposal_current(&session,&id,&review_id){self.refresh_skill_patch_after_refusal(&session,&id,&review_id);}
             }
+            if let Some(AgentView::SelectedFilesScopeReview{review,..})=self.agent_view.as_ref(){
+                let id=review.id.clone();
+                if !self.selected_files_scope_current(&session,&id){self.discard_selected_files_scope(&session,&id);}
+            }
+            if let Some(AgentView::SelectedFilesToolReview{id,review,..})=self.agent_view.as_ref(){
+                let id=id.clone();let review_id=review.id.clone();
+                if !self.selected_files_tool_current(&session,&id,&review_id){self.refresh_selected_files_after_refusal(&session,&id,&review_id);}
+            }
             if let Some(AgentView::ScopedToolReview{id,review,..})=self.agent_view.as_ref(){
                 let id=id.clone();let review_id=review.id.clone();
                 let valid=self.store.as_ref().and_then(|s|s.load_snapshot(&session).ok()).is_some_and(|(_,_,snapshot)|
@@ -1933,13 +2018,13 @@ impl Desktop {
                 self.agent_context=AgentContextChoice::None;self.composer=None;
                 self.notice=Some("The reviewed request expired or changed. Reopen this conversation; your unsent draft is unchanged.".into());
             }
-            if matches!(previous,Some(AgentView::SkillReview{..}|AgentView::ProjectContextReview{..}|AgentView::MemoryContextReview{..}|AgentView::HistoryReview{..}|AgentView::ScopedScopeReview{..}|AgentView::ScopedSkillCreateScopeReview{..}|AgentView::ScopedSkillPatchScopeReview{..}))&&self.agent_view.is_none(){
+            if matches!(previous,Some(AgentView::SkillReview{..}|AgentView::ProjectContextReview{..}|AgentView::MemoryContextReview{..}|AgentView::HistoryReview{..}|AgentView::ScopedScopeReview{..}|AgentView::ScopedSkillCreateScopeReview{..}|AgentView::ScopedSkillPatchScopeReview{..}|AgentView::SelectedFilesScopeReview{..}))&&self.agent_view.is_none(){
                 // Never move an old reviewed question into a replacement or
                 // changed session's ordinary composer. No private projection.
                 self.draft.clear();self.agent_context=AgentContextChoice::None;self.composer=None;
                 self.notice=Some("Context review expired or changed. Reopen the selected conversation to review again.".into());
             }
-            if matches!(previous,Some(AgentView::ScopedToolReview{..}))&&self.agent_view.is_none(){
+            if matches!(previous,Some(AgentView::ScopedToolReview{..}|AgentView::SelectedFilesToolReview{..}))&&self.agent_view.is_none(){
                 self.agent_sent_draft=None;self.composer=None;self.agent_context=AgentContextChoice::None;
                 self.notice=Some("Scoped read no longer available. Inspect the original conversation before retrying.".into());
             }
@@ -2053,7 +2138,7 @@ impl Desktop {
                                             self.last_layout.agent_context_options.push((format!("{}:{project}",if history{"scoped-history"}else{"scoped"}),option.rect));
                                             if option.clicked(){
                                                 if !matches!(&self.agent_context,AgentContextChoice::ScopedProject{project:id,history:selected,..} if id==project&&*selected==history){
-                                                    chosen=Some(AgentContextChoice::ScopedProject{project:project.clone(),skill:String::new(),history,memory:None,write:None,create_skill:None,patch_skill:false});
+                                                    chosen=Some(AgentContextChoice::ScopedProject{project:project.clone(),skill:String::new(),history,memory:None,write:None,create_skill:None,patch_skill:false,selected_files:None});
                                                 }
                                             }
                                         }
@@ -2080,7 +2165,7 @@ impl Desktop {
                         let mut roster_dirty=false;
                         let can_create_skill=self.default_mode()&&self.conversation_mode_current()&&!self.skill_receipt_blocked();
                         let write_blocked=if matches!(self.agent_context,AgentContextChoice::ScopedProject{..}){self.memory_write_blocked()}else{false};
-                        if let AgentContextChoice::ScopedProject{skill,memory,write,create_skill,patch_skill,..}=&mut self.agent_context{
+                        if let AgentContextChoice::ScopedProject{skill,memory,write,create_skill,patch_skill,selected_files,..}=&mut self.agent_context{
                             ui.label(RichText::new("Permitted portable skill ID (required)").small().color(p.muted));
                             let input=ui.add(egui::TextEdit::singleline(skill).char_limit(256).hint_text("review/advisory").desired_width((ui.available_width()-8.).max(24.)));
                             self.last_layout.agent_scoped_skill_input=Some(input.rect);
@@ -2103,27 +2188,30 @@ impl Desktop {
                             });
                             if write_blocked&&write.is_some(){*write=None;roster_dirty=true;}
                             ui.horizontal_wrapped(|ui|{
-                                ui.label(RichText::new("Propose change").small().color(p.muted));
+                                ui.label(RichText::new("Scoped action").small().color(p.muted));
                                 let label=|target:Option<Target>|match target{None=>"No change",Some(Target::Memory)=>"Memory notes",Some(Target::User)=>"User notes"};
                                 ui.add_enabled_ui(!write_blocked,|ui|{
-                                    let picker=egui::ComboBox::from_id_salt(("scoped-memory-write-choice",id)).selected_text(if *patch_skill{"Improve selected skill"}else if create_skill.is_some(){"New reusable skill"}else{label(*write)})
+                                    let picker=egui::ComboBox::from_id_salt(("scoped-memory-write-choice",id)).selected_text(if selected_files.is_some(){"Read selected files"}else if *patch_skill{"Improve selected skill"}else if create_skill.is_some(){"New reusable skill"}else{label(*write)})
                                         .width(ui.available_width().min(185.).max(40.)).show_ui(ui,|ui|{
                                             for target in [None,Some(Target::Memory),Some(Target::User)]{
                                                 if target.is_some()&&target==*memory{continue;}
-                                                let option=ui.selectable_label(!*patch_skill&&create_skill.is_none()&&*write==target,label(target));self.last_layout.agent_scoped_write_options.push((target,option.rect));
-                                                if option.clicked()&&(*write!=target||create_skill.is_some()||*patch_skill){*write=target;*create_skill=None;*patch_skill=false;roster_dirty=true;}
+                                                let option=ui.selectable_label(selected_files.is_none()&&!*patch_skill&&create_skill.is_none()&&*write==target,label(target));self.last_layout.agent_scoped_write_options.push((target,option.rect));
+                                                if option.clicked()&&(*write!=target||create_skill.is_some()||*patch_skill||selected_files.is_some()){*write=target;*create_skill=None;*patch_skill=false;*selected_files=None;roster_dirty=true;}
                                             }
                                             if can_create_skill{
                                                 let option=ui.selectable_label(create_skill.is_some(),"New reusable skill");
                                                 self.last_layout.agent_scoped_create_option=Some(option.rect);
-                                                if option.clicked()&&create_skill.is_none(){*write=None;*patch_skill=false;*create_skill=Some(String::new());roster_dirty=true;}
+                                                if option.clicked()&&create_skill.is_none(){*write=None;*patch_skill=false;*selected_files=None;*create_skill=Some(String::new());roster_dirty=true;}
                                                 let option=ui.selectable_label(*patch_skill,"Improve selected existing skill");
                                                 self.last_layout.agent_scoped_patch_option=Some(option.rect);
-                                                if option.clicked()&&!*patch_skill{*write=None;*create_skill=None;*patch_skill=true;roster_dirty=true;}
+                                                if option.clicked()&&!*patch_skill{*write=None;*create_skill=None;*selected_files=None;*patch_skill=true;roster_dirty=true;}
+                                                let option=ui.selectable_label(selected_files.is_some(),"Read 2–3 selected files");
+                                                self.last_layout.agent_selected_files_option=Some(option.rect);
+                                                if option.clicked()&&selected_files.is_none(){*write=None;*create_skill=None;*patch_skill=false;*selected_files=Some([String::new(),String::new(),String::new()]);roster_dirty=true;}
                                             }
                                         });
                                     self.last_layout.agent_scoped_write_picker=Some(picker.response.rect);
-                                    picker.response.on_hover_text("Permit an addition proposal only. A separate exact owner approval is required to save it.");
+                                    picker.response.on_hover_text("Choose one scoped action. Each exact read or write proposal needs its own approval.");
                                 });
                             });
                             if let Some(name)=create_skill.as_mut(){
@@ -2132,6 +2220,14 @@ impl Desktop {
                                 self.last_layout.agent_scoped_create_name=Some(input.rect);
                                 roster_dirty|=input.changed();
                                 ui.label(RichText::new("Proposal only; you will review the full document before any save.").small().color(p.muted));
+                            }
+                            if let Some(fields)=selected_files.as_mut(){
+                                ui.label(RichText::new("Type two or three exact project-relative text paths. No discovery; each file is separately reviewed. Limit: 16 KiB per file, 32 KiB total.").small().color(p.muted));
+                                for (index,path) in fields.iter_mut().enumerate(){
+                                    let input=ui.add(egui::TextEdit::singleline(path).char_limit(384).hint_text(if index==2{"File 3 (optional)"}else if index==0{"File 1, e.g. src/main.rs"}else{"File 2, e.g. README.md"}).desired_width((ui.available_width()-8.).max(24.)));
+                                    self.last_layout.agent_selected_files_inputs.push(input.rect);roster_dirty|=input.changed();
+                                    input.widget_info(||egui::WidgetInfo::labeled(egui::WidgetType::TextEdit,true,format!("Exact project-relative file {}",index+1)));
+                                }
                             }
                             if *patch_skill{ui.label(RichText::new("Choose one existing root portable skill above (no category or path). Exact instruction edit proposal only; separate approval required.").small().color(p.muted));}
                             if write_blocked{ui.label(RichText::new("Acknowledge pending memory result before another proposed change.").small().color(p.muted));}
@@ -2153,7 +2249,7 @@ impl Desktop {
                                 AgentContextChoice::History=>*history_enabled,
                                 AgentContextChoice::Skill(id)=>!id.is_empty()&&id.len()<=256,
                                 AgentContextChoice::Project(id)=>project_ids.contains(id),
-                                AgentContextChoice::ScopedProject{project,skill,history,memory,write,create_skill,patch_skill}=>project_ids.contains(project)&&!skill.is_empty()&&skill.len()<=256&&(!*history||*history_enabled)&&(write.is_none()||(!write_blocked&&write!=memory))&&create_skill.as_ref().map_or(true,|name|can_create_skill&&!write_blocked&&write.is_none()&&!name.is_empty()&&name.len()<=64)&&(!*patch_skill||(can_create_skill&&!write_blocked&&write.is_none()&&create_skill.is_none()&&patch_skill_id_candidate(skill))),
+                                AgentContextChoice::ScopedProject{project,skill,history,memory,write,create_skill,patch_skill,selected_files}=>project_ids.contains(project)&&!skill.is_empty()&&skill.len()<=256&&(!*history||*history_enabled)&&(write.is_none()||(!write_blocked&&write!=memory))&&create_skill.as_ref().map_or(true,|name|can_create_skill&&!write_blocked&&write.is_none()&&!name.is_empty()&&name.len()<=64)&&(!*patch_skill||(can_create_skill&&!write_blocked&&write.is_none()&&create_skill.is_none()&&patch_skill_id_candidate(skill)))&&selected_files.as_ref().map_or(true,|fields|can_create_skill&&!write_blocked&&write.is_none()&&create_skill.is_none()&&!*patch_skill&&selected_file_paths(fields).is_some()),
                             };
                             let button=if self.agent_context.none(){
                                 let button=send_button(ui,enabled,p).on_hover_text("Send reviewed agent question without added context");
@@ -2317,19 +2413,20 @@ impl Desktop {
                 }
                 if let Some(decision)=decision{self.decide_agent_history(&review.id,decision);}
             }
-            AgentView::ScopedScopeReview{review,session,expires}|AgentView::ScopedSkillCreateScopeReview{review,session,expires}|AgentView::ScopedSkillPatchScopeReview{review,session,expires}=>{
+            AgentView::ScopedScopeReview{review,session,expires}|AgentView::ScopedSkillCreateScopeReview{review,session,expires}|AgentView::ScopedSkillPatchScopeReview{review,session,expires}|AgentView::SelectedFilesScopeReview{review,session,expires}=>{
                 let creation=matches!(view,AgentView::ScopedSkillCreateScopeReview{..});
                 let patch=matches!(view,AgentView::ScopedSkillPatchScopeReview{..});
-                if creation!=review.create_skill.is_some()||patch!=review.patch_skill.is_some()||patch&&(review.create_skill.is_some()||review.write_target.is_some()){self.discard_skill_create_scope(session,&review.id);return;}
-                let current=if patch{self.skill_patch_scope_current(session,&review.id)}else if creation{self.skill_create_scope_current(session,&review.id)}else{self.store.as_ref().and_then(|s|s.load_snapshot(session).ok()).is_some_and(|(_,_,snapshot)|
+                let selected_files=matches!(view,AgentView::SelectedFilesScopeReview{..});
+                if creation!=review.create_skill.is_some()||patch!=review.patch_skill.is_some()||selected_files!=review.selected_files.is_some()||patch&&(review.create_skill.is_some()||review.write_target.is_some())||selected_files&&(review.write_target.is_some()||creation||patch){self.discard_skill_create_scope(session,&review.id);return;}
+                let current=if selected_files{self.selected_files_scope_current(session,&review.id)}else if patch{self.skill_patch_scope_current(session,&review.id)}else if creation{self.skill_create_scope_current(session,&review.id)}else{self.store.as_ref().and_then(|s|s.load_snapshot(session).ok()).is_some_and(|(_,_,snapshot)|
                     self.reviewed_agent.as_mut().is_some_and(|a|a.scoped_review_current(session,&review.id,Some(&snapshot))))};
                 if !current{if let Some(a)=self.reviewed_agent.as_mut(){a.cancel(session,&review.id);}self.agent_view=None;self.draft.clear();self.composer=None;self.agent_context=AgentContextChoice::None;return;}
-                self.last_layout.agent_scoped_scope_visible=true;self.last_layout.agent_scoped_create_scope_visible=creation;self.last_layout.agent_scoped_patch_scope_visible=patch;
+                self.last_layout.agent_scoped_scope_visible=true;self.last_layout.agent_scoped_create_scope_visible=creation;self.last_layout.agent_scoped_patch_scope_visible=patch;self.last_layout.agent_selected_files_scope_visible=selected_files;
                 ui.ctx().request_repaint_after(expires.saturating_duration_since(std::time::Instant::now()));
                 Frame::new().fill(p.panel).stroke(egui::Stroke::new(1_f32,p.line)).corner_radius(egui::CornerRadius::same(14)).inner_margin(egui::Margin::same(10)).show(ui,|ui|{
-                    ui.label(RichText::new(if patch{"Review scope to improve an existing skill"}else if creation{"Review scope to propose a new skill"}else if review.write_target.is_some(){"Review exact project scope and memory addition proposal permission"}else{"Review exact read-only project scope"}).strong());
+                    ui.label(RichText::new(if selected_files{"Review exact selected file scope"}else if patch{"Review scope to improve an existing skill"}else if creation{"Review scope to propose a new skill"}else if review.write_target.is_some(){"Review exact project scope and memory addition proposal permission"}else{"Review exact read-only project scope"}).strong());
                     let review_body=ScrollArea::vertical().id_salt(("agent-scoped-initial-review",&review.id)).max_height((ui.available_height()-80.).clamp(60.,250.)).auto_shrink([false,true]).show(ui,|ui|{
-                        ui.add(egui::Label::new(if patch{SCOPED_SKILL_PATCH_SCOPE_DISCLOSURE}else if creation{SCOPED_SKILL_CREATE_SCOPE_DISCLOSURE}else if review.write_target.is_some(){SCOPED_MEMORY_WRITE_SCOPE_DISCLOSURE}else{SCOPED_SCOPE_DISCLOSURE}).wrap());
+                        ui.add(egui::Label::new(if selected_files{SELECTED_FILES_SCOPE_DISCLOSURE}else if patch{SCOPED_SKILL_PATCH_SCOPE_DISCLOSURE}else if creation{SCOPED_SKILL_CREATE_SCOPE_DISCLOSURE}else if review.write_target.is_some(){SCOPED_MEMORY_WRITE_SCOPE_DISCLOSURE}else{SCOPED_SCOPE_DISCLOSURE}).wrap());
                         for line in [format!("Conversation: {session}"),format!("Project: {}",review.project_id),format!("Registered folder: {}",review.folder.display()),format!("Permitted skill IDs: {}",review.skills.join(", ")),format!("Model route: {}",review.route),format!("Destination: {}",review.destination)]{ui.add(egui::Label::new(line).wrap().selectable(true));}
                         if let Some(history)=&review.history{
                             ui.label(RichText::new("Exact prior visible conversation pairs").strong());
@@ -2349,6 +2446,10 @@ impl Desktop {
                             ui.label(RichText::new(format!("Addition proposal target: {}",match target{nero_config::curated_memory::Target::Memory=>"Memory notes",nero_config::curated_memory::Target::User=>"User notes"})).strong());
                             ui.add(egui::Label::new(format!("Target revision: {}",review.write_revision.as_deref().unwrap_or("Unavailable"))).wrap().selectable(true));
                         }else{ui.label("No memory addition is permitted.");}
+                        if let Some(files)=&review.selected_files{
+                            ui.label(RichText::new("Exact selected text files (names and byte sizes only)").strong());
+                            for file in files{ui.add(egui::Label::new(format!("{} · {} bytes",file.path(),file.bytes())).wrap().selectable(true));}
+                        }
                         if let Some(name)=&review.patch_skill{
                             ui.label(RichText::new("Existing skill edit target").strong());
                             ui.add(egui::Label::new(format!("Name: {name}")).wrap().selectable(true));
@@ -2361,7 +2462,7 @@ impl Desktop {
                         }
                         ui.label(RichText::new("Exact question").strong());ui.add(egui::Label::new(&review.question).wrap().selectable(true));
                     });
-                    if creation||patch{
+                    if creation||patch||selected_files{
                         self.last_layout.agent_scoped_create_review_body=Some(review_body.inner_rect);
                         self.last_layout.agent_scoped_create_review_extent=review_body.content_size.y;
                         self.last_layout.agent_scoped_create_review_offset=review_body.state.offset.y;
@@ -2369,15 +2470,15 @@ impl Desktop {
                     ui.label(RichText::new("One-use scope review; nothing has been sent yet.").small().color(p.muted));
                     let mut decision=None;
                     ui.horizontal_wrapped(|ui|{
-                        let approve=ui.button(if patch{"Approve scope and edit proposal"}else if creation{"Approve scope and skill proposal"}else if review.write_target.is_some(){"Approve question, read preparation and addition proposal"}else{"Approve scoped question and read preparation"});self.last_layout.agent_scoped_scope_approve=Some(approve.rect);
+                        let approve=ui.button(if selected_files{"Approve exact selected file scope"}else if patch{"Approve scope and edit proposal"}else if creation{"Approve scope and skill proposal"}else if review.write_target.is_some(){"Approve question, read preparation and addition proposal"}else{"Approve scoped question and read preparation"});self.last_layout.agent_scoped_scope_approve=Some(approve.rect);
                         if approve.clicked(){decision=Some(ReviewDecision::Approve);}
                         let deny=ui.button("Deny");self.last_layout.agent_scoped_scope_deny=Some(deny.rect);
                         if deny.clicked(){decision=Some(ReviewDecision::Deny);}
                     });
-                    let current=if patch{self.skill_patch_scope_current(session,&review.id)}else if creation{self.skill_create_scope_current(session,&review.id)}else{self.store.as_ref().and_then(|s|s.load_snapshot(session).ok()).is_some_and(|(_,_,snapshot)|
+                    let current=if selected_files{self.selected_files_scope_current(session,&review.id)}else if patch{self.skill_patch_scope_current(session,&review.id)}else if creation{self.skill_create_scope_current(session,&review.id)}else{self.store.as_ref().and_then(|s|s.load_snapshot(session).ok()).is_some_and(|(_,_,snapshot)|
                         self.reviewed_agent.as_mut().is_some_and(|a|a.scoped_review_current(session,&review.id,Some(&snapshot))))};
-                    if !current{if let Some(a)=self.reviewed_agent.as_mut(){a.cancel(session,&review.id);}self.agent_view=None;self.draft.clear();self.composer=None;self.agent_context=AgentContextChoice::None;self.last_layout.agent_scoped_scope_visible=false;self.last_layout.agent_scoped_create_scope_visible=false;self.last_layout.agent_scoped_patch_scope_visible=false;self.last_layout.agent_scoped_memory_review_visible=false;self.last_layout.agent_scoped_write_scope_visible=false;ui.ctx().request_repaint();return;}
-                    if let Some(decision)=decision{if patch{self.decide_agent_skill_patch_scope(&review.id,decision);}else if creation{self.decide_agent_skill_create_scope(&review.id,decision);}else{self.decide_agent_scoped(&review.id,decision);}}
+                    if !current{if let Some(a)=self.reviewed_agent.as_mut(){a.cancel(session,&review.id);}self.agent_view=None;self.draft.clear();self.composer=None;self.agent_context=AgentContextChoice::None;self.last_layout.agent_scoped_scope_visible=false;self.last_layout.agent_scoped_create_scope_visible=false;self.last_layout.agent_scoped_patch_scope_visible=false;self.last_layout.agent_selected_files_scope_visible=false;self.last_layout.agent_scoped_memory_review_visible=false;self.last_layout.agent_scoped_write_scope_visible=false;ui.ctx().request_repaint();return;}
+                    if let Some(decision)=decision{if selected_files{self.decide_agent_selected_files_scope(&review.id,decision);}else if patch{self.decide_agent_skill_patch_scope(&review.id,decision);}else if creation{self.decide_agent_skill_create_scope(&review.id,decision);}else{self.decide_agent_scoped(&review.id,decision);}}
                 });
             }
             AgentView::ScopedToolReview{id,destination,review}=>{
@@ -2404,6 +2505,35 @@ impl Desktop {
                         self.reviewed_agent.as_mut().is_some_and(|a|a.scoped_tool_review_current(&session,id,&review.id,Some(&snapshot))));
                     if !current{self.refresh_scoped_after_refusal(&session,id,&review.id);self.last_layout.agent_scoped_tool_visible=false;ui.ctx().request_repaint();return;}
                     if let Some(decision)=decision{self.decide_agent_scoped_tool(id,&review.id,decision);}
+                });
+            }
+            AgentView::SelectedFilesToolReview{id,destination,review,files}=>{
+                let Some(session)=self.selected.as_ref().map(|s|s.id.clone())else{return;};
+                let current=self.selected_files_tool_current(&session,id,&review.id);
+                if !current{self.refresh_selected_files_after_refusal(&session,id,&review.id);ui.ctx().request_repaint();return;}
+                self.last_layout.agent_selected_files_tool_visible=true;
+                Frame::new().fill(p.panel).stroke(egui::Stroke::new(1_f32,p.line)).corner_radius(egui::CornerRadius::same(14)).inner_margin(egui::Margin::same(10)).show(ui,|ui|{
+                    ui.label(RichText::new("Review one exact selected read").strong());
+                    let review_body=ScrollArea::vertical().id_salt(("agent-selected-files-read",&review.id)).max_height((ui.available_height()-80.).clamp(60.,250.)).auto_shrink([false,true]).show(ui,|ui|{
+                        ui.add(egui::Label::new(SCOPED_TOOL_DISCLOSURE).wrap());
+                        for line in [format!("Tool: {}",review.tool),format!("Name: {}",review.name),format!("Revision: {}",review.revision),format!("Model: {destination}"),format!("Destination: {}",review.destination)]{ui.add(egui::Label::new(line).wrap().selectable(true));}
+                        ui.label(RichText::new("Selected file set (each file needs own approval)").strong());
+                        for file in files{ui.add(egui::Label::new(format!("{} · {} bytes",file.path(),file.bytes())).wrap().selectable(true));}
+                        ui.label(RichText::new("Exact prepared body").strong());ui.add(egui::Label::new(RichText::new(&review.body).monospace()).wrap().selectable(true));
+                    });
+                    self.last_layout.agent_scoped_create_review_body=Some(review_body.inner_rect);
+                    self.last_layout.agent_scoped_create_review_extent=review_body.content_size.y;
+                    self.last_layout.agent_scoped_create_review_offset=review_body.state.offset.y;
+                    let mut decision=None;
+                    ui.horizontal_wrapped(|ui|{
+                        let approve=ui.button("Approve sending this exact read");self.last_layout.agent_selected_files_tool_approve=Some(approve.rect);
+                        if approve.clicked(){decision=Some(ReviewDecision::Approve);}
+                        let deny=ui.button("Deny and cancel turn");self.last_layout.agent_selected_files_tool_deny=Some(deny.rect);
+                        if deny.clicked(){decision=Some(ReviewDecision::Deny);}
+                    });
+                    let current=self.selected_files_tool_current(&session,id,&review.id);
+                    if !current{self.refresh_selected_files_after_refusal(&session,id,&review.id);self.last_layout.agent_selected_files_tool_visible=false;ui.ctx().request_repaint();return;}
+                    if let Some(decision)=decision{self.decide_agent_selected_files_tool(id,&review.id,decision);}
                 });
             }
             AgentView::ScopedMemoryWriteReview{id,destination,review}=>{
@@ -2518,7 +2648,7 @@ impl Desktop {
             AgentView::Failed{..}=>{ui.label(if self.agent_skill_patch_scope{"Skill edit turn is finishing. Inspect the typed outcome and original conversation before any retry."}else{"Agent did not report a completed save. Inspect the conversation before retrying. The local model may have received the question or separately approved content."});}
         }
         if let Some(id)=view.active_id(){
-            let running=matches!(view,AgentView::Running{..}|AgentView::Review{..}|AgentView::ScopedToolReview{..}|AgentView::ScopedMemoryWriteReview{..}|AgentView::ScopedSkillCreateReview{..}|AgentView::ScopedSkillPatchReview{..}|AgentView::Cancelling{..});
+            let running=matches!(view,AgentView::Running{..}|AgentView::Review{..}|AgentView::ScopedToolReview{..}|AgentView::ScopedMemoryWriteReview{..}|AgentView::ScopedSkillCreateReview{..}|AgentView::ScopedSkillPatchReview{..}|AgentView::SelectedFilesToolReview{..}|AgentView::Cancelling{..});
             let label=if self.default_mode(){if running{"Cancel turn"}else{"Return to conversation"}}else if running{"Cancel agent and return to text"}else{"Return to text mode"};
             let exit=ui.button(label);self.last_layout.agent_exit_button=Some(exit.rect);
             if exit.clicked(){self.exit_agent(id);}
@@ -3350,8 +3480,8 @@ impl Desktop {
         let mut scroll=ScrollArea::vertical()
             .id_salt(("chat-messages",self.profile_generation,self.view_generation))
             .stick_to_bottom(true)
-            .max_height((available - if matches!(self.agent_view,Some(AgentView::SkillReview{..}|AgentView::ProjectContextReview{..}|AgentView::MemoryContextReview{..}|AgentView::HistoryReview{..}|AgentView::ScopedScopeReview{..}|AgentView::ScopedToolReview{..}|AgentView::ScopedMemoryWriteReview{..}|AgentView::ScopedSkillCreateScopeReview{..}|AgentView::ScopedSkillCreateReview{..}|AgentView::ScopedSkillPatchScopeReview{..}|AgentView::ScopedSkillPatchReview{..})){360.}else if matches!(self.agent_view,Some(AgentView::Ready{..}|AgentView::Saved{..})){
-                let base=if matches!(self.agent_context,AgentContextChoice::ScopedProject{..}){(if self.scoped_roster_open{342.}else{316.})+if matches!(self.agent_context,AgentContextChoice::ScopedProject{create_skill:Some(_),..}){68.}else if matches!(self.agent_context,AgentContextChoice::ScopedProject{patch_skill:true,..}){42.}else{0.}}else if matches!(self.agent_context,AgentContextChoice::Skill(_)){232.}else if self.agent_context.none(){182.}else{208.};
+            .max_height((available - if matches!(self.agent_view,Some(AgentView::SkillReview{..}|AgentView::ProjectContextReview{..}|AgentView::MemoryContextReview{..}|AgentView::HistoryReview{..}|AgentView::ScopedScopeReview{..}|AgentView::ScopedToolReview{..}|AgentView::ScopedMemoryWriteReview{..}|AgentView::ScopedSkillCreateScopeReview{..}|AgentView::ScopedSkillCreateReview{..}|AgentView::ScopedSkillPatchScopeReview{..}|AgentView::ScopedSkillPatchReview{..}|AgentView::SelectedFilesScopeReview{..}|AgentView::SelectedFilesToolReview{..})){360.}else if matches!(self.agent_view,Some(AgentView::Ready{..}|AgentView::Saved{..})){
+                let base=if matches!(self.agent_context,AgentContextChoice::ScopedProject{..}){(if self.scoped_roster_open{342.}else{316.})+if matches!(self.agent_context,AgentContextChoice::ScopedProject{create_skill:Some(_),..}){68.}else if matches!(self.agent_context,AgentContextChoice::ScopedProject{patch_skill:true,..}){42.}else if matches!(self.agent_context,AgentContextChoice::ScopedProject{selected_files:Some(_),..}){118.}else{0.}}else if matches!(self.agent_context,AgentContextChoice::Skill(_)){232.}else if self.agent_context.none(){182.}else{208.};
                 base+if ui.available_width()<420.{42.}else{0.}
             }else if self.agent_view.is_some(){220.}else{(if self.agent_eligible(){138.}else{108.})+(self.text_composer_height.max(72.)-56.)}).max(if matches!(self.agent_view,Some(AgentView::Ready{..}|AgentView::Saved{..})){8.}else{50.}))
             .auto_shrink([false, false]);
@@ -5264,6 +5394,9 @@ mod native_desktop_text_tests {
         SkillPatch,
         SkillPatchNoEdit,
         SkillPatchReadOnlyReply,
+        SelectedFiles,
+        SelectedFilesWrongPath,
+        SelectedFilesEarly,
     }
 
     struct Endpoint {
@@ -5312,6 +5445,8 @@ mod native_desktop_text_tests {
                             let create_allowed=value["tools"].as_array().is_some_and(|tools|tools.iter().any(|t|t["function"]["name"]=="skill_manage"));
                             let patch_read=value["messages"].as_array().and_then(|messages|messages.iter().find(|m|m["role"]=="tool"))
                                 .and_then(|m|m["content"].as_str()).and_then(|body|serde_json::from_str::<Value>(body).ok());
+                            let selected_schema=value["tools"].as_array().and_then(|tools|tools.iter().find(|t|t["function"]["name"]=="read_file"))
+                                .and_then(|t|t.pointer("/function/parameters/properties/path/enum")).and_then(Value::as_array).cloned();
                             model_requests.lock().unwrap().push(value);
                             if matches!(mode, Mode::Blocked|Mode::UtcBlocked) || (matches!(mode,Mode::UtcReplyBlocked)&&is_forward) || (matches!(mode,Mode::MemoryWriteBlocked)&&scoped_calls>0) {
                                 let (ready, cv) = &*model_release;
@@ -5332,6 +5467,23 @@ mod native_desktop_text_tests {
                                 }else{
                                     ("200 OK",r#"{"model":"fixture-model","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"Memory addition saved."}}]}"#)
                                 }
+                            } else if matches!(mode,Mode::SelectedFiles|Mode::SelectedFilesWrongPath|Mode::SelectedFilesEarly)&&selected_schema.is_some(){
+                                let paths=selected_schema.as_ref().unwrap();
+                                assert!(paths.len()==2||paths.len()==3);
+                                let emit=|id:&str,path:&str|serde_json::json!({"model":"fixture-model","choices":[{"index":0,"finish_reason":"tool_calls","message":{"role":"assistant","content":null,"tool_calls":[{"id":id,"type":"function","function":{"name":"read_file","arguments":serde_json::json!({"path":path}).to_string()}}]}}]}).to_string();
+                                let answer=||r#"{"model":"fixture-model","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"Selected files reviewed; no code changed or tests run."}}]}"#.to_string();
+                                let body=match scoped_calls{
+                                    0 if matches!(mode,Mode::SelectedFilesWrongPath)=>emit("wrong-selected","other.rs"),
+                                    0=>emit("selected-b",NATIVE_SELECTED_NAMES[1]),
+                                    1 if matches!(mode,Mode::SelectedFilesEarly)=>answer(),
+                                    1=>emit("selected-a",NATIVE_SELECTED_NAMES[0]),
+                                    2 if paths.len()==3=>emit("selected-c",NATIVE_SELECTED_NAMES[2]),
+                                    _=>answer(),
+                                };
+                                let response=format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len());
+                                let _=stream.write_all(response.as_bytes());continue;
+                            } else if matches!(mode,Mode::SelectedFiles|Mode::SelectedFilesWrongPath|Mode::SelectedFilesEarly){
+                                ("200 OK",r#"{"model":"fixture-model","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"No multi-file grant; ordinary reply."}}]}"#)
                             } else if create_allowed&&(matches!(mode,Mode::SkillPatchNoEdit)||(matches!(mode,Mode::SkillPatchReadOnlyReply)&&scoped_calls>0)){
                                 ("200 OK",r#"{"model":"fixture-model","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"No instruction change needed; reviewed advisory saved."}}]}"#)
                             } else if matches!(mode,Mode::SkillPatch|Mode::SkillPatchReadOnlyReply)&&create_allowed{
@@ -6053,6 +6205,9 @@ mod native_desktop_text_tests {
         open_scoped_agent_review_mutation(app,ctx,history,memory,write,create,false,question);
     }
     fn open_scoped_agent_review_mutation(app:&mut Desktop,ctx:&Context,history:bool,memory:Option<nero_config::curated_memory::Target>,write:Option<nero_config::curated_memory::Target>,create:Option<&str>,patch:bool,question:&str){
+        open_scoped_agent_details(app,ctx,history,memory,write,create,patch,None,question)
+    }
+    fn open_scoped_agent_details(app:&mut Desktop,ctx:&Context,history:bool,memory:Option<nero_config::curated_memory::Target>,write:Option<nero_config::curated_memory::Target>,create:Option<&str>,patch:bool,files:Option<&[&str]>,question:&str){
         paint(app,ctx,vec![]);paint(app,ctx,vec![]);
         if app.default_mode(){
             assert!(app.last_layout.agent_mode_button.is_none());
@@ -6094,6 +6249,16 @@ mod native_desktop_text_tests {
             let picker=app.last_layout.agent_scoped_write_picker.unwrap();click(app,ctx,picker);paint(app,ctx,vec![]);
             let option=app.last_layout.agent_scoped_patch_option.unwrap();click(app,ctx,option);paint(app,ctx,vec![]);paint(app,ctx,vec![]);
             assert!(matches!(&app.agent_context,AgentContextChoice::ScopedProject{skill,patch_skill:true,write:None,create_skill:None,..} if skill==PATCH_SKILL_NAME));
+            assert_eq!(app.draft,question);
+        }
+        if let Some(paths)=files{
+            let picker=app.last_layout.agent_scoped_write_picker.unwrap();click(app,ctx,picker);paint(app,ctx,vec![]);
+            let option=app.last_layout.agent_selected_files_option.unwrap();click(app,ctx,option);paint(app,ctx,vec![]);paint(app,ctx,vec![]);
+            assert_eq!(app.last_layout.agent_selected_files_inputs.len(),3);
+            for (index,path) in paths.iter().enumerate(){
+                let input=app.last_layout.agent_selected_files_inputs[index];click(app,ctx,input);paint(app,ctx,vec![egui::Event::Text((*path).into())]);paint(app,ctx,vec![]);
+            }
+            assert!(matches!(&app.agent_context,AgentContextChoice::ScopedProject{selected_files:Some(fields),write:None,create_skill:None,patch_skill:false,..} if selected_file_paths(fields)==Some(paths.iter().map(|p|p.to_string()).collect::<Vec<_>>())));
             assert_eq!(app.draft,question);
         }
         let button=app.last_layout.agent_scoped_review_button.unwrap();click(app,ctx,button);paint(app,ctx,vec![]);
@@ -6597,6 +6762,147 @@ mod native_desktop_text_tests {
         assert_eq!(ep.count(),1);assert_eq!(rows(&home,"native-one").last().unwrap().2.as_deref(),Some("No patch grant; ordinary reply."));
         assert!(!ep.requests.lock().unwrap()[0]["tools"].as_array().unwrap().iter().any(|t|t["function"]["name"]=="skill_manage"));
         assert_eq!(std::fs::read_to_string(&path).unwrap(),PATCH_SKILL_DOC);assert!(!app.skill_receipts.blocked());
+    }
+
+    const NATIVE_SELECTED_NAMES:[&str;3]=["fixture.rs","src/other.rs","src/lib/helper.rs"];
+    const NATIVE_SELECTED_BODIES:[&str;3]=["// Native selected A.","// Native selected B.","// Native selected C."];
+    fn native_selected_files_fixture(ep:&Endpoint)->(tempfile::TempDir,tempfile::TempDir,tempfile::TempDir){
+        let(home,project,other)=scoped_agent_fixture(ep,false);
+        std::fs::create_dir(project.path().join("src")).unwrap();std::fs::create_dir(project.path().join("src/lib")).unwrap();
+        for (name,body) in NATIVE_SELECTED_NAMES.iter().zip(NATIVE_SELECTED_BODIES){std::fs::write(project.path().join(name),body).unwrap();}
+        std::fs::write(project.path().join("other.rs"),"UNSELECTED_NATIVE_SELECTED_FIXTURE").unwrap();
+        local_model_setup::save(home.path(),local_model_setup::review_conversation_default(home.path(),ConversationChoice::AgentDefault).unwrap()).unwrap();
+        (home,project,other)
+    }
+    fn wait_native_selected_read(app:&mut Desktop,ctx:&Context,id:&str,index:usize)->String{
+        let deadline=Instant::now()+Duration::from_secs(7);
+        loop{
+            paint(app,ctx,vec![]);
+            if let Some(AgentView::SelectedFilesToolReview{id:active,review,files,..})=app.agent_view.as_ref(){
+                if review.name==NATIVE_SELECTED_NAMES[index]{
+                    assert_eq!(active,id);assert_eq!(review.body,NATIVE_SELECTED_BODIES[index]);assert!(files.iter().any(|f|f.path()==review.name));
+                    assert!(app.last_layout.agent_selected_files_tool_visible&&!app.last_layout.agent_scoped_tool_visible);
+                    return review.id.clone();
+                }
+            }
+            assert!(Instant::now()<deadline,"expected exact selected read {index}");thread::sleep(Duration::from_millis(10));
+        }
+    }
+    fn assert_selected_file_review_geometry(app:&Desktop,size:egui::Vec2,scope:bool){
+        let layout=&app.last_layout;
+        assert!(if scope{layout.agent_selected_files_scope_visible}else{layout.agent_selected_files_tool_visible});
+        let body=layout.agent_scoped_create_review_body.unwrap();
+        let (approve,deny)=if scope{(layout.agent_scoped_scope_approve.unwrap(),layout.agent_scoped_scope_deny.unwrap())}
+            else{(layout.agent_selected_files_tool_approve.unwrap(),layout.agent_selected_files_tool_deny.unwrap())};
+        let cancel=layout.agent_exit_button.unwrap();
+        let chat=layout.chat.unwrap().intersect(Rect::from_min_size(egui::Pos2::ZERO,size));
+        for rect in [body,approve,deny,cancel]{assert!(chat.expand(1.).contains_rect(rect)&&rect.width()>=24.&&rect.height()>=16.,"selected file review controls reachable at {size:?}: {rect:?}");}
+        assert!(body.max.y<=approve.min.y+1.&&body.max.y<=deny.min.y+1.&&!approve.intersects(deny));
+    }
+    fn scroll_selected_file_review(app:&mut Desktop,ctx:&Context,scope:bool){
+        for size in [egui::vec2(1024.,700.),egui::vec2(850.,600.)]{
+            paint_at(app,ctx,size,vec![]);paint_at(app,ctx,size,vec![]);assert_selected_file_review_geometry(app,size,scope);
+            let body=app.last_layout.agent_scoped_create_review_body.unwrap();
+            let offset=app.last_layout.agent_scoped_create_review_offset;
+            assert!(app.last_layout.agent_scoped_create_review_extent>body.height()+1.);
+            paint_at(app,ctx,size,vec![egui::Event::PointerMoved(body.center()),egui::Event::MouseWheel{unit:egui::MouseWheelUnit::Point,delta:egui::vec2(0.,if offset>3.{1000.}else{-1000.}),modifiers:egui::Modifiers::NONE}]);
+            for _ in 0..4{paint_at(app,ctx,size,vec![]);}
+            assert!((app.last_layout.agent_scoped_create_review_offset-offset).abs()>1.);
+            assert_selected_file_review_geometry(app,size,scope);
+        }
+    }
+    #[test]
+    fn selected_files_actual_desktop_exact_paths_each_read_and_no_partial_chat(){
+        for scenario in ["full","two","deny-scope","stale-scope","deny-read","stale-future","wrong","early"]{
+            let ep=Endpoint::new(match scenario{"wrong"=>Mode::SelectedFilesWrongPath,"early"=>Mode::SelectedFilesEarly,_=>Mode::SelectedFiles});
+            let(home,project,_other)=native_selected_files_fixture(&ep);let initial=snapshot_http_session(home.path(),"native-one").unwrap();
+            let mut app=Desktop::from_store(Store::new(home.path().to_path_buf()));app.select("native-one");let ctx=Context::default();
+            let names=if scenario=="two"{&NATIVE_SELECTED_NAMES[..2]}else{&NATIVE_SELECTED_NAMES[..]};
+            open_scoped_agent_details(&mut app,&ctx,false,None,None,None,false,Some(names),"Selected files fixture");
+            let id=match app.agent_view.as_ref().unwrap(){AgentView::SelectedFilesScopeReview{review,..}=>{
+                assert_eq!(review.folder,project.path().canonicalize().unwrap());assert_eq!(review.skills,vec!["review/advisory"]);
+                assert_eq!(review.selected_files.as_ref().unwrap().iter().map(|file|file.path()).collect::<Vec<_>>(),names);
+                assert_eq!(review.selected_files.as_ref().unwrap().iter().map(|file|file.bytes()).collect::<Vec<_>>(),NATIVE_SELECTED_BODIES[..names.len()].iter().map(|body|body.len() as u64).collect::<Vec<_>>());
+                assert!(review.create_skill.is_none()&&review.patch_skill.is_none()&&review.write_target.is_none());review.id.clone()
+            },_=>panic!("distinct exact selected file scope")};
+            assert_eq!(ep.count(),0);assert!(!app.reviewed_agent.as_mut().unwrap().decide_scoped("native-one",&id,ReviewDecision::Approve));
+            assert!(!app.reviewed_agent.as_mut().unwrap().decide_skill_create_scope("native-one",&id,ReviewDecision::Approve));
+            assert!(!app.reviewed_agent.as_mut().unwrap().decide_skill_patch_scope("native-one",&id,ReviewDecision::Approve));
+            if scenario=="deny-scope"{
+                let button=app.last_layout.agent_scoped_scope_deny.unwrap();click(&mut app,&ctx,button);paint(&mut app,&ctx,vec![]);
+                assert_eq!(ep.count(),0);assert!(!app.can_send());assert_eq!(snapshot_http_session(home.path(),"native-one").unwrap().revision,initial.revision);continue;
+            }
+            if scenario=="stale-scope"{
+                std::fs::write(project.path().join(NATIVE_SELECTED_NAMES[1]),"Changed selected source").unwrap();
+                app.decide_agent_selected_files_scope(&id,ReviewDecision::Approve);paint(&mut app,&ctx,vec![]);
+                assert_eq!(ep.count(),0);assert!(!app.last_layout.agent_selected_files_scope_visible&&!app.can_send());
+                assert_eq!(snapshot_http_session(home.path(),"native-one").unwrap().revision,initial.revision);continue;
+            }
+            if scenario=="full"{
+                scroll_selected_file_review(&mut app,&ctx,true);
+                let button=app.last_layout.agent_scoped_scope_approve.unwrap();click_at(&mut app,&ctx,egui::vec2(850.,600.),button);
+            }else{let button=app.last_layout.agent_scoped_scope_approve.unwrap();click(&mut app,&ctx,button);}
+            let mut expected=1;
+            if scenario!="wrong"{
+                let mut prior:Option<String>=None;
+                for (step,index) in [1usize,0,2][..names.len()].iter().copied().enumerate(){
+                    let review_id=wait_native_selected_read(&mut app,&ctx,&id,index);assert_eq!(ep.count(),step+1);
+                    assert_eq!(snapshot_http_session(home.path(),"native-one").unwrap().revision,initial.revision,"no partial chat before all approvals");
+                    assert!(!app.can_send()&&!app.can_rename()&&!app.model_menu_idle());
+                    assert!(!app.reviewed_agent.as_mut().unwrap().decide_scoped_tool("native-one",&id,&review_id,ReviewDecision::Approve));
+                    assert!(!app.reviewed_agent.as_mut().unwrap().decide("native-one",&id,&review_id,ReviewDecision::Approve));
+                    if let Some(old)=prior.take(){app.decide_agent_selected_files_tool(&id,&old,ReviewDecision::Approve);assert_eq!(ep.count(),step+1);}
+                    if step==1&&scenario=="deny-read"{
+                        let button=app.last_layout.agent_selected_files_tool_deny.unwrap();click(&mut app,&ctx,button);expected=2;break;
+                    }
+                    if step==1&&scenario=="stale-future"{
+                        std::fs::write(project.path().join(NATIVE_SELECTED_NAMES[2]),"Changed future file").unwrap();
+                        app.decide_agent_selected_files_tool(&id,&review_id,ReviewDecision::Approve);expected=2;break;
+                    }
+                    if scenario=="full"&&step==0{
+                        scroll_selected_file_review(&mut app,&ctx,false);
+                        let button=app.last_layout.agent_selected_files_tool_approve.unwrap();click_at(&mut app,&ctx,egui::vec2(850.,600.),button);
+                    }else{let button=app.last_layout.agent_selected_files_tool_approve.unwrap();click(&mut app,&ctx,button);}
+                    expected=step+2;prior=Some(review_id);if scenario=="early"{break;}
+                }
+            }
+            let end=Instant::now()+Duration::from_secs(7);
+            while app.reviewed_agent.as_mut().is_some_and(|agent|agent.busy())&&Instant::now()<end{paint(&mut app,&ctx,vec![]);thread::sleep(Duration::from_millis(10));}
+            paint(&mut app,&ctx,vec![]);paint(&mut app,&ctx,vec![]);
+            assert_eq!(ep.count(),expected);
+            let final_state=snapshot_http_session(home.path(),"native-one").unwrap();
+            if matches!(scenario,"full"|"two"){
+                assert!(app.agent_view.is_none()&&app.messages.last().is_some_and(|message|message.text=="Selected files reviewed; no code changed or tests run."));
+                assert_eq!(final_state.messages.len(),initial.messages.len()+2+2*names.len());
+                for row in &final_state.messages[initial.messages.len()..]{
+                    for text in NATIVE_SELECTED_NAMES.iter().chain(NATIVE_SELECTED_BODIES.iter()){
+                        assert!(!row.content.as_deref().unwrap_or("").contains(*text)&&!row.tool_calls.as_deref().unwrap_or("").contains(*text));
+                    }
+                }
+                let calls=ep.requests.lock().unwrap();
+                assert_eq!(calls[0]["tools"].as_array().unwrap().len(),2);
+                for (i,index) in [1usize,0,2][..names.len()].iter().copied().enumerate(){
+                    let tool=calls[i+1]["messages"].as_array().unwrap().last().unwrap();
+                    let result:Value=serde_json::from_str(tool["content"].as_str().unwrap()).unwrap();
+                    assert_eq!(result["name"],NATIVE_SELECTED_NAMES[index]);assert_eq!(result["content"],NATIVE_SELECTED_BODIES[index]);
+                    assert!(!calls[i+1].to_string().contains("UNSELECTED_NATIVE_SELECTED_FIXTURE"));
+                }
+            }else{assert_eq!(final_state.revision,initial.revision,"no partial save {scenario}");assert!(!app.last_layout.agent_selected_files_tool_visible);}
+        }
+    }
+    #[test]
+    fn selected_files_default_send_has_no_multi_file_grant(){
+        let ep=Endpoint::new(Mode::SelectedFiles);let(home,_project,_other)=native_selected_files_fixture(&ep);
+        let mut app=Desktop::from_store(Store::new(home.path().to_path_buf()));app.select("native-one");let ctx=Context::default();
+        app.draft="Compare project files without an explicit selected scope".into();paint(&mut app,&ctx,vec![]);paint(&mut app,&ctx,vec![]);
+        assert!(app.last_layout.default_agent_composer&&app.last_layout.agent_mode_button.is_none()&&app.last_layout.agent_selected_files_option.is_none());
+        let button=app.last_layout.send_button.unwrap();click(&mut app,&ctx,button);
+        let deadline=Instant::now()+Duration::from_secs(7);
+        while !rows(&home,"native-one").last().is_some_and(|r|r.2.as_deref()==Some("No multi-file grant; ordinary reply."))&&Instant::now()<deadline{paint(&mut app,&ctx,vec![]);thread::sleep(Duration::from_millis(10));}
+        assert_eq!(ep.count(),1);assert_eq!(rows(&home,"native-one").last().unwrap().2.as_deref(),Some("No multi-file grant; ordinary reply."));
+        assert!(!ep.requests.lock().unwrap()[0]["tools"].as_array().unwrap().iter().any(|t|t["function"]["name"]=="read_file"));
+        let bad=["../outside.rs","src/main.rs",""].map(str::to_string);assert!(selected_file_paths(&bad).is_none());
+        let duplicate=["src/main.rs","src/main.rs",""].map(str::to_string);assert!(selected_file_paths(&duplicate).is_none());
     }
 
     const MEMORY_WRITE_ENTRY:&str="Use verified owner access evidence in future.";

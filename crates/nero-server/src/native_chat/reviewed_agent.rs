@@ -4220,6 +4220,217 @@ Review the supplied diff. Distinguish observed findings from unrun tests.";
             assert_eq!(snapshot_http_session(&f.home,"owned").unwrap().revision,initial.revision,"no partial chat in mode {mode}");
         }
     }
+    fn held_selected_files_controller_scope(ui:&mut crate::reviewed_agent_ui::ReviewedAgentUi,f:&Fixture)->Arc<ReviewedScopedIntent>{
+        use crate::reviewed_agent_ui::{AgentView,HeldSelectedFilesView};
+        let snapshot=snapshot_http_session(&f.home,"owned").unwrap();
+        let details=ui.default_context_entry("owned",&snapshot).expect("explicit current Details");
+        assert!(ui.open_default_context_entry("owned",&details,&snapshot));
+        let Some(AgentView::Ready{id,..})=ui.view("owned")else{panic!("Ready");};
+        let scope=ui.review_scoped_selected_files("owned",&id,"project-k",vec!["review/advisory".into()],"Selected files fixture full".into(),
+            false,None,SELECTED_NAMES.iter().map(|s|s.to_string()).collect()).expect("held selected scope");
+        assert_eq!(scope.selected_files.as_ref().unwrap().iter().map(|m|m.path()).collect::<Vec<_>>(),SELECTED_NAMES);
+        assert!(matches!(ui.view("owned"),Some(AgentView::SelectedFilesScopeReview{review,..}) if review.id==scope.id),"distinct selected-files scope");
+        assert!(matches!(ui.selected_files_view("owned"),Some(HeldSelectedFilesView::Scope{review,..}) if review.id==scope.id));
+        assert!(ui.selected_files_scope_review("owned",&scope.id,Some(&snapshot)).is_some());
+        assert!(!ui.scoped_review_current("owned",&scope.id,Some(&snapshot)));
+        assert!(ui.skill_create_scope_review("owned",&scope.id,Some(&snapshot)).is_none()&&ui.skill_patch_scope_review("owned",&scope.id,Some(&snapshot)).is_none());
+        scope
+    }
+    async fn held_ui_selected_files_read(ui:&mut crate::reviewed_agent_ui::ReviewedAgentUi,id:&str,index:usize)->ScopedReadReview{
+        use crate::reviewed_agent_ui::{AgentView,HeldSelectedFilesView};
+        let deadline=Instant::now()+Duration::from_secs(7);
+        loop{
+            if let Some(HeldSelectedFilesView::Read{id:actual,review,files,..})=ui.selected_files_view("owned"){
+                assert_eq!(actual,id);assert_eq!(review.name,SELECTED_NAMES[index]);
+                assert_eq!(review.body,SELECTED_BODIES[index]);assert_eq!(files.iter().map(|m|m.path()).collect::<Vec<_>>(),SELECTED_NAMES);
+                assert!(matches!(ui.view("owned"),Some(AgentView::SelectedFilesToolReview{id:actual,..}) if actual==id));
+                return review;
+            }
+            assert!(Instant::now()<deadline,"held selected-file controller read timed out");
+            assert!(!matches!(ui.view("owned"),Some(AgentView::Failed{..})));
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+    #[tokio::test(flavor="multi_thread",worker_threads=2)]
+    async fn held_selected_files_controller_distinct_scope_per_read_saved_and_release(){
+        use crate::reviewed_agent_ui::{ReviewedAgentUi,SkillCreateReceiptInbox,AgentView};
+        for mode in 0..7{
+            let f=Fixture::new().await;prepare_selected_files_fixture(&f);enable_default(&f.home);
+            let initial=snapshot_http_session(&f.home,"owned").unwrap();
+            nero_agent::session_scope::append_http_agent_result(&f.home,"owned",&initial,"Earlier question.",&[Message::user("Earlier question."),Message::assistant("Earlier answer.")],"fixture").unwrap();
+            let before=snapshot_http_session(&f.home,"owned").unwrap();let inbox=SkillCreateReceiptInbox::default();
+            let mut legacy=ReviewedAgentUi::open(f.home.clone()).unwrap();
+            let details=legacy.default_context_entry("owned",&before).unwrap();assert!(legacy.open_default_context_entry("owned",&details,&before));
+            let Some(AgentView::Ready{id,..})=legacy.view("owned")else{panic!("legacy Ready");};
+            assert!(legacy.review_scoped_selected_files("owned",&id,"project-k",vec!["review/advisory".into()],"Legacy refusal".into(),false,None,
+                SELECTED_NAMES.iter().map(|s|s.to_string()).collect()).is_none());drop(legacy);
+            let mut ui=ReviewedAgentUi::open_with_skill_receipts(f.home.clone(),inbox.clone()).unwrap();
+            let scope=held_selected_files_controller_scope(&mut ui,&f);let id=scope.id.clone();
+            assert_eq!(f.calls(),0);assert!(!inbox.blocked());
+            assert!(!ui.decide_scoped("owned",&id,ReviewDecision::Approve));assert!(!ui.decide_skill_create_scope("owned",&id,ReviewDecision::Approve));
+            assert!(!ui.decide_skill_patch_scope("owned",&id,ReviewDecision::Approve));assert!(!ui.decide_selected_files_scope("other",&id,ReviewDecision::Approve));
+            if mode==1{
+                assert!(ui.decide_selected_files_scope("owned",&id,ReviewDecision::Deny));
+                assert!(!ui.decide_selected_files_scope("owned",&id,ReviewDecision::Approve));assert_eq!(f.calls(),0);continue;
+            }
+            if mode==2{
+                std::fs::write(f.project_root().join(SELECTED_NAMES[1]),"Changed selected source").unwrap();
+                assert!(ui.selected_files_scope_review("owned",&id,Some(&before)).is_none());
+                assert!(!ui.decide_selected_files_scope("owned",&id,ReviewDecision::Approve));assert_eq!(f.calls(),0);continue;
+            }
+            assert!(ui.decide_selected_files_scope("owned",&id,ReviewDecision::Approve));
+            assert!(!ui.decide_selected_files_scope("owned",&id,ReviewDecision::Approve));
+            let first=held_ui_selected_files_read(&mut ui,&id,1).await;
+            assert!(ui.selected_files_tool_review_current("owned",&id,&first.id,Some(&before)));
+            assert!(!ui.decide_scoped_tool("owned",&id,&first.id,ReviewDecision::Approve));
+            assert!(!ui.decide("owned",&id,&first.id,ReviewDecision::Approve));
+            assert!(!ui.decide_selected_files_tool("owned",&id,"wrong-review-id",ReviewDecision::Approve));
+            assert!(!ui.decide_selected_files_tool("other",&id,&first.id,ReviewDecision::Approve));assert_eq!(f.calls(),1);
+            assert!(ui.decide_selected_files_tool("owned",&id,&first.id,ReviewDecision::Approve));
+            let second=held_ui_selected_files_read(&mut ui,&id,0).await;
+            assert_eq!(f.calls(),2);
+            assert!(!ui.decide_selected_files_tool("owned",&id,&first.id,ReviewDecision::Approve));
+            if mode==4{
+                // Actual host Drop must cancel and join a pending read;
+                // another controller can acquire the original claim later.
+                drop(ui);
+                let next=ReviewedAgentUi::open_with_skill_receipts(f.home.clone(),inbox.clone()).unwrap();
+                assert!(!inbox.blocked());drop(next);
+            }else{
+                match mode{
+                    0=>{
+                        assert!(ui.decide_selected_files_tool("owned",&id,&second.id,ReviewDecision::Approve));
+                        let third=held_ui_selected_files_read(&mut ui,&id,2).await;assert_eq!(f.calls(),3);
+                        assert!(ui.decide_selected_files_tool("owned",&id,&third.id,ReviewDecision::Approve));
+                    },
+                    3=>assert!(ui.decide_selected_files_tool("owned",&id,&second.id,ReviewDecision::Deny)),
+                    6=>{std::fs::write(f.project_root().join(SELECTED_NAMES[2]),"Changed pending selected source").unwrap();assert!(!ui.selected_files_tool_review_current("owned",&id,&second.id,Some(&before)));assert!(!ui.decide_selected_files_tool("owned",&id,&second.id,ReviewDecision::Approve));},
+                    _=>{let _=ui.view("other");assert!(!ui.decide_selected_files_tool("owned",&id,&second.id,ReviewDecision::Approve));},
+                }
+                let deadline=Instant::now()+Duration::from_secs(7);
+                while ui.busy(){assert!(Instant::now()<deadline,"selected controller did not join");tokio::time::sleep(Duration::from_millis(10)).await;}
+                if mode==0{assert!(matches!(ui.view("owned"),Some(AgentView::Saved{message_count:10,..})));}
+                assert!(!ui.has_pending_write_receipt());drop(ui);
+            }
+            let (conn,_)=open_existing_http_db(&f.home,false).unwrap();
+            assert_eq!(conn.query_row("SELECT COUNT(*) FROM nero_native_turn_claims",[],|r|r.get::<_,i64>(0)).unwrap(),0);
+            assert!(!inbox.blocked());
+            let after=snapshot_http_session(&f.home,"owned").unwrap();
+            if mode==0{
+                assert_eq!(f.calls(),4);assert_eq!(after.messages.len(),before.messages.len()+8);
+                assert_eq!(after.messages[0].content,before.messages[0].content);assert_eq!(after.messages[1].content,before.messages[1].content);
+                for row in &after.messages[before.messages.len()..]{
+                    for text in SELECTED_NAMES.iter().chain(SELECTED_BODIES.iter()){
+                        assert!(!row.content.as_deref().unwrap_or("").contains(*text)&&!row.tool_calls.as_deref().unwrap_or("").contains(*text));
+                    }
+                }
+            }else{assert_eq!(f.calls(),2);assert_eq!(after.revision,before.revision);}
+        }
+    }
+
+    #[tokio::test(flavor="multi_thread",worker_threads=2)]
+    async fn active_selected_files_browser_exact_bac_denial_stale_origin_and_no_partial(){
+        use axum::{body::Body,extract::ConnectInfo,http::{Request,StatusCode}};
+        use http_body_util::BodyExt;use tower::ServiceExt;
+        async fn call_origin(app:&Router,method:&str,path:&str,form:&str,origin:&str)->(StatusCode,String){
+            let req=Request::builder().method(method).uri(path).header("Host","127.0.0.1:8080")
+                .header("Origin",origin).header("content-type","application/x-www-form-urlencoded")
+                .extension(ConnectInfo("127.0.0.1:54321".parse::<std::net::SocketAddr>().unwrap()))
+                .body(Body::from(form.to_owned())).unwrap();
+            let res=app.clone().oneshot(req).await.unwrap();let status=res.status();
+            let html=res.into_body().collect().await.unwrap().to_bytes();(status,String::from_utf8(html.to_vec()).unwrap())
+        }
+        async fn call(app:&Router,method:&str,path:&str,form:&str)->(StatusCode,String){call_origin(app,method,path,form,"http://127.0.0.1:8080").await}
+        async fn wrong_origin(app:&Router,path:&str,form:&str){
+            let(status,html)=call_origin(app,"POST",path,form,"http://127.0.0.1:9876").await;
+            assert_eq!(status,StatusCode::FORBIDDEN);
+            for marker in SELECTED_NAMES.iter().chain(SELECTED_BODIES.iter()){assert!(!html.contains(marker));}
+        }
+        fn token(html:&str,field:&str)->String{html.split_once(&format!("name=\"{field}\" value=\"")).expect("typed owner form").1.split('"').next().unwrap().into()}
+        async fn wait(app:&Router,session:&str,marker:&str)->String{
+            let deadline=Instant::now()+Duration::from_secs(10);let path=format!("/native/chat/{session}");
+            loop{
+                let(status,html)=call(app,"GET",&path,"").await;
+                if status==StatusCode::OK&&html.contains(marker){return html;}
+                assert!(Instant::now()<deadline,"waiting for {marker}; status={status}");tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        }
+        for (mode,question) in [(0,"full"),(1,"deny"),(2,"stale"),(3,"early"),(4,"scope-navigate"),(5,"repeat")]{
+            let f=Fixture::new().await;prepare_selected_files_fixture(&f);enable_default(&f.home);
+            let config=f.home.join("config.yaml");
+            let mut loaded:GatewayConfig=serde_yaml::from_slice(&std::fs::read(&config).unwrap()).unwrap();
+            loaded.home_dir=Some(f.home.to_string_lossy().into());
+            nero_config::private_file::write_private_file(&config,serde_yaml::to_string(&loaded).unwrap().as_bytes()).unwrap();
+            let before=snapshot_http_session(&f.home,"owned").unwrap();
+            let state=crate::HttpServerState::build_for_listener(loaded).await.unwrap();let app=crate::router(state.clone());
+            let page=wait(&app,"owned","name=\"context_ticket\"").await;assert!(!page.contains("name=\"selected_file_a\""));
+            let details=token(&page,"context_ticket");
+            assert_eq!(call(&app,"POST","/native/chat/owned/agent/default-context",&format!("context_ticket={details}")).await.0,StatusCode::SEE_OTHER);
+            let ready=wait(&app,"owned","name=\"selected_file_a\"").await;let id=token(&ready,"agent_id");
+            let compose=format!("agent_id={id}&action=review&context=scope%3Aproject-k&skill_id=review%2Fadvisory&question=Selected+files+fixture+{question}&selected_file_a=fixture.rs&selected_file_b=src%2Fother.rs&selected_file_c=src%2Flib%2Fhelper.rs");
+            for extra in ["&memory_write=memory","&create_skill=new-review-guide","&improve_skill=selected"]{
+                assert_eq!(call(&app,"POST","/native/chat/owned/agent/compose",&format!("{compose}{extra}")).await.0,StatusCode::CONFLICT);
+            }
+            assert_eq!(f.calls(),0);
+            assert_eq!(call(&app,"POST","/native/chat/owned/agent/compose",&compose).await.0,StatusCode::SEE_OTHER);
+            let scope=wait(&app,"owned","approve_selected_files_scope").await;
+            assert!(scope.contains("Exact selected project files")&&scope.contains("16 KiB")&&scope.contains("32 KiB"));
+            for name in SELECTED_NAMES{assert!(scope.contains(name));}
+            for marker in SELECTED_BODIES{assert!(!scope.contains(marker));}
+            let id=token(&scope,"agent_id");assert_eq!(f.calls(),0);
+            assert_eq!(call(&app,"POST","/native/chat/owned/agent/scoped-decision",&format!("agent_id={id}&decision=approve_scoped")).await.0,StatusCode::CONFLICT);
+            assert_eq!(call(&app,"POST","/native/chat/owned/agent/skill-create-scope-decision",&format!("agent_id={id}&decision=approve_skill_create_scope")).await.0,StatusCode::CONFLICT);
+            assert_eq!(call(&app,"POST","/native/chat/owned/agent/skill-patch-scope-decision",&format!("agent_id={id}&decision=approve_skill_patch_scope")).await.0,StatusCode::CONFLICT);
+            let start=format!("agent_id={id}&decision=approve_selected_files_scope");
+            wrong_origin(&app,"/native/chat/owned/agent/selected-files-scope-decision",&start).await;
+            assert_eq!(f.calls(),0);
+            if mode==4{
+                let _=call(&app,"GET","/native/chat/other","").await;
+                assert_eq!(call(&app,"POST","/native/chat/owned/agent/selected-files-scope-decision",&start).await.0,StatusCode::CONFLICT);assert_eq!(f.calls(),0);continue;
+            }
+            assert_eq!(call(&app,"POST","/native/chat/other/agent/selected-files-scope-decision",&start).await.0,StatusCode::CONFLICT);
+            assert_eq!(call(&app,"POST","/native/chat/owned/agent/selected-files-scope-decision",&start).await.0,StatusCode::SEE_OTHER);
+            assert_eq!(call(&app,"POST","/native/chat/owned/agent/selected-files-scope-decision",&start).await.0,StatusCode::CONFLICT);
+            if mode!=3{
+                let mut prior:Option<String>=None;
+                for (step,index) in [1,0,2].into_iter().enumerate(){
+                    let html=wait(&app,"owned","approve_selected_file_content").await;
+                    assert!(html.contains(SELECTED_NAMES[index])&&html.contains(SELECTED_BODIES[index]));
+                    for (i,marker) in SELECTED_BODIES.iter().enumerate(){if i!=index{assert!(!html.contains(marker));}}
+                    assert_eq!(f.calls(),step+1);
+                    let ri=token(&html,"review_id");
+                    assert_eq!(call(&app,"POST","/native/chat/owned/agent/scoped-tool-decision",&format!("agent_id={id}&review_id={ri}&decision=approve_scoped_content")).await.0,StatusCode::CONFLICT);
+                    assert_eq!(call(&app,"POST","/native/chat/owned/agent/scoped-memory-write-decision",&format!("agent_id={id}&review_id={ri}&decision=approve_memory_add")).await.0,StatusCode::CONFLICT);
+                    assert_eq!(call(&app,"POST","/native/chat/owned/agent/scoped-skill-patch-decision",&format!("agent_id={id}&review_id={ri}&decision=approve_skill_patch")).await.0,StatusCode::CONFLICT);
+                    if let Some(old)=prior.take(){assert_eq!(call(&app,"POST","/native/chat/owned/agent/selected-files-tool-decision",&format!("agent_id={id}&review_id={old}&decision=approve_selected_file_content")).await.0,StatusCode::CONFLICT);}
+                    let decision=if mode==1&&step==1{"deny_selected_file_content"}else{"approve_selected_file_content"};
+                    let form=format!("agent_id={id}&review_id={ri}&decision={decision}");
+                    wrong_origin(&app,"/native/chat/owned/agent/selected-files-tool-decision",&form).await;
+                    if mode==2&&step==1{std::fs::write(f.project_root().join(SELECTED_NAMES[2]),"Changed remaining source").unwrap();}
+                    assert_eq!(call(&app,"POST","/native/chat/owned/agent/selected-files-tool-decision",&form).await.0,if mode==2&&step==1{StatusCode::CONFLICT}else{StatusCode::SEE_OTHER});
+                    prior=Some(ri);
+                    if mode==5||matches!(mode,1|2)&&step==1{break;}
+                }
+            }
+            if mode==0{
+                let saved=wait(&app,"owned","Selected files reviewed; no code changed or tests run.").await;
+                assert!(!saved.contains("approve_selected_file_content"));assert_eq!(f.calls(),4);
+                let rows=snapshot_http_session(&f.home,"owned").unwrap().messages;assert_eq!(rows.len(),before.messages.len()+8);
+                for row in &rows[before.messages.len()..]{
+                    for marker in SELECTED_NAMES.iter().chain(SELECTED_BODIES.iter()){
+                        assert!(!row.content.as_deref().unwrap_or("").contains(*marker)&&!row.tool_calls.as_deref().unwrap_or("").contains(*marker));
+                    }
+                }
+            }else{
+                let failed=wait(&app,"owned","Agent turn did not report a completed save").await;
+                assert!(!failed.contains("approve_selected_file_content"));
+                assert_eq!(snapshot_http_session(&f.home,"owned").unwrap().revision,before.revision);
+                assert_eq!(f.calls(),if mode==3{1}else{2});
+            }
+            assert!(!state.native_skill_receipts.blocked());
+        }
+    }
+
     fn scoped_begin(host:&NativeReviewedAgentHost,q:&str,history:bool)->ReviewedScopedIntent{
         host.issue_scoped("owned","project-k",vec!["review/advisory".into()],q.into(),history,None).unwrap_or_else(|_|panic!("scoped intent"))
     }

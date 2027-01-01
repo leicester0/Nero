@@ -266,6 +266,26 @@ pub fn preference_status(home: &Path, session: &str) -> Result<PreferenceStatus,
     tx.commit()?;
     Ok(result)
 }
+// Trusted synchronous admission guards must not unwind a transaction or
+// poison the owner controller. A panic is a refusal, never an approval.
+fn checked_guard(guard: &impl Fn() -> bool) -> bool {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| guard())).unwrap_or(false)
+}
+// Last precommit boundary: finish all potentially substantial selected
+// metadata/filesystem verification BEFORE the loaded-host admission guard.
+// Check expiry AFTER that guard, which may itself take time. The successful
+// return leads directly to tx.commit(), without further I/O or rechecks.
+fn final_commit_gate(
+    verify: impl FnOnce() -> Result<bool, ScopeError>,
+    guard: &impl Fn() -> bool,
+    expires: Instant,
+) -> Result<(), ScopeError> {
+    if !verify()? || !checked_guard(guard) || expires <= Instant::now() {
+        return Err(ScopeError::Conflict);
+    }
+    Ok(())
+}
+
 /// A one-use opaque pending owner review, never a grant. Host must present
 /// exact selected metadata and obtain separate affirmative approval. It
 /// pins current full selected conversation revision for the mutation only;
@@ -422,7 +442,14 @@ impl PreferenceReview {
     /// Trusted owner boundary only. Consumes the review; no other caller
     /// can directly write a selection or invent a stored fingerprint.
     pub fn approve(self) -> Result<(), ScopeError> {
-        if !self.still_current() {
+        self.approve_if(|| true)
+    }
+    /// Optional trusted synchronous admission recheck at the writer
+    /// boundary. No await, provider, nested DB transaction or user callback.
+    /// The held UI uses this to ensure its exact loaded route/profile is
+    /// still current even for a stale-selection Clear.
+    pub fn approve_if(self, guard: impl Fn() -> bool) -> Result<(), ScopeError> {
+        if !checked_guard(&guard) || !self.still_current() {
             return Err(ScopeError::Conflict);
         }
         let (mut conn, identity) = open(&self.home, true)?;
@@ -439,7 +466,8 @@ impl PreferenceReview {
         }
         let snapshot = read_snapshot(&tx, identity.clone(), &self.session)?;
         refuse_active_native_turn(&tx, &self.session)?;
-        if snapshot.revision != self.revision
+        if !checked_guard(&guard)
+            || snapshot.revision != self.revision
             || current(&tx, &identity, &self.session)? != self.before
             || self.expires <= Instant::now()
         {
@@ -467,15 +495,19 @@ impl PreferenceReview {
         tx.execute("INSERT INTO nero_context_preference_v1(session_id,row_binding,generation,selection) VALUES(?1,?2,?3,?4)
             ON CONFLICT(session_id) DO UPDATE SET row_binding=excluded.row_binding,generation=excluded.generation,selection=excluded.selection",
             params![self.session,self.before.binding.as_slice(),uuid::Uuid::new_v4().to_string(),payload])?;
-        if self.expires <= Instant::now()
-            || private_identity(&self.home)? != identity
-            || self
-                .selection
-                .as_ref()
-                .is_some_and(|s| !selection_current(&self.home, s))
-        {
-            return Err(ScopeError::Conflict);
-        }
+        final_commit_gate(
+            || {
+                // Pin selected metadata first, then the actual private DB
+                // identity. The loaded host guard must be last, even for Clear.
+                Ok(self
+                    .selection
+                    .as_ref()
+                    .is_none_or(|s| selection_current(&self.home, s))
+                    && private_identity(&self.home)? == identity)
+            },
+            &guard,
+            self.expires,
+        )?;
         tx.commit()?;
         Ok(())
     }
@@ -692,6 +724,124 @@ mod tests {
             f.set().approve().unwrap();
             assert!(matches!(f.status(), PreferenceStatus::Current { .. }));
         }
+    }
+
+    #[test]
+    fn remembered_context_final_gate_orders_filesystem_then_guard_then_expiry() {
+        let stage = std::cell::Cell::new(0);
+        assert!(final_commit_gate(
+            || {
+                assert_eq!(stage.get(), 0);
+                stage.set(1);
+                Ok(true)
+            },
+            &|| {
+                assert_eq!(stage.get(), 1);
+                stage.set(2);
+                false
+            },
+            Instant::now() + Duration::from_secs(1)
+        )
+        .is_err());
+        assert_eq!(stage.get(), 2);
+        // An expired deadline can never be rescued by a guard which returns
+        // true; verify and callback occur in order, then TTL is checked.
+        stage.set(0);
+        assert!(final_commit_gate(
+            || {
+                stage.set(1);
+                Ok(true)
+            },
+            &|| {
+                assert_eq!(stage.get(), 1);
+                stage.set(2);
+                true
+            },
+            Instant::now()
+        )
+        .is_err());
+        assert_eq!(stage.get(), 2);
+        // Expiry *during* a legitimate slow final callback also refuses.
+        let deadline = Instant::now() + Duration::from_millis(2);
+        assert!(final_commit_gate(
+            || Ok(true),
+            &|| {
+                while Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                true
+            },
+            deadline
+        )
+        .is_err());
+        stage.set(0);
+        assert!(final_commit_gate(
+            || Ok(false),
+            &|| {
+                stage.set(1);
+                true
+            },
+            Instant::now() + Duration::from_secs(1)
+        )
+        .is_err());
+        assert_eq!(stage.get(), 0);
+        assert!(final_commit_gate(
+            || Ok(true),
+            &|| panic!("synthetic admission refusal"),
+            Instant::now() + Duration::from_secs(1)
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn remembered_context_trusted_final_admission_refusal_rolls_back_even_schema_creation() {
+        let f = Fixture::new();
+        let sibling_before = snapshot_http_session(&f.home, "other").unwrap();
+        let guard_calls = std::cell::Cell::new(0);
+        let result = f.set().approve_if(|| {
+            let n = guard_calls.get() + 1;
+            guard_calls.set(n);
+            n < 3
+        });
+        assert!(result.is_err());
+        assert_eq!(guard_calls.get(), 3);
+        assert!(!schema(&f.conn()).unwrap());
+        assert!(matches!(f.status(), PreferenceStatus::Absent));
+        assert_eq!(
+            sibling_before.revision,
+            snapshot_http_session(&f.home, "other").unwrap().revision
+        );
+        f.set().approve().unwrap();
+        PreferenceReview::prepare_clear(&f.home, "other", &sibling_before)
+            .unwrap()
+            .approve()
+            .unwrap();
+        let sibling_preference = {
+            let (conn, identity) = open(&f.home, false).unwrap();
+            current(&conn, &identity, "other").unwrap()
+        };
+        // Existing table: a final callback panic is a veto, never a
+        // committed Clear or a change to independent session metadata.
+        guard_calls.set(0);
+        assert!(f
+            .clear()
+            .approve_if(|| {
+                let n = guard_calls.get() + 1;
+                guard_calls.set(n);
+                if n == 3 {
+                    panic!("synthetic final gate panic");
+                }
+                true
+            })
+            .is_err());
+        assert_eq!(guard_calls.get(), 3);
+        assert!(matches!(f.status(), PreferenceStatus::Current { .. }));
+        assert_eq!(
+            sibling_before.revision,
+            snapshot_http_session(&f.home, "other").unwrap().revision
+        );
+        let (conn, identity) = open(&f.home, false).unwrap();
+        assert!(current(&conn, &identity, "other").unwrap() == sibling_preference);
     }
 
     #[test]
