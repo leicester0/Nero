@@ -270,7 +270,7 @@ fn conversation_mode(config:&crate::GatewayConfig,binding:&str)->ConversationMod
     let Some(preference)=&config.native_conversation_default else{
         // A newly managed local route has no implicit legacy text/agent
         // authority. The owner must explicitly select its conversation mode.
-        if config.model.as_deref().and_then(|m|m.split_once(':')).is_some_and(|(p,_)|crate::provider_model_setup::managed_local_namespace(p)){
+        if config.model.as_deref().and_then(|m|m.split_once(':')).is_some_and(|(p,_)|crate::provider_model_setup::managed_provider_namespace(p)){
             return ConversationMode::ReviewRequired;
         }
         return if config.native_reviewed_agent{ConversationMode::OnDemand}else{ConversationMode::LegacyChatOnly};
@@ -293,7 +293,15 @@ fn conversation_mode_from_value(config:&crate::GatewayConfig,binding:&str,value:
         map.contains_key(&serde_yaml::Value::String("native_conversation_default".into()))){
         return ConversationMode::ReviewRequired;
     }
-    conversation_mode(config,binding)
+    let mode=conversation_mode(config,binding);
+    // A retained profile-context choice (including raw null/malformed)
+    // is not permission for legacy implicit chat/OnDemand or ChatOnly.
+    // Explicit separate Clear must precede any ChatOnly transition.
+    if value.as_mapping().is_some_and(|map|map.contains_key(&serde_yaml::Value::String("native_reviewed_profile_context".into())))
+        &&matches!(mode,ConversationMode::LegacyChatOnly|ConversationMode::OnDemand|ConversationMode::ChatOnly){
+        return ConversationMode::ReviewRequired;
+    }
+    mode
 }
 /// Read exact selected private config only. This does not select a provider,
 /// make an Agent intent or grant any action. A stale explicit choice is
@@ -316,8 +324,8 @@ pub fn conversation_mode_status(home:&Path)->Option<ConversationMode>{
 /// broad generic tool runtime. Existing truly absent private config is
 /// supported only for pre-choice disabled-agent legacy profiles.
 pub fn legacy_generic_dispatch_allowed(home:&Path,loaded:&crate::GatewayConfig)->bool{
-    if loaded.native_conversation_default.is_some()||loaded.native_reviewed_timing.is_some()
-        ||loaded.model.as_deref().and_then(|m|m.split_once(':')).is_some_and(|(p,_)|crate::provider_model_setup::managed_local_namespace(p)){return false;}
+    if loaded.native_conversation_default.is_some()||loaded.native_reviewed_timing.is_some()||loaded.native_reviewed_profile_context.is_some()
+        ||loaded.model.as_deref().and_then(|m|m.split_once(':')).is_some_and(|(p,_)|crate::provider_model_setup::managed_provider_namespace(p)){return false;}
     #[cfg(unix)]{
         match crate::private_file::read_reviewed_profile_config(home){
             Ok((Some(raw),_))=>{
@@ -326,10 +334,11 @@ pub fn legacy_generic_dispatch_allowed(home:&Path,loaded:&crate::GatewayConfig)-
                 // not proof of a genuinely absent reviewed preference.
                 let Some(map)=value.as_mapping()else{return false;};
                 if map.contains_key(&serde_yaml::Value::String("native_conversation_default".into()))
-                    ||map.contains_key(&serde_yaml::Value::String("native_reviewed_timing".into())){return false;}
+                    ||map.contains_key(&serde_yaml::Value::String("native_reviewed_timing".into()))
+                    ||map.contains_key(&serde_yaml::Value::String("native_reviewed_profile_context".into())){return false;}
                 let Ok(current)=serde_yaml::from_value::<crate::GatewayConfig>(value)else{return false;};
                 crate::validate_config(&current).is_ok()&&current.native_conversation_default.is_none()
-                    &&!current.model.as_deref().and_then(|m|m.split_once(':')).is_some_and(|(p,_)|crate::provider_model_setup::managed_local_namespace(p))
+                    &&!current.model.as_deref().and_then(|m|m.split_once(':')).is_some_and(|(p,_)|crate::provider_model_setup::managed_provider_namespace(p))
                     &&current.native_reviewed_agent==loaded.native_reviewed_agent
             }
             Ok((None,_))=>!loaded.native_reviewed_agent,
@@ -352,6 +361,11 @@ fn build_conversation(raw:Option<&[u8]>,binding:&str,choice:ConversationChoice)-
         endpoint:destination.base.clone(),profile_binding:binding.into()};
     let map=root.as_mapping_mut().ok_or(SetupError::Incompatible)?;
     let key=|s:&str|serde_yaml::Value::String(s.into());
+    if !enabled&&map.contains_key(&key("native_reviewed_profile_context")){
+        // Held policy cannot be silently discarded by ChatOnly Settings.
+        // Owner must separately review and clear it first.
+        return Err(SetupError::Incompatible);
+    }
     map.insert(key("native_reviewed_agent"),serde_yaml::Value::Bool(enabled));
     map.insert(key("native_conversation_default"),serde_yaml::to_value(preference).map_err(|_|SetupError::Incompatible)?);
     // AgentDefault selection is not an explicit history change. Preserve

@@ -101,7 +101,7 @@ mod unix {
     // Narrow model-settings CAS. Only the existing selected profile's exact
     // config.yaml is eligible. Opaque revisions are never displayed or sent.
     const CONFIG_MAX: usize = 2 * 1024 * 1024;
-    #[derive(PartialEq, Eq)]
+    #[derive(PartialEq, Eq,serde::Serialize)]
     struct ExactFile {
         dev: u64, ino: u64, len: u64, mtime: i64, mtime_nsec: i64, ctime: i64, ctime_nsec: i64,
         digest: [u8;32],
@@ -113,6 +113,12 @@ mod unix {
     }
     impl ProfileConfigRevision{
         pub(crate) fn root_identity(&self)->(u64,u64){self.root}
+        pub(crate) fn profile_prompt_source_digest(&self)->Option<[u8;32]>{
+            use sha2::{Digest,Sha256};
+            let bytes=serde_json::to_vec(&(self.root,&self.file)).ok()?;
+            let mut hash=Sha256::new();hash.update(b"nero-profile-prompt-source-v1\0");
+            hash.update(bytes);Some(hash.finalize().into())
+        }
         pub(crate) fn matches_file_identity(&self,dev:u64,ino:u64)->bool{
             self.file.as_ref().is_some_and(|f|f.dev==dev&&f.ino==ino)
         }

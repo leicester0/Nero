@@ -173,6 +173,7 @@ fn summary(state: &HttpServerState) -> ProfileSummary {
         model_setup_available:crate::native_model_setup_web::available(state),
         model_restart_required:crate::native_model_setup_web::restart_required(state),
         model_picker:None,
+        restored_draft:None,
         reviewed_agent_available:false,
         reviewed_agent_view:None,
         default_agent_composer:None,
@@ -489,7 +490,8 @@ fn render_chat_page_artifact(
     if !show_settings&&review.is_none()&&data.memory_receipt.is_none()&&data.skill_receipt.is_none()&&data.skill_patch_receipt.is_none()&&data.reviewed_agent_view.is_none()
         &&(data.default_agent_composer.is_some()||composer.is_some()){
         data.model_picker=crate::native_model_setup_web::model_picker(state,&session_id,&snapshot,
-            data.default_agent_composer.as_ref().map(|display|display.ticket.as_str()));
+            data.default_agent_composer.as_ref().map(|display|display.ticket.as_str()),composer.as_ref().map(|display|display.ticket.as_str()));
+        data.restored_draft=crate::native_model_setup_web::draft_view(state,&session_id,&snapshot);
     }
     if let Some(crate::reviewed_agent_ui::AgentView::Ready{id,..}|crate::reviewed_agent_ui::AgentView::Saved{id,..})=&data.reviewed_agent_view{
         data.local_skill_candidates=crate::native_reviewed_agent_web::local_skill_projection(state,&session_id,id,&snapshot);
@@ -518,6 +520,9 @@ fn render_chat_page_artifact(
         Some(&tasks),
         artifact,
     );
+    if let Some(draft)=&data.restored_draft{
+        if !crate::native_model_setup_web::draft_current(state,&session_id,&snapshot,draft){return Err(StatusCode::CONFLICT);}
+    }
     if let Some(picker)=&data.model_picker{
         if !crate::native_model_setup_web::model_picker_current(state,&session_id,&snapshot,picker){return Err(StatusCode::CONFLICT);}
     }
@@ -850,8 +855,10 @@ async fn send_chat(
         ||state.native_approvals.review(&state.nero_home,&session_id).is_some(){
         return (StatusCode::CONFLICT,"Native conversation changed or another operation is active. No message sent.").into_response();
     }
+    let before=snapshot_http_session(&state.nero_home,&session_id).ok();
     match native_chat::submit(context, &session_id, &form).await {
         Ok(()) => {
+            if let Some(snapshot)=&before{crate::native_model_setup_web::retire_sent_draft(&state,&session_id,snapshot);}
             let href = snapshot_http_session(&state.nero_home, &session_id)
                 .ok()
                 .map(|snapshot| {

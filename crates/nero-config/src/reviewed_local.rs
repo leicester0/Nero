@@ -29,6 +29,7 @@ pub fn reviewed_local_destination(config: &GatewayConfig) -> Option<ReviewedLoca
         || !model
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b':' | b'/'))
+        || crate::reviewed_https::managed_https_namespace(name)
         || crate::retired_provider::retired_provider_name(name)
         || matches!(
             name.to_ascii_lowercase().as_str(),

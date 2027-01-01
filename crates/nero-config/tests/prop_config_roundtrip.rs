@@ -138,6 +138,7 @@ fn arb_gateway_config() -> impl Strategy<Value = GatewayConfig> {
                 native_utc_reply_pilot,
                 native_reviewed_agent,
                 native_reviewed_history,
+                native_reviewed_profile_context:None,
                 native_conversation_default,
                 native_reviewed_timing:None,
                 terminal: TerminalConfig::default(),

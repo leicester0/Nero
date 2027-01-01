@@ -154,7 +154,8 @@ pub fn build_provider(config: &GatewayConfig, model: &str) -> Arc<dyn LlmProvide
     // These managed local routes are admitted only by the reviewed native
     // host. A removed or historical alias must not become StubProvider or
     // fall back to a generic/default remote endpoint.
-    if nero_config::provider_model_setup::managed_local_namespace(provider_name){
+    if nero_config::provider_model_setup::managed_provider_namespace(provider_name)
+        || (!model.contains(':')&&nero_config::provider_model_setup::managed_provider_namespace(model)){
         return Arc::new(ManagedLocalOnlyProvider);
     }
     if nero_config::retired_provider::retired_provider_name(provider_name)
@@ -316,10 +317,10 @@ struct ManagedLocalOnlyProvider;
 #[async_trait::async_trait]
 impl LlmProvider for ManagedLocalOnlyProvider{
     async fn chat_completion(&self,_:&[nero_core::Message],_:&[nero_core::ToolSchema],_:Option<u32>,_:Option<f64>,_:Option<&str>,_:Option<&Value>)->Result<nero_core::LlmResponse,AgentError>{
-        Err(AgentError::Config("Managed local models require the reviewed native runtime.".into()))
+        Err(AgentError::Config("Managed models require the reviewed native runtime.".into()))
     }
     fn chat_completion_stream(&self,_:&[nero_core::Message],_:&[nero_core::ToolSchema],_:Option<u32>,_:Option<f64>,_:Option<&str>,_:Option<&Value>)->futures::stream::BoxStream<'static,Result<nero_core::StreamChunk,AgentError>>{
-        futures::stream::once(async{Err(AgentError::Config("Managed local models require the reviewed native runtime.".into()))}).boxed()
+        futures::stream::once(async{Err(AgentError::Config("Managed models require the reviewed native runtime.".into()))}).boxed()
     }
 }
 /// A retired integration fails explicitly before resolving credentials.
@@ -416,7 +417,7 @@ mod managed_local_namespace_tests{
         // Even an ambient/manual key+base cannot enable this generic path.
         config.llm_providers.insert("nero-managed-local-fixture".into(),nero_config::LlmProviderConfig{
             base_url:Some("http://127.0.0.1:9/v1".into()),api_key:Some("synthetic".into()),..Default::default()});
-        for route in ["nero-managed-local-fixture:model","nero-managed-local-removed:model","NERO-MANAGED-LOCAL-REMOVED:model"]{
+        for route in ["nero-managed-local-fixture:model","nero-managed-local-removed:model","NERO-MANAGED-LOCAL-REMOVED:model","nero-managed-https-removed:model","NERO-MANAGED-HTTPS-REMOVED:model","nero-managed-https-removed"]{
             let provider=build_provider(&config,route);
             assert!(matches!(provider.chat_completion(&[],&[],None,None,None,None).await,Err(AgentError::Config(_))));
             assert!(matches!(provider.chat_completion_stream(&[],&[],None,None,None,None).next().await,Some(Err(AgentError::Config(_)))));

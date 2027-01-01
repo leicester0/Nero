@@ -51,7 +51,10 @@ pub(crate) fn conversation_mode(state:&HttpServerState)->ConversationMode{
         None=>ConversationMode::LegacyChatOnly,
         _=>ConversationMode::ReviewRequired,
     };
-    if crate::native_model_setup_web::restart_required(state){return ConversationMode::ReviewRequired;}
+    if crate::native_model_setup_web::restart_required(state)
+        ||state.config.native_reviewed_profile_context.is_some()&&loaded!=ConversationMode::AgentDefault{
+        return ConversationMode::ReviewRequired;
+    }
     match conversation_mode_status(&state.nero_home){
         Some(current) if current==loaded=>current,
         None if loaded==ConversationMode::LegacyChatOnly&&std::fs::symlink_metadata(state.nero_home.join("config.yaml")).is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound)=>loaded,
@@ -275,6 +278,7 @@ async fn default_send(State(state):State<HttpServerState>,Path(session):Path<Str
     native_web::clear_panels(&state);
     let Ok(mut slot)=state.native_reviewed_agent.lock()else{return conflict();};
     if slot.as_mut().is_some_and(|agent|agent.conversation_default_composer_current(&session,&form.default_ticket,&snapshot)&&agent.submit_default_conversation(&session,&form.default_ticket,form.text)){
+        drop(slot);crate::native_model_setup_web::retire_sent_draft(&state,&session,&snapshot);
         Redirect::to(&href).into_response()
     }else{conflict()}
 }

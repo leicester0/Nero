@@ -688,6 +688,11 @@ impl NativeReviewedAgentHost {
     /// preference is not silently ignored; its default-submit path must be
     /// implemented separately before making it available.
     fn question_default_profile(&self)->Result<ProfileStamp,ChatFailure>{
+        // Held profile policy is not yet wired to main Send. Present or
+        // invalid metadata must never silently downgrade to old defaults.
+        if self.context.config.native_reviewed_profile_context.is_some()
+            ||nero_config::profile_context_policy::profile_context_policy_status(&self.context.home)
+                !=Some(nero_config::profile_context_policy::ProfileContextPolicyStatus::Absent){return Err(ChatFailure::conflict());}
         use nero_config::local_model_setup::{conversation_mode_status,history_mode_status,ConversationMode};
         let stamp=self.checked_timing_stamp()?;
         if self.context.config.native_conversation_default.as_ref().is_none_or(|c|c.choice!=nero_config::config::ConversationChoice::AgentDefault)
@@ -701,6 +706,11 @@ impl NativeReviewedAgentHost {
         Ok(stamp)
     }
     fn history_default_profile(&self)->Result<ProfileStamp,ChatFailure>{
+        // Held profile policy is not yet wired to main Send. Present or
+        // invalid metadata must never silently downgrade to old defaults.
+        if self.context.config.native_reviewed_profile_context.is_some()
+            ||nero_config::profile_context_policy::profile_context_policy_status(&self.context.home)
+                !=Some(nero_config::profile_context_policy::ProfileContextPolicyStatus::Absent){return Err(ChatFailure::conflict());}
         use nero_config::local_model_setup::{conversation_mode_status,history_mode_status,ConversationMode};
         let stamp=self.checked_timing_stamp()?;
         if self.context.config.native_conversation_default.as_ref().is_none_or(|c|c.choice!=nero_config::config::ConversationChoice::AgentDefault)
@@ -2476,6 +2486,48 @@ Review the supplied diff. Distinguish observed findings from unrun tests.";
     fn enable_default(home:&Path){
         use nero_config::local_model_setup::{review_conversation_default,save,ConversationChoice};
         save(home,review_conversation_default(home,ConversationChoice::AgentDefault).unwrap()).unwrap();
+    }
+    #[tokio::test]
+    async fn held_profile_policy_present_null_and_malformed_never_legacy_text_or_default_fallback(){
+        use nero_config::local_model_setup::{review_conversation_default,save,ConversationChoice,ConversationMode};
+        use crate::native_reviewed_agent_web::{conversation_mode,text_mode_allowed,default_composer};
+        for mode in 0..4{
+            let f=Fixture::new().await;let path=f.home.join("config.yaml");
+            let mut cfg=f.config.clone();cfg.home_dir=Some(f.home.to_string_lossy().into());cfg.native_reviewed_agent=mode!=0;
+            nero_config::private_file::write_private_file(&path,serde_yaml::to_string(&cfg).unwrap().as_bytes()).unwrap();
+            if mode>=2{
+                let choice=if mode==2{ConversationChoice::AgentDefault}else{ConversationChoice::ChatOnly};
+                save(&f.home,review_conversation_default(&f.home,choice).unwrap()).unwrap();
+            }
+            let raw=std::fs::read(&path).unwrap();
+            let loaded=serde_yaml::from_slice(&raw).unwrap();
+            let state=crate::HttpServerState::build_for_listener(loaded).await.unwrap();
+            let snap=snapshot_http_session(&f.home,"owned").unwrap();
+            assert_eq!(text_mode_allowed(&state),mode!=2);
+            assert_eq!(default_composer(&state,"owned",&snap).is_some(),mode==2);
+            drop(state);
+            for malformed in [serde_yaml::Value::Null,serde_yaml::Value::String("invalid".into())]{
+                let mut value:serde_yaml::Value=serde_yaml::from_slice(&raw).unwrap();
+                value.as_mapping_mut().unwrap().insert(serde_yaml::Value::String("native_reviewed_profile_context".into()),malformed);
+                nero_config::private_file::write_private_file(&path,serde_yaml::to_string(&value).unwrap().as_bytes()).unwrap();
+                let loaded=serde_yaml::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+                let state=crate::HttpServerState::build_for_listener(loaded).await.unwrap();
+                assert!(!text_mode_allowed(&state));assert!(default_composer(&state,"owned",&snap).is_none());
+                assert_eq!(conversation_mode(&state),if mode==2{ConversationMode::AgentDefault}else{ConversationMode::ReviewRequired});
+                assert_eq!(f.calls(),0);assert!(snapshot_http_session(&f.home,"owned").unwrap().messages.is_empty());assert!(snapshot_http_session(&f.home,"other").unwrap().messages.is_empty());
+                if mode==2{
+                    // Never silently revoke a retained policy via ChatOnly.
+                    assert!(review_conversation_default(&f.home,ConversationChoice::ChatOnly).is_err());
+                }
+            }
+            if mode==2{
+                use nero_config::profile_context_policy::{ProfileContextStorageReview,PolicySaveOutcome};
+                assert_eq!(ProfileContextStorageReview::clear(&f.home).unwrap().save(||true),PolicySaveOutcome::Saved);
+                save(&f.home,review_conversation_default(&f.home,ConversationChoice::ChatOnly).unwrap()).unwrap();
+                let state=crate::HttpServerState::build_for_listener(serde_yaml::from_slice(&std::fs::read(&path).unwrap()).unwrap()).await.unwrap();
+                assert_eq!(conversation_mode(&state),ConversationMode::ChatOnly);assert!(text_mode_allowed(&state));assert_eq!(f.calls(),0);
+            }
+        }
     }
     #[tokio::test(flavor="multi_thread",worker_threads=2)]
     async fn default_composer_metadata_only_then_one_explicit_question_only_agent_dispatch(){

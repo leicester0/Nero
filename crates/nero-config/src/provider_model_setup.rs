@@ -22,6 +22,10 @@ const TTL: Duration = Duration::from_secs(120);
 pub fn managed_local_namespace(id: &str) -> bool {
     id.to_ascii_lowercase().starts_with(PREFIX)
 }
+/// Both managed namespaces are fenced from legacy generic dispatch.
+pub fn managed_provider_namespace(id:&str)->bool{
+    managed_local_namespace(id.trim()) || crate::reviewed_https::managed_https_namespace(id)
+}
 fn valid_id(id: &str) -> bool {
     let Some(alias) = id.strip_prefix(PREFIX) else {
         return false;

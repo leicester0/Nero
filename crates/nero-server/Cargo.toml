@@ -45,3 +45,7 @@ http-body-util = "0.1"
 tracing-subscriber = { workspace = true }
 proptest = { workspace = true }
 tempfile = "3"
+
+# Held synthetic TLS fixture only; already transitive locked versions.
+rustls = { version = "=0.23.37", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-rustls = { version = "=0.26.4", default-features = false, features = ["ring", "tls12"] }

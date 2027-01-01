@@ -22,8 +22,10 @@ mod profile_lock;
 pub mod curated_memory;
 #[cfg(unix)]
 pub mod profile_prompt;
+pub mod profile_context_policy;
 pub mod retired_provider;
 pub mod reviewed_local;
+pub mod reviewed_https;
 pub mod platform;
 mod python_platform_env;
 mod python_yaml_compat;

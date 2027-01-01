@@ -1024,7 +1024,7 @@ impl AgentLoop {
     // stripped and silently sent to a different primary endpoint.
     fn ensure_managed_local_route_allowed(&self,route:Option<&TurnRuntimeRoute>,active_model:Option<&str>)->Result<(),AgentError>{
         if self.host_reviewed_read{return Ok(());}
-        let managed=|s:&str|nero_config::provider_model_setup::managed_local_namespace(s.trim());
+        let managed=|s:&str|nero_config::provider_model_setup::managed_provider_namespace(s.trim());
         let managed_model=|s:&str|managed(s.split_once(':').map_or(s,|(p,_)|p));
         let managed_opt=|v:Option<&str>|v.is_some_and(managed);
         let managed_model_opt=|v:Option<&str>|v.is_some_and(managed_model);
@@ -1036,7 +1036,7 @@ impl AgentLoop {
             ||managed_model_opt(active_model)
             ||route.is_some_and(|r|managed_model(&r.model)||managed_opt(r.provider.as_deref())
                 ||managed_model(&r.signature.model)||managed_opt(r.signature.provider.as_deref())){
-            return Err(AgentError::Config("Managed local models require the reviewed native runtime.".into()));
+            return Err(AgentError::Config("Managed models require the reviewed native runtime.".into()));
         }
         Ok(())
     }
@@ -1945,8 +1945,8 @@ impl AgentLoop {
         api_mode: Option<&ApiMode>,
         credential_pool: Option<&Arc<CredentialPool>>,
     ) -> Result<Arc<dyn LlmProvider>, AgentError> {
-        if nero_config::provider_model_setup::managed_local_namespace(provider){
-            return Err(AgentError::Config("Managed local models require the reviewed native runtime.".into()));
+        if nero_config::provider_model_setup::managed_provider_namespace(provider){
+            return Err(AgentError::Config("Managed models require the reviewed native runtime.".into()));
         }
         if nero_config::retired_provider::retired_provider_name(provider)
             || self
@@ -4547,7 +4547,7 @@ impl AgentLoop {
         explicit_api_key: Option<String>,
     ) -> Result<ResolvedCheapRuntime, ()> {
         if self.ensure_managed_local_route_allowed(None,cheap.model.as_deref()).is_err()
-            ||cheap.provider.as_deref().is_some_and(|p|nero_config::provider_model_setup::managed_local_namespace(p.trim())){return Err(());}
+            ||cheap.provider.as_deref().is_some_and(|p|nero_config::provider_model_setup::managed_provider_namespace(p.trim())){return Err(());}
         let provider_raw = cheap.provider.as_deref().map(str::trim).unwrap_or("");
         if provider_raw.is_empty() {
             return Err(());
@@ -5211,11 +5211,11 @@ mod tests {
                 self.0.fetch_add(1,Ordering::SeqCst);futures::stream::empty().boxed()
             }
         }
-        const ALIAS:&str="nero-managed-local-removed";
+        for alias in ["nero-managed-local-removed","nero-managed-https-removed"]{
         let counts=Arc::new(AtomicUsize::new(0));
-        let route=format!("{ALIAS}:synthetic-model");
+        let route=format!("{alias}:synthetic-model");
         let check=|result:Result<AgentResult,AgentError>|{
-            assert!(matches!(&result,Err(AgentError::Config(s)) if s=="Managed local models require the reviewed native runtime."));
+            assert!(matches!(&result,Err(AgentError::Config(s)) if s=="Managed models require the reviewed native runtime."));
             assert_eq!(counts.load(Ordering::SeqCst),0);
         };
         for kind in 0..6{
@@ -5223,11 +5223,11 @@ mod tests {
             config.model="openai:primary".into();
             match kind{
                 0=>config.model=route.clone(),
-                1=>config.provider=Some(ALIAS.into()),
+                1=>config.provider=Some(alias.into()),
                 2=>config.retry.fallback_model=Some(route.clone()),
                 3=>config.cost_guard_degrade_model=Some(route.clone()),
                 4|5=>{config.smart_model_routing.enabled=true;config.smart_model_routing.cheap_model=Some(CheapModelRouteConfig{
-                    provider:Some(if kind==4{ALIAS}else{"openai"}.into()),
+                    provider:Some(if kind==4{alias}else{"openai"}.into()),
                     model:Some(if kind==5{route.clone()}else{"cheap".into()}),
                     base_url:None,api_key_env:Some("SYNTHETIC_DO_NOT_READ".into())});},
                 _=>unreachable!(),
@@ -5243,10 +5243,11 @@ mod tests {
         let mut dynamic=agent.turn_route_cost_guard(route.clone());
         assert!(matches!(agent.call_llm_with_retry_inner(&ctx,&[],Some(&dynamic)).await,Err(AgentError::Config(_))));
         assert!(matches!(agent.collect_stream_llm_response(&ctx,&[],Some(&dynamic),&route,&|_|{}).await,Err(AgentError::Config(_))));
-        dynamic.model="openai:ordinary".into();dynamic.provider=Some(ALIAS.into());
+        dynamic.model="openai:ordinary".into();dynamic.provider=Some(alias.into());
         assert!(matches!(agent.call_llm_with_retry_inner(&ctx,&[],Some(&dynamic)).await,Err(AgentError::Config(_))));
         assert!(matches!(agent.collect_stream_llm_response(&ctx,&[],Some(&dynamic),"openai:ordinary",&|_|{}).await,Err(AgentError::Config(_))));
         assert_eq!(counts.load(Ordering::SeqCst),0);
+        }
     }
 
     #[cfg(unix)]

@@ -905,7 +905,7 @@ mod native_send {
         let(status,page)=body(&f.app,get(query)).await;assert_eq!(status,StatusCode::OK);
         let markup=page.split_once("</style></head>").unwrap().1;
         let actions=markup.split_once(r#"<div class="text-composer-actions">"#).unwrap().1.split_once("</div>").unwrap().0;
-        assert!(actions.starts_with(r#"<a class="composer-model-pill model-setup-link" href="/native/settings/model""#));
+        assert!(actions.starts_with(r#"<button type="submit" aria-label="Send text message">"#)&&actions.contains(r#"<a class="composer-model-pill model-setup-link" href="/native/settings/model""#));
         assert!(actions.contains("Configured model: local-fixture.")&&actions.contains(">local-fixture</span>"));
         assert!(actions.contains(r#"<button type="submit" aria-label="Send text message">"#));
         assert!(!actions.contains("<select")&&!actions.contains("name=\"model\"")&&!markup.contains("synthetic-not-a-secret"));
@@ -991,6 +991,10 @@ mod native_send {
         assert_eq!(nero_config::local_model_setup::history_mode_status(&f.state.nero_home),Some(true));
         (f,project)
     }
+    fn picker_token(page:&str)->String{
+        let action=page.split_once(r#"name="draft_action" value=""#).unwrap().1.split('"').next().unwrap();
+        let id=action.split_once('/').unwrap().0;assert!(uuid::Uuid::parse_str(id).is_ok());id.to_owned()
+    }
     #[tokio::test]
     async fn configured_model_picker_actual_review_save_restart_preserves_profile_and_draft_boundary(){
         let(f,_project)=configured_model_picker_fixture().await;
@@ -1001,19 +1005,23 @@ mod native_send {
         let markup=page.split_once("</style></head>").unwrap().1;
         assert!(markup.contains(r#"<details class="composer-model-menu">"#)&&markup.contains("Configured local models")&&markup.contains("aria-current=\"true\""));
         assert!(markup.contains(">fixture-model</span>")&&markup.contains("alternate:alternate-fixture")&&!markup.contains("keyed-hidden-model")&&!markup.contains("synthetic-private-picker-key"));
-        let form=markup.split_once(r#"<form id="configured-model-picker-form""#).unwrap().1.split_once("</form>").unwrap().0;
-        assert!(form.contains(r#"target="_blank""#)&&form.contains(r#"rel="noopener""#)&&!form.contains("name=\"text\"")&&!form.contains("default_ticket"));
-        assert!(markup.contains(r#"form="configured-model-picker-form" name="configured_route" value="alternate:alternate-fixture""#));
-        assert!(!markup.contains(r#"name="configured_route" value="custom:fixture-model""#));
-        assert!(markup.contains("This draft is not submitted")&&markup.contains("/agent/default-send")&&!markup.contains("/agent/prepare"));
-        let old=model_token(&page,"default_ticket");let picker=model_token(&page,"picker_ticket");
+        let form=markup.split_once(r#"<form class="chat-composer text-composer""#).unwrap().1.split_once("</form>").unwrap().0;
+        assert!(!form.contains("target=")&&!form.contains("formtarget=")&&form.contains("name=\"text\"")&&form.contains("default_ticket"));
+        assert!(!markup.contains(r#"target="_blank""#)&&!markup.contains("formtarget="));
+        assert!(form.contains(r#"formaction="/native/chat/native-one/model-picker/navigate" formmethod="post" formnovalidate name="draft_action""#));
+        assert!(form.contains("/route/alternate:alternate-fixture")&&!form.contains("/route/custom:fixture-model"));
+        assert!(form.contains("/model\" aria-describedby=\"native-model-draft-warning\">Review another local model")&&form.contains("/providers\" aria-describedby=\"native-model-draft-warning\">Manage providers"));
+        assert!(form.find("aria-label=\"Send message\"").unwrap()<form.find("name=\"draft_action\"").unwrap());
+        assert!(markup.contains("keeps unsent text locally for up to 30 minutes")&&markup.contains("copy it before saving or restarting")&&markup.contains("/agent/default-send")&&!markup.contains("/agent/prepare"));
+        let old=model_token(&page,"default_ticket");let picker=picker_token(&page);
         let path="/native/chat/native-one/model-picker/review";
         let args=[("picker_ticket",picker.as_str()),("configured_route","alternate:alternate-fixture")];
         assert_eq!(body(&f.app,post_model(path,Some("http://wrong.local"),&args)).await.0,StatusCode::FORBIDDEN);
         assert_eq!(body(&f.app,post_model("/native/chat/native-two/model-picker/review",ORIGIN,&args)).await.0,StatusCode::CONFLICT);
         let(status,review)=body(&f.app,post_model(path,ORIGIN,&args)).await;assert_eq!(status,StatusCode::OK,"{review}");
         assert!(review.contains("Review exact configured model change")&&review.contains("alternate:alternate-fixture")&&review.contains("clears the previous reviewed history preference")&&review.contains("separate review"));
-        assert!(!review.contains("synthetic-private-picker-key"));
+        assert!(!review.contains("synthetic-private-picker-key")&&!review.contains(r#"target="_blank""#));
+        assert!(review.contains(r#"href="/native/chat/native-one">Cancel and return to conversation"#)&&review.contains("original chat draft was not submitted or saved"));
         assert_eq!(f.model.count(),0);assert_eq!(rows(&f,"native-one"),rows_before);assert_eq!(std::fs::read(&config_path).unwrap(),before_raw);
         assert_eq!(body(&f.app,post_model(path,ORIGIN,&args)).await.0,StatusCode::CONFLICT);
         let token=model_token(&review,"model_save_token");
@@ -1034,11 +1042,101 @@ mod native_send {
         assert_eq!(rows(&f,"native-one"),rows_before);assert_eq!(f.model.count(),0);
     }
     #[tokio::test]
+    async fn configured_model_picker_same_window_cancel_retires_review_then_returns(){
+        let(f,_project)=configured_model_picker_fixture().await;
+        let config=f.state.nero_home.join("config.yaml");
+        let raw=std::fs::read(&config).unwrap();let before=rows(&f,"native-one");
+        let query="/native/chat/native-one";let path="/native/chat/native-one/model-picker/review";
+        let(status,page)=body(&f.app,get(query)).await;assert_eq!(status,StatusCode::OK);
+        let picker=picker_token(&page);
+        let(status,review)=body(&f.app,post_model(path,ORIGIN,&[("picker_ticket",&picker),("configured_route","alternate:alternate-fixture")])).await;
+        assert_eq!(status,StatusCode::OK);assert!(review.contains(r#"href="/native/chat/native-one">Cancel and return to conversation"#));
+        let save=model_token(&review,"model_save_token");
+        let(status,chat)=body(&f.app,get(query)).await;assert_eq!(status,StatusCode::OK);
+        assert!(chat.contains("/agent/default-send")&&!chat.contains(r#"target="_blank""#));
+        assert_ne!(picker_token(&chat),picker);
+        assert_eq!(body(&f.app,post_model("/native/settings/model/save",ORIGIN,&[("model_save_token",&save)])).await.0,StatusCode::CONFLICT);
+        assert_eq!(std::fs::read(&config).unwrap(),raw);assert_eq!(rows(&f,"native-one"),before);assert_eq!(f.model.count(),0);
+    }
+    #[tokio::test]
+    async fn configured_model_picker_draft_same_window_exact_return_and_discard(){
+        let(f,_project)=configured_model_picker_fixture().await;
+        let config=f.state.nero_home.join("config.yaml");let raw=std::fs::read(&config).unwrap();
+        let before=rows(&f,"native-one");let query="/native/chat/native-one";let path="/native/chat/native-one/model-picker/navigate";
+        let draft="\nSYNTHETIC_DRAFT_こんにちは </textarea><script>local fixture</script>\nlast line";
+        let escaped="\nSYNTHETIC_DRAFT_こんにちは &lt;/textarea&gt;&lt;script&gt;local fixture&lt;/script&gt;\nlast line";
+        for action in ["route/alternate:alternate-fixture","model","providers"]{
+            let(status,page)=body(&f.app,get(query)).await;assert_eq!(status,StatusCode::OK);
+            let old=model_token(&page,"default_ticket");let picker=picker_token(&page);let choice=format!("{picker}/{action}");
+            let args=[("default_ticket",old.as_str()),("draft_action",choice.as_str()),("text",draft)];
+            assert_eq!(body(&f.app,post_model(path,Some("http://wrong.invalid"),&args)).await.0,StatusCode::FORBIDDEN);
+            assert_eq!(body(&f.app,post_model("/native/chat/native-two/model-picker/navigate",ORIGIN,&args)).await.0,StatusCode::CONFLICT);
+            assert!(body(&f.app,post_model(path,ORIGIN,&[("default_ticket",&old),("ticket",&old),("draft_action",&choice),("text",draft)])).await.0.is_client_error());
+            let(status,review)=body(&f.app,post_model(path,ORIGIN,&args)).await;
+            assert!(!review.contains("SYNTHETIC_DRAFT_"));
+            let save=if action.starts_with("route/"){
+                assert_eq!(status,StatusCode::OK);assert!(review.contains("Unsent text is held only in this Nero process"));
+                Some(model_token(&review,"model_save_token"))
+            }else{
+                assert_eq!(status,StatusCode::SEE_OTHER);
+                let route=if action=="model"{"/native/settings/model"}else{"/native/settings/providers"};
+                let(status,settings)=body(&f.app,get(route)).await;assert_eq!(status,StatusCode::OK);assert!(!settings.contains("SYNTHETIC_DRAFT_"));None
+            };
+            assert_eq!(body(&f.app,post_model(path,ORIGIN,&args)).await.0,StatusCode::CONFLICT);
+            assert_eq!(body(&f.app,post_model("/native/chat/native-one/agent/default-send",ORIGIN,&[("default_ticket",&old),("text","Old draft token refused")])).await.0,StatusCode::CONFLICT);
+            let(status,other)=body(&f.app,get("/native/chat/native-two")).await;assert_eq!(status,StatusCode::OK);assert!(!other.contains("SYNTHETIC_DRAFT_"));
+            let(status,chat)=body(&f.app,get(query)).await;assert_eq!(status,StatusCode::OK);
+            let value=chat.split_once(r#"placeholder="Message Nero">"#).unwrap().1.split_once("</textarea>").unwrap().0;
+            assert_eq!(value,format!("\n{escaped}"));assert!(chat.contains("Restored unsent text")&&!chat.contains("<script>local fixture</script>"));
+            assert_ne!(model_token(&chat,"default_ticket"),old);
+            if let Some(token)=save{assert_eq!(body(&f.app,post_model("/native/settings/model/save",ORIGIN,&[("model_save_token",&token)])).await.0,StatusCode::CONFLICT);}
+            assert_eq!(rows(&f,"native-one"),before);assert_eq!(std::fs::read(&config).unwrap(),raw);assert_eq!(f.model.count(),0);
+        }
+        let(_,chat)=body(&f.app,get(query)).await;let discard=model_token(&chat,"draft_id");
+        assert_eq!(body(&f.app,post_model("/native/chat/native-two/model-picker/discard-draft",ORIGIN,&[("draft_id",&discard)])).await.0,StatusCode::CONFLICT);
+        assert_eq!(body(&f.app,post_model("/native/chat/native-one/model-picker/discard-draft",ORIGIN,&[("draft_id",&discard)])).await.0,StatusCode::SEE_OTHER);
+        let(_,chat)=body(&f.app,get(query)).await;assert!(!chat.contains("SYNTHETIC_DRAFT_")&&!chat.contains("Restored unsent text"));
+        assert_eq!(f.model.count(),0);assert_eq!(rows(&f,"native-one"),before);
+    }
+    #[tokio::test]
+    async fn configured_model_picker_draft_stale_revision_and_replacement_never_reveal(){
+        for change in 0..3{
+            let(f,_project)=configured_model_picker_fixture().await;let query="/native/chat/native-one";
+            let(_,page)=body(&f.app,get(query)).await;let old=model_token(&page,"default_ticket");let choice=format!("{}/model",picker_token(&page));
+            assert_eq!(body(&f.app,post_model("/native/chat/native-one/model-picker/navigate",ORIGIN,&[("default_ticket",&old),("draft_action",&choice),("text","SYNTHETIC_STALE_DRAFT")])).await.0,StatusCode::SEE_OTHER);
+            if change==0{rename_http_session(&f.state.nero_home,"native-one","Changed scope").unwrap();}
+            else if change==1{let path=f.state.nero_home.join("config.yaml");let raw=std::fs::read(&path).unwrap();nero_config::private_file::write_private_file(&path,&raw).unwrap();}
+            else{delete_http_session(&f.state.nero_home,"native-one").unwrap();nero_agent::session_scope::create_http_session(&f.state.nero_home,"native-one","Replacement",None).unwrap();}
+            let(status,chat)=body(&f.app,get(query)).await;
+            assert!(status==StatusCode::OK||status==StatusCode::CONFLICT);assert!(!chat.contains("SYNTHETIC_STALE_DRAFT"));
+            assert_eq!(f.model.count(),0);
+        }
+    }
+    #[tokio::test]
+    async fn configured_model_picker_draft_ordinary_ticket_retired_and_actual_send_clears(){
+        let(mut f,_project)=configured_model_picker_fixture().await;
+        select_default_web(&mut f,"chat_only").await;
+        let query="/native/chat/native-one";let path="/native/chat/native-one/model-picker/navigate";
+        let(_,page)=body(&f.app,get(query)).await;let old=model_token(&page,"ticket");
+        let action=format!("{}/model",picker_token(&page));let before=rows(&f,"native-one");
+        let args=[("ticket",old.as_str()),("draft_action",action.as_str()),("text","SYNTHETIC_ORDINARY_DRAFT")];
+        assert!(body(&f.app,post_model("/native/chat/native-one/send",ORIGIN,&args)).await.0.is_client_error());
+        // A malformed Send request never dispatches or consumes its ticket.
+        assert_eq!(f.model.count(),0);
+        assert_eq!(body(&f.app,post_model(path,ORIGIN,&args)).await.0,StatusCode::SEE_OTHER);
+        assert_eq!(body(&f.app,post_text("native-one",&old,ORIGIN,"Old ordinary ticket refused")).await.0,StatusCode::CONFLICT);
+        let(_,page)=body(&f.app,get(query)).await;assert!(page.contains("SYNTHETIC_ORDINARY_DRAFT"));
+        let fresh=model_token(&page,"ticket");assert_ne!(fresh,old);
+        assert_eq!(body(&f.app,post_text("native-one",&fresh,ORIGIN,"Actual explicitly sent replacement")).await.0,StatusCode::SEE_OTHER);
+        assert_eq!(f.model.count(),1);assert_eq!(rows(&f,"native-one").len(),before.len()+2);
+        let(_,page)=body(&f.app,get(query)).await;assert!(!page.contains("SYNTHETIC_ORDINARY_DRAFT")&&!page.contains("Restored unsent text"));
+    }
+    #[tokio::test]
     async fn configured_model_picker_stale_foreign_unlisted_and_changed_review_refuse(){
         for change in 0..6{
             let(f,_project)=configured_model_picker_fixture().await;
             let query="/native/chat/native-one";let path="/native/chat/native-one/model-picker/review";
-            let(_,page)=body(&f.app,get(query)).await;let picker=model_token(&page,"picker_ticket");
+            let(_,page)=body(&f.app,get(query)).await;let picker=picker_token(&page);
             let config_path=f.state.nero_home.join("config.yaml");let raw=std::fs::read(&config_path).unwrap();
             let fields=[("picker_ticket",picker.as_str()),("configured_route","alternate:alternate-fixture")];
             match change{
@@ -1047,7 +1145,7 @@ mod native_send {
                 2=>{
                     let(other,_project)=configured_model_picker_fixture().await;
                     let(_,other_page)=body(&other.app,get(query)).await;
-                    assert_ne!(model_token(&other_page,"picker_ticket"),picker);
+                    assert_ne!(picker_token(&other_page),picker);
                     assert_eq!(body(&other.app,post_model(path,ORIGIN,&fields)).await.0,StatusCode::CONFLICT);
                     assert_eq!(other.model.count(),0);continue;
                 },

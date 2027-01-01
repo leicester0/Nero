@@ -72,6 +72,10 @@ pub struct GatewayConfig {
     /// exact local route. Never grants a model request or tools by itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native_reviewed_history: Option<ReviewedHistoryPreference>,
+    /// Held exact owner-reviewed normal profile context preference. The
+    /// presence is checked against raw private YAML, not Option alone.
+    #[serde(default,skip_serializing_if="Option::is_none",deserialize_with="crate::profile_context_policy::deserialize_preference")]
+    pub native_reviewed_profile_context:Option<crate::profile_context_policy::ReviewedProfileContextPreference>,
     /// Explicit conversation default for the selected private profile and
     /// reviewed local route. Absent on older profiles; never an implicit
     /// migration from on-demand Agent capability or a tool permission.
@@ -204,6 +208,7 @@ impl Default for GatewayConfig {
             native_utc_reply_pilot: false,
             native_reviewed_agent: false,
             native_reviewed_history: None,
+            native_reviewed_profile_context:None,
             native_conversation_default: None,
             native_reviewed_timing:None,
             terminal: TerminalConfig::default(),

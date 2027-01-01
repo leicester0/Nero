@@ -44,7 +44,7 @@ mod scoped_tools;
 #[cfg(unix)]
 mod profile_context;
 #[cfg(unix)]
-pub use profile_context::{ProfileContextReview,ApprovedProfileContext};
+pub use profile_context::{ProfileContextReview,ApprovedProfileContext,ProfileContextPolicyReview,ProfilePolicySaveOutcome};
 #[cfg(unix)]
 mod worker_proposal;
 #[cfg(unix)]
@@ -267,6 +267,11 @@ pub struct ReviewedProfileContextCompletion(Arc<ApprovedContext>);
 #[cfg(unix)]
 impl ReviewedProfileContextCompletion{
     pub fn still_current(&self)->bool{self.0.current()}
+    /// Held final non-DB proof only; native host must separately own exact
+    /// SQLite claim and old revision and check persisted policy when enabled.
+    pub fn sources_current(&self)->bool{
+        match self.0.as_ref(){ApprovedContext::Profile(context)=>context.sources_current(),_=>false}
+    }
 }
 
 /// Opaque one-use worker adapter. The caller supplies only a trusted

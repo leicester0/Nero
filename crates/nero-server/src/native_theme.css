@@ -582,3 +582,10 @@ a.composer-model-pill:hover{background:var(--composer-model-hover);color:var(--c
 .composer-model-options button:focus-visible,.configured-model-settings:focus-visible{outline:2px solid var(--accent);outline-offset:-2px}
 .configured-model-settings{display:block;color:inherit;font-size:12px;padding:8px;border-radius:8px;text-decoration:none}
 .chat-view .composer-model-options button span{position:static;width:auto;height:auto;overflow:hidden;clip-path:none}
+
+/* DOM Send comes first for default submission; preserve visible model then
+   Send order. Explicit settings submitters override only their own action. */
+.text-composer-actions>button{order:2}
+.text-composer-actions>.composer-model-menu,.text-composer-actions>.composer-model-pill{order:1}
+.chat-view .composer-model-options button.configured-model-settings{width:100%;height:auto;display:block;text-align:left;padding:8px;border:0;border-radius:8px;background:transparent;color:inherit;margin:0}
+.chat-view .composer-model-options button.configured-model-settings:hover{background:var(--composer-model-hover)}

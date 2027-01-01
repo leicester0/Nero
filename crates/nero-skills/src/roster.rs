@@ -120,6 +120,15 @@ impl ProfileSkillIndex{
         Ok(Self{home:home.to_owned(),policy:policy.clone(),snapshot,ids})
     }
     pub fn ids(&self)->&[String]{&self.ids}
+    /// Host-private exact stat-only namespace proof; never an execution
+    /// authorization or client-provided input. Policy semantics are bound
+    /// independently by the selected profile policy store.
+    pub fn policy_source_digest(&self)->Option<[u8;32]>{
+        use sha2::{Digest,Sha256};
+        let bytes=serde_json::to_vec(&self.snapshot).ok()?;
+        let mut hash=Sha256::new();hash.update(b"nero-profile-skill-index-v1\0");hash.update(bytes);
+        Some(hash.finalize().into())
+    }
     pub fn still_current(&self,home:&Path,policy:&SkillsSettings)->bool{
         home==self.home&&policy==&self.policy&&policy.policy_available
             &&unix::scan_profile_index(home,policy).is_ok_and(|actual|actual==self.snapshot)
@@ -176,7 +185,7 @@ mod unix {
             changed: (s.st_ctime as i64, s.st_ctime_nsec as i64),
         }
     }
-    #[derive(PartialEq, Eq)]
+    #[derive(PartialEq, Eq,serde::Serialize)]
     pub(super) struct Snapshot {
         profile: Stamp,
         dirs: Vec<(String, Stamp)>,

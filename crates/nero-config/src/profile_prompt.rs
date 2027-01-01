@@ -95,6 +95,18 @@ impl ProfilePromptFiles{
     }
     pub fn still_current(&self)->bool{Self::capture(&self.home).is_ok_and(|x|&x==self)}
     pub fn config_hash(&self)->[u8;32]{self.config_hash}
+    /// Trusted host-only source proof. Excludes the config file's own
+    /// physical revision so reviewed policy publication does not stale itself.
+    /// Fixed source revisions include content digest and exact absence.
+    pub fn policy_source_digest(&self)->Option<[u8;32]>{
+        let optional=|value:&Option<Text>|->Option<Option<[u8;32]>>{
+            match value{Some(t)=>Some(Some(t.revision.profile_prompt_source_digest()?)),None=>Some(None)}
+        };
+        let bytes=serde_json::to_vec(&(self.soul.revision.profile_prompt_source_digest()?,
+            &self.personality_name,optional(&self.personality)?,optional(&self.memory)?,optional(&self.user)?)).ok()?;
+        let mut hash=Sha256::new();hash.update(b"nero-profile-prompt-files-v1\0");hash.update(bytes);
+        Some(hash.finalize().into())
+    }
     pub fn soul(&self)->Option<&str>{self.soul.body.as_deref()}
     pub fn personality_name(&self)->Option<&str>{self.personality_name.as_deref()}
     pub fn personality(&self)->Option<&str>{self.personality.as_ref().and_then(|p|p.body.as_deref())}

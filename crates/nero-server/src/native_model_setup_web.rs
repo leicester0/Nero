@@ -24,7 +24,8 @@ use std::time::{Duration,Instant};
 mod providers;
 
 const TTL:Duration=Duration::from_secs(120);
-#[derive(PartialEq,Eq)]
+const DRAFT_TTL:Duration=Duration::from_secs(30*60);
+#[derive(Clone,PartialEq,Eq)]
 struct Scope {
     profile:ProfileStamp,
     db:SessionDbIdentity,
@@ -50,6 +51,7 @@ struct Pending {
     phase:Phase,
     selected:Option<SelectedChat>,
 }
+#[derive(Clone)]
 struct SelectedChat{session:String,revision:[u8;32]}
 impl SelectedChat{
     fn current(&self,state:&HttpServerState,identity:&SessionDbIdentity)->bool{
@@ -57,17 +59,35 @@ impl SelectedChat{
     }
 }
 struct Picker{
-    id:String,scope:Scope,selected:SelectedChat,agent_ticket:Option<String>,selection:ConfiguredModelSelection,
+    id:String,scope:Scope,selected:SelectedChat,agent_ticket:Option<String>,ordinary_ticket:Option<String>,selection:ConfiguredModelSelection,
 }
 #[derive(Clone)]
 pub(crate) struct ModelPickerView{
     pub ticket:String,pub entries:Vec<ConfiguredModelCandidate>,
+}
+/// Non-persistent, bounded, owner-local unsent text. Never a model prompt,
+/// settings field, session message, credential or standalone API.
+struct Draft{
+    id:String,expires:Instant,scope:Scope,selected:SelectedChat,text:String,
+}
+#[derive(Clone)]
+pub(crate) struct DraftView{pub id:String,pub text:String}
+impl Draft{
+    fn origin_current(&self,state:&HttpServerState)->bool{
+        self.expires>Instant::now()&&self.selected.current(state,&self.scope.db)
+            &&Scope::current(state).is_some_and(|scope|scope==self.scope)
+    }
+    fn matches(&self,state:&HttpServerState,session:&str,snapshot:&HttpSessionSnapshot)->bool{
+        self.selected.session==session&&self.selected.revision==snapshot.revision
+            &&self.scope.db==snapshot.identity&&self.origin_current(state)
+    }
 }
 #[derive(Default)]
 pub(crate) struct Flow{
     selected_db:Option<SessionDbIdentity>,
     pending:Option<Pending>,
     picker:Option<Picker>,
+    draft:Option<Draft>,
 }
 impl Flow{
     pub(crate) fn for_listener(home:&std::path::Path)->Self{
@@ -100,6 +120,8 @@ pub(crate) fn router()->Router<HttpServerState>{
         .route("/native/settings/model",get(page))
         .route("/native/settings/model/review",post(review))
         .route("/native/chat/{session}/model-picker/review",post(review_picker))
+        .route("/native/chat/{session}/model-picker/navigate",post(navigate_draft))
+        .route("/native/chat/{session}/model-picker/discard-draft",post(discard_draft))
         .route("/native/settings/model/agent-review",post(review_agent))
         .route("/native/settings/model/conversation-review",post(review_conversation))
         .route("/native/settings/model/history-review",post(review_history))
@@ -136,8 +158,8 @@ fn picker_admitted(state:&HttpServerState,session:&str,snapshot:&HttpSessionSnap
         None=>crate::native_reviewed_agent_web::text_mode_allowed(state)&&crate::native_reviewed_agent_web::ordinary_allowed(state),
     }
 }
-pub(crate) fn model_picker(state:&HttpServerState,session:&str,snapshot:&HttpSessionSnapshot,agent_ticket:Option<&str>)->Option<ModelPickerView>{
-    if !picker_admitted(state,session,snapshot,agent_ticket){return None;}
+pub(crate) fn model_picker(state:&HttpServerState,session:&str,snapshot:&HttpSessionSnapshot,agent_ticket:Option<&str>,ordinary_ticket:Option<&str>)->Option<ModelPickerView>{
+    if agent_ticket.is_some()==ordinary_ticket.is_some()||!picker_admitted(state,session,snapshot,agent_ticket){return None;}
     let scope=Scope::current(state)?;
     if scope.db!=snapshot.identity{return None;}
     let selected=SelectedChat{session:session.into(),revision:snapshot.revision};
@@ -151,7 +173,7 @@ pub(crate) fn model_picker(state:&HttpServerState,session:&str,snapshot:&HttpSes
     if flow.selected_db.as_ref()!=Some(&scope.db)||flow.pending.is_some()
         ||!selected.current(state,&scope.db)||!selection.still_current(&state.nero_home)
         ||Scope::current(state).is_none_or(|s|s!=scope){return None;}
-    flow.picker=Some(Picker{id:id.clone(),scope,selected,agent_ticket:agent_ticket.map(str::to_owned),selection});
+    flow.picker=Some(Picker{id:id.clone(),scope,selected,agent_ticket:agent_ticket.map(str::to_owned),ordinary_ticket:ordinary_ticket.map(str::to_owned),selection});
     Some(ModelPickerView{ticket:id,entries})
 }
 pub(crate) fn model_picker_current(state:&HttpServerState,session:&str,snapshot:&HttpSessionSnapshot,view:&ModelPickerView)->bool{
@@ -171,31 +193,96 @@ pub(crate) fn model_picker_current(state:&HttpServerState,session:&str,snapshot:
 #[serde(deny_unknown_fields)]
 struct PickerForm{picker_ticket:String,configured_route:String}
 async fn review_picker(State(state):State<HttpServerState>,Path(session):Path<String>,Form(form):Form<PickerForm>)->Response{
-    if !available(&state)||!token_ok(&form.picker_ticket){return conflict();}
+    review_picker_impl(state,session,form.picker_ticket,Navigation::Route(form.configured_route),None)
+}
+enum Navigation{Route(String),ModelSettings,Providers}
+struct DraftCapture{agent:Option<String>,ordinary:Option<String>,text:String}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DraftForm{
+    draft_action:String,default_ticket:Option<String>,ticket:Option<String>,text:String,
+    tabs:Option<String>,active:Option<i64>,
+}
+async fn navigate_draft(State(state):State<HttpServerState>,Path(session):Path<String>,Form(form):Form<DraftForm>)->Response{
+    if form.default_ticket.is_some()==form.ticket.is_some()||form.text.len()>crate::native_chat::MAX_PROMPT_BYTES
+        ||form.text.chars().any(|c|c.is_control()&&!matches!(c,'\n'|'\r'|'\t')){
+        return (StatusCode::BAD_REQUEST,"Unsent draft or action was not accepted. No message was sent.").into_response();
+    }
+    // Preview IDs cannot determine the selected model or form authority.
+    if native_web::reviewed_agent_href(&state,&session,form.tabs,form.active).is_err(){return conflict();}
+    let Some((id,action))=form.draft_action.split_once('/')else{return conflict();};
+    let navigation=match action{
+        "model"=>Navigation::ModelSettings,
+        "providers"=>Navigation::Providers,
+        other if other.starts_with("route/")=>Navigation::Route(other[6..].to_owned()),
+        _=>return conflict(),
+    };
+    review_picker_impl(state,session,id.to_owned(),navigation,Some(DraftCapture{
+        agent:form.default_ticket,ordinary:form.ticket,text:form.text,
+    }))
+}
+fn review_picker_impl(state:HttpServerState,session:String,picker_ticket:String,navigation:Navigation,draft:Option<DraftCapture>)->Response{
+    if !available(&state)||!token_ok(&picker_ticket){return conflict();}
     let _admission=match crate::native_mode_admission::lock(&state){Ok(g)=>g,Err(response)=>return response};
     let Ok(snapshot)=snapshot_http_session(&state.nero_home,&session)else{return conflict();};
     let agent_ticket={
         let Ok(flow)=state.native_model_setup.lock()else{return conflict();};
-        let Some(p)=flow.picker.as_ref().filter(|p|p.id==form.picker_ticket&&p.selected.session==session&&p.selected.revision==snapshot.revision&&p.scope.db==snapshot.identity)else{return conflict();};
+        let Some(p)=flow.picker.as_ref().filter(|p|p.id==picker_ticket&&p.selected.session==session&&p.selected.revision==snapshot.revision&&p.scope.db==snapshot.identity)else{return conflict();};
         p.agent_ticket.clone()
     };
     if !picker_admitted(&state,&session,&snapshot,agent_ticket.as_deref()){return conflict();}
     let pending={
         let Ok(mut flow)=state.native_model_setup.lock()else{return conflict();};
-        if flow.pending.is_some()||!flow.picker.as_ref().is_some_and(|p|p.id==form.picker_ticket&&p.selected.session==session&&p.selected.current(&state,&p.scope.db)
-            &&flow.selected_db.as_ref()==Some(&p.scope.db)&&Scope::current(&state).is_some_and(|s|s==p.scope)){return conflict();}
+        if flow.pending.is_some()||!flow.picker.as_ref().is_some_and(|p|p.id==picker_ticket&&p.selected.session==session&&p.selected.current(&state,&p.scope.db)
+            &&flow.selected_db.as_ref()==Some(&p.scope.db)&&Scope::current(&state).is_some_and(|s|s==p.scope)
+            &&draft.as_ref().is_none_or(|d|d.agent==p.agent_ticket&&d.ordinary==p.ordinary_ticket)){return conflict();}
+        // A different selected conversation may not displace another exact
+        // owner's retained draft. Expired drafts are retired, not displayed.
+        if flow.draft.as_ref().is_some_and(|d|!d.origin_current(&state)){flow.draft=None;}
+        if draft.is_some()&&flow.draft.as_ref().is_some_and(|d|!d.matches(&state,&session,&snapshot)){
+            return (StatusCode::CONFLICT,"Another conversation has retained unsent text. Return to that conversation or wait for local expiry; no message was sent.").into_response();
+        }
         let Some(p)=flow.picker.take()else{return conflict();};
         p
     };
     let selection_expiry=pending.selection.expires();
-    let reviewed=match local_model_setup::review_configured_route(&state.nero_home,pending.selection,&form.configured_route){Ok(r)=>r,Err(err)=>return error(err)};
+    let reviewed=match &navigation{
+        Navigation::Route(route)=>match local_model_setup::review_configured_route(&state.nero_home,pending.selection,route){Ok(r)=>Some(r),Err(err)=>return error(err)},
+        Navigation::ModelSettings|Navigation::Providers=>{
+            if draft.is_none()||!pending.selection.still_current(&state.nero_home){return conflict();}
+            None
+        }
+    };
     if !picker_admitted(&state,&session,&snapshot,agent_ticket.as_deref())||!pending.selected.current(&state,&pending.scope.db){return conflict();}
     let _review=match crate::native_mode_admission::reserve_non_skill_while_locked(&state,&_admission){Ok(lease)=>lease,Err(response)=>return response};
+    if let Some(capture)=&draft{
+        if let Some(ticket)=&capture.ordinary{
+            let Ok(context)=state.native_text.as_ref()else{return conflict();};
+            if !crate::native_chat::retire_draft_ticket(context,&session,ticket,&snapshot){return conflict();}
+        }
+    }
     // Retire only the now-verified idle selected composer, never an active
-    // worker. Opening Settings in a new tab leaves the textarea DOM alone.
+    // worker. This is now same-window navigation; clear earlier independent
+    // view tokens before issuing the new exact model review. The picker has
+    // already been consumed, and no pending save is registered yet.
     crate::native_reviewed_agent_web::leave_view(&state);
+    crate::native_utc_web::leave_view(&state);
+    native_web::clear_panels(&state);
+    let draft_captured=draft.as_ref().is_some_and(|d|!d.text.is_empty());
+    if let Some(capture)=draft{
+        let Ok(mut flow)=state.native_model_setup.lock()else{return conflict();};
+        if flow.pending.is_some()||flow.picker.is_some()||selection_expiry<=Instant::now()
+            ||!pending.selected.current(&state,&pending.scope.db)
+            ||Scope::current(&state).is_none_or(|s|s!=pending.scope)
+            ||flow.draft.as_ref().is_some_and(|d|!d.matches(&state,&session,&snapshot)){return conflict();}
+        flow.draft=if capture.text.is_empty(){None}else{Some(Draft{id:uuid::Uuid::new_v4().to_string(),
+            expires:Instant::now()+DRAFT_TTL,scope:pending.scope.clone(),selected:pending.selected.clone(),text:capture.text})};
+    }
+    let Some(reviewed)=reviewed else{
+        return axum::response::Redirect::to(match navigation{Navigation::ModelSettings=>"/native/settings/model",Navigation::Providers=>"/native/settings/providers",Navigation::Route(_)=>return conflict()}).into_response();
+    };
     let id=uuid::Uuid::new_v4().to_string();
-    let content=format!(r#"<section class="card model-setup-card"><h2>Review exact configured model change</h2><dl><dt>Model</dt><dd>{}</dd><dt>Default route</dt><dd>{}</dd><dt>Endpoint</dt><dd>{}</dd></dl><p>This selects an already configured local model; no connection or model request has occurred. The local service may relay requests. Save clears the previous reviewed history preference; any existing explicit conversation default needs separate review for the changed route. Other configured providers and unrelated values are preserved. Restart the local Nero server before using the saved selection. The original chat draft was not submitted; keep that tab open to retain it locally, and copy it before refreshing or restarting. Refreshing or reopening is not guaranteed to retain the draft.</p><form method="post" action="/native/settings/model/save"><input type="hidden" name="model_save_token" value="{}"><button type="submit">Save reviewed configured model</button></form><p><a href="/native/settings/model">Cancel or configure another model</a></p></section>"#,escape(reviewed.model()),escape(&reviewed.route()),escape(&reviewed.endpoint()),escape(&id));
+    let content=format!(r#"<section class="card model-setup-card"><h2>Review exact configured model change</h2><dl><dt>Model</dt><dd>{}</dd><dt>Default route</dt><dd>{}</dd><dt>Endpoint</dt><dd>{}</dd></dl><p>This selects an already configured local model; no connection or model request has occurred. The local service may relay requests. Save clears the previous reviewed history preference; any existing explicit conversation default needs separate review for the changed route. Other configured providers and unrelated values are preserved. Restart the local Nero server before using the saved selection. {}</p><form method="post" action="/native/settings/model/save"><input type="hidden" name="model_save_token" value="{}"><button type="submit">Save reviewed configured model</button></form><p><a href="/native/chat/{}">Cancel and return to conversation</a> · <a href="/native/settings/model">Configure another model</a></p></section>"#,escape(reviewed.model()),escape(&reviewed.route()),escape(&reviewed.endpoint()),if draft_captured{"Unsent text is held only in this Nero process for this exact conversation. Cancel restores it while the original conversation and settings remain unchanged. Saving settings or restarting may discard it. No draft was sent to a model."}else{"The original chat draft was not submitted or saved. Returning to the conversation may not recover unsent text."},escape(&id),escape(&session));
     let expires=selection_expiry.min(reviewed.expires());
     let Ok(mut flow)=state.native_model_setup.lock()else{return conflict();};
     if flow.pending.is_some()||flow.picker.is_some()||expires<=Instant::now()||!pending.selected.current(&state,&pending.scope.db)
@@ -217,6 +304,38 @@ async fn review_picker(State(state):State<HttpServerState>,Path(session):Path<St
         return conflict();
     }
     response
+}
+/// Projection only into an editable matching chat, never Settings or a
+/// different/replaced session. Check again after rendering exact HTML.
+pub(crate) fn draft_view(state:&HttpServerState,session:&str,snapshot:&HttpSessionSnapshot)->Option<DraftView>{
+    let mut flow=state.native_model_setup.lock().ok()?;
+    if flow.draft.as_ref().is_some_and(|d|!d.origin_current(state)){flow.draft=None;}
+    let d=flow.draft.as_ref().filter(|d|d.matches(state,session,snapshot))?;
+    Some(DraftView{id:d.id.clone(),text:d.text.clone()})
+}
+pub(crate) fn draft_current(state:&HttpServerState,session:&str,snapshot:&HttpSessionSnapshot,view:&DraftView)->bool{
+    state.native_model_setup.lock().is_ok_and(|flow|flow.draft.as_ref().is_some_and(|d|
+        d.id==view.id&&d.text==view.text&&d.matches(state,session,snapshot)))
+}
+/// Explicit successful turn submission invalidates any matching prior draft.
+pub(crate) fn retire_sent_draft(state:&HttpServerState,session:&str,snapshot:&HttpSessionSnapshot){
+    if let Ok(mut flow)=state.native_model_setup.lock(){
+        if flow.draft.as_ref().is_some_and(|d|d.selected.session==session&&d.selected.revision==snapshot.revision&&d.scope.db==snapshot.identity){
+            flow.draft=None;
+        }
+    }
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DiscardDraftForm{draft_id:String}
+async fn discard_draft(State(state):State<HttpServerState>,Path(session):Path<String>,Form(form):Form<DiscardDraftForm>)->Response{
+    if !token_ok(&form.draft_id)||!crate::native_workspace::valid_session_id(&session){return conflict();}
+    let _admission=match crate::native_mode_admission::lock(&state){Ok(g)=>g,Err(response)=>return response};
+    let Ok(snapshot)=snapshot_http_session(&state.nero_home,&session)else{return conflict();};
+    let Ok(mut flow)=state.native_model_setup.lock()else{return conflict();};
+    if !flow.draft.as_ref().is_some_and(|d|d.id==form.draft_id&&d.matches(&state,&session,&snapshot)){return conflict();}
+    flow.draft=None;drop(flow);
+    axum::response::Redirect::to(&format!("/native/chat/{}",session)).into_response()
 }
 async fn page(State(state):State<HttpServerState>)->Response{
     if !available(&state){return absent();}

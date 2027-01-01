@@ -37,6 +37,7 @@ use crate::native_workspace::{ChatComposer, ResponseMode};
 // Host-only held primitive. Not wired to either native text UI.
 pub(crate) mod reviewed_turn;
 pub mod reviewed_agent;
+mod held_https;
 
 #[derive(Clone, Copy)]
 pub struct ChatFailure {
@@ -397,6 +398,7 @@ fn provider(config: &GatewayConfig) -> Option<TextProvider<'_>> {
         || model.is_empty()
         || model.len() > 200
         || model.chars().any(|c| c.is_whitespace() || c.is_control())
+        || nero_config::reviewed_https::managed_https_namespace(name)
         || nero_config::retired_provider::retired_provider_name(name)
         || matches!(
             name.to_ascii_lowercase().as_str(),
@@ -566,6 +568,14 @@ fn take_ticket(context: &NativeTextContext, id: &str, token: &str) -> Result<Tic
     book.remove(token).ok_or_else(ChatFailure::conflict)
 }
 
+/// Consume only a genuine current ordinary composer ticket when the owner
+/// explicitly leaves for model settings. No claim/provider call or draft read.
+pub(crate) fn retire_draft_ticket(context:&NativeTextContext,id:&str,token:&str,expected:&HttpSessionSnapshot)->bool{
+    if context.stamp().is_err(){return false;}
+    take_ticket(context,id,token).ok().is_some_and(|ticket|verify_snapshot(&ticket).is_ok_and(|snapshot|
+        snapshot.identity==expected.identity&&snapshot.revision==expected.revision))
+}
+
 /// SQLite cross-process single-turn claim. Created only on explicit POST.
 /// Never hold a SQLite write lock across inference. CAS append rechecks the
 /// exact initial revision; unrelated writes are not lost or overwritten.
@@ -640,6 +650,7 @@ impl Drop for Claim {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SendForm {
     pub ticket: String,
     pub text: String,

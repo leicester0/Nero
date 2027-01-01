@@ -15,14 +15,20 @@ struct Selected{
     prompt:String,history:Vec<Message>,expires:Instant,
 }
 impl Selected{
-    fn current(&self)->bool{
-        self.expires>Instant::now()&&self.scope.current()
+    fn sources_current(&self)->bool{
+        self.expires>Instant::now()
             &&selected_profile(&self.scope.home).is_ok_and(|p|{
                 p.hash==self.files.config_hash()&&p.route==self.route&&p.model==self.model
                     &&p.destination==self.destination&&p.config.approval==self.approval&&self.files.still_current()
                     &&self.index.still_current(&self.scope.home,&p.config.skills)
             })
-            &&self.files.still_current()&&self.scope.current()&&self.expires>Instant::now()
+            &&self.files.still_current()&&self.expires>Instant::now()
+    }
+    fn current(&self)->bool{self.scope.current()&&self.sources_current()&&self.scope.current()}
+    fn policy_current(&self)->bool{
+        self.sources_current()&&source_binding(&self.files,&self.index,&self.prompt).is_some_and(|proof|
+            nero_config::profile_context_policy::profile_context_policy_matches(&self.scope.home,self.files.config_hash(),proof))
+            &&self.sources_current()
     }
 }
 fn assemble(files:&ProfilePromptFiles,index:&ProfileSkillIndex)->Result<String,AgentError>{
@@ -46,6 +52,90 @@ fn assemble(files:&ProfilePromptFiles,index:&ProfileSkillIndex)->Result<String,A
     if prompt.len()>32*1024{return Err(refused());}
     Ok(prompt)
 }
+// Exact rendered bytes bind built-in wording/ordering and every viewed
+// literal. Fixed source and stat-only namespace proofs also detect physical
+// replacement and optional absence even when displayed text is unchanged.
+fn source_binding(files:&ProfilePromptFiles,index:&ProfileSkillIndex,prompt:&str)->Option<[u8;32]>{
+    use sha2::{Digest,Sha256};
+    let mut hash=Sha256::new();hash.update(b"nero-reviewed-profile-context-v1\0");
+    hash.update(files.policy_source_digest()?);hash.update(index.policy_source_digest()?);
+    hash.update((prompt.len() as u64).to_be_bytes());hash.update(prompt.as_bytes());
+    Some(hash.finalize().into())
+}
+struct PolicyEvidence{
+    home:PathBuf,files:ProfilePromptFiles,index:ProfileSkillIndex,prompt:String,
+}
+impl PolicyEvidence{
+    fn capture(home:PathBuf)->Result<Self,AgentError>{
+        let profile=selected_profile(&home)?;
+        let files=ProfilePromptFiles::capture(&home).map_err(|_|refused())?;
+        if profile.hash!=files.config_hash(){return Err(refused());}
+        let index=ProfileSkillIndex::capture(&home,&profile.config.skills).map_err(|_|refused())?;
+        let prompt=assemble(&files,&index)?;
+        let result=Self{home,files,index,prompt};
+        if !result.current(){return Err(refused());}
+        Ok(result)
+    }
+    fn current(&self)->bool{
+        self.files.still_current()&&selected_profile(&self.home).is_ok_and(|p|
+            p.hash==self.files.config_hash()&&self.index.still_current(&self.home,&p.config.skills))
+            &&self.files.still_current()
+    }
+    fn binding(&self)->Option<[u8;32]>{source_binding(&self.files,&self.index,&self.prompt)}
+}
+#[derive(Clone,Copy,PartialEq,Eq,Debug)]
+pub enum ProfilePolicySaveOutcome{SavedCurrent,SavedNeedsReview,Refused,PublicationUncertain}
+/// Held explicit questionless owner-local policy review. No DB mutation,
+/// provider call, runtime grant, config change or automatic activation in
+/// prepare. Persist only exact private evidence after separate owner decision.
+pub struct ProfileContextPolicyReview{
+    home:PathBuf,
+    storage:nero_config::profile_context_policy::ProfileContextStorageReview,
+    evidence:Option<PolicyEvidence>,
+}
+impl ProfileContextPolicyReview{
+    pub fn prepare_enable(home:PathBuf)->Result<Self,AgentError>{
+        let evidence=PolicyEvidence::capture(home.clone())?;
+        let binding=evidence.binding().ok_or_else(refused)?;
+        let storage=nero_config::profile_context_policy::ProfileContextStorageReview::enable(&home,evidence.files.config_hash(),binding)
+            .map_err(|_|refused())?;
+        let review=Self{home,storage,evidence:Some(evidence)};
+        if !review.still_current(){return Err(refused());}
+        Ok(review)
+    }
+    /// Explicit clear of a present policy without opening stale source body.
+    pub fn prepare_clear(home:PathBuf)->Result<Self,AgentError>{
+        let storage=nero_config::profile_context_policy::ProfileContextStorageReview::clear(&home).map_err(|_|refused())?;
+        Ok(Self{home,storage,evidence:None})
+    }
+    pub fn prompt(&self)->Option<&str>{self.evidence.as_ref().map(|e|e.prompt.as_str())}
+    pub fn route(&self)->&str{self.storage.route()}
+    pub fn destination(&self)->&str{self.storage.destination()}
+    pub fn still_current(&self)->bool{self.storage.still_current()&&self.evidence.as_ref().is_none_or(PolicyEvidence::current)&&self.storage.still_current()}
+    /// Trusted host only, after explicit owner approval of exact prompt and
+    /// destination or separate clear. No UI token/model digest accepted.
+    /// Guard must be synchronous/read-only and not re-enter config writer or
+    /// an already held database transaction. Drop/deny do nothing.
+    pub fn save(self,owner_current:impl Fn()->bool)->ProfilePolicySaveOutcome{
+        use nero_config::profile_context_policy::{PolicySaveOutcome,ProfileContextPolicyStatus,profile_context_policy_status,profile_context_policy_matches};
+        let Self{home,storage,evidence}=self;
+        let binding=evidence.as_ref().and_then(PolicyEvidence::binding);
+        if evidence.is_some()&&binding.is_none(){return ProfilePolicySaveOutcome::Refused;}
+        let result=storage.save(||owner_current()&&evidence.as_ref().is_none_or(PolicyEvidence::current));
+        match result{
+            PolicySaveOutcome::Refused=>ProfilePolicySaveOutcome::Refused,
+            PolicySaveOutcome::PublicationUncertain=>ProfilePolicySaveOutcome::PublicationUncertain,
+            PolicySaveOutcome::Saved=>{
+                let current=if let Some(expected)=binding{
+                    PolicyEvidence::capture(home.clone()).is_ok_and(|e|e.binding()==Some(expected)
+                        &&profile_context_policy_matches(&home,e.files.config_hash(),expected)&&e.current())
+                }else{profile_context_policy_status(&home)==Some(ProfileContextPolicyStatus::Absent)};
+                if current{ProfilePolicySaveOutcome::SavedCurrent}else{ProfilePolicySaveOutcome::SavedNeedsReview}
+            }
+        }
+    }
+}
+
 /// Exact literal preview before explicit one-use approval. No active endpoint
 /// and no model/owner action is performed by preparation. The owner must see
 /// full rendered context and prior pairs, exact question, selected session,
@@ -82,6 +172,9 @@ impl ProfileContextReview{
         snapshot.identity==self.0.scope.identity&&snapshot.revision==self.0.scope.revision
     }
     pub fn still_current(&self)->bool{self.0.current()}
+    /// Held non-authorizing examination of the exact persisted review
+    /// against the captured current sources; active default send is later.
+    pub fn matches_persisted_policy(&self)->bool{self.0.current()&&self.0.policy_current()&&self.0.current()}
     pub fn approve(self)->Result<ApprovedProfileContext,AgentError>{
         if !self.0.current(){return Err(refused());}
         Ok(ApprovedProfileContext(self.0))
@@ -92,6 +185,7 @@ impl ApprovedProfileContext{
     pub(super) fn question(&self)->&str{&self.0.question}
     pub(super) fn matches_approval(&self,approval:&nero_config::ApprovalConfig)->bool{approval==&self.0.approval}
     pub(super) fn current(&self)->bool{self.0.current()}
+    pub(super) fn sources_current(&self)->bool{self.0.sources_current()}
     pub(super) fn matches(&self,scope:&Scope,model:&str,provider:&dyn LlmProvider)->bool{
         scope.home==self.0.scope.home&&scope.session==self.0.scope.session
             &&scope.identity==self.0.scope.identity&&scope.revision==self.0.scope.revision
@@ -182,6 +276,70 @@ mod tests{
     fn agent(home:PathBuf,p:Arc<Provider>,cb:ApprovalCallback,interrupt:InterruptController)->ReviewedProjectAgent{
         ReviewedProjectAgent::new(home,"owned".into(),p,"fixture-model".into(),Default::default(),cb,interrupt).unwrap()
     }
+    fn enable_default(home:&Path){
+        use nero_config::local_model_setup::{review_conversation_default,save};
+        use nero_config::config::ConversationChoice;
+        save(home,review_conversation_default(home,ConversationChoice::AgentDefault).unwrap()).unwrap();
+    }
+    #[test]
+    fn held_profile_policy_own_config_write_and_sqlite_commit_keep_exact_source_binding(){
+        use nero_config::profile_context_policy::{profile_context_policy_status,ProfileContextPolicyStatus};
+        use crate::session_scope::append_http_turn;
+        let f=Fixture::new();enable_default(&f.home);enable_default(&f.other);
+        let before=ProfileContextPolicyReview::prepare_enable(f.home.clone()).unwrap();
+        assert!(before.prompt().unwrap().contains("SELECTED identity fixture"));
+        assert!(!before.prompt().unwrap().contains("FOREIGN"));
+        assert_eq!(profile_context_policy_status(&f.home),Some(ProfileContextPolicyStatus::Absent));
+        assert_eq!(before.save(||true),ProfilePolicySaveOutcome::SavedCurrent);
+        assert_eq!(profile_context_policy_status(&f.home),Some(ProfileContextPolicyStatus::EnabledCheckSources));
+        // Real own SQLite publication must not stale policy; complete exact
+        // assembled source evidence stays current across fresh review objects.
+        let current=f.review("Question",false);assert!(current.matches_persisted_policy());
+        let old=snapshot_http_session(&f.home,"owned").unwrap();
+        append_http_turn(&f.home,"owned",&old.identity,&old.revision,"First question","First answer",None).unwrap();
+        assert!(!current.still_current());
+        assert!(f.review("Next question",true).matches_persisted_policy());
+        let raw=std::fs::read_to_string(f.home.join("config.yaml")).unwrap();
+        assert!(!raw.contains("SELECTED identity fixture")&&!raw.contains("SELECTED user preferences"));
+        // Copy only private policy data/config to foreign same-ID profile.
+        private(&f.other.join("config.yaml"),&raw);
+        assert_eq!(profile_context_policy_status(&f.other),Some(ProfileContextPolicyStatus::ReviewRequired));
+        // Physical same-byte source replacement and actual new memory data
+        // both make the frozen previous consent stale, even after fresh load.
+        let soul=f.home.join("SOUL.md");let body=std::fs::read_to_string(&soul).unwrap();private(&soul,&body);
+        assert!(!f.review("Question",false).matches_persisted_policy());
+        assert_eq!(ProfileContextPolicyReview::prepare_enable(f.home.clone()).unwrap().save(||true),ProfilePolicySaveOutcome::SavedCurrent);
+        CuratedMemory::new(f.home.clone()).edit(Target::Memory,Edit::Add("New synthetic detail")).unwrap();
+        assert!(!f.review("Question",false).matches_persisted_policy());
+        assert_eq!(ProfileContextPolicyReview::prepare_clear(f.home.clone()).unwrap().save(||true),ProfilePolicySaveOutcome::SavedCurrent);
+        assert_eq!(profile_context_policy_status(&f.home),Some(ProfileContextPolicyStatus::Absent));
+        assert!(!f.review("Question",false).matches_persisted_policy());
+    }
+    #[test]
+    fn held_profile_policy_deny_late_veto_stale_and_explicit_invalid_clear(){
+        use nero_config::profile_context_policy::{profile_context_policy_status,ProfileContextPolicyStatus};
+        use std::cell::Cell;
+        let f=Fixture::new();enable_default(&f.home);
+        let file=f.home.join("config.yaml");let baseline=std::fs::read(&file).unwrap();
+        let denied=ProfileContextPolicyReview::prepare_enable(f.home.clone()).unwrap();drop(denied);
+        assert_eq!(std::fs::read(&file).unwrap(),baseline);
+        let review=ProfileContextPolicyReview::prepare_enable(f.home.clone()).unwrap();
+        let count=Cell::new(0);assert_eq!(review.save(||{count.set(count.get()+1);count.get()<3}),ProfilePolicySaveOutcome::Refused);
+        assert_eq!(count.get(),3);assert_eq!(std::fs::read(&file).unwrap(),baseline);
+        let review=ProfileContextPolicyReview::prepare_enable(f.home.clone()).unwrap();
+        private(&f.home.join("SOUL.md"),"Changed synthetic profile identity");
+        assert_eq!(review.save(||true),ProfilePolicySaveOutcome::Refused);
+        assert_eq!(std::fs::read(&file).unwrap(),baseline);
+        let value:serde_yaml::Value=serde_yaml::from_slice(&baseline).unwrap();
+        for malformed in [serde_yaml::Value::Null,serde_yaml::Value::String("invalid".into())]{
+            let mut raw=value.clone();raw.as_mapping_mut().unwrap().insert(serde_yaml::Value::String("native_reviewed_profile_context".into()),malformed);
+            private(&file,&serde_yaml::to_string(&raw).unwrap());
+            assert_eq!(profile_context_policy_status(&f.home),Some(ProfileContextPolicyStatus::ReviewRequired));
+            assert_eq!(ProfileContextPolicyReview::prepare_clear(f.home.clone()).unwrap().save(||true),ProfilePolicySaveOutcome::SavedCurrent);
+            assert_eq!(profile_context_policy_status(&f.home),Some(ProfileContextPolicyStatus::Absent));
+        }
+    }
+
     #[tokio::test]
     async fn held_profile_context_real_agent_loop_three_claimed_persisted_turns_no_implicit_tools(){
         let f=Fixture::new();
