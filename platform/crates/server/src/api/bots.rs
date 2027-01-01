@@ -153,21 +153,7 @@ async fn make(app: &App, me: &Person, mut new: CreateBot, assistant: bool) -> Re
         new.engine = Some(engine.clone());
         new.model = model.clone();
     }
-    let engine = match new.engine.as_deref() {
-        None | Some("") => default_engine,
-        Some(e @ ("claude" | "codezal" | "codex" | "script")) => e,
-        // Another coding agent. The creator is the bot's owner, who alone may choose such an engine. One the server
-        // does not have is refused here rather than at the bot's first message.
-        Some(e) if let Some(spec) = engine::agents::spec(e) => {
-            if !app.config.agents.installed(spec) {
-                return Err(bad(Text::with(Key::AgentNotInstalled, [("agent", spec.name.to_owned())])));
-            }
-            e
-        }
-        // The engine API-key bots ran on before codezal; an app that still sends it gets the engine that replaced it.
-        Some("pi") => "codezal",
-        Some(other) => return Err(bad(Text::with(Key::UnknownEngine, [("engine", other.to_owned())]))),
-    };
+    let engine = selected_create_engine(new.engine.as_deref(), default_engine, |spec| app.config.agents.installed(spec))?;
     check_codezal_model(engine, &new.model)?;
     // Found first and saved with the bot, so nothing can fail once there is a bot.
     let account = crate::account_logins::standing_in(app, engine).await?;
@@ -175,6 +161,55 @@ async fn make(app: &App, me: &Person, mut new: CreateBot, assistant: bool) -> Re
     crate::new_bot_skills::give(app, &me.id, &made.bot.id).await;
     crate::skill_layers::settle_or_log(app, &made.bot.id).await;
     Ok(made)
+}
+
+/// Actual create boundary after the existing owner/default choice. Lexical
+/// recognition is not admission: external executables still need the original
+/// installation check. No native selection/default may fall through to it.
+fn selected_create_engine<'a>(
+    raw: Option<&'a str>,
+    default_engine: &'a str,
+    installed: impl FnOnce(&engine::agents::AgentSpec) -> bool,
+) -> Result<&'a str, Failure> {
+    use protocol::{HeldBotEngineMutation as M, HeldBotEngineSelection as S};
+    match S::classify(raw).for_create() {
+        M::UseExistingDefault if matches!(default_engine, "claude" | "script") => Ok(default_engine),
+        M::UseExistingDefault if default_engine == protocol::HELD_NERO_NATIVE_ENGINE => Err(native_engine_unavailable()),
+        M::UseExistingDefault => Err(bad(Text::with(Key::UnknownEngine, [("engine", default_engine.to_owned())]))),
+        M::ExistingCandidate(e @ ("claude" | "codezal" | "codex" | "script")) => Ok(e),
+        M::ExistingCandidate(e) => {
+            let spec = engine::agents::spec(e).ok_or_else(|| bad(Text::with(Key::UnknownEngine, [("engine", e.to_owned())])))?;
+            if !installed(spec) {
+                return Err(bad(Text::with(Key::AgentNotInstalled, [("agent", spec.name.to_owned())])));
+            }
+            Ok(e)
+        }
+        M::RefuseNativeUntilVerified => Err(native_engine_unavailable()),
+        _ => Err(bad(Text::with(Key::UnknownEngine, [("engine", raw.unwrap_or_default().to_owned())]))),
+    }
+}
+
+/// Actual patch boundary after usable_bot and owner-specific restrictions.
+fn selected_update_engine(raw: Option<&str>, owner: bool) -> Result<Option<String>, Failure> {
+    use protocol::{HeldBotEngineMutation as M, HeldBotEngineSelection as S};
+    let owner_only = || Failure(StatusCode::FORBIDDEN, ErrorCode::Forbidden, Key::AgentOwnerOnly.into());
+    match S::classify(raw).for_update() {
+        M::LeaveUnchanged => Ok(None),
+        M::ExistingCandidate(e @ ("claude" | "codezal" | "codex" | "script")) => Ok(Some(e.into())),
+        M::ExistingCandidate(e) if engine::agents::spec(e).is_some() => {
+            if !owner {
+                return Err(owner_only());
+            }
+            Ok(Some(e.into()))
+        }
+        M::RefuseNativeUntilVerified if !owner => Err(owner_only()),
+        M::RefuseNativeUntilVerified => Err(native_engine_unavailable()),
+        _ => Err(bad(Text::with(Key::UnknownEngine, [("engine", raw.unwrap_or_default().to_owned())]))),
+    }
+}
+
+fn native_engine_unavailable() -> Failure {
+    Failure(StatusCode::CONFLICT, ErrorCode::Conflict, Text::Raw(crate::runner_agent::NATIVE_ENGINE_HELD_REASON.into()))
 }
 
 /// `GET /api/catalog`: the ready-made bots and the catalog's skills, in the language the app asks in.
@@ -266,19 +301,7 @@ pub(crate) async fn change_bot(app: &App, me: &Person, caller: &Caller, bot: &st
         crate::spaces::check_place(app, caller, &current, to)?;
     }
     // A bot moves to the other engine with a model that engine runs; `pi` is what the engine was called before.
-    change.engine = match change.engine.as_deref() {
-        None => None,
-        Some("pi") => Some("codezal".into()),
-        Some(e @ ("claude" | "codezal" | "codex" | "script")) => Some(e.into()),
-        // These agents run commands as the server's user without a sandbox, so only the owner puts a bot on one.
-        Some(e) if engine::agents::spec(e).is_some() => {
-            if current.owner.as_deref() != Some(me.id.as_str()) {
-                return Err(Failure(StatusCode::FORBIDDEN, ErrorCode::Forbidden, Key::AgentOwnerOnly.into()));
-            }
-            Some(e.into())
-        }
-        Some(other) => return Err(bad(Text::with(Key::UnknownEngine, [("engine", other.to_owned())]))),
-    };
+    change.engine = selected_update_engine(change.engine.as_deref(), current.owner.as_deref() == Some(me.id.as_str()))?;
     let engine = change.engine.clone().or_else(|| current.engine.clone()).unwrap_or_default();
     if engine == "codezal" && change.engine.is_some() && change.model.as_deref().is_none_or(|m| m.trim().is_empty()) {
         let providers = ("providers", engine::codezal::PROVIDERS.iter().map(|(p, _)| *p).collect::<Vec<_>>().join(", "));
@@ -571,4 +594,73 @@ pub(super) async fn set_bot_shares(
     let fields: Vec<String> = shares.iter().map(|(p, level)| format!("{}:{}", if p == "*" { "everyone" } else { p }, serde_json::to_value(level).ok().and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default())).collect();
     crate::access_log::record(&app, Some(&who_is(&me)), "bot.sharing", &bot, Some(&updated.name), &fields).await;
     Ok(Json(updated))
+}
+
+
+#[cfg(test)]
+mod held_engine_boundary_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn actual_create_keeps_defaults_aliases_and_original_installation_checks() {
+        for raw in [None, Some("")] {
+            assert_eq!(selected_create_engine(raw, "script", |_| panic!("unexpected install check")).ok(), Some("script"));
+            assert_eq!(selected_create_engine(raw, "claude", |_| panic!("unexpected install check")).ok(), Some("claude"));
+        }
+        for id in ["claude", "codezal", "codex", "script", "pi"] {
+            let expected = if id == "pi" { "codezal" } else { id };
+            assert_eq!(selected_create_engine(Some(id), "script", |_| panic!("unexpected install check")).ok(), Some(expected));
+        }
+        for (id, _) in protocol::AGENT_ENGINES {
+            let calls = Cell::new(0);
+            assert_eq!(selected_create_engine(Some(id), "script", |spec| {
+                assert_eq!(spec.id, id);
+                calls.set(calls.get() + 1);
+                true
+            }).ok(), Some(id));
+            assert_eq!(calls.get(), 1);
+            assert!(selected_create_engine(Some(id), "script", |_| false).is_err());
+        }
+    }
+
+    #[test]
+    fn actual_create_native_or_stale_default_is_refused_before_any_install_check() {
+        let raw = Some(protocol::HELD_NERO_NATIVE_ENGINE);
+        // The actual server owns only Claude/Script as its configured
+        // default. Even a future erroneous supplied native default refuses.
+        assert_eq!(selected_create_engine(None, protocol::HELD_NERO_NATIVE_ENGINE, |_| panic!("no install probe")).err().unwrap().0, StatusCode::CONFLICT);
+        let err = selected_create_engine(raw, "script", |_| panic!("native is not an external agent")).err().expect("held native refusal");
+        assert_eq!(err.0, StatusCode::CONFLICT);
+        assert_eq!(err.2.render(i18n::Locale::En), crate::runner_agent::NATIVE_ENGINE_HELD_REASON);
+        // If the old default record supplies native as new.engine, the exact same
+        // boundary refuses it (never changes it to Script/Claude).
+        let c: CreateBot = serde_json::from_value(serde_json::json!({"name":"fixture","engine":protocol::HELD_NERO_NATIVE_ENGINE})).unwrap();
+        assert!(selected_create_engine(c.engine.as_deref(), "claude", |_| panic!("no installed probe")).is_err());
+        for id in ["Nero", "nero-native ", "unrecognized"] {
+            assert!(selected_create_engine(Some(id), "claude", |_| panic!("no installed probe")).is_err());
+        }
+    }
+
+    #[test]
+    fn actual_update_keeps_original_scope_and_never_falls_back_from_native() {
+        assert_eq!(selected_update_engine(None, false).ok(), Some(None));
+        assert!(selected_update_engine(Some(""), true).is_err());
+        for id in ["claude", "codezal", "codex", "script", "pi"] {
+            let expected = if id == "pi" { "codezal" } else { id };
+            // Original own-engine behavior is unchanged; outer usable_bot
+            // still checks edit authority before this lexical boundary.
+            assert_eq!(selected_update_engine(Some(id), false).ok(), Some(Some(expected.into())));
+        }
+        for (id, _) in protocol::AGENT_ENGINES {
+            assert_eq!(selected_update_engine(Some(id), true).ok(), Some(Some(id.into())));
+            assert_eq!(selected_update_engine(Some(id), false).err().unwrap().0, StatusCode::FORBIDDEN);
+        }
+        let u: UpdateBot = serde_json::from_value(serde_json::json!({"engine":protocol::HELD_NERO_NATIVE_ENGINE})).unwrap();
+        assert_eq!(selected_update_engine(u.engine.as_deref(), false).err().unwrap().0, StatusCode::FORBIDDEN);
+        let err = selected_update_engine(u.engine.as_deref(), true).err().unwrap();
+        assert_eq!(err.0, StatusCode::CONFLICT);
+        assert_eq!(err.2.render(i18n::Locale::En), crate::runner_agent::NATIVE_ENGINE_HELD_REASON);
+        assert!(selected_update_engine(Some("nero-native "), true).is_err());
+    }
 }

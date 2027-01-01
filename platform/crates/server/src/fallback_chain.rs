@@ -27,17 +27,75 @@ pub(crate) async fn of(app: &App, bot: &str) -> anyhow::Result<Vec<FallbackTarge
     Ok(kept.map(|t| serde_json::from_str(&t)).transpose()?.unwrap_or_default())
 }
 
-/// [`of`], and none when the list cannot be read: the server's fallback is still there.
-async fn list(app: &App, bot: &str) -> Vec<FallbackTarget> {
-    of(app, bot).await.unwrap_or_else(|e| {
-        tracing::error!(bot, "cannot read where a bot's turns go on: {e:#}");
-        vec![]
-    })
+const FALLBACK_SCOPE_UNAVAILABLE: &str = "The current bot or fallback selection could not be verified; no fallback was started.";
+
+/// A reservation refusal is not a transient/account/provider failure. Keep
+/// that distinction typed through recovery; never infer it from error text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FallbackRefusal {
+    NativeReservation,
+    ScopeUnavailable,
+}
+
+impl FallbackRefusal {
+    pub(crate) fn message(self) -> &'static str {
+        match self {
+            Self::NativeReservation => crate::runner_agent::NATIVE_ENGINE_HELD_REASON,
+            Self::ScopeUnavailable => FALLBACK_SCOPE_UNAVAILABLE,
+        }
+    }
+
+    fn next(self) -> Next {
+        match self {
+            Self::NativeReservation => Next::NativeReservationRefused,
+            Self::ScopeUnavailable => Next::Unavailable(self.message().into()),
+        }
+    }
+}
+
+/// A native origin/explicit fallback target remains held, even when a
+/// legacy engine or the server's fallback model could otherwise run.
+fn held_native_route(chat: &ChatRow, on: Option<&FallbackTarget>, targets: &[FallbackTarget]) -> bool {
+    use crate::runner_agent::native_engine_held;
+    native_engine_held(&chat.engine)
+        || chat.bot.engine.as_deref().is_some_and(native_engine_held)
+        || on.is_some_and(|t| native_engine_held(&t.engine))
+        || targets.iter().any(|t| native_engine_held(&t.engine))
+}
+
+async fn checked_targets(app: &App, chat: &ChatRow, on: Option<&FallbackTarget>) -> Result<Vec<FallbackTarget>, FallbackRefusal> {
+    use FallbackRefusal as R;
+    if held_native_route(chat, on, &[]) {
+        return Err(R::NativeReservation);
+    }
+    // Read only current bot metadata and fallback targets, not accounts or
+    // provider credentials. Inspect whichever is readable for an explicit
+    // reservation before classifying unknown scope as generic unavailable.
+    let current = app.hub.bot(&chat.bot.id).await;
+    if let Ok(Some((_, bot))) = &current
+        && bot.engine.as_deref().is_some_and(crate::runner_agent::native_engine_held)
+    {
+        return Err(R::NativeReservation);
+    }
+    let targets = of(app, &chat.bot.id).await;
+    if let Ok(targets) = &targets
+        && held_native_route(chat, on, targets)
+    {
+        return Err(R::NativeReservation);
+    }
+    // An actually absent list is still valid empty legacy configuration.
+    current.ok().flatten().ok_or(R::ScopeUnavailable)?;
+    targets.map_err(|_| R::ScopeUnavailable)
+}
+
+pub(crate) async fn native_recovery_refusal(app: &App, chat: &ChatRow, on: Option<&FallbackTarget>) -> Option<FallbackRefusal> {
+    checked_targets(app, chat, on).await.err()
 }
 
 /// What the turn would go on on first, by a name of its own; none without a fallback of any kind.
 pub(crate) async fn first(app: &App, chat: &ChatRow, failed: &str) -> Option<String> {
-    if let Some(t) = list(app, &chat.bot.id).await.first() {
+    let targets = checked_targets(app, chat, None).await.ok()?;
+    if let Some(t) = targets.first() {
         return Some(key(&t.engine, t.account.as_deref(), t.model.as_deref()));
     }
     crate::usage::setting(app, "fallback_model").await.ok().flatten().map(|f| f.trim().to_owned()).filter(|f| f != failed)
@@ -83,6 +141,9 @@ fn account_rests(app: &App, chat: &ChatRow, t: &FallbackTarget, account: &str, f
 /// The accounts a target may run on, in the order they are tried; the server's own sign-in goes by its engine's name.
 /// The bad news is why there is none.
 async fn accounts(app: &App, t: &FallbackTarget) -> Result<Vec<Option<String>>, Key> {
+    if crate::runner_agent::native_engine_held(&t.engine) {
+        return Err(Key::FallbackTargetModel);
+    }
     let Some(own) = own_account(&t.engine) else { return Ok(vec![None]) };
     let added = crate::ai_accounts::list(app).await.unwrap_or_default().into_iter().filter(|a| a.kind == t.engine);
     let mut out = vec![];
@@ -147,6 +208,8 @@ fn row_on(chat: &ChatRow, t: &FallbackTarget, account: Option<String>) -> ChatRo
 
 pub(crate) enum Next {
     Run(Recovery),
+    /// Explicit reserved native origin or target; never a retry/legacy fallback.
+    NativeReservationRefused,
     /// The server's fallback model cannot run, and why.
     Unavailable(String),
     Nothing,
@@ -155,6 +218,12 @@ pub(crate) enum Next {
 /// The next place the turn goes on, after `failed`, the model of the chat's own run. An outage goes past the list, as
 /// it passes by itself (`outage_retry`).
 pub(crate) async fn next(app: &App, chat: &ChatRow, a: &mut Attempt, kind: Kind, failed: &str) -> Next {
+    // Even a network outage must not skip over an explicit held target
+    // and send the turn to the hidden global fallback.
+    let checked = match checked_targets(app, chat, a.walk.on.as_ref()).await {
+        Ok(targets) => targets,
+        Err(refusal) => return refusal.next(),
+    };
     let now = crate::now_ms();
     let locale = app.locale_of(&chat.owner);
     let own = Some(failed).filter(|m| !m.is_empty());
@@ -162,9 +231,12 @@ pub(crate) async fn next(app: &App, chat: &ChatRow, a: &mut Attempt, kind: Kind,
         a.walk.tried = a.tried.iter().map(|on| key(&chat.engine, Some(on), own)).collect();
         a.walk.tried.push(key(&chat.engine, None, own));
     }
-    let targets = if kind == Kind::Network { vec![] } else { list(app, &chat.bot.id).await };
+    let targets = if kind == Kind::Network { vec![] } else { checked };
     while let Some(t) = targets.get(a.walk.next) {
         a.walk.next += 1;
+        if let Some(why) = native_recovery_refusal(app, chat, Some(t)).await {
+            return why.next();
+        }
         let skipped = match accounts(app, t).await {
             Err(why) => Some(Text::from(why).render(locale)),
             Ok(all) => {
@@ -175,12 +247,18 @@ pub(crate) async fn next(app: &App, chat: &ChatRow, a: &mut Attempt, kind: Kind,
                     .collect();
                 let Some(account) = best(app, t, free, now) else { continue };
                 a.walk.tried.push(key(&t.engine, account.as_deref(), t.model.as_deref()));
+                if let Some(why) = native_recovery_refusal(app, chat, Some(t)).await {
+                    return why.next();
+                }
                 let row = row_on(chat, t, account.clone());
                 let no_key = if t.engine == "codezal" { crate::runner::codezal_provider(app, &row, t.model.as_deref().unwrap_or_default()).await.err() } else { None };
                 if no_key.is_none() {
                     let name = name_of(app, t, account.as_deref(), locale).await;
                     a.current.clone_from(&account);
                     a.walk.on = Some(FallbackTarget { account, ..t.clone() });
+                    if let Some(why) = native_recovery_refusal(app, chat, a.walk.on.as_ref()).await {
+                        return why.next();
+                    }
                     let text = crate::fallback::told(app, chat, &a.plain, a.person).await;
                     return Next::Run(on_its_way(a, row, text, name, kind, locale));
                 }
@@ -194,6 +272,9 @@ pub(crate) async fn next(app: &App, chat: &ChatRow, a: &mut Attempt, kind: Kind,
     }
     let server = crate::usage::setting(app, "fallback_model").await.ok().flatten().map(|f| f.trim().to_owned()).filter(|f| !f.is_empty() && f != failed);
     let Some(model) = server.filter(|m| !a.walk.server && !a.walk.tried.contains(&key("codezal", None, Some(m)))) else { return Next::Nothing };
+    if let Some(why) = native_recovery_refusal(app, chat, None).await {
+        return why.next();
+    }
     a.walk.server = true;
     match crate::fallback::prepare(app, chat, &model, &a.plain, a.person).await {
         Ok((row, text)) => {
@@ -239,6 +320,14 @@ pub(crate) async fn start<'a>(
             Recovery::Failed(text) => return Some(Event::Ended(End::Failed(text))),
             _ => return Some(Event::Ended(End::Failed(last))),
         };
+        // A queued recovery can outlive the selected row or target. Check
+        // again before making/replacing a driver or handing it history.
+        if held_native_route(&row, None, &[]) {
+            return Some(Event::Ended(End::Failed(crate::runner_agent::NATIVE_ENGINE_HELD_REASON.into())));
+        }
+        if let Some(why) = native_recovery_refusal(app, chat, a.walk.on.as_ref()).await {
+            return Some(Event::Ended(End::Failed(why.message().into())));
+        }
         let plan = Plan { model: row.bot.model.clone(), account: row.bot.account.clone(), private_sub: Some(crate::fallback::PRIVATE_SUB), ..Plan::default() };
         let (made, its_key) = make_driver_with(app, &row, &plan).await;
         let mut gone = std::mem::replace(driver, made);
@@ -267,9 +356,10 @@ pub(crate) async fn start<'a>(
 
 /// When the first of the list's targets may answer, `now` when one may already; none without one that can.
 pub(crate) async fn free_at(app: &App, chat: &ChatRow, now: i64) -> Option<i64> {
+    let targets = checked_targets(app, chat, None).await.ok()?;
     let own = crate::routine_model::for_limits(app, chat).await;
     let mut first: Option<i64> = None;
-    for t in list(app, &chat.bot.id).await {
+    for t in targets {
         for on in accounts(app, &t).await.unwrap_or_default() {
             let at = match on.as_deref() {
                 Some(on) if account_rests(app, chat, &t, on, own.as_deref(), now) => app.runners.resting.until(&rest_key(&t.engine, on, t.model.as_deref()), now).unwrap_or(now),
@@ -282,6 +372,11 @@ pub(crate) async fn free_at(app: &App, chat: &ChatRow, now: i64) -> Option<i64> 
 }
 
 async fn cleaned(app: &App, me: &Person, list: Vec<FallbackTarget>) -> Result<Vec<FallbackTarget>, Failure> {
+    // Owner authorization is checked by write before this function. Refuse
+    // the reserved target before even enumerating legacy accounts.
+    if list.iter().any(|t| crate::runner_agent::native_engine_held(&t.engine)) {
+        return Err(bad(Text::Raw(crate::runner_agent::NATIVE_ENGINE_HELD_REASON.into())));
+    }
     let added = crate::ai_accounts::list(app).await?;
     let word = |w: Option<String>| w.map(|w| w.trim().to_owned()).filter(|w| !w.is_empty());
     let mut out: Vec<FallbackTarget> = vec![];
@@ -333,6 +428,36 @@ pub fn routes() -> axum::Router<Arc<App>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_reservation_is_a_distinct_next_result_not_an_unavailable_message() {
+        assert!(matches!(FallbackRefusal::NativeReservation.next(), Next::NativeReservationRefused));
+        assert!(matches!(FallbackRefusal::ScopeUnavailable.next(), Next::Unavailable(_)));
+    }
+
+    #[test]
+    fn held_native_route_refuses_origin_malformed_or_any_explicit_target_without_normalizing() {
+        let bot = protocol::Bot { id:"b".into(), engine:Some("claude".into()), ..Default::default() };
+        let mut chat = ChatRow { id:"c".into(), owner:"p".into(), bot, engine:"claude".into(), session_id:"s".into(), session_started:true, archived:false, handoff:false, group:false, guest:None };
+        let legacy = FallbackTarget { engine:"opencode".into(), ..Default::default() };
+        assert!(!held_native_route(&chat,None,&[legacy.clone()]));
+        for raw in [protocol::HELD_NERO_NATIVE_ENGINE,"NERO-NATIVE"," nero-native "] {
+            let held=FallbackTarget { engine:raw.into(), ..Default::default() };
+            assert!(held_native_route(&chat,None,&[held.clone(),legacy.clone()]));
+            assert!(held_native_route(&chat,None,&[legacy.clone(),held.clone()]));
+            assert!(held_native_route(&chat,Some(&held),&[]));
+            chat.engine=raw.into();
+            assert!(held_native_route(&chat,None,&[legacy.clone()]));
+            chat.engine="claude".into();
+            chat.bot.engine=Some(raw.into());
+            assert!(held_native_route(&chat,None,&[]));
+            chat.bot.engine=Some("claude".into());
+        }
+        // An unrelated old unknown engine is not a native alias.
+        let historical=FallbackTarget { engine:"historical-unknown".into(), ..Default::default() };
+        assert!(!held_native_route(&chat,None,&[historical]));
+        assert!(!held_native_route(&chat,None,&[legacy]));
+    }
 
     #[test]
     fn another_model_on_a_resting_account_is_tried_until_it_or_the_whole_account_is_full() {
