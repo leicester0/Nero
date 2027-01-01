@@ -677,6 +677,153 @@ mod native_send {
         assert_eq!(f.model.count(), 1);
     }
 
+    fn post_model(path:&str,origin:Option<&str>,fields:&[(&str,&str)])->Request<Body>{
+        let encoded=reqwest::Url::parse_with_params("http://localhost/",fields).unwrap();
+        let mut builder=Request::builder().uri(path).method("POST")
+            .header(header::HOST,"127.0.0.1:8080")
+            .header(header::CONTENT_TYPE,"application/x-www-form-urlencoded")
+            .extension(ConnectInfo("127.0.0.1:54321".parse::<SocketAddr>().unwrap()));
+        if let Some(origin)=origin{builder=builder.header(header::ORIGIN,origin);}
+        builder.body(Body::from(encoded.query().unwrap().to_owned())).unwrap()
+    }
+    fn model_token(html:&str,field:&str)->String{
+        let marker=format!("name=\"{field}\" value=\"");
+        assert_eq!(html.matches(&marker).count(),1);
+        let token=html.split_once(&marker).unwrap().1.split('"').next().unwrap();
+        assert!(uuid::Uuid::parse_str(token).is_ok());token.into()
+    }
+    async fn listener_fixture()->Fixture {
+        let mut f=setup().await;
+        let loaded=(*f.state.config).clone();
+        nero_config::private_file::write_private_file(&f.state.nero_home.join("config.yaml"),serde_yaml::to_string(&loaded).unwrap().as_bytes()).unwrap();
+        let state=HttpServerState::build_for_listener(loaded).await.unwrap();
+        f.app=nero_server::router(state.clone());f.state=state;
+        f
+    }
+    async fn review_model(f:&Fixture,model:&str,port:&str)->String{
+        let(status,page)=body(&f.app,get("/native/settings/model")).await;
+        assert_eq!(status,StatusCode::OK);
+        let intent=model_token(&page,"model_intent");
+        let (status,review)=body(&f.app,post_model("/native/settings/model/review",ORIGIN,
+            &[("model_intent",&intent),("model_name",model),("port",port)])).await;
+        assert_eq!(status,StatusCode::OK,"{review}");
+        assert!(review.contains(model)&&review.contains("Review exact change")&&review.contains("restart"));
+        model_token(&review,"model_save_token")
+    }
+
+    #[tokio::test]
+    async fn actual_listener_model_settings_reviewed_save_requires_restart_then_keyless_local_send(){
+        let programmatic=setup().await;
+        let(status,settings)=body(&programmatic.app,get("/native/settings")).await;
+        assert_eq!(status,StatusCode::OK);assert!(!settings.contains("Configure local model"));
+        assert_eq!(body(&programmatic.app,get("/native/settings/model")).await.0,StatusCode::NOT_FOUND);
+        let mut f=listener_fixture().await;
+        let other=setup().await;
+        let port=reqwest::Url::parse(other.state.config.llm_providers["custom"].base_url.as_deref().unwrap()).unwrap().port().unwrap().to_string();
+        let before=rows(&f,"native-one");
+        let old_ticket=ticket(&f,"native-one").await;
+        let config_path=f.state.nero_home.join("config.yaml");
+        let old=std::fs::read(&config_path).unwrap();
+        let (_,settings)=body(&f.app,get("/native/settings")).await;
+        assert!(settings.contains("Configure local model"));
+        let(status,page)=body(&f.app,get("/native/settings/model")).await;
+        assert_eq!(status,StatusCode::OK);assert!(!page.contains("synthetic-not-a-secret"));
+        let intent=model_token(&page,"model_intent");
+        let fields=[("model_intent",intent.as_str()),("model_name","qwen3.5:0.8b"),("port",port.as_str())];
+        assert_eq!(body(&f.app,post_model("/native/settings/model/review",None,&fields)).await.0,StatusCode::FORBIDDEN);
+        assert_eq!(body(&f.app,post_model("/native/settings/model/review",Some("http://wrong.local"),&fields)).await.0,StatusCode::FORBIDDEN);
+        let(status,review)=body(&f.app,post_model("/native/settings/model/review",ORIGIN,&fields)).await;
+        assert_eq!(status,StatusCode::OK);
+        assert!(review.contains("nero-local:qwen3.5:0.8b")&&review.contains(&format!("http://127.0.0.1:{port}/v1")));
+        assert!(!review.contains("synthetic-not-a-secret"));
+        assert_eq!(std::fs::read(&config_path).unwrap(),old);
+        let token=model_token(&review,"model_save_token");
+        assert_eq!(body(&f.app,post_model("/native/settings/model/save",Some("http://wrong.local"),&[("model_save_token",&token)])).await.0,StatusCode::FORBIDDEN);
+        let wrong=uuid::Uuid::new_v4().to_string();
+        assert_eq!(body(&f.app,post_model("/native/settings/model/save",ORIGIN,&[("model_save_token",&wrong)])).await.0,StatusCode::CONFLICT);
+        let extra=body(&f.app,post_model("/native/settings/model/save",ORIGIN,&[("model_save_token",&token),("model_name","different")])).await;
+        assert!(extra.0.is_client_error());
+        let(status,receipt)=body(&f.app,post_model("/native/settings/model/save",ORIGIN,&[("model_save_token",&token)])).await;
+        assert_eq!(status,StatusCode::OK,"{receipt}");assert!(receipt.contains("Restart the local Nero server")&&!receipt.contains("synthetic-not-a-secret"));
+        assert_eq!(f.model.count(),0);assert_eq!(other.model.count(),0);
+        assert_eq!(rows(&f,"native-one"),before);
+        let new=std::fs::read(&config_path).unwrap();
+        let config:nero_config::GatewayConfig=serde_yaml::from_slice(&new).unwrap();
+        assert_eq!(config.model.as_deref(),Some("nero-local:qwen3.5:0.8b"));
+        assert_eq!(config.llm_providers["custom"].api_key.as_deref(),Some("synthetic-not-a-secret"));
+        assert!(config.llm_providers["nero-local"].api_key.is_none());
+        assert_eq!(body(&f.app,post_model("/native/settings/model/save",ORIGIN,&[("model_save_token",&token)])).await.0,StatusCode::CONFLICT);
+        let(_,blocked)=body(&f.app,get("/native/chat/native-one")).await;
+        assert!(!blocked.contains("/native/chat/native-one/send")&&blocked.contains("Restart the local Nero server"));
+        assert_eq!(body(&f.app,post_text("native-one",&old_ticket,ORIGIN,"stale existing token")).await.0,StatusCode::CONFLICT);
+        assert_eq!(f.model.count(),0);assert_eq!(other.model.count(),0);
+        // Explicit actual new listener state, not a browser refresh or fake
+        // reload endpoint: exact saved profile config used for native text.
+        let fresh=HttpServerState::build_for_listener(config).await.unwrap();
+        f.app=nero_server::router(fresh.clone());f.state=fresh;
+        let(_,current)=body(&f.app,get("/native/chat/native-one")).await;
+        assert!(current.contains("nero-local:qwen3.5:0.8b")&&!current.contains("Restart the local Nero server"));
+        let ticket=model_token(&current,"ticket");
+        assert_eq!(body(&f.app,post_text("native-one",&ticket,ORIGIN,"explicit new route")).await.0,StatusCode::SEE_OTHER);
+        assert_eq!(f.model.count(),0);assert_eq!(other.model.count(),1);
+        let calls=other.model.requests.lock().unwrap();
+        assert!(calls[0].0.is_none());assert_eq!(calls[0].1["model"],"qwen3.5:0.8b");
+        assert_eq!(rows(&f,"native-one").len(),before.len()+2);
+    }
+
+    #[tokio::test]
+    async fn actual_listener_model_settings_creates_missing_private_config_without_automatic_send(){
+        let mut f=setup().await;
+        let path=f.state.nero_home.join("config.yaml");
+        assert!(!path.exists());
+        let port=reqwest::Url::parse(f.state.config.llm_providers["custom"].base_url.as_deref().unwrap()).unwrap().port().unwrap().to_string();
+        let state=HttpServerState::build_for_listener((*f.state.config).clone()).await.unwrap();
+        f.app=nero_server::router(state.clone());f.state=state;
+        let(_,empty)=body(&f.app,get("/native/chat/native-one")).await;
+        assert!(empty.contains("Configure model")&&!empty.contains("/native/chat/native-one/send"));
+        let token=review_model(&f,"qwen3.5:0.8b",&port).await;
+        assert!(!path.exists());assert_eq!(f.model.count(),0);
+        let(status,receipt)=body(&f.app,post_model("/native/settings/model/save",ORIGIN,&[("model_save_token",&token)])).await;
+        assert_eq!(status,StatusCode::OK,"{receipt}");
+        let mut loaded:nero_config::GatewayConfig=serde_yaml::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(loaded.model.as_deref(),Some("nero-local:qwen3.5:0.8b"));
+        assert_eq!(loaded.llm_providers.len(),1);assert!(loaded.llm_providers["nero-local"].api_key.is_none());
+        assert_eq!(f.model.count(),0);
+        loaded.home_dir=Some(f.state.nero_home.to_string_lossy().into_owned());
+        let state=HttpServerState::build_for_listener(loaded).await.unwrap();
+        let app=nero_server::router(state);
+        let(_,current)=body(&app,get("/native/chat/native-one")).await;
+        assert!(current.contains("nero-local:qwen3.5:0.8b")&&current.contains("/native/chat/native-one/send"));
+        assert_eq!(f.model.count(),0);
+    }
+
+    #[tokio::test]
+    async fn actual_listener_model_settings_refuses_active_claim_stale_review_and_navigation(){
+        let f=listener_fixture().await;
+        let path=f.state.nero_home.join("config.yaml");let before=std::fs::read(&path).unwrap();
+        let port=reqwest::Url::parse(f.state.config.llm_providers["custom"].base_url.as_deref().unwrap()).unwrap().port().unwrap().to_string();
+        let token=review_model(&f,"model:latest",&port).await;
+        let _=body(&f.app,get("/native/chat/native-one")).await;
+        assert_eq!(body(&f.app,post_model("/native/settings/model/save",ORIGIN,&[("model_save_token",&token)])).await.0,StatusCode::CONFLICT);
+        assert_eq!(std::fs::read(&path).unwrap(),before);
+        f.model.mode.store(2,Ordering::SeqCst);
+        let send=ticket(&f,"native-one").await;let app=f.app.clone();
+        let pending=tokio::spawn(async move{body(&app,post_text("native-one",&send,ORIGIN,"in-flight original")) .await});
+        tokio::time::timeout(Duration::from_secs(5),f.model.started.notified()).await.unwrap();
+        let token=review_model(&f,"model:latest",&port).await;
+        let(status,reply)=body(&f.app,post_model("/native/settings/model/save",ORIGIN,&[("model_save_token",&token)])).await;
+        assert_eq!(status,StatusCode::CONFLICT);assert!(reply.contains("active native model request"));
+        assert_eq!(std::fs::read(&path).unwrap(),before);
+        f.model.release.notify_one();
+        assert_eq!(tokio::time::timeout(Duration::from_secs(5),pending).await.unwrap().unwrap().0,StatusCode::SEE_OTHER);
+        assert_eq!(f.model.count(),1);
+        let token=review_model(&f,"model:latest",&port).await;
+        // Different inode even when byte-for-byte unchanged.
+        nero_config::private_file::write_private_file(&path,&before).unwrap();
+        assert_eq!(body(&f.app,post_model("/native/settings/model/save",ORIGIN,&[("model_save_token",&token)])).await.0,StatusCode::CONFLICT);
+        assert_eq!(std::fs::read(&path).unwrap(),before);assert_eq!(f.model.count(),1);
+    }
+
     #[tokio::test]
     async fn actual_listener_text_context_refuses_config_changed_between_load_and_build() {
         let mut f = setup().await;

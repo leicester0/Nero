@@ -30,6 +30,7 @@ pub mod copilot_acp;
 pub mod credential_pool;
 pub mod fallback;
 pub mod honcho_provider;
+pub mod host_reviewed_agent;
 pub mod interrupt;
 pub mod local_agent_service;
 pub mod memory_manager;

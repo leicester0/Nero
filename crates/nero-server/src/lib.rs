@@ -16,6 +16,7 @@ mod native_utc_web;
 mod native_utc_reply_web;
 mod native_files;
 mod native_project_text;
+mod native_model_setup_web;
 pub mod native_tasks;
 pub mod native_settings;
 pub mod native_skill_compat;
@@ -70,6 +71,7 @@ pub struct HttpServerState {
     agent_service: Arc<dyn nero_core::traits::AgentService>,
     pub(crate) native_files: Arc<std::sync::Mutex<native_files::Flow>>,
     pub(crate) native_project_text: Arc<std::sync::Mutex<native_project_text::Flow>>,
+    pub(crate) native_model_setup: Arc<std::sync::Mutex<native_model_setup_web::Flow>>,
     pub(crate) native_tasks: Arc<std::sync::Mutex<native_tasks::Flow>>,
     pub(crate) native_rename: Arc<std::sync::Mutex<native_rename::Flow>>,
     pub(crate) native_skill_compat: Arc<std::sync::Mutex<native_skill_compat::Flow>>,
@@ -97,6 +99,9 @@ impl HttpServerState {
         );
         state.native_utc = state.native_text.as_ref().ok()
             .and_then(|context| native_chat::reviewed_turn::manager::UtcPilotManager::new(context).ok());
+        // Mutating model settings are bound to the actual selected private
+        // listener profile, never a programmatic or ambient host context.
+        state.native_model_setup=Arc::new(std::sync::Mutex::new(native_model_setup_web::Flow::for_listener(&state.nero_home)));
         Ok(state)
     }
 
@@ -154,6 +159,7 @@ impl HttpServerState {
             agent_service,
             native_files: Arc::new(std::sync::Mutex::new(native_files::Flow::default())),
             native_project_text: Arc::new(std::sync::Mutex::new(native_project_text::Flow::default())),
+            native_model_setup: Arc::new(std::sync::Mutex::new(native_model_setup_web::Flow::default())),
             native_tasks: Arc::new(std::sync::Mutex::new(native_tasks::Flow::default())),
             native_rename: Arc::new(std::sync::Mutex::new(native_rename::Flow::default())),
             native_skill_compat: Arc::new(std::sync::Mutex::new(native_skill_compat::Flow::default())),
@@ -207,6 +213,7 @@ impl HttpServerState {
             agent_service,
             native_files: Arc::new(std::sync::Mutex::new(native_files::Flow::default())),
             native_project_text: Arc::new(std::sync::Mutex::new(native_project_text::Flow::default())),
+            native_model_setup: Arc::new(std::sync::Mutex::new(native_model_setup_web::Flow::default())),
             native_tasks: Arc::new(std::sync::Mutex::new(native_tasks::Flow::default())),
             native_rename: Arc::new(std::sync::Mutex::new(native_rename::Flow::default())),
             native_skill_compat: Arc::new(std::sync::Mutex::new(native_skill_compat::Flow::default())),

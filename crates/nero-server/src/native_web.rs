@@ -47,6 +47,7 @@ pub fn router() -> Router<HttpServerState> {
         .merge(crate::native_utc_web::router())
         .merge(crate::native_utc_reply_web::router())
         .merge(crate::native_project_text::router())
+        .merge(crate::native_model_setup_web::router())
         .layer(DefaultBodyLimit::max(32 * 1024))
         .layer(middleware::from_fn(local_guard))
 }
@@ -168,6 +169,8 @@ fn summary(state: &HttpServerState) -> ProfileSummary {
         scheduler_connected: state.cron_scheduler.is_some(),
         utc_pilot_available: false,
         utc_reply_available: false,
+        model_setup_available:crate::native_model_setup_web::available(state),
+        model_restart_required:crate::native_model_setup_web::restart_required(state),
         effective: None,
         rename: None,
         skill_compat: None,
@@ -175,6 +178,7 @@ fn summary(state: &HttpServerState) -> ProfileSummary {
 }
 
 fn clear_files(state:&HttpServerState) {
+    crate::native_model_setup_web::leave_view(state);
     crate::native_project_text::leave_view(state);
     if let Ok(mut flow)=state.native_files.lock(){flow.clear();}
 }
@@ -199,6 +203,10 @@ async fn settings(State(state): State<HttpServerState>) -> Result<Html<String>, 
     crate::native_utc_web::leave_view(&state);
     clear_panels(&state);
     render_settings_page(&state,None)
+}
+pub(crate) fn model_setup_frame(state:&HttpServerState,body:&str)->Result<Html<String>,StatusCode>{
+    let sessions=sessions(&db(state)?,None)?;
+    Ok(Html(view::render_model_setup(&sessions,body)))
 }
 fn render_settings_page(state:&HttpServerState,skill:Option<native_skill_compat::SkillView>)->Result<Html<String>,StatusCode>{
     let sessions=sessions(&db(state)?,None)?;
@@ -319,6 +327,7 @@ fn render_chat_page(
     }
     crate::native_utc_web::leave_view(state);
     crate::native_project_text::leave_view(state);
+    crate::native_model_setup_web::leave_view(state);
     let mut sessions = sessions(&conn, None)?;
     let selected = Session {
         id: session_id.clone(),
@@ -334,8 +343,10 @@ fn render_chat_page(
         sessions.insert(0,selected.clone());sessions.truncate(100);
     }
     let messages = native_chat::visible(&snapshot);
-    let composer = state.native_text.as_ref().ok()
-        .and_then(|context| native_chat::composer(context, &session_id, &snapshot));
+    let composer = if crate::native_model_setup_web::restart_required(state) {None}else{
+        state.native_text.as_ref().ok()
+            .and_then(|context| native_chat::composer(context, &session_id, &snapshot))
+    };
     let review = state.native_approvals.review(&state.nero_home, &session_id);
     let files = match files { Some(view)=>view, None=>state.native_files.lock().map_err(|_|StatusCode::SERVICE_UNAVAILABLE)?.begin(native_files::Scope::from_selected(state,session_id.clone(),requested.clone(),active).map_err(|_|StatusCode::CONFLICT)?), };
     let tasks=match tasks { Some(view)=>view,None=>state.native_tasks.lock().map_err(|_|StatusCode::SERVICE_UNAVAILABLE)?.begin(&state.nero_home,&session_id,requested.clone(),active).map_err(|_|StatusCode::CONFLICT)? };
@@ -584,6 +595,9 @@ async fn send_chat(
             "Resolve the pending review before sending text.",
         )
             .into_response();
+    }
+    if crate::native_model_setup_web::restart_required(&state){
+        return (StatusCode::CONFLICT,"Local model settings need a server restart before sending. No message sent.").into_response();
     }
     // Validate and later resolve preview IDs, but never let them choose input
     // context or model destination. Existing tabs can survive a saved turn.

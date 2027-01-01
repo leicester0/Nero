@@ -70,6 +70,7 @@ fn outcome_page(session:&str,outcome:ReplyOutcome)->Html<String>{
     frame(session,&format!(r#"{content}<p><a href="/native/chat/{}/utc/reply">Request another UTC reply proposal</a></p>"#,escape(session)))
 }
 async fn page(State(state):State<HttpServerState>,Path(session):Path<String>)->Response{
+    crate::native_model_setup_web::leave_view(&state);
     crate::native_project_text::leave_view(&state);
     let (manager,context)=match parts(&state){Ok(parts)=>parts,Err(r)=>return r};
     if !valid_session_id(&session){return invalid();}

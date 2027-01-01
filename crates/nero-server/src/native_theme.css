@@ -384,3 +384,19 @@ nav .disabled-nav{display:flex;align-items:center;gap:8px;padding:5px 8px;min-he
 .chat-view:has(.chat-landing):not(:has(.native-utc-entry)):not(:has(.native-review[open])) .chat-stream{flex:none;margin-top:clamp(16px,30vh,280px)}
 .chat-view:has(.chat-landing):not(:has(.native-utc-entry)):not(:has(.native-review[open])) .chat-landing{padding:0 0 18px;margin:0}
 .chat-view:has(.chat-landing):not(:has(.native-utc-entry)):not(:has(.native-review[open])) .composer-wrap{margin-top:0;padding-top:0}
+
+/* Exact owner-reviewed local model setup, same local Settings shell. */
+.model-settings-page{width:min(100%,840px);padding:18px clamp(14px,4vw,44px) 40px}
+.model-settings-header{display:flex;justify-content:space-between;gap:12px;align-items:baseline;flex-wrap:wrap;margin-bottom:16px}
+.model-settings-header h1{margin:0}
+.model-setup-card{margin:0 0 16px;max-width:720px}
+.model-setup-card h2{margin:0 0 8px;font-size:18px}
+.model-setup-card dl{display:grid;grid-template-columns:auto minmax(0,1fr);gap:7px 16px;margin:16px 0}
+.model-setup-card dt{font-size:13px;color:var(--muted)}
+.model-setup-card dd{margin:0;overflow-wrap:anywhere}
+.model-setup-form{display:flex;flex-direction:column;align-items:flex-start;gap:7px}
+.model-setup-form label{font-size:13px;font-weight:600;margin-top:5px}
+.model-setup-form input{width:min(100%,320px)}
+.model-setup-form input#local-model-port{width:110px}
+.model-setup-form button{margin-top:10px}
+.model-setup-link{font-weight:600;text-decoration:underline;text-underline-offset:2px}

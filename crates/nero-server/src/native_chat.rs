@@ -36,6 +36,7 @@ use crate::native_workspace::{ChatComposer, ResponseMode};
 
 // Host-only held primitive. Not wired to either native text UI.
 pub(crate) mod reviewed_turn;
+pub mod reviewed_agent;
 
 #[derive(Clone, Copy)]
 pub struct ChatFailure {
@@ -183,20 +184,20 @@ impl NativeTextContext {
     /// verify file ownership/identity before parsing credentials in memory.
     #[cfg(unix)]
     pub fn from_explicit_profile(home: PathBuf) -> Result<Self, ChatFailure> {
-        Self::load_explicit_profile(home, false)
+        Self::load_explicit_profile(home, false, false)
     }
     /// Dedicated trusted desktop utility context only. Never accepts an
     /// ambient/programmatic provider config or captures credential references.
     #[cfg(unix)]
     pub(crate) fn for_desktop_utc(home: PathBuf) -> Result<Self, ChatFailure> {
-        Self::load_explicit_profile(home, true)
+        Self::load_explicit_profile(home, true, false)
     }
     #[cfg(not(unix))]
     pub(crate) fn for_desktop_utc(_home: PathBuf) -> Result<Self, ChatFailure> {
         Err(ChatFailure::unavailable())
     }
     #[cfg(unix)]
-    fn load_explicit_profile(home: PathBuf, desktop_utc: bool) -> Result<Self, ChatFailure> {
+    fn load_explicit_profile(home: PathBuf, desktop_utc: bool, reviewed_agent: bool) -> Result<Self, ChatFailure> {
         use std::io::Read;
         use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
         // Shared helper enforces regular owned profile/store, no symlink
@@ -242,7 +243,10 @@ impl NativeTextContext {
         // A strict selected-profile environment reference must resolve to
         // exactly one private .env entry. Ambient values imported by an
         // earlier config loader cannot override it or establish provenance.
-        let credential = if desktop_utc {
+        let credential = if reviewed_agent {
+            reviewed_agent::local_provider_config(&config)?;
+            None
+        } else if desktop_utc {
             // Refuse every incompatible selected route or key reference
             // BEFORE resolving any credential or reading selected .env bytes.
             reviewed_turn::manager::local_provider_config(&config)?;

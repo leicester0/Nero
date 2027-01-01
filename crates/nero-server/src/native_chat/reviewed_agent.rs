@@ -1,0 +1,951 @@
+//! Shared native host for the real bounded AgentLoop adapter. Deliberately
+//! unconnected to UI/routes until independent review and acceptance.
+//! Explicit selected-profile opt-in, literal unauthenticated loopback,
+//! one intent/worker, exact existing native SQLite turn claim, exact broker
+//! review, and atomic claim + history CAS persistence. No ambient routes.
+use super::*;
+use futures::stream::BoxStream;
+use nero_agent::{
+    approval_broker::{ApprovalBroker, ApprovalReview, ReviewDecision},
+    host_reviewed_agent::ReviewedProjectAgent,
+    session_scope::append_claimed_http_agent_result,
+    InterruptController,
+};
+use nero_core::{
+    AgentError, FunctionCall, LlmProvider, LlmResponse, Message, MessageRole, StreamChunk,
+    ToolCall, ToolSchema,
+};
+
+const INTENT_TTL: Duration = Duration::from_secs(60);
+const WORKER_TTL: Duration = Duration::from_secs(80);
+const RESPONSE_LIMIT: usize = 64 * 1024;
+fn rejected() -> AgentError {
+    AgentError::LlmApi("Reviewed local provider response unavailable.".into())
+}
+
+pub(super) fn local_provider_config(
+    config: &GatewayConfig,
+) -> Result<TextProvider<'_>, ChatFailure> {
+    if !config.native_reviewed_agent {
+        return Err(ChatFailure::unavailable());
+    }
+    let selected = provider(config).ok_or_else(ChatFailure::unavailable)?;
+    let port = selected
+        .url
+        .port()
+        .filter(|p| *p != 0)
+        .ok_or_else(ChatFailure::unavailable)?;
+    let (name, _) = selected
+        .route
+        .split_once(':')
+        .ok_or_else(ChatFailure::unavailable)?;
+    let base = config
+        .llm_providers
+        .get(name)
+        .and_then(|p| p.base_url.as_deref())
+        .ok_or_else(ChatFailure::unavailable)?;
+    let expected = format!("http://127.0.0.1:{port}/v1");
+    if (base != expected && base != format!("{expected}/"))
+        || selected.url.as_str() != format!("{expected}/chat/completions")
+        || selected.stream
+        || selected.key_spec.is_some()
+    {
+        return Err(ChatFailure::unavailable());
+    }
+    Ok(selected)
+}
+
+struct Guard {
+    context: NativeTextContext,
+    ticket: Ticket,
+    claim: Claim,
+    interrupt: InterruptController,
+}
+impl Guard {
+    fn verify(&self) -> Result<HttpSessionSnapshot, ChatFailure> {
+        if self.interrupt.is_interrupted() || Instant::now() >= self.ticket.expires {
+            return Err(ChatFailure::conflict());
+        }
+        self.context.stamp()?;
+        local_provider_config(&self.context.config)?;
+        self.claim.still_owned()?;
+        verify_snapshot(&self.ticket)
+    }
+}
+struct LoopbackProvider {
+    guard: Arc<Guard>,
+}
+#[async_trait::async_trait]
+impl LlmProvider for LoopbackProvider {
+    async fn chat_completion(
+        &self,
+        messages: &[Message],
+        tools: &[ToolSchema],
+        max_tokens: Option<u32>,
+        _: Option<f64>,
+        model: Option<&str>,
+        extra: Option<&Value>,
+    ) -> Result<LlmResponse, AgentError> {
+        self.guard.verify().map_err(|_| rejected())?;
+        let config = local_provider_config(&self.guard.context.config).map_err(|_| rejected())?;
+        if model != Some(config.model.as_str())
+            || extra.is_some()
+            || max_tokens != Some(1024)
+            || tools.len() != 1
+            || tools[0].name != "project_summary"
+        {
+            return Err(rejected());
+        }
+        let wire:Vec<Value>=messages.iter().map(|m|match m.role{
+            MessageRole::System=>json!({"role":"system","content":m.content}),
+            MessageRole::User=>json!({"role":"user","content":m.content}),
+            MessageRole::Assistant=>json!({"role":"assistant","content":m.content,"tool_calls":m.tool_calls.as_ref().map(|calls|calls.iter().map(|c|json!({"id":c.id,"type":"function","function":{"name":c.function.name,"arguments":c.function.arguments}})).collect::<Vec<_>>())}),
+            MessageRole::Tool=>json!({"role":"tool","content":m.content,"tool_call_id":m.tool_call_id}),
+        }).collect();
+        let body = json!({"model":config.model,"stream":false,"max_tokens":config.max_tokens.min(1024),"messages":wire,
+            "tools":[{"type":"function","function":{"name":tools[0].name,"description":tools[0].description,"parameters":tools[0].parameters}}]});
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(2))
+            .timeout(Duration::from_secs(5))
+            .build()
+            .map_err(|_| rejected())?;
+        self.guard.verify().map_err(|_| rejected())?;
+        let response = client
+            .post(config.url.clone())
+            .json(&body)
+            .send()
+            .await
+            .map_err(|_| rejected())?;
+        if !response.status().is_success()
+            || response
+                .content_length()
+                .is_some_and(|n| n > RESPONSE_LIMIT as u64)
+            || response
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.split(';').next())
+                .map(str::trim)
+                != Some("application/json")
+        {
+            return Err(rejected());
+        }
+        let mut bytes = Vec::new();
+        let mut stream = response.bytes_stream();
+        while let Some(next) = stream.next().await {
+            let chunk = next.map_err(|_| rejected())?;
+            if bytes.len().saturating_add(chunk.len()) > RESPONSE_LIMIT {
+                return Err(rejected());
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        self.guard.verify().map_err(|_| rejected())?;
+        parse_response(&bytes, &config.model)
+    }
+    fn chat_completion_stream(
+        &self,
+        _: &[Message],
+        _: &[ToolSchema],
+        _: Option<u32>,
+        _: Option<f64>,
+        _: Option<&str>,
+        _: Option<&Value>,
+    ) -> BoxStream<'static, Result<StreamChunk, AgentError>> {
+        Box::pin(futures::stream::once(async { Err(rejected()) }))
+    }
+}
+fn parse_response(bytes: &[u8], model: &str) -> Result<LlmResponse, AgentError> {
+    let UniqueJson(root) = serde_json::from_slice(bytes).map_err(|_| rejected())?;
+    if root.get("model").and_then(Value::as_str) != Some(model) {
+        return Err(rejected());
+    }
+    let choice = root
+        .get("choices")
+        .and_then(Value::as_array)
+        .filter(|a| a.len() == 1)
+        .and_then(|a| a.first())
+        .ok_or_else(rejected)?;
+    if choice.get("index").and_then(Value::as_u64) != Some(0) {
+        return Err(rejected());
+    }
+    let finish = choice
+        .get("finish_reason")
+        .and_then(Value::as_str)
+        .ok_or_else(rejected)?;
+    let msg = choice.get("message").ok_or_else(rejected)?;
+    if msg.get("role").and_then(Value::as_str) != Some("assistant")
+        || ["function_call", "reasoning_content", "refusal"]
+            .iter()
+            .any(|name| msg.get(*name).is_some_and(|v| !v.is_null()))
+    {
+        return Err(rejected());
+    }
+    let message = match finish {
+        "stop"
+            if msg
+                .get("tool_calls")
+                .is_none_or(|v| v.is_null() || v.as_array().is_some_and(Vec::is_empty)) =>
+        {
+            let text = msg
+                .get("content")
+                .and_then(Value::as_str)
+                .filter(|s| valid_text(s, 16 * 1024))
+                .ok_or_else(rejected)?;
+            Message::assistant(text)
+        }
+        "tool_calls"
+            if msg
+                .get("content")
+                .is_none_or(|v| v.is_null() || v.as_str() == Some("")) =>
+        {
+            let call = msg
+                .get("tool_calls")
+                .and_then(Value::as_array)
+                .filter(|a| a.len() == 1)
+                .and_then(|a| a.first())
+                .ok_or_else(rejected)?;
+            if call.get("type").and_then(Value::as_str) != Some("function") {
+                return Err(rejected());
+            }
+            let id = call
+                .get("id")
+                .and_then(Value::as_str)
+                .ok_or_else(rejected)?;
+            let function = call.get("function").ok_or_else(rejected)?;
+            let name = function
+                .get("name")
+                .and_then(Value::as_str)
+                .ok_or_else(rejected)?;
+            let args = function
+                .get("arguments")
+                .and_then(Value::as_str)
+                .ok_or_else(rejected)?;
+            if id.is_empty()
+                || id.len() > 128
+                || !id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+                || name != "project_summary"
+                || args.trim() != "{}"
+            {
+                return Err(rejected());
+            }
+            Message::assistant_with_tool_calls(
+                None,
+                vec![ToolCall {
+                    id: id.into(),
+                    function: FunctionCall {
+                        name: name.into(),
+                        arguments: args.into(),
+                    },
+                }],
+            )
+        }
+        _ => return Err(rejected()),
+    };
+    Ok(LlmResponse {
+        message,
+        usage: None,
+        model: model.into(),
+        finish_reason: Some(finish.into()),
+    })
+}
+
+/// Owner-only proposal; token is scoped to the exact selected session and
+/// one configured destination. Caller should display that destination and
+/// the explicit user question before starting. No hidden history is sent.
+pub struct ReviewedIntent {
+    pub id: String,
+    pub destination: String,
+}
+struct Intent {
+    id: String,
+    session: String,
+    identity: SessionDbIdentity,
+    revision: [u8; 32],
+    expires: Instant,
+}
+struct CommitState {
+    cancelled: bool,
+    committed: bool,
+}
+struct Active {
+    id: String,
+    session: String,
+    interrupt: InterruptController,
+    broker: Arc<ApprovalBroker>,
+    commit: Arc<Mutex<CommitState>>,
+    worker: Option<std::thread::JoinHandle<Result<usize, ChatFailure>>>,
+    result: Option<Result<usize, ChatFailure>>,
+}
+impl Active {
+    fn cancel(&self) -> bool {
+        let Ok(mut commit) = self.commit.lock() else {
+            return false;
+        };
+        if commit.committed || commit.cancelled {
+            return false;
+        }
+        commit.cancelled = true;
+        self.interrupt.interrupt(None);
+        self.broker.cancel_all();
+        true
+    }
+    fn reap(&mut self) {
+        if self.worker.as_ref().is_some_and(|w| w.is_finished()) {
+            self.result = Some(
+                self.worker
+                    .take()
+                    .expect("checked worker")
+                    .join()
+                    .unwrap_or_else(|_| Err(ChatFailure::conflict())),
+            );
+        }
+    }
+}
+#[derive(Default)]
+struct HostState {
+    closed: bool,
+    intent: Option<Intent>,
+    active: Option<Active>,
+}
+pub enum ReviewedAgentStatus {
+    Running,
+    Review(ApprovalReview),
+    Cancelling,
+    Saved { message_count: usize },
+    Failed(ChatFailure),
+}
+
+/// The same owned host API is intended for web and desktop. No route or GUI
+/// currently creates it. A worker owns its runtime and claim through finish;
+/// polling only joins finished threads. Close cancels and joins on Drop.
+pub struct NativeReviewedAgentHost {
+    context: NativeTextContext,
+    state: Mutex<HostState>,
+}
+impl NativeReviewedAgentHost {
+    #[cfg(unix)]
+    pub fn open(home: PathBuf) -> Result<Self, ChatFailure> {
+        let context = NativeTextContext::load_explicit_profile(home, false, true)?;
+        local_provider_config(&context.config)?;
+        Ok(Self {
+            context,
+            state: Mutex::new(HostState::default()),
+        })
+    }
+    #[cfg(not(unix))]
+    pub fn open(_: PathBuf) -> Result<Self, ChatFailure> {
+        Err(ChatFailure::unavailable())
+    }
+    pub fn for_listener(home: PathBuf, loaded: &GatewayConfig) -> Result<Self, ChatFailure> {
+        let host = Self::open(home)?;
+        let current = local_provider_config(&host.context.config)?;
+        let previous = local_provider_config(loaded)?;
+        if !current.same_destination(&previous) || host.context.config.approval != loaded.approval {
+            return Err(ChatFailure::reload_required());
+        }
+        host.context.stamp()?;
+        Ok(host)
+    }
+    pub fn issue(&self, session: &str) -> Result<ReviewedIntent, ChatFailure> {
+        self.context.stamp()?;
+        let config = local_provider_config(&self.context.config)?;
+        let snapshot = snapshot_http_session(&self.context.home, session).map_err(scope_error)?;
+        let mut state = self.state.lock().map_err(|_| ChatFailure::unavailable())?;
+        if state.closed {
+            return Err(ChatFailure::unavailable());
+        }
+        if let Some(active) = state.active.as_mut() {
+            active.reap();
+            if active.worker.is_some() {
+                return Err(ChatFailure::conflict());
+            }
+        }
+        state.active = None;
+        let id = uuid::Uuid::new_v4().to_string();
+        state.intent = Some(Intent {
+            id: id.clone(),
+            session: session.into(),
+            identity: snapshot.identity,
+            revision: snapshot.revision,
+            expires: Instant::now() + INTENT_TTL,
+        });
+        Ok(ReviewedIntent {
+            id,
+            destination: format!(
+                "{} · {}",
+                config.url.origin().ascii_serialization(),
+                config.route
+            ),
+        })
+    }
+    pub fn start(&self, session: &str, id: &str, question: String) -> Result<(), ChatFailure> {
+        if !valid_text(&question, MAX_PROMPT_BYTES) {
+            return Err(ChatFailure::bad("Enter a bounded non-empty question."));
+        }
+        let profile = self.context.stamp()?;
+        let selected = local_provider_config(&self.context.config)?;
+        let mut state = self.state.lock().map_err(|_| ChatFailure::unavailable())?;
+        if state.closed || state.active.is_some() {
+            return Err(ChatFailure::conflict());
+        }
+        let intent = state.intent.take().ok_or_else(ChatFailure::conflict)?;
+        if intent.id != id || intent.session != session || intent.expires <= Instant::now() {
+            return Err(ChatFailure::conflict());
+        }
+        let ticket = Ticket {
+            home: self.context.home.clone(),
+            profile,
+            identity: intent.identity,
+            revision: intent.revision,
+            owner: Arc::downgrade(&self.context.config),
+            session: session.into(),
+            expires: Instant::now() + WORKER_TTL,
+        };
+        verify_snapshot(&ticket)?;
+        let claim = Claim::acquire(&ticket)?;
+        let snapshot = verify_snapshot(&ticket)?;
+        let interrupt = InterruptController::new();
+        let guard = Arc::new(Guard {
+            context: self.context.clone(),
+            ticket,
+            claim,
+            interrupt: interrupt.clone(),
+        });
+        let broker = Arc::new(ApprovalBroker::default());
+        let callback = broker
+            .callback(self.context.home.clone(), session.into())
+            .map_err(scope_error)?;
+        let approved_guard = guard.clone();
+        let callback: nero_agent::approval_policy::ApprovalCallback = Arc::new(move |request| {
+            approved_guard.verify().ok()?;
+            let grant = callback(request)?;
+            approved_guard.verify().ok()?;
+            Some(grant)
+        });
+        let provider = Arc::new(LoopbackProvider {
+            guard: guard.clone(),
+        });
+        let agent = ReviewedProjectAgent::new(
+            self.context.home.clone(),
+            session.into(),
+            provider,
+            selected.model.clone(),
+            self.context.config.approval.clone(),
+            callback,
+            interrupt.clone(),
+        )
+        .map_err(|_| ChatFailure::conflict())?;
+        let route = selected.route;
+        let commit = Arc::new(Mutex::new(CommitState {
+            cancelled: false,
+            committed: false,
+        }));
+        let commit_worker = commit.clone();
+        let worker = std::thread::Builder::new()
+            .name("nero-reviewed-agent".into())
+            .spawn(move || {
+                let runtime = tokio::runtime::Builder::new_multi_thread()
+                    .enable_all()
+                    .worker_threads(2)
+                    .build()
+                    .map_err(|_| ChatFailure::unavailable())?;
+                let result = runtime
+                    .block_on(agent.run(question.clone()))
+                    .map_err(|_| ChatFailure::upstream())?;
+                let mut commit = commit_worker.lock().map_err(|_| ChatFailure::conflict())?;
+                if commit.cancelled {
+                    return Err(ChatFailure::conflict());
+                }
+                guard.verify()?;
+                let count = append_claimed_http_agent_result(
+                    &guard.ticket.home,
+                    &guard.ticket.session,
+                    &snapshot,
+                    &question,
+                    &result.messages,
+                    &route,
+                    &guard.claim.claim_id,
+                )
+                .map_err(scope_error)?;
+                commit.committed = true;
+                Ok(count)
+            })
+            .map_err(|_| ChatFailure::unavailable())?;
+        state.active = Some(Active {
+            id: id.into(),
+            session: session.into(),
+            interrupt,
+            broker,
+            commit,
+            worker: Some(worker),
+            result: None,
+        });
+        Ok(())
+    }
+    pub fn poll(&self, session: &str, id: &str) -> Result<ReviewedAgentStatus, ChatFailure> {
+        let mut state = self.state.lock().map_err(|_| ChatFailure::unavailable())?;
+        let active = state
+            .active
+            .as_mut()
+            .filter(|a| a.session == session && a.id == id)
+            .ok_or_else(ChatFailure::conflict)?;
+        active.reap();
+        if let Some(result) = &active.result {
+            return Ok(match result {
+                Ok(n) => ReviewedAgentStatus::Saved { message_count: *n },
+                Err(e) => ReviewedAgentStatus::Failed(*e),
+            });
+        }
+        if self.context.stamp().is_err() {
+            active.cancel();
+        }
+        if active
+            .commit
+            .lock()
+            .map_err(|_| ChatFailure::conflict())?
+            .cancelled
+        {
+            return Ok(ReviewedAgentStatus::Cancelling);
+        }
+        Ok(active
+            .broker
+            .review(&self.context.home, session)
+            .map(ReviewedAgentStatus::Review)
+            .unwrap_or(ReviewedAgentStatus::Running))
+    }
+    pub fn decide(
+        &self,
+        session: &str,
+        id: &str,
+        review_id: &str,
+        decision: ReviewDecision,
+    ) -> bool {
+        let Ok(state) = self.state.lock() else {
+            return false;
+        };
+        let Some(active) = state
+            .active
+            .as_ref()
+            .filter(|a| a.session == session && a.id == id && a.worker.is_some())
+        else {
+            return false;
+        };
+        if self.context.stamp().is_err() {
+            active.cancel();
+            return false;
+        }
+        if active
+            .commit
+            .lock()
+            .map_or(true, |c| c.cancelled || c.committed)
+        {
+            return false;
+        }
+        active
+            .broker
+            .decide(&self.context.home, session, review_id, decision)
+    }
+    pub fn cancel(&self, session: &str, id: &str) -> bool {
+        let Ok(mut state) = self.state.lock() else {
+            return false;
+        };
+        if state
+            .intent
+            .as_ref()
+            .is_some_and(|i| i.session == session && i.id == id)
+        {
+            state.intent = None;
+            return true;
+        }
+        state
+            .active
+            .as_ref()
+            .filter(|a| a.session == session && a.id == id)
+            .is_some_and(Active::cancel)
+    }
+    pub fn leave_view(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            state.intent = None;
+            if let Some(a) = state.active.as_ref() {
+                a.cancel();
+            }
+        }
+    }
+    pub fn shutdown(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            state.closed = true;
+            state.intent = None;
+            if let Some(a) = state.active.as_ref() {
+                a.cancel();
+            }
+        }
+    }
+}
+impl Drop for NativeReviewedAgentHost {
+    fn drop(&mut self) {
+        let state = self.state.get_mut().unwrap_or_else(|e| e.into_inner());
+        state.closed = true;
+        state.intent = None;
+        if let Some(active) = state.active.as_mut() {
+            active.cancel();
+            // Even poisoned state cannot detach a worker.
+            active.interrupt.interrupt(None);
+            active.broker.cancel_all();
+            if let Some(worker) = active.worker.take() {
+                let _ = worker.join();
+            }
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use axum::{extract::State as AxumState, http::HeaderMap, routing::post, Json, Router};
+    use nero_agent::session_scope::{create_http_session, initialize_http_db};
+    use nero_config::project_registry::ProjectStore;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[derive(Clone, Default)]
+    struct Mock {
+        requests: Arc<Mutex<Vec<Value>>>,
+    }
+    async fn model(
+        AxumState(mock): AxumState<Mock>,
+        headers: HeaderMap,
+        Json(body): Json<Value>,
+    ) -> Json<Value> {
+        assert!(!headers.contains_key(axum::http::header::AUTHORIZATION));
+        assert_eq!(body["model"], "fixture-model");
+        assert_eq!(body["stream"], false);
+        assert_eq!(body["tools"].as_array().unwrap().len(), 1);
+        let mut rows = mock.requests.lock().unwrap();
+        rows.push(body.clone());
+        let first = body["messages"].as_array().unwrap().len() == 2;
+        if first {
+            assert_eq!(body["messages"][1]["content"], "How many ready projects?");
+            assert!(!body.to_string().contains("private fixture name"));
+            Json(
+                json!({"model":"fixture-model","choices":[{"index":0,"finish_reason":"tool_calls","message":{"role":"assistant","content":null,
+                 "tool_calls":[{"id":"call-one","type":"function","function":{"name":"project_summary","arguments":"{}"}}]}}]}),
+            )
+        } else {
+            assert_eq!(body["messages"].as_array().unwrap().len(), 4);
+            assert_eq!(body["messages"][3]["role"], "tool");
+            assert_eq!(body["messages"][3]["tool_call_id"], "call-one");
+            let counts: Value =
+                serde_json::from_str(body["messages"][3]["content"].as_str().unwrap()).unwrap();
+            assert_eq!(
+                counts,
+                json!({"registered":1,"ready":1,"missing_or_changed":0})
+            );
+            Json(
+                json!({"model":"fixture-model","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"One ready project."}}]}),
+            )
+        }
+    }
+    struct Fixture {
+        _temp: tempfile::TempDir,
+        home: PathBuf,
+        config: GatewayConfig,
+        mock: Mock,
+        server: tokio::task::JoinHandle<()>,
+    }
+    impl Fixture {
+        async fn new() -> Self {
+            let temp = tempfile::tempdir().unwrap();
+            let base = temp.path().canonicalize().unwrap();
+            let home = base.join("profile");
+            let project = base.join("project");
+            std::fs::create_dir(&home).unwrap();
+            std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
+            std::fs::create_dir(&project).unwrap();
+            initialize_http_db(&home).unwrap();
+            create_http_session(&home, "owned", "Owned", None).unwrap();
+            create_http_session(&home, "other", "Other", None).unwrap();
+            let store = ProjectStore::open(&home).unwrap();
+            store
+                .register_reviewed(
+                    store
+                        .review("project-k", "private fixture name", &project)
+                        .unwrap(),
+                )
+                .unwrap();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let mock = Mock::default();
+            let app = Router::new()
+                .route("/v1/chat/completions", post(model))
+                .with_state(mock.clone());
+            let server = tokio::spawn(async move {
+                axum::serve(listener, app).await.unwrap();
+            });
+            let mut config = GatewayConfig::default();
+            config.model = Some("fixture:fixture-model".into());
+            config.native_reviewed_agent = true;
+            config.llm_providers.insert(
+                "fixture".into(),
+                nero_config::LlmProviderConfig {
+                    base_url: Some(format!("http://127.0.0.1:{port}/v1")),
+                    ..Default::default()
+                },
+            );
+            nero_config::private_file::write_private_file(
+                &home.join("config.yaml"),
+                serde_yaml::to_string(&config).unwrap().as_bytes(),
+            )
+            .unwrap();
+            Self {
+                _temp: temp,
+                home,
+                config,
+                mock,
+                server,
+            }
+        }
+        fn calls(&self) -> usize {
+            self.mock.requests.lock().unwrap().len()
+        }
+        fn open(&self) -> NativeReviewedAgentHost {
+            NativeReviewedAgentHost::open(self.home.clone())
+                .unwrap_or_else(|_| panic!("host unavailable"))
+        }
+        fn begin(&self, host: &NativeReviewedAgentHost) -> String {
+            let i = host
+                .issue("owned")
+                .unwrap_or_else(|_| panic!("intent unavailable"));
+            host.start("owned", &i.id, "How many ready projects?".into())
+                .unwrap_or_else(|_| panic!("start unavailable"));
+            i.id
+        }
+    }
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            self.server.abort();
+        }
+    }
+    async fn review(host: &NativeReviewedAgentHost, id: &str) -> ApprovalReview {
+        let until = Instant::now() + Duration::from_secs(7);
+        loop {
+            match host
+                .poll("owned", id)
+                .unwrap_or_else(|_| panic!("poll unavailable"))
+            {
+                ReviewedAgentStatus::Review(r) => return r,
+                ReviewedAgentStatus::Running => (),
+                _ => panic!("unexpected terminal status"),
+            }
+            assert!(Instant::now() < until, "review timed out");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+    async fn finish(host: &NativeReviewedAgentHost, id: &str) -> ReviewedAgentStatus {
+        let until = Instant::now() + Duration::from_secs(7);
+        loop {
+            match host
+                .poll("owned", id)
+                .unwrap_or_else(|_| panic!("poll unavailable"))
+            {
+                s @ ReviewedAgentStatus::Saved { .. } | s @ ReviewedAgentStatus::Failed(_) => {
+                    return s
+                }
+                _ => (),
+            }
+            assert!(Instant::now() < until, "worker timed out");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn actual_loopback_approved_core_persists_exact_claimed_turn_once() {
+        let f = Fixture::new().await;
+        let host = f.open();
+        let second = f.open();
+        let i = host.issue("owned").unwrap_or_else(|_| panic!("intent"));
+        let competitor = second.issue("owned").unwrap_or_else(|_| panic!("intent"));
+        assert_eq!(f.calls(), 0);
+        host.start("owned", &i.id, "How many ready projects?".into())
+            .unwrap_or_else(|_| panic!("start"));
+        assert!(second
+            .start("owned", &competitor.id, "How many ready projects?".into())
+            .is_err());
+        let r = review(&host, &i.id).await;
+        assert_eq!(f.calls(), 1);
+        assert!(snapshot_http_session(&f.home, "owned")
+            .unwrap()
+            .messages
+            .is_empty());
+        // Ordinary native text uses the same claim, not a competing provider call.
+        let text = NativeTextContext::from_explicit_profile(f.home.clone())
+            .unwrap_or_else(|_| panic!("text context"));
+        let snap = snapshot_http_session(&f.home, "owned").unwrap();
+        let text_ticket = composer(&text, "owned", &snap).unwrap().ticket;
+        assert!(submit(
+            &text,
+            "owned",
+            &SendForm {
+                ticket: text_ticket,
+                text: "ordinary competing".into(),
+                tabs: None,
+                active: None
+            }
+        )
+        .await
+        .is_err());
+        assert_eq!(f.calls(), 1);
+        assert!(!host.decide("other", &i.id, &r.id, ReviewDecision::Approve));
+        assert!(host.decide("owned", &i.id, &r.id, ReviewDecision::Approve));
+        assert!(matches!(
+            finish(&host, &i.id).await,
+            ReviewedAgentStatus::Saved { message_count: 4 }
+        ));
+        assert_eq!(f.calls(), 2);
+        let snap = snapshot_http_session(&f.home, "owned").unwrap();
+        assert_eq!(
+            snap.messages
+                .iter()
+                .map(|m| m.role.as_str())
+                .collect::<Vec<_>>(),
+            vec!["user", "assistant", "tool", "assistant"]
+        );
+        assert_eq!(
+            snap.messages[3].content.as_deref(),
+            Some("One ready project.")
+        );
+        assert!(!host.decide("owned", &i.id, &r.id, ReviewDecision::Approve));
+        assert!(host.start("owned", &i.id, "repeat".into()).is_err());
+        assert_eq!(
+            snapshot_http_session(&f.home, "owned")
+                .unwrap()
+                .messages
+                .len(),
+            4
+        );
+    }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn deny_cancel_stale_profile_or_session_never_forward_or_save() {
+        for kind in 0..4 {
+            let f = Fixture::new().await;
+            let host = f.open();
+            let id = f.begin(&host);
+            let r = review(&host, &id).await;
+            match kind {
+                0 => assert!(host.decide("owned", &id, &r.id, ReviewDecision::Deny)),
+                1 => assert!(host.cancel("owned", &id)),
+                2 => {
+                    let mut config = f.config.clone();
+                    config.native_reviewed_agent = false;
+                    nero_config::private_file::write_private_file(
+                        &f.home.join("config.yaml"),
+                        serde_yaml::to_string(&config).unwrap().as_bytes(),
+                    )
+                    .unwrap();
+                    assert!(!host.decide("owned", &id, &r.id, ReviewDecision::Approve));
+                }
+                _ => {
+                    // Force foreign mutation only in the disposable fixture;
+                    // normal rename is refused by the live claim.
+                    let conn = rusqlite::Connection::open(f.home.join("sessions.db")).unwrap();
+                    conn.execute(
+                        "UPDATE sessions SET title='foreign fixture' WHERE id='owned'",
+                        [],
+                    )
+                    .unwrap();
+                    assert!(!host.decide("owned", &id, &r.id, ReviewDecision::Approve));
+                    host.cancel("owned", &id);
+                }
+            }
+            assert!(matches!(
+                finish(&host, &id).await,
+                ReviewedAgentStatus::Failed(_)
+            ));
+            assert_eq!(f.calls(), 1);
+            assert!(snapshot_http_session(&f.home, "owned")
+                .unwrap()
+                .messages
+                .is_empty());
+        }
+    }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn refuses_disabled_stale_loaded_key_and_unverified_destination() {
+        let f = Fixture::new().await;
+        let mut loaded = f.config.clone();
+        loaded.native_reviewed_agent = false;
+        assert!(NativeReviewedAgentHost::for_listener(f.home.clone(), &loaded).is_err());
+        for key in [false, true] {
+            let mut cfg = f.config.clone();
+            let p = cfg.llm_providers.get_mut("fixture").unwrap();
+            if key {
+                p.api_key = Some("${UNAVAILABLE_FIXTURE_KEY}".into());
+            } else {
+                p.base_url = Some("https://outside.invalid/v1".into());
+            }
+            nero_config::private_file::write_private_file(
+                &f.home.join("config.yaml"),
+                serde_yaml::to_string(&cfg).unwrap().as_bytes(),
+            )
+            .unwrap();
+            assert!(NativeReviewedAgentHost::open(f.home.clone()).is_err());
+        }
+        assert_eq!(f.calls(), 0);
+    }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn claim_checked_in_same_transaction_and_legacy_append_refuses_live_claim() {
+        let f = Fixture::new().await;
+        let context = NativeTextContext::from_explicit_profile(f.home.clone())
+            .unwrap_or_else(|_| panic!("context"));
+        let snap = snapshot_http_session(&f.home, "owned").unwrap();
+        let ticket = Ticket {
+            home: f.home.clone(),
+            profile: context.stamp().unwrap_or_else(|_| panic!("stamp")),
+            identity: snap.identity.clone(),
+            revision: snap.revision,
+            owner: Arc::downgrade(&context.config),
+            session: "owned".into(),
+            expires: Instant::now() + WORKER_TTL,
+        };
+        let claim = Claim::acquire(&ticket).unwrap_or_else(|_| panic!("claim"));
+        let turn = vec![Message::user("fixture"), Message::assistant("result")];
+        assert!(nero_agent::session_scope::append_http_agent_result(
+            &f.home, "owned", &snap, "fixture", &turn, "fixture"
+        )
+        .is_err());
+        let wrong = uuid::Uuid::new_v4().to_string();
+        assert!(append_claimed_http_agent_result(
+            &f.home, "owned", &snap, "fixture", &turn, "fixture", &wrong
+        )
+        .is_err());
+        let conn = rusqlite::Connection::open(f.home.join("sessions.db")).unwrap();
+        conn.execute(
+            "UPDATE nero_native_turn_claims SET expires_at=0 WHERE session_id='owned'",
+            [],
+        )
+        .unwrap();
+        assert!(append_claimed_http_agent_result(
+            &f.home,
+            "owned",
+            &snap,
+            "fixture",
+            &turn,
+            "fixture",
+            &claim.claim_id
+        )
+        .is_err());
+        assert!(snapshot_http_session(&f.home, "owned")
+            .unwrap()
+            .messages
+            .is_empty());
+        assert_eq!(f.calls(), 0);
+    }
+    #[test]
+    fn malformed_duplicate_and_wrong_model_responses_refuse() {
+        for bytes in [
+            br#"{"model":"fixture","model":"fixture","choices":[]}"#.as_slice(),
+            br#"{"model":"other","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"ok"}}]}"#.as_slice(),
+            br#"{"model":"fixture","choices":[{"index":0,"finish_reason":"tool_calls","message":{"role":"assistant","tool_calls":[{"id":"call","type":"function","function":{"name":"terminal","arguments":"{}"}}]}}]}"#.as_slice(),
+        ]{assert!(parse_response(bytes,"fixture").is_err());}
+    }
+}

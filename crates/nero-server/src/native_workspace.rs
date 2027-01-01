@@ -304,6 +304,8 @@ pub struct ProfileSummary {
     pub scheduler_connected: bool,
     pub(crate) utc_pilot_available: bool,
     pub(crate) utc_reply_available: bool,
+    pub(crate) model_setup_available:bool,
+    pub(crate) model_restart_required:bool,
     pub effective: Option<NativeSettings>,
     pub(crate) rename:Option<RenameFormView>,
     pub(crate) skill_compat:Option<SkillView>,
@@ -737,6 +739,13 @@ pub(crate) fn render_chat_with_panels(
         content.push_str(&icon("send"));
         content.push_str(r#"<span>Send</span></button></div><details class="composer-details"><summary>Model not connected · Read-only chat <span class="details-label">Details</span></summary><p>Read-only restoration mode. Configure an explicit supported OpenAI-compatible provider and model in a private profile (directory 0700, sensitive files 0600) to enable text sending. Tool execution remains disabled.</p></details>"#);
     }
+    if data.model_restart_required {
+        content.push_str(r#"<p class="composer-status" role="status">Restart the local Nero server to use saved model settings. Native sending is disabled until restart.</p>"#);
+    }
+    if data.model_setup_available {
+        let label=if composer.is_some(){"Change model"}else{"Configure model"};
+        let _=write!(content,r#"<p class="composer-status"><a href="/native/settings/model" class="model-setup-link">{label}</a> <span>Opens Settings; unsent text is not saved.</span></p>"#);
+    }
     content.push_str("</div></main>");
     let dock = if tabs.open.is_empty() {
         None
@@ -814,7 +823,14 @@ pub fn render_new(sessions: &[Session]) -> String {
     )
 }
 pub fn render_settings(sessions: &[Session], data: &ProfileSummary) -> String {
-    let mut details=summary(data);
+    let mut details=String::new();
+    if data.model_setup_available{
+        details.push_str(r#"<section class="card model-setup-card"><h2>Local model</h2><p>Configure the exact name of an installed Ollama model without using a terminal.</p><a class="model-setup-link" href="/native/settings/model">Configure local model</a></section>"#);
+    }
+    if data.model_restart_required{
+        details.push_str(r#"<p role="status" class="muted">Saved model settings require a local Nero server restart. Native text sending remains disabled until restart.</p>"#);
+    }
+    details.push_str(&summary(data));
     if let Some(effective)=&data.effective { details.push_str(&effective_settings(effective)); }
     if let Some(skill)=&data.skill_compat{details.push_str(&skill_compatibility(skill,"/native/settings","/native/settings"));}
     shell(
@@ -826,6 +842,11 @@ pub fn render_settings(sessions: &[Session], data: &ProfileSummary) -> String {
         ),
         None,
     )
+}
+pub(crate) fn render_model_setup(sessions:&[Session],body:&str)->String{
+    shell(sessions,NavigationPage::Settings,&format!(
+        r#"<main id="main-content" class="model-settings-page"><header class="model-settings-header"><h1>Settings</h1><a href="/native/settings">Back to Settings</a></header>{body}</main>"#
+    ),None)
 }
 pub fn render_search(sessions: &[Session], matching: &[Session], query: &str) -> String {
     let mut content = format!(

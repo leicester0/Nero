@@ -638,6 +638,25 @@ pub fn append_http_agent_result(
     result: &[Message],
     model: &str,
 ) -> Result<usize, ScopeError> {
+    append_http_agent_result_inner(home,id,expected,requested_text,result,model,None)
+}
+
+/// Exact native reviewed worker append. The claim identity and expiry are
+/// checked in the same write transaction as the prior history revision.
+pub fn append_claimed_http_agent_result(
+    home: &Path, id: &str, expected: &HttpSessionSnapshot, requested_text: &str,
+    result: &[Message], model: &str, claim_id: &str,
+) -> Result<usize, ScopeError> {
+    if claim_id.len()!=36 || uuid::Uuid::parse_str(claim_id).is_err() {
+        return Err(ScopeError::Conflict);
+    }
+    append_http_agent_result_inner(home,id,expected,requested_text,result,model,Some(claim_id))
+}
+
+fn append_http_agent_result_inner(
+    home: &Path, id: &str, expected: &HttpSessionSnapshot, requested_text: &str,
+    result: &[Message], model: &str, claim_id: Option<&str>,
+) -> Result<usize, ScopeError> {
     let start = result
         .iter()
         .rposition(|m| m.role == MessageRole::User && m.content.as_deref() == Some(requested_text))
@@ -658,6 +677,15 @@ pub fn append_http_agent_result(
         return Err(ScopeError::Conflict);
     }
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if let Some(claim_id) = claim_id {
+        let owned: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM nero_native_turn_claims WHERE session_id=?1 AND claim_id=?2 AND expires_at>?3)",
+            params![id,claim_id,Utc::now().timestamp()], |row| row.get(0),
+        )?;
+        if !owned { return Err(ScopeError::Conflict); }
+    } else {
+        refuse_active_native_turn(&tx,id)?;
+    }
     let current = read_snapshot(&tx, identity.clone(), id)?;
     if current.revision != expected.revision {
         return Err(ScopeError::Conflict);
@@ -686,6 +714,13 @@ pub fn append_http_agent_result(
     )?;
     if changed != 1 || identify(home)? != identity {
         return Err(ScopeError::Conflict);
+    }
+    if let Some(claim_id) = claim_id {
+        let owned: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM nero_native_turn_claims WHERE session_id=?1 AND claim_id=?2 AND expires_at>?3)",
+            params![id,claim_id,Utc::now().timestamp()], |row| row.get(0),
+        )?;
+        if !owned { return Err(ScopeError::Conflict); }
     }
     tx.commit()?;
     Ok(count)

@@ -1,0 +1,188 @@
+//! Dedicated owner-reviewed local model setup. The listener config and agent
+//! service are immutable, so saving never reloads or restarts the process.
+//! Same native direct-loopback/origin guard wraps these routes. No model call,
+//! key input, ambient fallback or arbitrary host/profile path is accepted.
+use crate::{
+    native_chat::{profile_stamp,ProfileStamp},
+    native_web,
+    native_workspace::escape,
+    HttpServerState,
+};
+use axum::{
+    extract::{Form,State},
+    http::StatusCode,
+    response::{IntoResponse,Response},
+    routing::{get,post},
+    Router,
+};
+use nero_agent::session_scope::{open_existing_http_db,SessionDbIdentity};
+use nero_config::local_model_setup::{self,LocalModelReview,SetupError};
+use serde::Deserialize;
+use std::time::{Duration,Instant};
+
+const TTL:Duration=Duration::from_secs(120);
+#[derive(PartialEq,Eq)]
+struct Scope {
+    profile:ProfileStamp,
+    db:SessionDbIdentity,
+}
+impl Scope{
+    fn current(state:&HttpServerState)->Option<Self>{
+        let profile=profile_stamp(&state.nero_home).ok()?;
+        let (_,db)=open_existing_http_db(&state.nero_home,false).ok()?;
+        if profile_stamp(&state.nero_home).ok()?!=profile{return None;}
+        Some(Self{profile,db})
+    }
+}
+enum Phase{
+    Intent,
+    Save(LocalModelReview),
+}
+struct Pending {
+    id:String,
+    expires:Instant,
+    scope:Scope,
+    phase:Phase,
+}
+#[derive(Default)]
+pub(crate) struct Flow{
+    selected_db:Option<SessionDbIdentity>,
+    restart_required:bool,
+    pending:Option<Pending>,
+}
+impl Flow{
+    pub(crate) fn for_listener(home:&std::path::Path)->Self{
+        Self{selected_db:open_existing_http_db(home,false).ok().map(|(_,identity)|identity),..Self::default()}
+    }
+    fn accepts(&self,id:&str,state:&HttpServerState,save:bool)->bool{
+        self.selected_db.is_some()&&self.pending.as_ref().is_some_and(|p|
+            p.id==id&&p.expires>Instant::now()&&self.selected_db.as_ref()==Some(&p.scope.db)
+                &&matches!((&p.phase,save),(Phase::Intent,false)|(Phase::Save(_),true))
+                &&Scope::current(state).is_some_and(|scope|scope==p.scope))
+    }
+}
+pub(crate) fn available(state:&HttpServerState)->bool{
+    state.native_model_setup.lock().is_ok_and(|flow|flow.selected_db.is_some())
+}
+pub(crate) fn restart_required(state:&HttpServerState)->bool{
+    // A poisoned flow cannot establish that sending remains safe.
+    state.native_model_setup.lock().map(|flow|flow.restart_required).unwrap_or(true)
+}
+pub(crate) fn leave_view(state:&HttpServerState){
+    if let Ok(mut flow)=state.native_model_setup.lock(){flow.pending=None;}
+}
+pub(crate) fn router()->Router<HttpServerState>{
+    Router::new()
+        .route("/native/settings/model",get(page))
+        .route("/native/settings/model/review",post(review))
+        .route("/native/settings/model/save",post(save))
+}
+fn absent()->Response{(StatusCode::NOT_FOUND,"Local model setup requires the selected local server.").into_response()}
+fn conflict()->Response{
+    (StatusCode::CONFLICT,"Model review expired, changed or was not accepted. Return to Settings and review again.").into_response()
+}
+fn error(err:SetupError)->Response{
+    let status=match err {
+        SetupError::Invalid=>StatusCode::BAD_REQUEST,
+        SetupError::Unavailable=>StatusCode::SERVICE_UNAVAILABLE,
+        _=>StatusCode::CONFLICT,
+    };
+    (status,err.message()).into_response()
+}
+fn token_ok(token:&str)->bool{token.len()==36&&uuid::Uuid::parse_str(token).is_ok()}
+fn frame(state:&HttpServerState,content:&str)->Response{
+    match native_web::model_setup_frame(state,content){
+        Ok(html)=>html.into_response(),
+        Err(status)=>(status,"Selected profile settings unavailable.").into_response(),
+    }
+}
+async fn page(State(state):State<HttpServerState>)->Response{
+    if !available(&state){return absent();}
+    // Dedicated view navigation clears old independent review state, but
+    // does not authorize another model request or terminate the local server.
+    crate::native_utc_web::leave_view(&state);
+    native_web::clear_panels(&state);
+    let Some(scope)=Scope::current(&state)else{return conflict();};
+    let id=uuid::Uuid::new_v4().to_string();
+    let content=format!(
+        r#"<section class="card model-setup-card"><h2>Local model</h2><p>Configure an installed Ollama model for this profile. Setup does not connect to the endpoint or send a message.</p><p class="muted">Use the exact on-device model name. Known cloud tags are refused; Nero cannot verify whether a loopback service relays requests elsewhere.</p><form action="/native/settings/model/review" method="post" class="model-setup-form"><input type="hidden" name="model_intent" value="{}"><label for="local-model-name">Ollama model name</label><input id="local-model-name" name="model_name" maxlength="{}" placeholder="e.g. qwen3.5:0.8b" required><label for="local-model-port">Local port</label><input id="local-model-port" name="port" inputmode="numeric" pattern="[0-9]{{1,5}}" maxlength="5" value="{}" required><button type="submit">Review local model</button></form></section>"#,
+        escape(&id),local_model_setup::MAX_MODEL_CHARS,local_model_setup::DEFAULT_OLLAMA_PORT
+    );
+    let Ok(mut flow)=state.native_model_setup.lock()else{return conflict();};
+    if flow.selected_db.as_ref()!=Some(&scope.db)||Scope::current(&state).is_none_or(|s|s!=scope){return conflict();}
+    flow.pending=Some(Pending{id,expires:Instant::now()+TTL,scope,phase:Phase::Intent});
+    drop(flow);
+    frame(&state,&content)
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReviewForm{model_intent:String,model_name:String,port:String}
+async fn review(State(state):State<HttpServerState>,Form(form):Form<ReviewForm>)->Response{
+    if !available(&state){return absent();}
+    if !token_ok(&form.model_intent){return conflict();}
+    let Ok(mut flow)=state.native_model_setup.lock()else{return conflict();};
+    if !flow.accepts(&form.model_intent,&state,false){return conflict();}
+    let Some(pending)=flow.pending.take()else{return conflict();};
+    let Some(port)=form.port.parse::<u16>().ok().filter(|p|*p>0&&form.port.len()<=5
+        &&form.port.bytes().all(|b|b.is_ascii_digit()))else{return error(SetupError::Invalid);};
+    let reviewed=match local_model_setup::review(&state.nero_home,&form.model_name,port){
+        Ok(r)=>r,
+        Err(err)=>return error(err),
+    };
+    if pending.expires<=Instant::now()||Scope::current(&state).is_none_or(|s|s!=pending.scope){return conflict();}
+    let id=uuid::Uuid::new_v4().to_string();
+    let content=format!(
+        r#"<section class="card model-setup-card"><h2>Review exact change</h2><dl><dt>Model</dt><dd>{}</dd><dt>Default route</dt><dd>{}</dd><dt>Endpoint</dt><dd>{}</dd></dl><p>Changes the selected profile's default model. Other config values are preserved; YAML comments and formatting may change. No key is used by this route. A local server restart is required before the new model can be used. Other running clients may also need a restart.</p><p class="muted">One-use review. No model request has been made.</p><form method="post" action="/native/settings/model/save"><input type="hidden" name="model_save_token" value="{}"><button type="submit">Save reviewed model</button></form><p><a href="/native/settings/model">Cancel and choose again</a></p></section>"#,
+        escape(reviewed.model()),escape(&reviewed.route()),escape(&reviewed.endpoint()),escape(&id)
+    );
+    let expires=pending.expires.min(reviewed.expires());
+    flow.pending=Some(Pending{id,expires,scope:pending.scope,phase:Phase::Save(reviewed)});
+    drop(flow);
+    frame(&state,&content)
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SaveForm{model_save_token:String}
+async fn save(State(state):State<HttpServerState>,Form(form):Form<SaveForm>)->Response{
+    if !available(&state){return absent();}
+    if !token_ok(&form.model_save_token){return conflict();}
+    let Ok(mut flow)=state.native_model_setup.lock()else{return conflict();};
+    if !flow.accepts(&form.model_save_token,&state,true){return conflict();}
+    let Some(pending)=flow.pending.take()else{return conflict();};
+    let Phase::Save(reviewed)=pending.phase else{return conflict();};
+    // Lock only for the short local config write, never inference. Holding
+    // IMMEDIATE prevents a native request from acquiring its cross-process
+    // claim between the no-active-claim check and the config replacement.
+    // A request which starts afterward must revalidate its loaded stamp.
+    let Ok((mut conn,identity))=open_existing_http_db(&state.nero_home,true)else{return conflict();};
+    if identity!=pending.scope.db{return conflict();}
+    let Ok(tx)=conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)else{return conflict();};
+    let claims=tx.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='nero_native_turn_claims')",[],|r|r.get::<_,bool>(0));
+    let idle=match claims{
+        Ok(false)=>true,
+        Ok(true)=>matches!(tx.query_row("SELECT EXISTS(SELECT 1 FROM nero_native_turn_claims WHERE expires_at>?1)",[chrono::Utc::now().timestamp()],|r|r.get::<_,bool>(0)),Ok(false)),
+        Err(_)=>false,
+    };
+    if !idle{return (StatusCode::CONFLICT,"Finish the active native model request before reviewing and saving model settings.").into_response();}
+    // Scope confirmation inside the transaction; profile metadata check
+    // does not read credentials or acquire a second SQLite write lock.
+    if pending.expires<=Instant::now()||profile_stamp(&state.nero_home).ok().is_none_or(|s|s!=pending.scope.profile)
+        ||open_existing_http_db(&state.nero_home,false).ok().is_none_or(|(_,id)|id!=identity){
+        return conflict();
+    }
+    // Fail closed for even an uncertain write (e.g. fsync failure after
+    // atomic publication). Never advertise the old immutable model as live.
+    flow.restart_required=true;
+    let result=local_model_setup::save(&state.nero_home,reviewed);
+    drop(tx); // no DB mutations were made
+    drop(conn);
+    drop(flow);
+    state.shutdown_native_utc();
+    state.native_approvals.cancel_all();
+    native_web::clear_panels(&state);
+    match result{
+        Ok(saved) if saved.still_current(&state.nero_home)=>frame(&state,
+            r#"<section class="card model-setup-card"><h2>Local model saved</h2><p>No message has been sent. Restart the local Nero server using its existing launcher, then reopen the browser page. Refreshing the browser alone will not reload settings. Until the server is restarted, native text sending stays disabled.</p><p>Other running clients may also need a restart.</p><p><a href="/native/settings">Return to Settings</a></p></section>"#),
+        _=> (StatusCode::CONFLICT,"Model change did not complete normally. Inspect or review settings again; native text sending requires a local server restart. No model request was made by this setup.").into_response(),
+    }
+}

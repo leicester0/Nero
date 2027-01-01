@@ -783,6 +783,9 @@ pub struct AgentLoop {
     sub_agent_orchestrator: Option<Arc<crate::sub_agent_orchestrator::SubAgentOrchestrator>>,
     /// Mid-run `/steer` buffer (Python `AIAgent._pending_steer`).
     pending_steer: Arc<Mutex<Option<String>>>,
+    // Trusted host-only scoped adapter. Never set from serialized config,
+    // request arguments, plugins, or model messages.
+    host_reviewed_read: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -957,6 +960,7 @@ impl AgentLoop {
             oauth_refresh_backoff: Arc::new(Mutex::new(HashMap::new())),
             sub_agent_orchestrator: None,
             pending_steer: Arc::new(Mutex::new(None)),
+            host_reviewed_read: false,
         }
     }
 
@@ -988,7 +992,14 @@ impl AgentLoop {
             oauth_refresh_backoff: Arc::new(Mutex::new(HashMap::new())),
             sub_agent_orchestrator: None,
             pending_steer: Arc::new(Mutex::new(None)),
+            host_reviewed_read: false,
         }
+    }
+
+    /// Only the opaque reviewed host adapter can opt into these restrictions.
+    pub(crate) fn with_host_reviewed_read(mut self) -> Self {
+        self.host_reviewed_read = true;
+        self
     }
 
     /// Install a trusted host review callback. No model/tool result can
@@ -1613,6 +1624,7 @@ impl AgentLoop {
     }
 
     async fn refresh_oauth_store_tokens_if_needed(&self) {
+        if self.host_reviewed_read { return; }
         // Keep this list explicit so behavior is deterministic and parity-scoped.
         self.refresh_single_oauth_store_token_if_needed("openai-codex")
             .await;
@@ -2185,6 +2197,9 @@ impl AgentLoop {
         task_hint: &str,
         tool_schemas: &[ToolSchema],
     ) -> (String, bool) {
+        if self.host_reviewed_read {
+            return (crate::host_reviewed_agent::APPROVED_SYSTEM_PROMPT.to_owned(), true);
+        }
         if let Some(ref s) = self.config.stored_system_prompt {
             let t = s.trim();
             if !t.is_empty() {
@@ -2343,6 +2358,15 @@ impl AgentLoop {
         tool_schemas: &[ToolSchema],
         route: Option<&TurnRuntimeRoute>,
     ) -> Result<nero_core::LlmResponse, AgentError> {
+        if self.host_reviewed_read {
+            self.interrupt.check_interrupt()?;
+            // The scoped adapter owns the exact provider and enforces its
+            // per-turn request bound. No runtime route, OAuth, retry or extras.
+            return self.llm_provider.chat_completion(
+                ctx.get_messages(), tool_schemas, self.config.max_tokens, None,
+                Some(self.config.model.as_str()), None,
+            ).await;
+        }
         let model = route
             .map(|r| r.model.as_str())
             .unwrap_or(self.config.model.as_str());
@@ -3489,6 +3513,9 @@ impl AgentLoop {
         tools: Option<Vec<ToolSchema>>,
         on_chunk: Option<Box<dyn Fn(StreamChunk) + Send + Sync>>,
     ) -> Result<AgentResult, AgentError> {
+        if self.host_reviewed_read {
+            return Err(AgentError::LlmApi("Reviewed host mode requires nonstreaming completion.".into()));
+        }
         let on_chunk = match on_chunk {
             Some(cb) => cb,
             None => {
@@ -4541,6 +4568,7 @@ impl AgentLoop {
     }
 
     fn resolve_smart_runtime_route(&self, messages: &[Message]) -> Option<TurnRuntimeRoute> {
+        if self.host_reviewed_read { return None; }
         let text = self.latest_user_text(messages)?;
         let primary = self.primary_runtime_snapshot();
         let outcome = resolve_turn_route(
@@ -4605,6 +4633,7 @@ impl AgentLoop {
         &self,
         ctx: &mut ContextManager,
     ) -> Result<Option<Message>, AgentError> {
+        if self.host_reviewed_read { return Ok(None); }
         ctx.add_message(Message::system(
             "[SYSTEM] Maximum conversation turns reached. Please provide a brief summary of \
              what was accomplished and any remaining tasks.",
@@ -4740,6 +4769,20 @@ impl AgentLoop {
                         else { ToolResult::err(&tc.id, output) });
                     continue;
                 }
+            }
+            if self.host_reviewed_read {
+                // The opaque host adapter registers only one bounded pure
+                // selected-profile read. Never detach a worker for it.
+                let result = if self.interrupt.is_interrupted() {
+                    ToolResult::err(&tc.id, "Turn interrupted; tool was not run.")
+                } else {
+                    match (entry.handler)(params) {
+                        Ok(output) => ToolResult::ok(&tc.id, output),
+                        Err(_) => ToolResult::err(&tc.id, "Reviewed local read was unavailable."),
+                    }
+                };
+                orchestrated.push(result);
+                continue;
             }
             let handler = entry.handler.clone();
             let tool_call_id = tc.id.clone();

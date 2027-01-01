@@ -63,6 +63,12 @@ pub struct GatewayConfig {
     #[serde(default)]
     pub native_utc_reply_pilot: bool,
 
+    /// Separate opt-in for the reviewed native AgentLoop host. Only explicitly
+    /// selected unauthenticated local routes are eligible; ordinary text and
+    /// other tools are unaffected.
+    #[serde(default)]
+    pub native_reviewed_agent: bool,
+
     /// Terminal / command-execution backend settings.
     #[serde(default)]
     pub terminal: TerminalConfig,
@@ -138,6 +144,7 @@ impl Default for GatewayConfig {
             streaming: StreamingConfig::default(),
             native_utc_pilot: false,
             native_utc_reply_pilot: false,
+            native_reviewed_agent: false,
             terminal: TerminalConfig::default(),
             web: ToolCapabilityConfig::default(),
             image_gen: ToolCapabilityConfig::default(),

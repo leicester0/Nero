@@ -58,6 +58,8 @@ pub struct ApprovalReview {
 }
 fn projection(request: &ApprovalRequest) -> ApprovalReview {
     let (tool, scope, may_approve) = match (request.tool_name.as_str(), &request.arguments) {
+        ("project_summary", args) if args.as_object().is_some_and(|v| v.is_empty()) => (
+            "Projects", "Read aggregate registered project counts only and send the counts to the selected model for this turn. No names, paths or file contents.", true),
         ("skills_list", args) if args.as_object().is_some_and(|v| v.is_empty()) => {
             ("Skills", "List available skills (no arguments).", true)
         }
