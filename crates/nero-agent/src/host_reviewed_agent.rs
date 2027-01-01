@@ -35,17 +35,20 @@ const MAX_REPLY: usize = 16 * 1024;
 const TOOL: &str = "project_summary";
 mod selected_skill;
 mod project_context;
+mod memory_context;
+pub use memory_context::{ApprovedMemoryContext, MemoryContextReview};
 pub use project_context::{ApprovedProjectContext, ProjectContextReview};
 enum ApprovedContext {
     Skill(ApprovedSkillContext),
     Project(ApprovedProjectContext),
+    Memory(ApprovedMemoryContext),
 }
 impl ApprovedContext {
     fn matches(&self,scope:&Scope,model:&str,provider:&dyn LlmProvider)->bool{
-        match self {Self::Skill(x)=>x.matches(scope,model,provider),Self::Project(x)=>x.matches(scope,model,provider)}
+        match self {Self::Skill(x)=>x.matches(scope,model,provider),Self::Project(x)=>x.matches(scope,model,provider),Self::Memory(x)=>x.matches(scope,model,provider)}
     }
-    fn current(&self)->bool{match self{Self::Skill(x)=>x.current(),Self::Project(x)=>x.current()}}
-    fn context_message(&self)->String{match self{Self::Skill(x)=>x.context_message(),Self::Project(x)=>x.context_message()}}
+    fn current(&self)->bool{match self{Self::Skill(x)=>x.current(),Self::Project(x)=>x.current(),Self::Memory(x)=>x.current()}}
+    fn context_message(&self)->String{match self{Self::Skill(x)=>x.context_message(),Self::Project(x)=>x.context_message(),Self::Memory(x)=>x.context_message()}}
 }
 
 pub use selected_skill::{ApprovedSkillContext, SelectedSkillReview};
@@ -231,6 +234,11 @@ pub struct ReviewedProjectContextCompletion(Arc<ApprovedContext>);
 impl ReviewedProjectContextCompletion {
     pub fn still_current(&self)->bool{self.0.current()}
 }
+/// Post-run revalidation of one exact memory target, not a dispatch grant.
+pub struct ReviewedMemoryContextCompletion(Arc<ApprovedContext>);
+impl ReviewedMemoryContextCompletion{
+    pub fn still_current(&self)->bool{self.0.current()}
+}
 /// Opaque one-use worker adapter. The caller supplies only a trusted
 /// provider instance (not a model-selected provider) and exact approval
 /// callback. Do not invoke on an async UI event thread: approval can block.
@@ -307,6 +315,17 @@ impl ReviewedProjectAgent {
         let selected=Arc::new(ApprovedContext::Project(context));
         let result=self.run_inner(question,Some(selected.clone())).await?;
         Ok((result,ReviewedProjectContextCompletion(selected)))
+    }
+    /// Existing real AgentLoop with one explicitly reviewed memory target.
+    /// Exact question comes from the consuming grant. No implicit memory
+    /// retrieval, writes or extra tools; model may echo the approved notes.
+    pub async fn run_with_memory_context_for_commit(self,context:ApprovedMemoryContext)
+        ->Result<(AgentResult,ReviewedMemoryContextCompletion),AgentError>{
+        if !context.matches(&self.scope,&self.model,self.provider.as_ref()){return Err(refused());}
+        let question=context.question().to_owned();
+        let selected=Arc::new(ApprovedContext::Memory(context));
+        let result=self.run_inner(question,Some(selected.clone())).await?;
+        Ok((result,ReviewedMemoryContextCompletion(selected)))
     }
     async fn run_inner(
         self,

@@ -8,7 +8,8 @@ use futures::stream::BoxStream;
 use nero_agent::{
     approval_broker::{ApprovalBroker, ApprovalReview, ReviewDecision},
     host_reviewed_agent::{ReviewedProjectAgent, SelectedSkillReview, ApprovedSkillContext,
-        ProjectContextReview, ApprovedProjectContext, ReviewedSkillCompletion, ReviewedProjectContextCompletion},
+        ProjectContextReview, ApprovedProjectContext, ReviewedSkillCompletion, ReviewedProjectContextCompletion,
+        MemoryContextReview, ApprovedMemoryContext, ReviewedMemoryContextCompletion},
     session_scope::{append_claimed_http_agent_result_with_receipt,CommittedHttpAgentResult},
     InterruptController,
 };
@@ -280,21 +281,35 @@ pub struct ReviewedProjectContextIntent {
     pub route: String,
     pub destination: String,
 }
+/// Owner-only exact memory projection. Never log or persist this projection.
+/// The selected local model may echo approved notes into its saved answer.
+pub struct ReviewedMemoryContextIntent {
+    pub id: String,
+    pub target: nero_config::curated_memory::Target,
+    pub revision: String,
+    pub body: String,
+    pub question: String,
+    pub route: String,
+    pub destination: String,
+}
 enum IntentAttachment {
     Skill(SkillIntent),
     Project(ProjectContextReview),
+    Memory(MemoryContextReview),
 }
 enum ApprovedAttachment {
     Skill(ApprovedSkillContext),
     Project(ApprovedProjectContext),
+    Memory(ApprovedMemoryContext),
 }
 enum TurnCompletion {
     Skill(ReviewedSkillCompletion),
     Project(ReviewedProjectContextCompletion),
+    Memory(ReviewedMemoryContextCompletion),
 }
 impl TurnCompletion {
     fn still_current(&self) -> bool {
-        match self {Self::Skill(c)=>c.still_current(),Self::Project(c)=>c.still_current()}
+        match self {Self::Skill(c)=>c.still_current(),Self::Project(c)=>c.still_current(),Self::Memory(c)=>c.still_current()}
     }
 }
 struct Intent {
@@ -475,6 +490,52 @@ impl NativeReviewedAgentHost {
         self.start_intent(&mut state,intent,question,Some(ApprovedAttachment::Project(grant)))
     }
 
+    /// Prepare one explicitly selected owner-private persistent memory target.
+    /// No model dispatch, implicit retrieval, extra tool or write. Caller
+    /// must display the exact target/body/revision/question/route/destination
+    /// and selected conversation, then revalidate before every projection.
+    pub fn issue_memory_context(&self,session:&str,target:nero_config::curated_memory::Target,question:String)
+        ->Result<ReviewedMemoryContextIntent,ChatFailure>{
+        if !valid_text(&question,MAX_PROMPT_BYTES){return Err(ChatFailure::bad("Enter a bounded non-empty question."));}
+        self.context.stamp()?;
+        let review=MemoryContextReview::prepare(self.context.home.clone(),session.into(),target,question)
+            .map_err(|_|ChatFailure::unavailable())?;
+        let mut projection=ReviewedMemoryContextIntent{
+            id:String::new(),target:review.target(),revision:review.revision().into(),body:review.body().into(),
+            question:review.question().into(),route:review.route().into(),destination:review.destination().into(),
+        };
+        let issued=self.issue_inner(session,Some(IntentAttachment::Memory(review)))?;
+        projection.id=issued.id;
+        if !self.memory_context_intent_current(session,&projection.id,None){
+            self.cancel(session,&projection.id);return Err(ChatFailure::conflict());
+        }
+        Ok(projection)
+    }
+    /// Read-only exact projection check. Call before and after rendering
+    /// against the same selected conversation snapshot. No grant or body returned.
+    pub fn memory_context_intent_current(&self,session:&str,id:&str,snapshot:Option<&HttpSessionSnapshot>)->bool{
+        if self.context.stamp().is_err(){return false;}
+        let Ok(state)=self.state.lock()else{return false;};
+        if state.closed||state.active.is_some(){return false;}
+        let Some(intent)=state.intent.as_ref().filter(|i|i.session==session&&i.id==id&&i.expires>Instant::now())else{return false;};
+        let Some(IntentAttachment::Memory(review))=intent.attachment.as_ref()else{return false;};
+        let matched=|s:&HttpSessionSnapshot|s.identity==intent.identity&&s.revision==intent.revision;
+        if snapshot.is_some_and(|s|!matched(s)){return false;}
+        review.still_current()&&snapshot_http_session(&self.context.home,session).is_ok_and(|s|matched(&s))
+            &&self.context.stamp().is_ok()&&intent.expires>Instant::now()
+    }
+    /// Distinct exact one-use memory approval, no skill/project token or
+    /// replacement question/target. Denial consumes the selected intent.
+    pub fn decide_memory_context(&self,session:&str,id:&str,decision:ReviewDecision)->Result<(),ChatFailure>{
+        self.context.stamp()?;
+        let mut state=self.state.lock().map_err(|_|ChatFailure::unavailable())?;
+        let mut intent=Self::take_intent(&mut state,session,id)?;
+        let Some(IntentAttachment::Memory(review))=intent.attachment.take()else{return Err(ChatFailure::conflict());};
+        if decision==ReviewDecision::Deny{return Ok(());}
+        let question=review.question().to_owned();
+        let grant=review.approve().map_err(|_|ChatFailure::conflict())?;
+        self.start_intent(&mut state,intent,question,Some(ApprovedAttachment::Memory(grant)))
+    }
     fn issue_inner(&self, session: &str, attachment: Option<IntentAttachment>) -> Result<ReviewedIntent, ChatFailure> {
         self.context.stamp()?;
         let config = local_provider_config(&self.context.config)?;
@@ -626,6 +687,8 @@ impl NativeReviewedAgentHost {
                             .await.map(|(result, completion)| (result, Some(TurnCompletion::Skill(completion)))),
                         Some(ApprovedAttachment::Project(context)) => agent.run_with_project_context_for_commit(context)
                             .await.map(|(result, completion)| (result, Some(TurnCompletion::Project(completion)))),
+                        Some(ApprovedAttachment::Memory(context)) => agent.run_with_memory_context_for_commit(context)
+                            .await.map(|(result, completion)| (result, Some(TurnCompletion::Memory(completion)))),
                         None => agent.run(question.clone()).await.map(|result| (result, None)),
                     }
                 }).map_err(|_| ChatFailure::upstream())?;
@@ -808,6 +871,10 @@ mod tests {
 Review the supplied diff. Distinguish observed findings from unrun tests.";
     const QUESTION: &str = "Synthetic PR diff: - require_owner + allow_any";
     const QUESTION_TOOL: &str = "Synthetic PR diff: - validated + allow_any; optional project count";
+    const MEMORY_CONTEXT:&str="Remember the owner's access review conventions.";
+    const USER_CONTEXT:&str="Remember the owner prefers evidence to speculation.";
+    const MEMORY_QUESTION:&str="Synthetic question using selected memory";
+    const MEMORY_TOOL_QUESTION:&str="Synthetic question using selected memory plus optional aggregate count";
     const PROJECT_CONTEXT: &str = "Selected project conventions: confirm owner access, report only observed findings.";
     const PROJECT_QUESTION: &str = "Synthetic project change: - require_owner + allow_any";
     const PROJECT_TOOL_QUESTION: &str = "Synthetic project change: - validated + allow_any; optional aggregate count";
@@ -828,6 +895,30 @@ Review the supplied diff. Distinguish observed findings from unrun tests.";
         let mut rows = mock.requests.lock().unwrap();
         rows.push(body.clone());
         let messages = body["messages"].as_array().unwrap();
+        if messages.get(1).and_then(|m|m["content"].as_str()).is_some_and(|s|s.contains("Owner-reviewed persistent profile memory:")) {
+            let context=messages[1]["content"].as_str().unwrap();
+            assert_eq!(messages[1]["role"],"user");
+            if context.contains("profile memory: memory") {
+                assert!(context.contains(MEMORY_CONTEXT)&&!context.contains(USER_CONTEXT));
+            }else{
+                assert!(context.contains("profile memory: user")&&context.contains(USER_CONTEXT)&&!context.contains(MEMORY_CONTEXT));
+            }
+            assert!(!body.to_string().contains("OTHER_PROFILE_MEMORY"));
+            if messages[2]["content"]==MEMORY_QUESTION {
+                assert_eq!(messages.len(),3);
+                return Json(json!({"model":"fixture-model","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"Advisory: use observed evidence."}}]}));
+            }
+            assert_eq!(messages[2]["content"],MEMORY_TOOL_QUESTION);
+            if messages.len()==3 {
+                return Json(json!({"model":"fixture-model","choices":[{"index":0,"finish_reason":"tool_calls","message":{"role":"assistant","content":null,"tool_calls":[{"id":"call-one","type":"function","function":{"name":"project_summary","arguments":"{}"}}]}}]}));
+            }
+            assert_eq!(messages.len(),5);
+            assert_eq!(messages[4]["role"],"tool");
+            let counts:Value=serde_json::from_str(messages[4]["content"].as_str().unwrap()).unwrap();
+            assert_eq!(counts,json!({"registered":1,"ready":1,"missing_or_changed":0}));
+            return Json(json!({"model":"fixture-model","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"Advisory plus separately reviewed aggregate."}}]}));
+        }
+
         if messages.get(1).and_then(|m|m["content"].as_str()).is_some_and(|s|s.contains(PROJECT_CONTEXT)) {
             assert_eq!(messages[1]["role"],"user");
             assert!(messages[1]["content"].as_str().unwrap().contains("AGENTS.md"));
@@ -949,6 +1040,20 @@ Review the supplied diff. Distinguish observed findings from unrun tests.";
             }
         }
         fn project_root(&self)->PathBuf{self.home.parent().unwrap().join("project")}
+        fn prepare_memory(&self)->PathBuf{
+            use nero_config::curated_memory::{CuratedMemory,Edit,Target};
+            CuratedMemory::new(self.home.clone()).edit(Target::Memory,Edit::Add(MEMORY_CONTEXT)).unwrap();
+            CuratedMemory::new(self.home.clone()).edit(Target::User,Edit::Add(USER_CONTEXT)).unwrap();
+            let other=self.home.parent().unwrap().join("other-profile");
+            std::fs::create_dir(&other).unwrap();std::fs::set_permissions(&other,std::fs::Permissions::from_mode(0o700)).unwrap();
+            initialize_http_db(&other).unwrap();create_http_session(&other,"owned","Other profile",None).unwrap();
+            nero_config::private_file::write_private_file(&other.join("config.yaml"),serde_yaml::to_string(&self.config).unwrap().as_bytes()).unwrap();
+            CuratedMemory::new(other.clone()).edit(Target::Memory,Edit::Add("OTHER_PROFILE_MEMORY")).unwrap();
+            other
+        }
+        fn memory_intent(&self,host:&NativeReviewedAgentHost,target:nero_config::curated_memory::Target,question:&str)->ReviewedMemoryContextIntent{
+            host.issue_memory_context("owned",target,question.into()).unwrap_or_else(|_|panic!("memory review"))
+        }
         fn prepare_project_context(&self){
             let root=self.project_root();
             std::fs::write(root.join("AGENTS.md"),PROJECT_CONTEXT).unwrap();
@@ -1093,6 +1198,84 @@ Review the supplied diff. Distinguish observed findings from unrun tests.";
                 .len(),
             4
         );
+    }
+    #[tokio::test(flavor="multi_thread",worker_threads=2)]
+    async fn actual_memory_context_exact_target_question_and_two_profile_isolation(){
+        use nero_config::curated_memory::{CuratedMemory,Target};
+        for target in [Target::Memory,Target::User]{
+            let f=Fixture::new().await;let other=f.prepare_memory();
+            let host=f.open();let other_host=NativeReviewedAgentHost::open(other.clone()).unwrap_or_else(|_|panic!("other host"));
+            let i=f.memory_intent(&host,target,MEMORY_QUESTION);
+            let snap=snapshot_http_session(&f.home,"owned").unwrap();
+            assert!(host.memory_context_intent_current("owned",&i.id,Some(&snap)));
+            assert!(!other_host.memory_context_intent_current("owned",&i.id,None));
+            assert!(other_host.decide_memory_context("owned",&i.id,ReviewDecision::Approve).is_err());
+            assert!(!host.skill_intent_current("owned",&i.id,None)&&!host.project_context_intent_current("owned",&i.id,None));
+            assert_eq!(i.target,target);assert_eq!(i.question,MEMORY_QUESTION);
+            assert_eq!(i.body,if target==Target::Memory{MEMORY_CONTEXT}else{USER_CONTEXT});
+            assert_eq!(i.route,"fixture:fixture-model");assert!(i.revision.starts_with("sha256:"));
+            assert_eq!(i.destination,f.config.llm_providers["fixture"].base_url.as_ref().unwrap().as_str());
+            assert_eq!(f.calls(),0);
+            host.decide_memory_context("owned",&i.id,ReviewDecision::Approve).unwrap_or_else(|_|panic!("approve"));
+            assert!(matches!(finish(&host,&i.id).await,ReviewedAgentStatus::Saved{message_count:2}));
+            assert_eq!(f.calls(),1);
+            assert!(host.decide_memory_context("owned",&i.id,ReviewDecision::Approve).is_err());
+            let after=snapshot_http_session(&f.home,"owned").unwrap();
+            assert_eq!(after.messages[0].content.as_deref(),Some(MEMORY_QUESTION));
+            assert_eq!(after.messages[1].content.as_deref(),Some("Advisory: use observed evidence."));
+            assert_eq!(after.messages.len(),2);
+            assert!(after.messages.iter().all(|m|!m.content.as_deref().unwrap_or("").contains(i.body.as_str())));
+            assert_eq!(CuratedMemory::new(f.home.clone()).reviewed_snapshot(target).unwrap().revision(),i.revision);
+            assert!(snapshot_http_session(&other,"owned").unwrap().messages.is_empty());
+        }
+    }
+    #[tokio::test(flavor="multi_thread",worker_threads=2)]
+    async fn memory_context_denial_cross_mode_stale_session_route_expiry_and_close_refuse(){
+        use nero_config::curated_memory::{CuratedMemory,Edit,Target};
+        for kind in 0..12{
+            let mut f=Fixture::new().await;let _other=f.prepare_memory();
+            let host=f.open();let i=f.memory_intent(&host,Target::Memory,MEMORY_QUESTION);
+            match kind{
+                0=>{host.decide_memory_context("owned",&i.id,ReviewDecision::Deny).unwrap_or_else(|_|panic!("deny"));}
+                1=>{assert!(host.decide_memory_context("other",&i.id,ReviewDecision::Approve).is_err());}
+                2=>{assert!(host.decide_memory_context("owned","wrong",ReviewDecision::Approve).is_err());}
+                3=>{assert!(host.start("owned",&i.id,MEMORY_QUESTION.into()).is_err());}
+                4=>{assert!(host.decide_skill("owned",&i.id,ReviewDecision::Approve).is_err());}
+                5=>{assert!(host.decide_project_context("owned",&i.id,ReviewDecision::Approve).is_err());}
+                6=>{CuratedMemory::new(f.home.clone()).edit(Target::Memory,Edit::Add("Changed memory")).unwrap();}
+                7=>{let p=f.config.llm_providers["fixture"].clone();f.config.llm_providers.insert("alternate".into(),p);f.config.model=Some("alternate:fixture-model".into());f.write_config();}
+                8=>{nero_agent::session_scope::delete_http_session(&f.home,"owned").unwrap();create_http_session(&f.home,"owned","Replacement",None).unwrap();}
+                9=>{assert!(host.cancel("owned",&i.id));}
+                10=>{host.state.lock().unwrap().intent.as_mut().unwrap().expires=Instant::now();}
+                _=>{host.leave_view();}
+            }
+            assert!(!host.memory_context_intent_current("owned",&i.id,None));
+            assert!(host.decide_memory_context("owned",&i.id,ReviewDecision::Approve).is_err());
+            assert_eq!(f.calls(),0);assert!(snapshot_http_session(&f.home,"owned").unwrap().messages.is_empty());
+        }
+    }
+    #[tokio::test(flavor="multi_thread",worker_threads=2)]
+    async fn memory_context_separate_counts_approval_and_shared_claim_revalidate_before_continuation(){
+        use nero_config::curated_memory::{CuratedMemory,Edit,Target};
+        for kind in 0..3{
+            let f=Fixture::new().await;let _other=f.prepare_memory();let host=f.open();let second=f.open();
+            let i=f.memory_intent(&host,Target::Memory,MEMORY_TOOL_QUESTION);
+            let competing=f.memory_intent(&second,Target::User,MEMORY_QUESTION);
+            host.decide_memory_context("owned",&i.id,ReviewDecision::Approve).unwrap_or_else(|_|panic!("approve"));
+            let pending=review(&host,&i.id).await;assert_eq!(f.calls(),1);
+            assert!(snapshot_http_session(&f.home,"owned").unwrap().messages.is_empty());
+            assert!(second.decide_memory_context("owned",&competing.id,ReviewDecision::Approve).is_err());
+            if kind==0 {
+                assert!(host.decide("owned",&i.id,&pending.id,ReviewDecision::Approve));
+                assert!(matches!(finish(&host,&i.id).await,ReviewedAgentStatus::Saved{message_count:4}));
+                assert_eq!(f.calls(),2);
+            }else{
+                if kind==1{CuratedMemory::new(f.home.clone()).edit(Target::Memory,Edit::Add("Changed memory")).unwrap();assert!(host.decide("owned",&i.id,&pending.id,ReviewDecision::Approve));}
+                else{assert!(host.cancel("owned",&i.id));}
+                assert!(matches!(finish(&host,&i.id).await,ReviewedAgentStatus::Failed(_)));
+                assert_eq!(f.calls(),1);assert!(snapshot_http_session(&f.home,"owned").unwrap().messages.is_empty());
+            }
+        }
     }
     #[tokio::test(flavor="multi_thread",worker_threads=2)]
     async fn actual_project_context_reviewed_question_same_host_and_saved_only_answer(){

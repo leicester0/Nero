@@ -623,6 +623,19 @@ struct ProfileIdentity {
     inode: u64,
     owner: u32,
 }
+/// Exact reviewed memory target bytes and revision. This is a local
+/// projection, not an authorization to transmit or modify memory.
+#[derive(PartialEq,Eq)]
+pub struct ReviewedMemorySnapshot {
+    target:Target,
+    revision:String,
+    body:String,
+}
+impl ReviewedMemorySnapshot {
+    pub fn target(&self)->Target{self.target}
+    pub fn revision(&self)->&str{&self.revision}
+    pub fn body(&self)->&str{&self.body}
+}
 pub struct CuratedMemory {
     home: PathBuf,
     identity: std::sync::OnceLock<ProfileIdentity>,
@@ -675,6 +688,42 @@ impl CuratedMemory {
             .into_iter()
             .filter(|s| safe_prompt_entry(s))
             .collect())
+    }
+    /// Strict one-target read for owner-reviewed native prompt attachment.
+    /// Reuse existing private, bounded memory storage and grammar. Unlike the
+    /// legacy prompt projection, reject the entire unsafe/drifted target rather
+    /// than silently dropping entries or normalizing unchecked bytes.
+    #[cfg(unix)]
+    pub fn reviewed_snapshot(&self,target:Target)->Result<ReviewedMemorySnapshot,MemoryError>{
+        use sha2::{Digest,Sha256};
+        self.check_home(false)?;
+        let read=||crate::private_file::read_private_state_file(&self.path(target),MAX_RAW_BYTES)
+            .map_err(|_|MemoryError::Unavailable)?.ok_or(MemoryError::Missing);
+        let raw=read()?;
+        self.check_home(false)?;
+        let entries=decode(Some(raw.clone()),target)?;
+        crate::project_registry::screen_reviewed_text(&raw).map_err(|_|MemoryError::UnsafeContent)?;
+        let body=std::str::from_utf8(&raw).map_err(|_|MemoryError::UnsafeContent)?;
+        if entries.is_empty()||body.chars().count()>target.limit()||!separator_safe(&entries)
+            ||!safe_prompt_entry(body)||entries.iter().any(|entry|!safe_prompt_entry(entry))
+            ||body.chars().any(|c|matches!(c,'\u{00ad}'|'\u{061c}'|'\u{200b}'..='\u{200f}'|'\u{2028}'..='\u{202e}'|'\u{2060}'..='\u{206f}'|'\u{feff}')){
+            return Err(MemoryError::UnsafeContent);
+        }
+        // The existing writer uses owner-private atomic publication. Verify
+        // exact bytes again, not just parsed entries; no lock creation or write.
+        if raw!=read()?{return Err(MemoryError::Stale);}
+        self.check_home(false)?;
+        let identity=self.identity.get().ok_or(MemoryError::Unavailable)?;
+        let mut hash=Sha256::new();
+        for part in [self.home.as_os_str().as_encoded_bytes(),target.as_str().as_bytes(),raw.as_slice()]{
+            hash.update((part.len() as u64).to_be_bytes());hash.update(part);
+        }
+        for n in [identity.device,identity.inode,identity.owner as u64]{hash.update(n.to_be_bytes());}
+        Ok(ReviewedMemorySnapshot{target,revision:format!("sha256:{:x}",hash.finalize()),body:body.into()})
+    }
+    #[cfg(not(unix))]
+    pub fn reviewed_snapshot(&self,_:Target)->Result<ReviewedMemorySnapshot,MemoryError>{
+        Err(MemoryError::Unavailable)
     }
     /// Single coherent lock-read-match-write transaction using the existing
     /// private file helper. Oversized/corrupt legacy memories are never
@@ -761,6 +810,33 @@ fn check_profile(_: &Path) -> Result<ProfileIdentity, MemoryError> {
 mod tests {
     use super::*;
     use serde_json::{json, Value};
+    #[cfg(unix)]
+    #[test]
+    fn reviewed_snapshot_requires_exact_private_target_and_never_creates_storage(){
+        use std::os::unix::fs::{PermissionsExt,symlink};
+        let tmp=tempfile::tempdir().unwrap();
+        let home=tmp.path().canonicalize().unwrap();
+        std::fs::set_permissions(&home,std::fs::Permissions::from_mode(0o700)).unwrap();
+        let store=CuratedMemory::new(home.clone());
+        assert!(store.reviewed_snapshot(Target::Memory).is_err());
+        assert!(!home.join("memories").exists());
+        store.edit(Target::Memory,Edit::Add("Safe https://example.invalid/docs reference")).unwrap();
+        let safe=store.reviewed_snapshot(Target::Memory).unwrap();
+        assert_eq!(safe.body(),"Safe https://example.invalid/docs reference");
+        assert!(store.reviewed_snapshot(Target::User).is_err());
+        assert!(!home.join("memories/USER.md").exists());
+        let path=home.join("memories/MEMORY.md");
+        std::fs::set_permissions(&path,std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(store.reviewed_snapshot(Target::Memory).is_err());
+        std::fs::set_permissions(&path,std::fs::Permissions::from_mode(0o600)).unwrap();
+        let sibling=home.join("memories/USER.md");
+        std::fs::hard_link(&path,&sibling).unwrap();
+        assert!(store.reviewed_snapshot(Target::Memory).is_err());
+        std::fs::remove_file(&path).unwrap();
+        symlink(&sibling,&path).unwrap();
+        assert!(store.reviewed_snapshot(Target::Memory).is_err());
+    }
+
     #[test]
     fn curated_memory_batch_pinned_source_fixture(){
         let fixture:Value=serde_json::from_str(include_str!("../tests/fixtures/memory_batch_upstream.json")).unwrap();

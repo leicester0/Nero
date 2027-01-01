@@ -21,6 +21,12 @@ pub use task_board::{CandidateEvidenceReport, CandidateRoleEvidence, CandidateHa
 mod context;
 pub use context::{ProjectContextSnapshot, MAX_PROJECT_CONTEXT_BYTES};
 
+/// Reuse the existing bounded reviewed-text artifact credential screen for
+/// other local owner-reviewed context. Not a general secret classifier.
+#[cfg(unix)]
+pub(crate) fn screen_reviewed_text(bytes:&[u8])->Result<(),ProjectError>{
+    container_plan::screen_text(bytes)
+}
 const FILE: &str = "projects.registry.json";
 const MAX_BYTES: u64 = 1024 * 1024;
 const MAX_PROJECTS: usize = 256;
