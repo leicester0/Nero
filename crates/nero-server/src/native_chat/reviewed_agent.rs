@@ -7,7 +7,8 @@ use super::*;
 use futures::stream::BoxStream;
 use nero_agent::{
     approval_broker::{ApprovalBroker, ApprovalReview, ReviewDecision},
-    host_reviewed_agent::{ReviewedProjectAgent, SelectedSkillReview, ApprovedSkillContext},
+    host_reviewed_agent::{ReviewedProjectAgent, SelectedSkillReview, ApprovedSkillContext,
+        ProjectContextReview, ApprovedProjectContext, ReviewedSkillCompletion, ReviewedProjectContextCompletion},
     session_scope::{append_claimed_http_agent_result_with_receipt,CommittedHttpAgentResult},
     InterruptController,
 };
@@ -266,13 +267,43 @@ struct SkillIntent {
     review: SelectedSkillReview,
     question: String,
 }
+/// Owner-local exact project context projection. Never log or expose outside
+/// the current selected conversation/intent. Model may echo body in its reply.
+pub struct ReviewedProjectContextIntent {
+    pub id: String,
+    pub project_id: String,
+    pub folder: PathBuf,
+    pub filename: String,
+    pub revision: String,
+    pub body: String,
+    pub question: String,
+    pub route: String,
+    pub destination: String,
+}
+enum IntentAttachment {
+    Skill(SkillIntent),
+    Project(ProjectContextReview),
+}
+enum ApprovedAttachment {
+    Skill(ApprovedSkillContext),
+    Project(ApprovedProjectContext),
+}
+enum TurnCompletion {
+    Skill(ReviewedSkillCompletion),
+    Project(ReviewedProjectContextCompletion),
+}
+impl TurnCompletion {
+    fn still_current(&self) -> bool {
+        match self {Self::Skill(c)=>c.still_current(),Self::Project(c)=>c.still_current()}
+    }
+}
 struct Intent {
     id: String,
     session: String,
     identity: SessionDbIdentity,
     revision: [u8; 32],
     expires: Instant,
-    skill: Option<SkillIntent>,
+    attachment: Option<IntentAttachment>,
 }
 struct CommitState {
     cancelled: bool,
@@ -386,12 +417,65 @@ impl NativeReviewedAgentHost {
             body: review.body().into(), question: question.clone(), route: review.route().into(),
             destination: review.destination().into(),
         };
-        let issued = self.issue_inner(session, Some(SkillIntent { review, question }))?;
+        let issued = self.issue_inner(session, Some(IntentAttachment::Skill(SkillIntent { review, question })))?;
         projection.id = issued.id;
         Ok(projection)
     }
 
-    fn issue_inner(&self, session: &str, skill: Option<SkillIntent>) -> Result<ReviewedIntent, ChatFailure> {
+    /// Prepare owner review of only the first fixed candidate in the exact
+    /// registered project. No provider call, directory scan or claim occurs.
+    /// UI must show all fields literally and revalidate immediately at render.
+    pub fn issue_project_context(&self,session:&str,project_id:&str,question:String)
+        ->Result<ReviewedProjectContextIntent,ChatFailure> {
+        if !valid_text(&question,MAX_PROMPT_BYTES) {
+            return Err(ChatFailure::bad("Enter a bounded non-empty question."));
+        }
+        self.context.stamp()?;
+        let review=ProjectContextReview::prepare(self.context.home.clone(),session.into(),project_id,question)
+            .map_err(|_|ChatFailure::unavailable())?;
+        let mut projection=ReviewedProjectContextIntent {
+            id:String::new(),project_id:review.project_id().into(),folder:review.folder().to_owned(),
+            filename:review.filename().into(),revision:review.revision().into(),body:review.body().into(),
+            question:review.question().into(),route:review.route().into(),destination:review.destination().into(),
+        };
+        let issued=self.issue_inner(session,Some(IntentAttachment::Project(review)))?;
+        projection.id=issued.id;
+        if !self.project_context_intent_current(session,&projection.id,None) {
+            self.cancel(session,&projection.id);
+            return Err(ChatFailure::conflict());
+        }
+        Ok(projection)
+    }
+
+    /// Owner-local projection validity; no new intent, context or authority
+    /// returned. Bind exact current render snapshot, reject changed project,
+    /// higher-priority candidate, context bytes, session or configuration.
+    pub fn project_context_intent_current(&self,session:&str,id:&str,snapshot:Option<&HttpSessionSnapshot>)->bool {
+        if self.context.stamp().is_err(){return false;}
+        let Ok(state)=self.state.lock()else{return false;};
+        if state.closed||state.active.is_some(){return false;}
+        let Some(intent)=state.intent.as_ref().filter(|i|i.session==session&&i.id==id&&i.expires>Instant::now())else{return false;};
+        let Some(IntentAttachment::Project(review))=intent.attachment.as_ref()else{return false;};
+        let matched=|s:&HttpSessionSnapshot|s.identity==intent.identity&&s.revision==intent.revision;
+        if snapshot.is_some_and(|s|!matched(s)){return false;}
+        review.still_current()&&snapshot_http_session(&self.context.home,session).is_ok_and(|s|matched(&s))
+            &&self.context.stamp().is_ok()&&intent.expires>Instant::now()
+    }
+
+    /// Exact separate owner decision, bound to the prepared question. Skill
+    /// approvals cannot authorize this context and vice versa. Deny consumes.
+    pub fn decide_project_context(&self,session:&str,id:&str,decision:ReviewDecision)->Result<(),ChatFailure>{
+        self.context.stamp()?;
+        let mut state=self.state.lock().map_err(|_|ChatFailure::unavailable())?;
+        let mut intent=Self::take_intent(&mut state,session,id)?;
+        let Some(IntentAttachment::Project(review))=intent.attachment.take()else{return Err(ChatFailure::conflict());};
+        if decision==ReviewDecision::Deny{return Ok(());}
+        let question=review.question().to_owned();
+        let grant=review.approve().map_err(|_|ChatFailure::conflict())?;
+        self.start_intent(&mut state,intent,question,Some(ApprovedAttachment::Project(grant)))
+    }
+
+    fn issue_inner(&self, session: &str, attachment: Option<IntentAttachment>) -> Result<ReviewedIntent, ChatFailure> {
         self.context.stamp()?;
         let config = local_provider_config(&self.context.config)?;
         let snapshot = snapshot_http_session(&self.context.home, session).map_err(scope_error)?;
@@ -413,7 +497,7 @@ impl NativeReviewedAgentHost {
             identity: snapshot.identity,
             revision: snapshot.revision,
             expires: Instant::now() + INTENT_TTL,
-            skill,
+            attachment,
         });
         Ok(ReviewedIntent {
             id,
@@ -432,7 +516,7 @@ impl NativeReviewedAgentHost {
         let mut state = self.state.lock().map_err(|_| ChatFailure::unavailable())?;
         let intent = Self::take_intent(&mut state, session, id)?;
         // Ordinary start cannot implicitly approve selected skill material.
-        if intent.skill.is_some() { return Err(ChatFailure::conflict()); }
+        if intent.attachment.is_some() { return Err(ChatFailure::conflict()); }
         self.start_intent(&mut state, intent, question, None)
     }
 
@@ -444,7 +528,7 @@ impl NativeReviewedAgentHost {
         let Ok(state)=self.state.lock()else{return false;};
         if state.closed||state.active.is_some(){return false;}
         let Some(intent)=state.intent.as_ref().filter(|i|i.session==session&&i.id==id&&i.expires>Instant::now())else{return false;};
-        let Some(skill)=intent.skill.as_ref()else{return false;};
+        let Some(IntentAttachment::Skill(skill))=intent.attachment.as_ref()else{return false;};
         let matched=|s:&HttpSessionSnapshot|s.identity==intent.identity&&s.revision==intent.revision;
         if snapshot.is_some_and(|s|!matched(s)){return false;}
         skill.review.still_current()
@@ -458,10 +542,10 @@ impl NativeReviewedAgentHost {
         self.context.stamp()?;
         let mut state = self.state.lock().map_err(|_| ChatFailure::unavailable())?;
         let mut intent = Self::take_intent(&mut state, session, id)?;
-        let skill = intent.skill.take().ok_or_else(ChatFailure::conflict)?;
+        let Some(IntentAttachment::Skill(skill)) = intent.attachment.take() else {return Err(ChatFailure::conflict());};
         if decision == ReviewDecision::Deny { return Ok(()); }
         let grant = skill.review.approve().map_err(|_| ChatFailure::conflict())?;
-        self.start_intent(&mut state, intent, skill.question, Some(grant))
+        self.start_intent(&mut state, intent, skill.question, Some(ApprovedAttachment::Skill(grant)))
     }
 
     fn take_intent(state: &mut HostState, session: &str, id: &str) -> Result<Intent, ChatFailure> {
@@ -474,7 +558,7 @@ impl NativeReviewedAgentHost {
     }
 
     fn start_intent(&self, state: &mut HostState, intent: Intent, question: String,
-        skill: Option<ApprovedSkillContext>) -> Result<(), ChatFailure> {
+        attachment: Option<ApprovedAttachment>) -> Result<(), ChatFailure> {
         let profile = self.context.stamp()?;
         let selected = local_provider_config(&self.context.config)?;
         let session = intent.session.as_str();
@@ -536,10 +620,12 @@ impl NativeReviewedAgentHost {
                     .worker_threads(2)
                     .build()
                     .map_err(|_| ChatFailure::unavailable())?;
-                let (result, skill_completion) = runtime.block_on(async {
-                    match skill {
-                        Some(skill) => agent.run_with_reviewed_skill_for_commit(question.clone(), skill)
-                            .await.map(|(result, completion)| (result, Some(completion))),
+                let (result, completion) = runtime.block_on(async {
+                    match attachment {
+                        Some(ApprovedAttachment::Skill(skill)) => agent.run_with_reviewed_skill_for_commit(question.clone(), skill)
+                            .await.map(|(result, completion)| (result, Some(TurnCompletion::Skill(completion)))),
+                        Some(ApprovedAttachment::Project(context)) => agent.run_with_project_context_for_commit(context)
+                            .await.map(|(result, completion)| (result, Some(TurnCompletion::Project(completion)))),
                         None => agent.run(question.clone()).await.map(|result| (result, None)),
                     }
                 }).map_err(|_| ChatFailure::upstream())?;
@@ -548,7 +634,7 @@ impl NativeReviewedAgentHost {
                     return Err(ChatFailure::conflict());
                 }
                 guard.verify()?;
-                if skill_completion.as_ref().is_some_and(|skill| !skill.still_current()) {
+                if completion.as_ref().is_some_and(|c| !c.still_current()) {
                     return Err(ChatFailure::conflict());
                 }
                 let receipt = append_claimed_http_agent_result_with_receipt(
@@ -722,6 +808,10 @@ mod tests {
 Review the supplied diff. Distinguish observed findings from unrun tests.";
     const QUESTION: &str = "Synthetic PR diff: - require_owner + allow_any";
     const QUESTION_TOOL: &str = "Synthetic PR diff: - validated + allow_any; optional project count";
+    const PROJECT_CONTEXT: &str = "Selected project conventions: confirm owner access, report only observed findings.";
+    const PROJECT_QUESTION: &str = "Synthetic project change: - require_owner + allow_any";
+    const PROJECT_TOOL_QUESTION: &str = "Synthetic project change: - validated + allow_any; optional aggregate count";
+
     #[derive(Clone, Default)]
     struct Mock {
         requests: Arc<Mutex<Vec<Value>>>,
@@ -738,6 +828,28 @@ Review the supplied diff. Distinguish observed findings from unrun tests.";
         let mut rows = mock.requests.lock().unwrap();
         rows.push(body.clone());
         let messages = body["messages"].as_array().unwrap();
+        if messages.get(1).and_then(|m|m["content"].as_str()).is_some_and(|s|s.contains(PROJECT_CONTEXT)) {
+            assert_eq!(messages[1]["role"],"user");
+            assert!(messages[1]["content"].as_str().unwrap().contains("AGENTS.md"));
+            let serialized=body.to_string();
+            assert!(!serialized.contains("private sibling convention"));
+            assert!(!serialized.contains("private fixture name"));
+            assert!(!serialized.contains("private parent convention"));
+            assert!(!serialized.contains("profile personality fixture"));
+            assert!(!serialized.contains("review/advisory"));
+            if messages[2]["content"]==PROJECT_QUESTION {
+                assert_eq!(messages.len(),3);
+                return Json(json!({"model":"fixture-model","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"Advisory: check access condition. Tests not run."}}]}));
+            }
+            assert_eq!(messages[2]["content"],PROJECT_TOOL_QUESTION);
+            if messages.len()==3 {
+                return Json(json!({"model":"fixture-model","choices":[{"index":0,"finish_reason":"tool_calls","message":{"role":"assistant","content":null,"tool_calls":[{"id":"call-one","type":"function","function":{"name":"project_summary","arguments":"{}"}}]}}]}));
+            }
+            assert_eq!(messages.len(),5);
+            assert_eq!(messages[4]["role"],"tool");
+            return Json(json!({"model":"fixture-model","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"Advisory only; aggregate count reviewed."}}]}));
+        }
+
         if messages.get(1).and_then(|m| m["content"].as_str()).is_some_and(|s| s.contains(SKILL)) {
             assert_eq!(messages[1]["role"], "user");
             assert!(messages[1]["content"].as_str().unwrap().contains("review/advisory"));
@@ -835,6 +947,21 @@ Review the supplied diff. Distinguish observed findings from unrun tests.";
                 mock,
                 server,
             }
+        }
+        fn project_root(&self)->PathBuf{self.home.parent().unwrap().join("project")}
+        fn prepare_project_context(&self){
+            let root=self.project_root();
+            std::fs::write(root.join("AGENTS.md"),PROJECT_CONTEXT).unwrap();
+            let sibling=self.home.parent().unwrap().join("sibling");
+            std::fs::create_dir(&sibling).unwrap();
+            std::fs::write(sibling.join("AGENTS.md"),"private sibling convention").unwrap();
+            let store=ProjectStore::open(&self.home).unwrap();
+            store.register_reviewed(store.review("sibling","Other project",&sibling).unwrap()).unwrap();
+            std::fs::write(self.home.parent().unwrap().join("AGENTS.md"),"private parent convention").unwrap();
+            std::fs::write(self.home.join("SOUL.md"),"profile personality fixture").unwrap();
+        }
+        fn project_intent(&self,host:&NativeReviewedAgentHost,question:&str)->ReviewedProjectContextIntent{
+            host.issue_project_context("owned","project-k",question.into()).unwrap_or_else(|_|panic!("project context review"))
         }
         fn write_skill(&self, body: &str) {
             nero_config::private_file::write_private_file(
@@ -967,6 +1094,88 @@ Review the supplied diff. Distinguish observed findings from unrun tests.";
             4
         );
     }
+    #[tokio::test(flavor="multi_thread",worker_threads=2)]
+    async fn actual_project_context_reviewed_question_same_host_and_saved_only_answer(){
+        let f=Fixture::new().await;
+        f.prepare_project_context();
+        let host=f.open();
+        let review=f.project_intent(&host,PROJECT_QUESTION);
+        let snap=snapshot_http_session(&f.home,"owned").unwrap();
+        assert!(host.project_context_intent_current("owned",&review.id,Some(&snap)));
+        assert!(!host.project_context_intent_current("other",&review.id,None));
+        assert!(!host.skill_intent_current("owned",&review.id,None));
+        assert_eq!(review.project_id,"project-k");
+        assert_eq!(review.folder,f.project_root());
+        assert_eq!(review.filename,"AGENTS.md");
+        assert_eq!(review.body,PROJECT_CONTEXT);
+        assert_eq!(review.question,PROJECT_QUESTION);
+        assert_eq!(review.route,"fixture:fixture-model");
+        assert!(review.revision.starts_with("sha256:"));
+        assert_eq!(review.destination,f.config.llm_providers["fixture"].base_url.as_ref().unwrap().as_str());
+        assert_eq!(f.calls(),0);
+        host.decide_project_context("owned",&review.id,ReviewDecision::Approve).unwrap_or_else(|_|panic!("approve"));
+        assert!(matches!(finish(&host,&review.id).await,ReviewedAgentStatus::Saved{message_count:2}));
+        assert_eq!(f.calls(),1);
+        assert!(!host.project_context_intent_current("owned",&review.id,None));
+        assert!(host.decide_project_context("owned",&review.id,ReviewDecision::Approve).is_err());
+        let after=snapshot_http_session(&f.home,"owned").unwrap();
+        assert_eq!(after.messages.len(),2);
+        assert_eq!(after.messages[0].content.as_deref(),Some(PROJECT_QUESTION));
+        assert_eq!(after.messages[1].content.as_deref(),Some("Advisory: check access condition. Tests not run."));
+        assert!(after.messages.iter().all(|m|!m.content.as_deref().unwrap_or("").contains(PROJECT_CONTEXT)));
+    }
+
+    #[tokio::test(flavor="multi_thread",worker_threads=2)]
+    async fn project_context_deny_cross_mode_wrong_scope_stale_and_cancel_never_dispatch(){
+        for kind in 0..11 {
+            let mut f=Fixture::new().await;
+            f.prepare_project_context();
+            let host=f.open();
+            let i=f.project_intent(&host,PROJECT_QUESTION);
+            match kind {
+                0=>{host.decide_project_context("owned",&i.id,ReviewDecision::Deny).unwrap_or_else(|_|panic!("deny"));}
+                1=>{assert!(host.decide_project_context("other",&i.id,ReviewDecision::Approve).is_err());}
+                2=>{assert!(host.decide_project_context("owned","wrong",ReviewDecision::Approve).is_err());}
+                3=>{assert!(host.start("owned",&i.id,PROJECT_QUESTION.into()).is_err());}
+                4=>{assert!(host.decide_skill("owned",&i.id,ReviewDecision::Approve).is_err());}
+                5=>{std::fs::write(f.project_root().join("AGENTS.md"),"Changed owner rule").unwrap();}
+                6=>{std::fs::write(f.project_root().join(".nero.md"),"Higher precedence").unwrap();}
+                7=>{let p=f.config.llm_providers["fixture"].clone();f.config.llm_providers.insert("alternate".into(),p);f.config.model=Some("alternate:fixture-model".into());f.write_config();}
+                8=>{assert!(host.cancel("owned",&i.id));}
+                9=>{host.state.lock().unwrap().intent.as_mut().unwrap().expires=Instant::now();}
+                _=>{host.leave_view();}
+            }
+            assert!(!host.project_context_intent_current("owned",&i.id,None));
+            assert!(host.decide_project_context("owned",&i.id,ReviewDecision::Approve).is_err());
+            assert_eq!(f.calls(),0);
+            assert!(snapshot_http_session(&f.home,"owned").unwrap().messages.is_empty());
+        }
+    }
+
+    #[tokio::test(flavor="multi_thread",worker_threads=2)]
+    async fn project_context_competing_claim_cancel_and_changed_context_hold_tool_dispatch(){
+        for change in 0..2 {
+            let f=Fixture::new().await;
+            f.prepare_project_context();
+            let host=f.open();
+            let second=f.open();
+            let i=f.project_intent(&host,PROJECT_TOOL_QUESTION);
+            let competitor=f.project_intent(&second,PROJECT_QUESTION);
+            host.decide_project_context("owned",&i.id,ReviewDecision::Approve).unwrap_or_else(|_|panic!("approve"));
+            let pending=review(&host,&i.id).await;
+            assert_eq!(f.calls(),1);
+            assert!(second.decide_project_context("owned",&competitor.id,ReviewDecision::Approve).is_err());
+            if change==0 {assert!(host.cancel("owned",&i.id));}
+            else {
+                std::fs::write(f.project_root().join("AGENTS.md"),"Changed instructions").unwrap();
+                assert!(host.decide("owned",&i.id,&pending.id,ReviewDecision::Approve));
+            }
+            assert!(matches!(finish(&host,&i.id).await,ReviewedAgentStatus::Failed(_)));
+            assert_eq!(f.calls(),1);
+            assert!(snapshot_http_session(&f.home,"owned").unwrap().messages.is_empty());
+        }
+    }
+
     #[tokio::test(flavor="multi_thread",worker_threads=2)]
     async fn actual_selected_skill_advisory_approved_exact_question_and_saved_once() {
         let f=Fixture::new().await;

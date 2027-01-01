@@ -34,6 +34,20 @@ const MAX_QUESTION: usize = 8 * 1024;
 const MAX_REPLY: usize = 16 * 1024;
 const TOOL: &str = "project_summary";
 mod selected_skill;
+mod project_context;
+pub use project_context::{ApprovedProjectContext, ProjectContextReview};
+enum ApprovedContext {
+    Skill(ApprovedSkillContext),
+    Project(ApprovedProjectContext),
+}
+impl ApprovedContext {
+    fn matches(&self,scope:&Scope,model:&str,provider:&dyn LlmProvider)->bool{
+        match self {Self::Skill(x)=>x.matches(scope,model,provider),Self::Project(x)=>x.matches(scope,model,provider)}
+    }
+    fn current(&self)->bool{match self{Self::Skill(x)=>x.current(),Self::Project(x)=>x.current()}}
+    fn context_message(&self)->String{match self{Self::Skill(x)=>x.context_message(),Self::Project(x)=>x.context_message()}}
+}
+
 pub use selected_skill::{ApprovedSkillContext, SelectedSkillReview};
 
 const REFUSED: &str = "Reviewed local agent turn was not accepted.";
@@ -72,7 +86,7 @@ struct ScopedProvider {
     interrupt: InterruptController,
     schema: ToolSchema,
     question: String,
-    selected_skill: Option<Arc<ApprovedSkillContext>>,
+    selected_skill: Option<Arc<ApprovedContext>>,
 }
 #[async_trait::async_trait]
 impl LlmProvider for ScopedProvider {
@@ -208,9 +222,14 @@ impl LlmProvider for ScopedProvider {
 }
 
 /// Read-only post-run verification, not reusable authority to dispatch.
-pub struct ReviewedSkillCompletion(Arc<ApprovedSkillContext>);
+pub struct ReviewedSkillCompletion(Arc<ApprovedContext>);
 impl ReviewedSkillCompletion {
     pub fn still_current(&self) -> bool { self.0.current() }
+}
+/// Retained read-only post-run validation, no rerun capability.
+pub struct ReviewedProjectContextCompletion(Arc<ApprovedContext>);
+impl ReviewedProjectContextCompletion {
+    pub fn still_current(&self)->bool{self.0.current()}
 }
 /// Opaque one-use worker adapter. The caller supplies only a trusted
 /// provider instance (not a model-selected provider) and exact approval
@@ -274,14 +293,25 @@ impl ReviewedProjectAgent {
         if !skill.matches(&self.scope, &self.model, self.provider.as_ref()) {
             return Err(refused());
         }
-        let selected = Arc::new(skill);
+        let selected = Arc::new(ApprovedContext::Skill(skill));
         let result = self.run_inner(question, Some(selected.clone())).await?;
         Ok((result, ReviewedSkillCompletion(selected)))
+    }
+    /// Actual shared AgentLoop with one separately reviewed project context.
+    /// Exact approved question is held in the opaque grant, never replaced
+    /// at dispatch. The model can echo context in its saved answer.
+    pub async fn run_with_project_context_for_commit(self, context: ApprovedProjectContext)
+        -> Result<(AgentResult, ReviewedProjectContextCompletion), AgentError> {
+        if !context.matches(&self.scope,&self.model,self.provider.as_ref()) {return Err(refused());}
+        let question=context.question().to_owned();
+        let selected=Arc::new(ApprovedContext::Project(context));
+        let result=self.run_inner(question,Some(selected.clone())).await?;
+        Ok((result,ReviewedProjectContextCompletion(selected)))
     }
     async fn run_inner(
         self,
         question: String,
-        selected_skill: Option<Arc<ApprovedSkillContext>>,
+        selected_skill: Option<Arc<ApprovedContext>>,
     ) -> Result<AgentResult, AgentError> {
         if question.trim().is_empty()
             || question.len() > MAX_QUESTION

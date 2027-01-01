@@ -13,14 +13,14 @@ use std::{
 };
 
 const TTL: Duration = Duration::from_secs(120);
-struct Profile {
-    hash: [u8; 32],
-    route: String,
-    model: String,
-    destination: String,
+pub(super) struct Profile {
+    pub(super) hash: [u8; 32],
+    pub(super) route: String,
+    pub(super) model: String,
+    pub(super) destination: String,
     config: GatewayConfig,
 }
-fn selected_profile(home: &Path) -> Result<Profile, AgentError> {
+pub(super) fn selected_profile(home: &Path) -> Result<Profile, AgentError> {
     let raw = nero_config::private_file::read_private_file(&home.join("config.yaml"))
         .map_err(|_| refused())?
         .ok_or_else(refused)?;
