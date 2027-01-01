@@ -2985,11 +2985,16 @@ mod native_desktop_text_tests {
         paint(app,ctx,vec![egui::Event::PointerButton{pos,button:egui::PointerButton::Primary,pressed:false,modifiers:egui::Modifiers::NONE}]);
     }
     fn await_utc_review(app:&mut Desktop,ctx:&Context) {
+        await_utc_review_diagnostic(app,ctx,None);
+    }
+    fn await_utc_review_diagnostic(app:&mut Desktop,ctx:&Context,scenario:Option<(&str,&Endpoint)>) {
         let deadline=Instant::now()+Duration::from_secs(6);
         while !app.last_layout.utc_review_pending&&app.utc_turn.is_some()&&Instant::now()<deadline{
             paint(app,ctx,vec![]);thread::sleep(Duration::from_millis(10));
         }
-        assert!(app.last_layout.utc_review_pending,"expected synthetic exact owner UTC review");
+        assert!(app.last_layout.utc_review_pending,
+            "expected synthetic exact owner UTC review; scenario={:?}, requests={:?}, active={}, notice_present={}",
+            scenario.map(|(action,_)|action),scenario.map(|(_,endpoint)|endpoint.count()),app.utc_turn.is_some(),app.utc_notice.is_some());
     }
     fn await_utc_close(app:&mut Desktop,ctx:&Context) {
         let deadline=Instant::now()+Duration::from_secs(6);
@@ -3133,7 +3138,8 @@ mod native_desktop_text_tests {
             let mut app=Desktop::from_store(Store::new(home.path().to_path_buf()));app.select("native-one");
             let ctx=Context::default();paint(&mut app,&ctx,vec![]);paint(&mut app,&ctx,vec![]);
             let launch=app.last_layout.utc_reply_start.unwrap();click(&mut app,&ctx,launch);
-            await_utc_review(&mut app,&ctx);
+            assert!(app.utc_turn.is_some(),"synthetic launch must start worker; scenario={action}, requests={}, notice_present={}",ep.count(),app.utc_notice.is_some());
+            await_utc_review_diagnostic(&mut app,&ctx,Some((action,&ep)));
             let other=if action=="profile"{Some(utc_reply_home(&ep))}else{None};
             if action=="deny_read"{
                 let deny=app.last_layout.utc_deny.unwrap();click(&mut app,&ctx,deny);

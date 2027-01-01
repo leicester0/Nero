@@ -145,11 +145,14 @@ fn load_context_dir(dir: &Path) -> String {
 /// Load workspace-level context file (AGENTS.md, .nero.md, etc.) from the
 /// working directory.
 ///
-/// Searches the working directory and walks up to the git root looking for
-/// context files.
+/// Searches the working directory and walks up to its git root looking for
+/// context files. Without a git root, only the selected directory is in scope.
 pub fn load_workspace_context(working_dir: &Path) -> Option<String> {
     let git_root = find_git_root(working_dir);
+    load_workspace_context_with_root(working_dir, git_root.as_deref())
+}
 
+fn load_workspace_context_with_root(working_dir: &Path, git_root: Option<&Path>) -> Option<String> {
     let mut current = working_dir.to_path_buf();
     loop {
         for &name in WORKSPACE_CONTEXT_FILES {
@@ -177,11 +180,10 @@ pub fn load_workspace_context(working_dir: &Path) -> Option<String> {
             }
         }
 
-        // Stop at git root or filesystem root
-        if let Some(ref root) = git_root {
-            if current == *root {
-                break;
-            }
+        // Without a repository boundary there is no authority to inherit
+        // context from parents outside the selected directory.
+        if git_root.is_none_or(|root| current == root) {
+            break;
         }
 
         match current.parent() {
@@ -313,8 +315,35 @@ mod tests {
     }
 
     #[test]
+    fn non_git_workspace_never_loads_ancestor_context() {
+        let tmp = tempfile::tempdir().unwrap();
+        let child = tmp.path().join("workspace");
+        std::fs::create_dir(&child).unwrap();
+        std::fs::write(tmp.path().join("AGENTS.md"), "OUTSIDE WORKSPACE FIXTURE").unwrap();
+        // Explicitly simulate a non-git boundary: test scratch may itself be
+        // underneath a host-managed repository.
+        assert!(load_workspace_context_with_root(&child, None).is_none());
+        std::fs::write(child.join("NERO.md"), "SELECTED WORKSPACE FIXTURE").unwrap();
+        assert_eq!(load_workspace_context_with_root(&child, None).as_deref(), Some("SELECTED WORKSPACE FIXTURE"));
+    }
+
+    #[test]
+    fn git_workspace_inherits_context_only_to_its_git_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        let child = repo.join("subdir");
+        std::fs::create_dir_all(&child).unwrap();
+        std::fs::create_dir(repo.join(".git")).unwrap();
+        std::fs::write(tmp.path().join("AGENTS.md"), "OUTSIDE REPOSITORY FIXTURE").unwrap();
+        assert!(load_workspace_context(&child).is_none());
+        std::fs::write(repo.join("AGENTS.md"), "REPOSITORY FIXTURE").unwrap();
+        assert_eq!(load_workspace_context(&child).as_deref(), Some("REPOSITORY FIXTURE"));
+    }
+
+    #[test]
     fn test_load_workspace_context_none() {
         let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir(tmp.path().join(".git")).unwrap();
         let result = load_workspace_context(tmp.path());
         assert!(result.is_none());
     }
