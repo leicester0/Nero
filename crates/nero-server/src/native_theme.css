@@ -456,3 +456,96 @@ nav .disabled-nav{display:flex;align-items:center;gap:8px;padding:5px 8px;min-he
     .compact-agent-composer .agent-context-bar select{width:100%}
     .compact-agent-composer .agent-review-action{min-width:54px;padding:6px 8px}
 }
+
+/* Compact local workspace chrome. Shared CSS tracks match the 40px header,
+   sidebar, selected conversation and optional preview without scripts.
+   Width choices are page-local radios, never model/profile preferences. */
+.chat-shell{
+ --workspace-header-height:40px;
+ --sidebar-pref:clamp(206px,18vw,276px);
+ --sidebar-width:var(--sidebar-pref);
+ --preview-pref:clamp(280px,37.5vw,580px);
+ /* 320px useful conversation width plus its two 14px gutters. */
+ --chat-min:348px;
+ --preview-width:min(var(--preview-pref),calc(100% - var(--sidebar-width) - var(--chat-min)));
+ display:grid;grid-template-columns:var(--sidebar-width) minmax(var(--chat-min),1fr);
+ grid-template-rows:var(--workspace-header-height) minmax(calc(100vh - var(--workspace-header-height)),auto);
+ align-content:start;
+}
+.chat-shell:has(.chat-view),.chat-shell:has(.artifact-dock){grid-template-columns:var(--sidebar-width) minmax(var(--chat-min),1fr)}
+.chat-shell:has(input[name=sidebar-width][value=compact]:checked){--sidebar-pref:206px}
+.chat-shell:has(input[name=sidebar-width][value=wide]:checked){--sidebar-pref:276px}
+.chat-shell:has(input[name=preview-width][value=compact]:checked){--preview-pref:320px}
+.chat-shell:has(input[name=preview-width][value=wide]:checked){--preview-pref:580px}
+.workspace-header{
+ grid-column:1/-1;grid-row:1;position:sticky;top:0;z-index:20;min-width:0;
+ height:var(--workspace-header-height);display:grid;grid-template-columns:var(--sidebar-width) minmax(var(--chat-min),1fr);
+ align-items:stretch;background:var(--canvas);border-bottom:1px solid var(--line);
+}
+.workspace-brand{display:flex;align-items:center;gap:8px;min-width:0;padding:0 10px;background:var(--sidebar);border-inline-end:1px solid var(--line)}
+.workspace-brand strong{font-size:14px;font-weight:650;line-height:1;white-space:nowrap}
+.workspace-brand .desktop-nav-toggle{margin:0;flex:0 0 28px;height:28px;width:28px}
+.workspace-header-main{min-width:0;display:flex;align-items:center;gap:4px;padding:0 8px;position:relative;grid-column:2}
+.workspace-header-main .chat-header{flex:1;min-width:0;display:flex;align-items:center;flex-wrap:nowrap;gap:4px;padding:0;margin:0;min-height:0}
+.workspace-header-main .chat-header h1{font-size:14px;line-height:1.25;flex:0 1 auto;max-width:100%;margin:0;min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.workspace-header-main .chat-header .native-rename,.workspace-header-main .chat-header .native-rename[open]{flex:0 0 auto;width:auto;position:static;margin:0}
+.workspace-header-main .chat-header .native-rename>summary{width:28px;height:28px;display:grid;place-items:center;padding:5px}
+.rename-menu{position:absolute;top:var(--workspace-header-height);left:8px;width:min(360px,calc(100vw - 24px));padding:10px;z-index:4;border:1px solid var(--line);border-radius:12px;background:var(--panel);box-shadow:0 5px 24px #0003}
+.rename-menu form{border:0;padding:0}
+.rename-menu p{font-size:11px;margin:6px 0 0}
+.workspace-layout{flex:0 0 auto;position:relative;margin-inline-start:auto}
+.workspace-layout>summary{display:flex;align-items:center;gap:4px;padding:4px 6px;width:max-content;min-height:28px;list-style:none;border-radius:7px;cursor:pointer;color:var(--muted);font-size:12px}
+.workspace-layout>summary::-webkit-details-marker{display:none}
+.workspace-layout>summary::marker{content:""}
+.workspace-layout>summary:hover,.workspace-layout[open]>summary{background:var(--selection);color:var(--text)}
+.workspace-layout>summary .workspace-icon{width:16px;height:16px;flex-basis:16px}
+.layout-menu{position:absolute;right:0;top:33px;z-index:6;width:min(240px,calc(100vw - 24px));padding:10px;border:1px solid var(--line);border-radius:12px;background:var(--panel);box-shadow:0 5px 24px #0003}
+.layout-menu fieldset{min-inline-size:0;border:1px solid var(--line);border-radius:8px;padding:6px 8px;margin:0 0 8px}
+.layout-menu legend{font-size:12px;font-weight:600;padding:0 4px}
+.layout-menu label{display:flex;align-items:center;gap:7px;padding:3px 0;font-size:13px;cursor:pointer}
+.layout-menu input[type=radio]{margin:0;accent-color:var(--accent)}
+.layout-menu small{color:var(--muted);font-size:11px;display:block;line-height:1.4}
+.workspace-header-main .agent-popover{position:static;flex:0 0 auto;min-width:0;margin:0}
+.workspace-header-main .agent-popover>summary{display:grid;place-items:center;width:28px;height:28px;padding:5px;border:0;border-radius:7px;cursor:pointer;margin:0}
+.workspace-header-main .agent-popover[open]>summary,.workspace-header-main .agent-popover>summary:hover{background:var(--selection)}
+/* Existing reviewed Files/description views must be cleared by their real
+   close navigation, not hidden with a CSS-only disclosure toggle. */
+.workspace-header-main .agent-popover:is(.files-active,.description-active)>summary{display:none}
+.workspace-header-main .agent-popover .agent-flyout{position:absolute;top:var(--workspace-header-height);right:0;width:min(300px,calc(100vw - 24px));height:calc(100vh - var(--workspace-header-height) - 12px);max-height:calc(100vh - var(--workspace-header-height) - 12px);overflow:auto;z-index:5;border:1px solid var(--line);border-radius:14px;background:var(--panel);box-shadow:0 8px 30px #0003}
+@media(prefers-color-scheme:dark){.workspace-header-main .agent-popover .agent-flyout{background:#2c2c2c}}
+.chat-shell>.sidebar{grid-column:1;grid-row:2;position:sticky;top:var(--workspace-header-height);min-height:calc(100vh - var(--workspace-header-height));max-height:calc(100vh - var(--workspace-header-height));padding:8px 9px}
+.chat-shell>main{grid-column:2;grid-row:2;min-width:0}
+.chat-shell>.chat-view{width:100%;min-height:calc(100vh - var(--workspace-header-height));padding-inline:14px}
+.chat-shell>.artifact-dock{grid-column:2;grid-row:3;position:relative;top:auto;min-height:0;max-height:none;min-width:0;border-inline-start:0;border-top:1px solid var(--line);padding:6px 12px 14px}
+/* The plus/picker is intentionally outside the horizontal overflow region.
+   Focusable scrolling plus actual links works with keyboard and no JS. */
+.artifact-tabs{display:flex;align-items:center;gap:5px;flex-wrap:nowrap;overflow:visible;min-width:0;min-height:36px;padding:0 0 5px;position:sticky;top:0;z-index:3;background:var(--panel)}
+.artifact-tab-scroll{display:flex;align-items:center;flex:1 1 0;gap:4px;min-width:0;overflow-x:auto;overflow-y:hidden;scrollbar-width:thin;padding:3px 2px}
+.artifact-tab-scroll:focus-visible{outline-offset:-2px}
+.artifact-tab-pill{flex:0 0 auto;max-width:210px}
+.artifact-tabs>.artifact-add{flex:0 0 auto;align-self:flex-start;margin:0}
+.artifact-tabs .artifact-picker{top:36px;right:0;max-width:100%}
+@media(min-width:761px){
+ .chat-shell:has(.desktop-nav-toggle input:checked){--sidebar-width:56px;grid-template-columns:var(--sidebar-width) minmax(var(--chat-min),1fr)}
+ .chat-shell:has(.desktop-nav-toggle input:checked) .workspace-brand{justify-content:center;padding:0 6px}
+ .chat-shell:has(.desktop-nav-toggle input:checked) .workspace-brand strong{display:none}
+ .chat-shell:has(.desktop-nav-toggle input:checked) .sidebar{padding:8px 7px}
+}
+@media(min-width:1101px){
+ .chat-shell:has(.artifact-dock),.chat-shell:has(.artifact-dock):has(.desktop-nav-toggle input:checked){grid-template-columns:var(--sidebar-width) minmax(var(--chat-min),1fr) var(--preview-width)}
+ .chat-shell:has(.artifact-dock) .workspace-header{grid-template-columns:var(--sidebar-width) minmax(var(--chat-min),1fr) var(--preview-width)}
+ .chat-shell>.artifact-dock{grid-column:3;grid-row:2;border-top:0;border-inline-start:1px solid var(--line);position:sticky;top:var(--workspace-header-height);min-height:calc(100vh - var(--workspace-header-height));max-height:calc(100vh - var(--workspace-header-height));overflow:auto}
+}
+@media(max-width:1100px){.layout-menu .preview-width-options{display:none}}
+@media(max-width:760px){
+ .chat-shell,.chat-shell:has(.chat-view),.chat-shell:has(.artifact-dock){display:block}
+ .workspace-header{grid-template-columns:auto minmax(0,1fr)}
+ .workspace-brand{border:0;background:var(--canvas);padding:0 8px}
+ .workspace-header-main{padding:0 6px;gap:3px}
+ .workspace-header-main .chat-header h1{font-size:13px}
+ .workspace-layout{display:none}
+ .workspace-header-main .rename-menu{position:fixed;top:var(--workspace-header-height);right:8px;left:auto}
+ .chat-shell>.sidebar{position:static;min-height:0;max-height:none;padding:3px 10px;border-inline-end:0}
+ .chat-shell>.chat-view{min-height:calc(100vh - var(--workspace-header-height) - 36px);padding-inline:12px}
+ .chat-shell>.artifact-dock{position:relative;min-height:0;max-height:none;border-inline-start:0;padding-inline:10px}
+}

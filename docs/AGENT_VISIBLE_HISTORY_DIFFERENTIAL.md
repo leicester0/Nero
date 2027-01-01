@@ -77,6 +77,26 @@ b1a0086fa4af9522ec14c2a4836874b22eb75426f47cddb6a5cf0d45e90c6884.
 This is a bounded comparison of two real read-only handlers, not evidence
 of equivalent arbitrary terminal, write, worker or plugin behavior.
 
+A third executed donor memory fixture exercised the original MemoryHandler
+and FileMemoryBackend with an explicitly selected synthetic private
+memory directory. The donor automatically loaded both existing note stores.
+One exact synthetic add persisted to the selected Memory target; the other
+User store stayed byte-identical. A fresh independent process and new
+conversation with no tool registered then recalled the new note from
+disk, without prior-chat replay. The previous conversation's five durable
+rows remained unchanged. The original handler returned the complete
+selected entries and the donor persisted raw note and tool-result content;
+the original LocalAgentService path did not require a separate write
+decision. Nero's scoped memory add requires an exact distinct owner
+approval, physical revision-checked CAS, preserves a separate terminal
+outcome and omits raw tool bodies from chat history. The fixture deliberately
+uses an explicit original backend directory, not evidence of donor default
+path equivalence. Raw synthetic donor memory evidence SHA-256:
+723f988267483dfc5a180ad00ea1d2d5909a7f9f2e6d93fc31094ce0c888091c.
+This does not establish arbitrary memory operations, silent learning or
+complete original-runtime equivalence.
+
+
 
 ## Actual observed baseline at Nero 6cdd4ffe588a12d7d6dbc7f0dde935dc7ac12916
 

@@ -63,8 +63,35 @@ impl AgentContextChoice {
     }
 }
 
+/// Local layout preferences only; no profile data or authority.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum PanelWidth { Compact, Default, Wide }
+impl PanelWidth {
+    fn label(self)->&'static str {match self{Self::Compact=>"Compact",Self::Default=>"Default",Self::Wide=>"Wide"}}
+    fn sidebar(self,width:f32)->f32 {match self{Self::Compact=>206.,Self::Default=>(width*0.18).clamp(206.,276.),Self::Wide=>276.}}
+    fn preview(self,width:f32)->f32 {match self{Self::Compact=>320.,Self::Default=>(width*0.375).clamp(280.,580.),Self::Wide=>580.}}
+}
+const SIDEBAR_MIN:f32=206.;
+const SIDEBAR_MAX:f32=320.;
+const PREVIEW_MIN:f32=280.;
+const PREVIEW_MAX:f32=580.;
+// Preserve at least 320 logical points inside the chat's 14pt margins,
+// including a small separator/rounding allowance.
+const CHAT_OUTER_MIN:f32=352.;
+const WIDE_DOCK_BREAK:f32=1100.;
+const SIDEBAR_BREAK:f32=760.;
+
 #[derive(Clone, Debug, Default)]
 pub struct LayoutProof {
+    pub workspace_header:Option<Rect>,
+    pub header_sidebar_toggle:Option<Rect>,
+    pub header_layout_menu:Option<Rect>,
+    pub sidebar_width_options:Vec<(PanelWidth,Rect)>,
+    pub preview_width_options:Vec<(PanelWidth,Rect)>,
+    pub header_title:Option<Rect>,
+    pub header_workspace_toggle:Option<Rect>,
+    pub tab_scroll_viewport:Option<Rect>,
+    pub preview_add:Option<Rect>,
     pub sidebar: Option<Rect>,
     pub sidebar_current: Option<String>,
     pub sidebar_current_count: usize,
@@ -2278,20 +2305,6 @@ impl Desktop {
     }
 
     fn sidebar(&mut self, ui: &mut Ui, p: Palette) {
-        ui.horizontal(|ui| {
-            if !self.sidebar_collapsed {
-                ui.label(RichText::new("Nero").size(16.).strong());
-            }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if outline_button(ui, "sidebar", None, true, p)
-                    .on_hover_text("Toggle sidebar")
-                    .clicked()
-                {
-                    self.sidebar_collapsed = !self.sidebar_collapsed;
-                }
-            });
-        });
-        ui.add_space(12.);
         if sidebar_row(ui,Some("new"),(!self.sidebar_collapsed).then_some("New chat"),"New chat",self.store.is_some(),false,p).clicked()
         {
             self.create();
@@ -2352,7 +2365,12 @@ impl Desktop {
         let mut close = None;
         let mut plus = false;
         let mut close_file=false;
-        ScrollArea::horizontal()
+        // Reserve the add action before scrolling: even at eight long
+        // titles, the Plus remains a reachable independent control.
+        ui.horizontal(|ui|{
+            let tab_width=(ui.available_width()-34.-ui.spacing().item_spacing.x).max(20.);
+            let tab_strip=ScrollArea::horizontal()
+            .max_width(tab_width).max_height(38.).min_scrolled_width(tab_width).auto_shrink([false,true])
             .id_salt("artifact-tab-scroll")
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
@@ -2403,15 +2421,14 @@ impl Desktop {
                         });
                         self.last_layout.tab_rects.push(chip.response.rect);self.last_layout.visible_tab_titles.push(caption);
                     }
-                    if ui
-                        .button(RichText::new("+").size(23.))
-                        .on_hover_text("Add preview")
-                        .clicked()
-                    {
-                        plus = true;
-                    }
                 })
             });
+            self.last_layout.tab_scroll_viewport=Some(tab_strip.inner_rect);
+            let add=ui.add_sized(egui::vec2(32.,32.),egui::Button::new(RichText::new("+").size(22.))).on_hover_text("Add preview");
+            add.widget_info(||egui::WidgetInfo::labeled(egui::WidgetType::Button,true,"Add preview"));
+            self.last_layout.preview_add=Some(add.rect);
+            plus=add.clicked();
+        });
         if close_file{self.close_file_artifact();}
         if let Some(id) = activate {
             self.choose_preview(id);
@@ -2545,31 +2562,6 @@ impl Desktop {
             });
             return;
         }
-        ui.horizontal(|ui| {
-            let chat_title=self.selected.as_ref().map(|s|s.title.as_str()).unwrap_or("Nero");
-            let controls=if self.selected.is_some()&&self.rename_review.is_none(){2.0}else{1.0};
-            // Reserve measured icon/button widths before laying out title.
-            // A long title must never expand the central panel into the dock.
-            let title_cap=(ui.available_width()-controls*(28.+ui.spacing().item_spacing.x)).max(1.);
-            let title_width=ui.fonts(|f|f.layout_no_wrap(chat_title.to_owned(),egui::FontId::proportional(16.),p.text).size().x).min(title_cap);
-            let label=ui.add_sized(egui::vec2(title_width.max(1.),28.),egui::Label::new(RichText::new(chat_title).size(16.).strong()).truncate()).on_hover_text(chat_title);
-            label.widget_info(||egui::WidgetInfo::labeled(egui::WidgetType::Label,true,chat_title));
-            if self.selected.is_some()&&self.rename_review.is_none(){
-                let button=outline_button(ui,"new",None,self.can_rename(),p).on_hover_text("Rename conversation");
-                button.widget_info(||egui::WidgetInfo::labeled(egui::WidgetType::Button,self.can_rename(),"Rename conversation"));
-                self.last_layout.rename_button=Some(button.rect);
-                if button.clicked(){self.open_rename();}
-            }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if outline_button(ui, "activity", None, true, p)
-                    .on_hover_text("Activity, Files and Customize")
-                    .clicked()
-                {
-                    if self.overlay_open { self.close_workspace(); } else { self.overlay_open = true; }
-                }
-            });
-        });
-        ui.add_space(8.);
         if self.notice.is_some()||(self.selected.is_some()&&!self.chat_at_bottom){
             ui.horizontal_wrapped(|ui|{
                 if let Some(err)=&self.notice{ui.label(RichText::new(err).color(p.muted));}
@@ -3314,8 +3306,8 @@ impl Desktop {
             return;
         }
         let width = 300f32.min(chat.width().max(100.) - 16.);
-        let height = (chat.height() - 65.).max(100.);
-        let pos = egui::pos2(chat.right() - width - 8., chat.top() + 45.);
+        let height = (chat.height() - 16.).max(100.);
+        let pos = egui::pos2(chat.right() - width - 8., chat.top() + 8.);
         let area=egui::Area::new(egui::Id::new("nero-agent-overlay")).fixed_pos(pos).order(egui::Order::Foreground).show(ctx,|ui|{
             Frame::new().fill(p.panel).stroke(egui::Stroke::new(1_f32,p.line)).corner_radius(egui::CornerRadius::same(17)).inner_margin(egui::Margin::same(12)).show(ui,|ui|{
                 ui.set_min_width(width-24.);ui.set_max_width(width-24.);ui.set_min_height(height-24.);ui.set_max_height(height-24.);
@@ -3342,6 +3334,64 @@ impl Desktop {
             });
         });
         self.last_layout.overlay = self.overlay_open.then_some(area.response.rect);
+    }
+
+    /// Change only egui's per-process panel geometry. Preserve the selected
+    /// profile, current review, draft, artifact and receipt state.
+    fn set_panel_width(ctx:&Context,id:&str,width:f32){
+        let rect=Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(width,1.));
+        ctx.data_mut(|d|d.insert_persisted(egui::Id::new(id),egui::containers::panel::PanelState{rect}));
+        ctx.request_repaint();
+    }
+
+    fn workspace_header(&mut self,ctx:&Context,ui:&mut Ui,p:Palette,width:f32,dock_open:bool){
+        ui.horizontal(|ui|{
+            let toggle=outline_button(ui,"sidebar",None,true,p).on_hover_text("Toggle sidebar");
+            toggle.widget_info(||egui::WidgetInfo::labeled(egui::WidgetType::Button,true,"Toggle sidebar"));
+            self.last_layout.header_sidebar_toggle=Some(toggle.rect);
+            if toggle.clicked(){self.sidebar_collapsed=!self.sidebar_collapsed;}
+            ui.label(RichText::new("Nero").size(15.).strong());
+            if width>SIDEBAR_BREAK{
+                let menu=ui.menu_button("Layout",|ui|{
+                    ui.set_min_width(150.);
+                    ui.label(RichText::new("Sidebar width").strong());
+                    for option in [PanelWidth::Compact,PanelWidth::Default,PanelWidth::Wide]{
+                        let button=ui.button(option.label());self.last_layout.sidebar_width_options.push((option,button.rect));
+                        if button.clicked(){self.sidebar_collapsed=false;Self::set_panel_width(ctx,"left-rail",option.sidebar(width));ui.close_menu();}
+                    }
+                    if dock_open&&width>WIDE_DOCK_BREAK{
+                        ui.separator();ui.label(RichText::new("Preview width").strong());
+                        for option in [PanelWidth::Compact,PanelWidth::Default,PanelWidth::Wide]{
+                            let button=ui.button(option.label());self.last_layout.preview_width_options.push((option,button.rect));
+                            if button.clicked(){Self::set_panel_width(ctx,"artifact-dock",option.preview(width));ui.close_menu();}
+                        }
+                    }
+                });
+                self.last_layout.header_layout_menu=Some(menu.response.rect);
+            }
+            if self.selected.is_some()&&!self.show_settings&&!self.search_open{
+                let chat_title=self.selected.as_ref().unwrap().title.as_str();
+                let controls=if self.rename_review.is_none(){2.}else{1.};
+                let title_cap=(ui.available_width()-controls*(28.+ui.spacing().item_spacing.x)).clamp(1.,304.);
+                let title_width=ui.fonts(|f|f.layout_no_wrap(chat_title.to_owned(),egui::FontId::proportional(16.),p.text).size().x).min(title_cap);
+                let label=ui.add_sized(egui::vec2(title_width.max(1.),28.),egui::Label::new(RichText::new(chat_title).size(16.).strong()).truncate()).on_hover_text(chat_title);
+                label.widget_info(||egui::WidgetInfo::labeled(egui::WidgetType::Label,true,chat_title));
+                self.last_layout.header_title=Some(label.rect);
+                if self.rename_review.is_none(){
+                    let enabled=self.can_rename();
+                    let button=outline_button(ui,"new",None,enabled,p).on_hover_text("Rename conversation");
+                    button.widget_info(||egui::WidgetInfo::labeled(egui::WidgetType::Button,enabled,"Rename conversation"));
+                    self.last_layout.rename_button=Some(button.rect);
+                    if button.clicked(){self.open_rename();}
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center),|ui|{
+                    let button=outline_button(ui,"activity",None,true,p).on_hover_text("Activity, Files and Customize");
+                    button.widget_info(||egui::WidgetInfo::labeled(egui::WidgetType::Button,true,"Activity, Files and Customize"));
+                    self.last_layout.header_workspace_toggle=Some(button.rect);
+                    if button.clicked(){if self.overlay_open{self.close_workspace();}else{self.overlay_open=true;}}
+                });
+            }
+        });
     }
 
     /// Paint the actual widget layout, also callable in non-GPU regression tests.
@@ -3376,79 +3426,49 @@ impl Desktop {
         visuals.selection.bg_fill = p.selection;
         ctx.set_visuals(visuals);
         let width = ctx.screen_rect().width();
-        let left = if self.sidebar_collapsed {
-            56.
-        } else {
-            (width * 0.139).clamp(190., 260.)
-        };
-        let r = if width > 760. {
-            egui::SidePanel::left("left-rail")
-                .resizable(false)
-                .exact_width(left)
-                .frame(
-                    Frame::new()
-                        .fill(p.sidebar)
-                        .inner_margin(egui::Margin::same(9)),
-                )
-                .show(ctx, |ui| {
-                    ScrollArea::vertical()
-                        .id_salt("sidebar-scroll")
-                        .show(ui, |ui| self.sidebar(ui, p));
-                })
-                .response
-                .rect
-        } else {
-            egui::TopBottomPanel::top("compact-menu")
-                .resizable(false)
-                .frame(
-                    Frame::new()
-                        .fill(p.sidebar)
-                        .inner_margin(egui::Margin::same(8)),
-                )
-                .show(ctx, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("Nero").strong());
-                        if ui.button("Menu").clicked() {
-                            self.sidebar_collapsed = !self.sidebar_collapsed;
-                        }
-                    });
-                    if !self.sidebar_collapsed {
-                        ScrollArea::vertical()
-                            .max_height(120.)
-                            .show(ui, |ui| self.sidebar(ui, p));
-                    }
-                })
-                .response
-                .rect
-        };
-        self.last_layout.sidebar = Some(r);
-        if (!self.tabs.open.is_empty()||self.file_artifact.is_some()) && !self.show_settings {
-            let dock = if width > 1100. {
-                egui::SidePanel::right("artifact-dock")
-                    .resizable(false)
-                    .exact_width((width * 0.375).clamp(280., 580.))
-                    .frame(
-                        Frame::new()
-                            .fill(p.panel)
-                            .inner_margin(egui::Margin::same(13)),
-                    )
-                    .show(ctx, |ui| self.dock(ui, p))
-                    .response
-                    .rect
-            } else {
-                egui::TopBottomPanel::bottom("compact-artifact-dock")
-                    .resizable(false)
-                    .exact_height((ctx.screen_rect().height() * 0.35).max(140.))
-                    .frame(
-                        Frame::new()
-                            .fill(p.panel)
-                            .inner_margin(egui::Margin::same(10)),
-                    )
-                    .show(ctx, |ui| self.dock(ui, p))
-                    .response
-                    .rect
+        let dock_open=(!self.tabs.open.is_empty()||self.file_artifact.is_some())&&!self.show_settings;
+        let header=egui::TopBottomPanel::top("workspace-header")
+            .resizable(false).exact_height(40.)
+            .frame(Frame::new().fill(p.canvas).inner_margin(egui::Margin::symmetric(8,6)))
+            .show(ctx,|ui|self.workspace_header(ctx,ui,p,width,dock_open)).response.rect;
+        self.last_layout.workspace_header=Some(header);
+        let r = if width > SIDEBAR_BREAK {
+            let max_sidebar=if dock_open&&width>WIDE_DOCK_BREAK{
+                (width-PREVIEW_MIN-CHAT_OUTER_MIN).clamp(SIDEBAR_MIN,SIDEBAR_MAX)
+            }else{(width-CHAT_OUTER_MIN).clamp(SIDEBAR_MIN,SIDEBAR_MAX)};
+            let panel=if self.sidebar_collapsed{
+                // Separate ID so collapsing cannot erase the expanded drag width.
+                egui::SidePanel::left("left-rail-collapsed").resizable(false).exact_width(56.)
+            }else{
+                egui::SidePanel::left("left-rail").resizable(true)
+                    .default_width(PanelWidth::Default.sidebar(width)).width_range(SIDEBAR_MIN..=max_sidebar)
             };
-            self.last_layout.dock = Some(dock);
+            panel.frame(Frame::new().fill(p.sidebar).inner_margin(egui::Margin::same(9)))
+                .show(ctx,|ui|{
+                    ScrollArea::vertical().id_salt("sidebar-scroll").show(ui,|ui|self.sidebar(ui,p));
+                }).response.rect
+        } else if !self.sidebar_collapsed {
+            egui::TopBottomPanel::top("compact-menu").resizable(false)
+                .frame(Frame::new().fill(p.sidebar).inner_margin(egui::Margin::same(8)))
+                .show(ctx,|ui|{
+                    ScrollArea::vertical().max_height(120.).id_salt("compact-sidebar-scroll").show(ui,|ui|self.sidebar(ui,p));
+                }).response.rect
+        } else {Rect::from_min_size(header.left_bottom(),egui::Vec2::ZERO)};
+        self.last_layout.sidebar = Some(r);
+        if dock_open {
+            let dock = if width > WIDE_DOCK_BREAK {
+                let max_preview=(width-r.width()-CHAT_OUTER_MIN).clamp(PREVIEW_MIN,PREVIEW_MAX);
+                egui::SidePanel::right("artifact-dock").resizable(true)
+                    .default_width(PanelWidth::Default.preview(width)).width_range(PREVIEW_MIN..=max_preview)
+                    .frame(Frame::new().fill(p.panel).inner_margin(egui::Margin::same(13)))
+                    .show(ctx,|ui|self.dock(ui,p)).response.rect
+            } else {
+                egui::TopBottomPanel::bottom("compact-artifact-dock").resizable(false)
+                    .exact_height((ctx.screen_rect().height()*0.35).max(140.))
+                    .frame(Frame::new().fill(p.panel).inner_margin(egui::Margin::same(10)))
+                    .show(ctx,|ui|self.dock(ui,p)).response.rect
+            };
+            self.last_layout.dock=Some(dock);
         }
         let chat = egui::CentralPanel::default()
             .frame(
@@ -4206,6 +4226,88 @@ skills:
         app.go_overview();let narrow=Context::default();frame(&narrow,&mut app,640.);assert_current(&app,"overview");
         app.select(&id);frame(&narrow,&mut app,640.);assert_current(&app,&format!("conversation:{id}"));
         app.open_settings();frame(&narrow,&mut app,640.);assert_current(&app,"settings");
+    }
+    #[test]
+    fn actual_workspace_header_resizes_panels_and_keeps_pinned_add_accessible(){
+        let mut app=Desktop::empty();
+        app.selected=Some(Session{id:"fixture-layout".into(),title:"A deliberately long conversation title for bounded global header geometry".into()});
+        app.messages=(1..=9).map(|id|VisibleMessage{id,assistant:true,text:format!("Long saved answer artifact {id} with a long document title")}).collect();
+        for id in 1..=8{app.open_preview(id);}
+        app.draft="Unsent fixture draft".into();
+        let ctx=Context::default();
+        fn paint_at(ctx:&Context,app:&mut Desktop,width:f32,events:Vec<egui::Event>){
+            let out=ctx.run(egui::RawInput{screen_rect:Some(Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(width,900.))),events,..Default::default()},|c|app.paint(c));
+            assert!(!out.shapes.is_empty());
+        }
+        fn button(pos:egui::Pos2,pressed:bool)->egui::Event{
+            egui::Event::PointerButton{pos,button:egui::PointerButton::Primary,pressed,modifiers:egui::Modifiers::NONE}
+        }
+        fn click(ctx:&Context,app:&mut Desktop,width:f32,rect:Rect){
+            let pos=rect.center();paint_at(ctx,app,width,vec![egui::Event::PointerMoved(pos),button(pos,true)]);
+            paint_at(ctx,app,width,vec![egui::Event::PointerMoved(pos),button(pos,false)]);
+            paint_at(ctx,app,width,vec![]);
+        }
+        fn drag(ctx:&Context,app:&mut Desktop,width:f32,start:egui::Pos2,end:egui::Pos2){
+            paint_at(ctx,app,width,vec![egui::Event::PointerMoved(start),button(start,true)]);
+            paint_at(ctx,app,width,vec![egui::Event::PointerMoved(end)]);
+            paint_at(ctx,app,width,vec![egui::Event::PointerMoved(end)]);
+            paint_at(ctx,app,width,vec![egui::Event::PointerMoved(end),button(end,false)]);
+            paint_at(ctx,app,width,vec![]);
+        }
+        fn check(app:&Desktop,width:f32){
+            let p=&app.last_layout;let header=p.workspace_header.unwrap();let sidebar=p.sidebar.unwrap();let chat=p.chat.unwrap();let dock=p.dock.unwrap();
+            assert!((header.height()-40.).abs()<=1.,"global header {header:?}");
+            assert!(header.contains_rect(p.header_sidebar_toggle.unwrap()));
+            assert!(header.contains_rect(p.header_title.unwrap()));
+            assert!(header.contains_rect(p.header_workspace_toggle.unwrap()));
+            assert!(p.header_title.unwrap().width()<=305.);
+            assert!(sidebar.top()>=header.bottom()-1.&&chat.top()>=header.bottom()-1.&&dock.top()>=header.bottom()-1.);
+            assert!(chat.right()<=width+1.&&dock.right()<=width+1.);
+            let add=p.preview_add.unwrap();let viewport=p.tab_scroll_viewport.unwrap();
+            assert!(dock.contains_rect(add)&&viewport.right()<=add.left()+1.,"pinned add={add:?}, scroll={viewport:?}, dock={dock:?}");
+            assert_eq!(p.tab_rects.len(),8);
+            if width>WIDE_DOCK_BREAK{
+                assert!(chat.width()>=CHAT_OUTER_MIN-2.&&chat.right()<=dock.left()+1.&&dock.left()>=sidebar.right());
+            }else{assert!(dock.top()>=chat.bottom()-1.);}
+            assert_eq!(app.draft,"Unsent fixture draft");
+        }
+        for _ in 0..2{paint_at(&ctx,&mut app,1440.,vec![]);}
+        check(&app,1440.);
+        let old=app.last_layout.sidebar.unwrap();
+        let start=egui::pos2(old.right(),old.center().y);
+        drag(&ctx,&mut app,1440.,start,start+egui::vec2(40.,0.));
+        let resized=app.last_layout.sidebar.unwrap();
+        assert!(resized.width()>old.width()+10.,"actual grip did not resize: {old:?} -> {resized:?}");
+        check(&app,1440.);
+        let dock=app.last_layout.dock.unwrap();let start=egui::pos2(dock.left(),dock.center().y);
+        drag(&ctx,&mut app,1440.,start,start+egui::vec2(90.,0.));
+        assert!(app.last_layout.dock.unwrap().width()<dock.width()-10.);
+        check(&app,1440.);
+        let menu=app.last_layout.header_layout_menu.unwrap();click(&ctx,&mut app,1440.,menu);
+        let compact=app.last_layout.sidebar_width_options.iter().find(|(p,_)|*p==PanelWidth::Compact).unwrap().1;
+        click(&ctx,&mut app,1440.,compact);
+        assert!((app.last_layout.sidebar.unwrap().width()-206.).abs()<=2.);
+        let menu=app.last_layout.header_layout_menu.unwrap();click(&ctx,&mut app,1440.,menu);
+        let wide=app.last_layout.preview_width_options.iter().find(|(p,_)|*p==PanelWidth::Wide).unwrap().1;
+        click(&ctx,&mut app,1440.,wide);
+        assert!((app.last_layout.dock.unwrap().width()-580.).abs()<=2.);
+        check(&app,1440.);
+        let add=app.last_layout.preview_add.unwrap();click(&ctx,&mut app,1440.,add);assert!(app.picker_open);
+        let add=app.last_layout.preview_add.unwrap();click(&ctx,&mut app,1440.,add);assert!(!app.picker_open);
+        let before=app.last_layout.clone();let toggle=before.header_workspace_toggle.unwrap();click(&ctx,&mut app,1440.,toggle);
+        assert!(app.last_layout.overlay.is_some());
+        assert_eq!(before.chat,app.last_layout.chat);assert_eq!(before.dock,app.last_layout.dock);
+        assert!(app.last_layout.overlay.unwrap().right()<=before.dock.unwrap().left()+1.);
+        let toggle=app.last_layout.header_workspace_toggle.unwrap();click(&ctx,&mut app,1440.,toggle);
+        assert!(app.last_layout.overlay.is_none());
+        let expanded=app.last_layout.sidebar.unwrap().width();let toggle=app.last_layout.header_sidebar_toggle.unwrap();click(&ctx,&mut app,1440.,toggle);
+        assert!((app.last_layout.sidebar.unwrap().width()-56.).abs()<2.);
+        let toggle=app.last_layout.header_sidebar_toggle.unwrap();click(&ctx,&mut app,1440.,toggle);
+        assert!((app.last_layout.sidebar.unwrap().width()-expanded).abs()<2.);
+        for width in [1280.,1101.,1100.,760.,375.]{
+            for _ in 0..2{paint_at(&ctx,&mut app,width,vec![]);}
+            check(&app,width);
+        }
     }
     #[test]
     fn actual_egui_paint_keeps_overlay_and_dock_independent() {

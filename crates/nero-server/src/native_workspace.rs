@@ -234,8 +234,7 @@ impl<'a> NavigationPage<'a> {
 fn sidebar(sessions: &[Session], page: NavigationPage<'_>) -> String {
     let selected=page.session();
     let mut out = format!(
-        r#"<aside class="sidebar"><div class="brand"><div><strong>Nero</strong></div><label class="desktop-nav-toggle" title="Toggle sidebar"><input type="checkbox" aria-label="Toggle sidebar"><span>{}</span></label></div><div class="sidebar-nav"><label class="compact-menu"><input type="checkbox" aria-label="Show workspace navigation"><span>{}</span><span>Menu</span></label><nav aria-label="Workspace navigation">"#,
-        icon("sidebar"),
+        r#"<aside class="sidebar"><div class="sidebar-nav"><label class="compact-menu"><input type="checkbox" aria-label="Show workspace navigation"><span>{}</span><span>Menu</span></label><nav aria-label="Workspace navigation">"#,
         icon("sidebar")
     );
     link(&mut out, "/native/chat/new", "New chat", "new", page==NavigationPage::New);
@@ -281,17 +280,42 @@ fn sidebar(sessions: &[Session], page: NavigationPage<'_>) -> String {
     out
 }
 
-fn shell(sessions: &[Session], page: NavigationPage<'_>, body: &str, dock: Option<&str>) -> String {
-    let mut out = String::from(
-        r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Nero</title><style>"#,
-    );
-    out.push_str(THEME);
-    out.push_str(r#"</style></head><body><div class="shell chat-shell">"#);
-    out.push_str(&sidebar(sessions, page));
-    out.push_str(body);
-    if let Some(dock) = dock {
-        out.push_str(dock);
+// Scriptless, local presentation controls. They do not submit requests,
+// save profile settings, select an agent, or change any reviewed scope.
+fn layout_controls(has_preview:bool)->String{
+    let mut out=format!(r#"<details class="workspace-layout"><summary aria-label="Panel layout" title="Panel layout">{}<span class="layout-label">Layout</span></summary><div class="layout-menu"><fieldset><legend>Sidebar width</legend>"#,icon("settings"));
+    for (value,label) in [("compact","Compact"),("default","Default"),("wide","Wide")]{
+        let checked=if value=="default"{" checked"}else{""};
+        let _=write!(out,r#"<label><input type="radio" name="sidebar-width" value="{value}"{checked}>{label}</label>"#);
     }
+    out.push_str("</fieldset>");
+    if has_preview{
+        out.push_str(r#"<fieldset class="preview-width-options"><legend>Preview width</legend>"#);
+        for (value,label) in [("compact","Compact"),("default","Default"),("wide","Wide")]{
+            let checked=if value=="default"{" checked"}else{""};
+            let _=write!(out,r#"<label><input type="radio" name="preview-width" value="{value}"{checked}>{label}</label>"#);
+        }
+        out.push_str("</fieldset>");
+    }
+    out.push_str(r#"<small>Applies to this page only. Changes no saved settings.</small></div></details>"#);
+    out
+}
+fn shell(sessions: &[Session], page: NavigationPage<'_>, body: &str, dock: Option<&str>) -> String {
+    shell_with_header(sessions,page,body,dock,None,None)
+}
+fn shell_with_header(sessions:&[Session],page:NavigationPage<'_>,body:&str,dock:Option<&str>,chat_header:Option<&str>,workspace:Option<&str>)->String{
+    let mut out=String::from(r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Nero</title><style>"#);
+    out.push_str(THEME);
+    out.push_str(r#"</style></head><body><div class="shell chat-shell"><header class="workspace-header" aria-label="Nero workspace header"><div class="workspace-brand"><label class="desktop-nav-toggle" title="Toggle sidebar"><input type="checkbox" aria-label="Toggle sidebar"><span>"#);
+    out.push_str(&icon("sidebar"));
+    out.push_str(r#"</span></label><strong>Nero</strong></div><div class="workspace-header-main">"#);
+    if let Some(title)=chat_header{out.push_str(title);}
+    out.push_str(&layout_controls(dock.is_some()));
+    if let Some(workspace)=workspace{out.push_str(workspace);}
+    out.push_str("</div></header>");
+    out.push_str(&sidebar(sessions,page));
+    out.push_str(body);
+    if let Some(dock)=dock{out.push_str(dock);}
     out.push_str("</div></body></html>");
     out
 }
@@ -526,7 +550,7 @@ fn overlay(summary_data: &ProfileSummary,selected: &str,tabs:&PreviewTabs,files:
 
 fn tab_dock(session: &str, messages: &[VisibleMessage], tabs: &PreviewTabs, artifact:Option<&ReviewedProjectText>) -> String {
     let mut out = String::from(
-        r#"<aside class="artifact-dock" aria-label="Saved answer preview"><div class="artifact-tabs" role="group" aria-label="Open previews">"#,
+        r#"<aside class="artifact-dock" aria-label="Saved answer preview"><div class="artifact-tabs"><div class="artifact-tab-scroll" role="group" aria-label="Open previews" tabindex="0">"#,
     );
     for id in &tabs.open {
         let Some(msg) = messages.iter().find(|m| m.id == *id && m.assistant) else {
@@ -557,7 +581,7 @@ fn tab_dock(session: &str, messages: &[VisibleMessage], tabs: &PreviewTabs, arti
         let label=escape(file.name());
         let _=write!(out,r#"<div class="artifact-tab-pill is-active"><span class="artifact-tab" aria-current="page" title="{label}">{}<span>{label}</span></span><a class="artifact-close" href="{}" aria-label="Close {label}" title="Close reviewed file">{}</a></div>"#,icon("document"),escape(&tabs.href(session)),icon("close"));
     }
-    out.push_str(r#"<details class="artifact-add"><summary aria-label="Add saved answer preview" title="Add preview">+</summary><div class="artifact-picker"><strong>Saved answers</strong>"#);
+    out.push_str(r#"</div><details class="artifact-add"><summary aria-label="Add saved answer preview" title="Add preview">+</summary><div class="artifact-picker"><strong>Saved answers</strong>"#);
     let mut has_choices = false;
     for msg in messages
         .iter()
@@ -677,19 +701,20 @@ pub(crate) fn render_chat_with_panels_artifact(
 )->String{
     assert!(valid_session_id(&selected.id));
     let tabs = PreviewTabs::resolve(messages, requested, active);
-    let mut content = String::from(r#"<main id="main-content" class="chat-view">"#);
-    content.push_str(&overlay(data,&selected.id,&tabs,files,tasks));
-    let _=write!(content,r#"<header class="chat-header"><h1 title="{}">{}</h1>"#,escape(&selected.title),escape(&selected.title));
+    let mut chat_header=String::new();
+    let _=write!(chat_header,r#"<div class="chat-header"><h1 title="{}">{}</h1>"#,escape(&selected.title),escape(&selected.title));
     if let Some(rename)=&data.rename{
-        let _=write!(content,r#"<details class="native-rename"><summary aria-label="Rename conversation" title="Rename conversation">{}<span class="visually-hidden">Rename conversation</span></summary><form method="post" action="/native/chat/{}/rename"><input type="hidden" name="rename_ticket" value="{}"><label for="rename-title">New title</label><input id="rename-title" name="title" value="{}" maxlength="100" required>"#,icon("new"),escape(&selected.id),escape(&rename.ticket),escape(&rename.initial_title));
+        let _=write!(chat_header,r#"<details class="native-rename"><summary aria-label="Rename conversation" title="Rename conversation">{}<span class="visually-hidden">Rename conversation</span></summary><div class="rename-menu"><form method="post" action="/native/chat/{}/rename"><input type="hidden" name="rename_ticket" value="{}"><label for="rename-title">New title</label><input id="rename-title" name="title" value="{}" maxlength="100" required>"#,icon("new"),escape(&selected.id),escape(&rename.ticket),escape(&rename.initial_title));
         if !tabs.open.is_empty(){
             let ids=tabs.open.iter().map(i64::to_string).collect::<Vec<_>>().join(",");
-            let _=write!(content,r#"<input type="hidden" name="tabs" value="{}">"#,escape(&ids));
-            if let Some(active)=tabs.active{let _=write!(content,r#"<input type="hidden" name="active" value="{active}">"#);}
+            let _=write!(chat_header,r#"<input type="hidden" name="tabs" value="{}">"#,escape(&ids));
+            if let Some(active)=tabs.active{let _=write!(chat_header,r#"<input type="hidden" name="active" value="{active}">"#);}
         }
-        let _=write!(content,r#"<button type="submit">Save title</button><a href="{}">Cancel</a></form><p class="muted">Title only · messages and timestamps remain unchanged. Review expires in 2 minutes.</p></details>"#,escape(&tabs.href(&selected.id)));
+        let _=write!(chat_header,r#"<button type="submit">Save title</button><a href="{}">Cancel</a></form><p class="muted">Title only · messages and timestamps remain unchanged. Review expires in 2 minutes.</p></div></details>"#,escape(&tabs.href(&selected.id)));
     }
-    content.push_str(r#"</header>"#);
+    chat_header.push_str("</div>");
+    let workspace=overlay(data,&selected.id,&tabs,files,tasks);
+    let mut content=String::from(r#"<main id="main-content" class="chat-view">"#);
     if data.utc_pilot_available && composer.is_some() && review.is_none(){
         let _=write!(content,r#"<div class="native-utc-entry"><a href="/native/chat/{}/utc" class="native-utc-link" aria-describedby="native-utc-note">{}<span>Local UTC pilot</span></a><small id="native-utc-note">Separate opt-in page for one fixed UTC question. Leaves this view; unsent text is not saved.</small></div>"#,escape(&selected.id),icon("schedule"));
     }
@@ -792,7 +817,7 @@ pub(crate) fn render_chat_with_panels_artifact(
     } else {
         Some(tab_dock(&selected.id, messages, &tabs,artifact))
     };
-    shell(sessions, NavigationPage::Conversation(&selected.id), &content, dock.as_deref())
+    shell_with_header(sessions,NavigationPage::Conversation(&selected.id),&content,dock.as_deref(),Some(&chat_header),Some(&workspace))
 }
 
 fn agent_preview_fields(tabs:&PreviewTabs)->String{
@@ -1097,6 +1122,38 @@ mod tests {
         );
         assert!(!blocked.contains(r#"<aside class="artifact-dock""#));
         assert!(!valid_session_id("../foreign"));
+    }
+    #[test]
+    fn compact_workspace_header_and_pinned_add_keep_eight_real_tabs(){
+        let session=Session{id:"session-1".into(),title:"A <selected> conversation".into()};
+        let messages=(1..=10).map(|id|VisibleMessage{id,assistant:true,text:format!("Saved answer number {id} with a longer title for overflow")}).collect::<Vec<_>>();
+        let requested=(1..=8).collect::<Vec<_>>();
+        let html=render_chat(&[session.clone()],&session,&messages,&requested,Some(4),&ProfileSummary::default());
+        let body=html.split_once("</style></head>").unwrap().1;
+        let header=body.split_once(r#"<header class="workspace-header""#).unwrap().1.split_once("</header>").unwrap().0;
+        assert_eq!(body.matches(r#"class="workspace-header""#).count(),1);
+        assert_eq!(body.matches(r#"class="chat-header""#).count(),1);
+        assert!(header.contains(r#"<h1 title="A &lt;selected&gt; conversation">A &lt;selected&gt; conversation</h1>"#));
+        assert!(header.contains(r#"aria-label="Toggle sidebar""#)&&header.contains("Sidebar width")&&header.contains("Preview width"));
+        assert_eq!(header.matches(r#"name="sidebar-width""#).count(),3);
+        assert_eq!(header.matches(r#"name="preview-width""#).count(),3);
+        assert!(header.contains(r#"name="sidebar-width" value="default" checked"#)&&header.contains(r#"name="preview-width" value="default" checked"#));
+        assert!(header.contains(r#"aria-label="Toggle agent Activity, Files and Customize""#));
+        assert!(body.find(r#"<aside class="sidebar""#).unwrap()>body.find("</header>").unwrap());
+        let main=body.split_once(r#"<main id="main-content""#).unwrap().1.split_once("</main>").unwrap().0;
+        assert!(!main.contains(r#"class="chat-header""#)&&!main.contains(r#"class="workspace-drawer agent-popover""#));
+        let tabs=body.split_once(r#"<div class="artifact-tabs">"#).unwrap().1.split_once(r#"<details class="artifact-add">"#).unwrap();
+        assert!(tabs.0.starts_with(r#"<div class="artifact-tab-scroll" role="group" aria-label="Open previews" tabindex="0">"#));
+        assert!(tabs.0.ends_with("</div></div>")&&!tabs.0.contains("Add saved answer preview"));
+        assert_eq!(tabs.0.matches(r#"class="artifact-tab-pill"#).count(),8);
+        assert_eq!(tabs.0.matches(r#"class="artifact-tab-pill is-active""#).count(),1);
+        assert_eq!(tabs.0.matches(r#"class="artifact-close""#).count(),8);
+        assert!(tabs.1.contains(r#"aria-label="Add saved answer preview""#)&&tabs.1.contains("Saved answer number 9"));
+        assert!(html.contains("--workspace-header-height:40px")&&html.contains("--chat-min:348px")&&html.contains(".artifact-tab-scroll{display:flex")&&html.contains("overflow-x:auto"));
+        assert!(!body.contains("<script")&&!body.contains("onclick=")&&!body.contains("Workspace preview"));
+        let no_preview=render_chat(&[session.clone()],&session,&messages,&[],None,&ProfileSummary::default());
+        let no_preview=no_preview.split_once("</style></head>").unwrap().1;
+        assert!(!no_preview.contains(r#"name="preview-width""#)&&!no_preview.contains(r#"class="artifact-add""#));
     }
     #[test]
     fn text_composer_is_explicit_and_escaped() {

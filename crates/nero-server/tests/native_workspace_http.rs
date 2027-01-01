@@ -150,6 +150,37 @@ async fn native_http_tabs_search_and_guard() {
 }
 
 #[tokio::test]
+async fn native_http_compact_header_width_controls_and_pinned_preview_add_preserve_scope(){
+    let (_home,app,_state,first,second,foreign)=fixture().await;
+    let path=format!("/native/chat/native-one?tabs={first},{foreign},{second}&active={second}");
+    let r=app.clone().oneshot(get(&path)).await.unwrap();
+    assert_eq!(r.status(),StatusCode::OK);
+    assert_eq!(r.headers()[header::CACHE_CONTROL],"no-store");
+    let csp=r.headers()[header::CONTENT_SECURITY_POLICY].to_str().unwrap();
+    assert_eq!(csp,"default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'");
+    let html=String::from_utf8(r.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+    let body_html=html.split_once("</style></head>").unwrap().1;
+    let head=body_html.split_once(r#"<header class="workspace-header""#).unwrap().1.split_once("</header>").unwrap().0;
+    assert!(head.contains("Visible &lt;one&gt;")&&head.contains("Toggle sidebar")&&head.contains("Sidebar width")&&head.contains("Preview width"));
+    assert_eq!(body_html.matches(r#"class="chat-header""#).count(),1);
+    let scroll=body_html.split_once(r#"<div class="artifact-tab-scroll""#).unwrap().1.split_once(r#"<details class="artifact-add">"#).unwrap().0;
+    assert!(scroll.ends_with("</div></div>")&&scroll.contains("tabindex=\"0\""));
+    assert_eq!(scroll.matches(r#"class="artifact-tab-pill"#).count(),2);
+    assert_eq!(scroll.matches(r#"class="artifact-close""#).count(),2);
+    assert!(!scroll.contains(&format!("active={foreign}"))&&!body_html.contains("Other session private"));
+    assert!(scroll.contains(&format!("tabs={first}&amp;active={first}")));
+    assert!(scroll.contains(&format!("tabs={first},{second}&amp;active={first}")));
+    assert!(!body_html.contains("<script")&&!body_html.contains("onclick="));
+    let (_,closed)=body(&app,get(&format!("/native/chat/native-one?tabs={first}&active={first}"))).await;
+    let closed=closed.split_once("</style></head>").unwrap().1;
+    assert_eq!(closed.matches(r#"class="artifact-tab-pill"#).count(),1);
+    let (_,no_preview)=body(&app,get("/native/chat/native-one")).await;
+    let no_preview=no_preview.split_once("</style></head>").unwrap().1;
+    assert!(!no_preview.contains(r#"name="preview-width""#)&&!no_preview.contains(r#"class="artifact-dock""#));
+    assert!(no_preview.contains("Toggle agent Activity, Files and Customize"));
+}
+
+#[tokio::test]
 async fn explicit_new_session_creation_and_no_get_side_effects() {
     let (_home, app, state, _, _, _) = fixture().await;
     let count = || {

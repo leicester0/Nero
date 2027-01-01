@@ -94,9 +94,50 @@ pub struct SourceStageReceipt {
     execution_authorized: bool,
     #[serde(skip)]
     preflight_subject: PreflightSubject,
+    #[serde(skip)]
+    proposal_binding: WorkerProposalBinding,
+}
+struct WorkerProposalBinding{
+    source:SourceBinding,
+    entries:Vec<ManifestEntry>,
+}
+impl std::fmt::Debug for WorkerProposalBinding{
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{f.write_str("WorkerProposalBinding(<private>)")}
 }
 impl SourceStageReceipt {
     pub(super) fn preflight_subject(&self) -> &PreflightSubject { &self.preflight_subject }
+
+    /// Historical manifest metadata for a held developer operation proposal.
+    /// Neither this snapshot nor a matching task is a current source/engine
+    /// attestation. No file body, pathname outside the manifest, or grant.
+    pub fn proposal_subject(&self, store:&ProjectStore)->Result<WorkerProposalSubject,ProjectError>{
+        let binding=&self.proposal_binding.source;
+        if binding.profile!=store.profile||binding.profile_path!=store.home
+            ||binding.task.plan.role!=crate::project_registry::TaskRole::Developer
+            ||store.container_task_scope(&self.project_id,&self.task_id,self.task_revision)?
+                !=(binding.task.clone(),binding.board_revision,binding.project_identity,binding.worker_identity){
+            return Err(ProjectError::Conflict);
+        }
+        Ok(WorkerProposalSubject{
+            plan_id:self.plan_id.clone(),project_id:self.project_id.clone(),task_id:self.task_id.clone(),
+            task_revision:self.task_revision,commit:self.commit.clone(),manifest_sha256:self.manifest_sha256.clone(),
+            entries:self.proposal_binding.entries.clone(),
+        })
+    }
+}
+/// Immutable historical staged-source/task identity; not an execution grant.
+#[derive(Clone,PartialEq,Eq)]
+pub struct WorkerProposalSubject{
+    pub plan_id:String,pub project_id:String,pub task_id:String,pub task_revision:u64,
+    pub commit:String,pub manifest_sha256:String,
+    entries:Vec<ManifestEntry>,
+}
+impl WorkerProposalSubject{
+    /// Only a file in the exact previously screened export manifest.
+    pub fn old_file_hash(&self,path:&Path)->Option<&str>{
+        if !valid_text_path(path){return None;}
+        self.entries.iter().find(|e|e.path==path).map(|e|e.sha256.as_str())
+    }
 }
 fn unavailable<T>(_: T) -> ProjectError {
     ProjectError::Unavailable
@@ -602,6 +643,8 @@ impl ProjectStore {
             return Err(ProjectError::Conflict);
         }
         let preflight_subject = PreflightSubject::from_plan(&plan);
+        let proposal_entries=plan.export_manifest.entries.clone();
+        let proposal_binding=plan.export_binding.ok_or(ProjectError::Conflict)?;
         let receipt = SourceStageReceipt {
             plan_id: plan.plan_id.clone(),
             project_id: plan.project_id,
@@ -618,6 +661,7 @@ impl ProjectStore {
             runtime_isolation_verified: false,
             execution_authorized: false,
             preflight_subject,
+            proposal_binding:WorkerProposalBinding{source:proposal_binding,entries:proposal_entries},
         };
         let body = serde_json::to_vec_pretty(&receipt).map_err(unavailable)?;
         let mut pending = File::from(

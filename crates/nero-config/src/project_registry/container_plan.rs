@@ -17,7 +17,7 @@ pub(super) use source_export::{valid_text_path, screen_text};
 mod engine_preflight;
 pub use engine_preflight::{EngineSelection, KnownEnginePlatform, LocalEngineTransport, EnginePreflightEvidence, EnginePreflightError};
 use source_export::SourceBinding;
-pub use source_export::{SourceExportPreview, SourceExportReview, SourceStageReceipt};
+pub use source_export::{SourceExportPreview, SourceExportReview, SourceStageReceipt, WorkerProposalSubject};
 
 const MAX_MANIFEST_BYTES: usize = 2 * 1024 * 1024;
 

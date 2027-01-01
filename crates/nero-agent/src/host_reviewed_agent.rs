@@ -38,6 +38,10 @@ mod project_context;
 mod memory_context;
 mod history;
 mod scoped_tools;
+#[cfg(unix)]
+mod worker_proposal;
+#[cfg(unix)]
+pub use worker_proposal::{DeveloperOperation,DeveloperWorkProposal,DeveloperWorkReview,VerifiedIsolatedWorkerLease};
 pub use scoped_tools::{ScopedTurnReview,ApprovedScopedTurn,ScopedToolController,ScopedMemoryCommit};
 pub use history::{HistoryReview, ApprovedHistory};
 pub use memory_context::{ApprovedMemoryContext, MemoryContextReview};
