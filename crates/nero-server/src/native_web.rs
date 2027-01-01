@@ -172,6 +172,7 @@ fn summary(state: &HttpServerState) -> ProfileSummary {
         utc_reply_available: false,
         model_setup_available:crate::native_model_setup_web::available(state),
         model_restart_required:crate::native_model_setup_web::restart_required(state),
+        model_picker:None,
         reviewed_agent_available:false,
         reviewed_agent_view:None,
         default_agent_composer:None,
@@ -436,6 +437,11 @@ fn render_chat_page_artifact(
         data.conversation_block=Some("Conversation default needs review or settings need restart. No message can be sent until the selected profile is reviewed. No text-only fallback.");
     }
     data.reviewed_agent_view=agent_view;
+    if !show_settings&&review.is_none()&&data.memory_receipt.is_none()&&data.reviewed_agent_view.is_none()
+        &&(data.default_agent_composer.is_some()||composer.is_some()){
+        data.model_picker=crate::native_model_setup_web::model_picker(state,&session_id,&snapshot,
+            data.default_agent_composer.as_ref().map(|display|display.ticket.as_str()));
+    }
     if let Some(crate::reviewed_agent_ui::AgentView::Ready{id,..}|crate::reviewed_agent_ui::AgentView::Saved{id,..})=&data.reviewed_agent_view{
         data.local_skill_candidates=crate::native_reviewed_agent_web::local_skill_projection(state,&session_id,id,&snapshot);
     }
@@ -463,6 +469,9 @@ fn render_chat_page_artifact(
         Some(&tasks),
         artifact,
     );
+    if let Some(picker)=&data.model_picker{
+        if !crate::native_model_setup_web::model_picker_current(state,&session_id,&snapshot,picker){return Err(StatusCode::CONFLICT);}
+    }
     if let Some(ticket)=&data.default_context_entry{
         if !crate::native_reviewed_agent_web::default_context_entry_current(state,&session_id,ticket,&snapshot){return Err(StatusCode::CONFLICT);}
     }

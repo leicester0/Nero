@@ -24,6 +24,5 @@ pub use roster::PortableSkillRoster;
 pub use hub::{SkillUpdate, SkillsHubClient};
 pub use skill::{SkillError, SkillManager};
 pub use store::{FileSkillStore, SkillStore, ReviewedPromptSkill, MAX_REVIEWED_PROMPT_SKILL_BYTES};
-#[cfg(any(target_os="linux",target_os="macos"))]
-pub use store::{ReviewedPortableSkillCreate,PortableSkillCreateOutcome,PortableSkillCreateReceipt};
+pub use store::{ReviewedPortableSkillCreate,PortableSkillCreateOutcome,PortableSkillCreateReceipt,PortableSkillCreateTarget};
 pub use version::{compare_versions, compute_version, track_change, SkillChange, SkillVersion};

@@ -10,7 +10,7 @@ use eframe::egui::{
 };
 use nero_agent::approval_broker::{ApprovalBroker, ReviewDecision};
 use nero_agent::project_files::{FilesReview, ProjectFilesPanel, FilesTextReview, FilesTextArtifact};
-use nero_config::local_model_setup::{self,LocalModelReview,LocalModelSaved,ConversationMode};
+use nero_config::local_model_setup::{self,ConfiguredModelSelection,LocalModelReview,LocalModelSaved,ConversationMode};
 use nero_config::config::ConversationChoice;
 use nero_server::native_chat::reviewed_agent::DefaultAgentComposer;
 use nero_config::project_registry::{ProjectEntry, ProjectEntryKind, ProjectStatus, ProjectStore, ProjectSummary};
@@ -118,6 +118,9 @@ pub struct LayoutProof {
     pub composer_editor:Option<Rect>,
     pub composer_model_pill:Option<Rect>,
     pub composer_model_label:Option<String>,
+    pub model_menu_visible:bool,
+    pub model_menu_rows:Vec<(String,bool,Rect)>,
+    pub model_menu_manual:Option<Rect>,
     pub composer_details: Option<Rect>,
     pub agent_mode_button:Option<Rect>,
     pub default_agent_context_review:Option<Rect>,
@@ -331,6 +334,20 @@ enum SkillWorkerResult {
     Description(DescriptionReport),
 }
 
+/// Ephemeral local metadata popover, bound to the exact selected
+/// conversation even though choosing only opens a reviewed settings change.
+struct ModelMenuScope{
+    session:String,
+    identity:nero_agent::session_scope::SessionDbIdentity,
+    revision:[u8;32],
+    profile:u64,
+    view:u64,
+}
+struct ModelMenu{
+    scope:ModelMenuScope,
+    selection:Option<ConfiguredModelSelection>,
+}
+
 pub struct Desktop {
     store: Option<Store>,
     sessions: Vec<Session>,
@@ -385,6 +402,8 @@ pub struct Desktop {
     model_name:String,
     model_port:String,
     model_review:Option<(u64,u64,LocalModelReview)>,
+    model_menu:Option<ModelMenu>,
+    configured_review_scope:Option<ModelMenuScope>,
     model_saved:Option<LocalModelSaved>,
     model_reload_required:bool,
     model_notice:Option<&'static str>,
@@ -477,7 +496,7 @@ impl Desktop {
             scoped_roster_selected:None,
             model_name:String::new(),
             model_port:local_model_setup::DEFAULT_OLLAMA_PORT.to_string(),
-            model_review:None,
+            model_review:None,model_menu:None,configured_review_scope:None,
             model_saved:None,
             model_reload_required:false,
             model_notice:None,
@@ -859,13 +878,150 @@ impl Desktop {
     }
 
     fn clear_model_review(&mut self){
-        self.agent_setting_status=None;self.history_setting_status=None;self.conversation_setting_status=None;self.model_review=None;self.model_name.clear();self.model_port=local_model_setup::DEFAULT_OLLAMA_PORT.to_string();self.model_notice=None;
+        self.agent_setting_status=None;self.history_setting_status=None;self.conversation_setting_status=None;self.model_review=None;self.model_menu=None;self.configured_review_scope=None;self.model_name.clear();self.model_port=local_model_setup::DEFAULT_OLLAMA_PORT.to_string();self.model_notice=None;
     }
     fn may_edit_model(&self)->bool{
         self.show_settings&&self.store.is_some()&&self.pending.is_none()&&self.utc_turn.is_none()&&self.agent_ordinary_allowed()&&self.memory_receipts.is_empty()
     }
+    fn model_menu_idle(&self)->bool{
+        self.store.is_some()&&self.selected.is_some()&&!self.show_settings&&!self.search_open
+            &&self.pending.is_none()&&self.utc_turn.is_none()&&self.agent_ordinary_allowed()
+            &&self.memory_receipts.is_empty()&&self.rename_review.is_none()
+            &&self.store.as_ref().zip(self.selected.as_ref()).is_some_and(|(store,selected)|
+                self.approvals.review(store.home(),&selected.id).is_none())
+    }
+    fn model_menu_scope_current(&self,scope:&ModelMenuScope)->bool{
+        self.model_menu_idle()&&scope.profile==self.profile_generation&&scope.view==self.view_generation
+            &&self.store.as_ref().zip(self.selected.as_ref()).is_some_and(|(store,selected)|
+                selected.id==scope.session&&store.load_snapshot(&scope.session).ok().is_some_and(|(_,_,snapshot)|
+                    snapshot.identity==scope.identity&&snapshot.revision==scope.revision))
+    }
+    fn model_menu_current(&self,menu:&ModelMenu)->bool{
+        self.model_menu_scope_current(&menu.scope)&&menu.selection.as_ref().is_none_or(|selection|
+            self.store.as_ref().is_some_and(|store|selection.still_current(store.home())))
+    }
+    fn open_model_menu(&mut self)->bool{
+        self.model_menu=None;
+        if self.memory_write_blocked()||!self.model_menu_idle(){return false;}
+        let Some((store,selected))=self.store.as_ref().zip(self.selected.as_ref())else{return false;};
+        let Ok((_,_,snapshot))=store.load_snapshot(&selected.id)else{return false;};
+        let scope=ModelMenuScope{session:selected.id.clone(),identity:snapshot.identity,revision:snapshot.revision,
+            profile:self.profile_generation,view:self.view_generation};
+        // This owner click is the only metadata list acquisition. No
+        // background enumeration, model discovery, or endpoint request.
+        let selection=local_model_setup::configured_models(store.home()).ok();
+        let menu=ModelMenu{scope,selection};
+        if !self.model_menu_current(&menu){return false;}
+        self.model_menu=Some(menu);true
+    }
+    /// The reviewed configured route retains the original exact selected
+    /// conversation witness through the deliberate Settings navigation.
+    fn configured_review_current(&self,review:&LocalModelReview,scope:&ModelMenuScope)->bool{
+        self.show_settings&&scope.profile==self.profile_generation&&scope.view==self.view_generation
+            &&self.store.as_ref().zip(self.selected.as_ref()).is_some_and(|(store,selected)|
+                selected.id==scope.session&&review.still_current(store.home())
+                &&store.load_snapshot(&scope.session).ok().is_some_and(|(_,_,snapshot)|
+                    snapshot.identity==scope.identity&&snapshot.revision==scope.revision)
+                &&review.still_current(store.home()))
+    }
+    fn discard_stale_configured_review(&mut self)->bool{
+        let stale=self.model_review.as_ref().is_some_and(|(profile,view,review)|review.configured_route()
+            &&(*profile!=self.profile_generation||*view!=self.view_generation
+                ||self.configured_review_scope.as_ref().is_none_or(|scope|!self.configured_review_current(review,scope))));
+        if stale{
+            self.model_review=None;self.configured_review_scope=None;
+            self.model_notice=Some("The selected conversation or model configuration changed. Open the selector and review again. Your draft is kept.");
+        }
+        stale
+    }
+    fn choose_configured_model(&mut self,route:&str){
+        let Some(menu)=self.model_menu.take()else{return;};
+        if self.memory_write_blocked()||!self.model_menu_current(&menu){self.notice=Some("Model choices changed. Open the selector again; draft kept.".into());return;}
+        let Some(selection)=menu.selection else{return;};
+        let Some(store)=self.store.as_ref()else{return;};
+        let reviewed=local_model_setup::review_configured_route(store.home(),selection,route);
+        if !self.model_menu_scope_current(&menu.scope)||self.memory_write_blocked(){
+            self.notice=Some("Model choices changed. Open the selector again; draft kept.".into());return;
+        }
+        match reviewed{
+            Ok(review)=>{
+                // Existing navigation saves the untouched unsent draft to
+                // this conversation; the opaque change is reviewed, not saved.
+                let mut scope=menu.scope;
+                self.open_settings();
+                // Bind intentional new Settings view, keeping the exact
+                // original selected session/DB/revision and profile.
+                scope.view=self.view_generation;
+                if self.may_edit_model()&&self.configured_review_current(&review,&scope){
+                    self.configured_review_scope=Some(scope);
+                    self.model_review=Some((self.profile_generation,self.view_generation,review));
+                }else{self.model_notice=Some("The selected conversation or model configuration changed. Open the selector and review again. Your draft is kept.");}
+            }
+            Err(err)=>self.notice=Some(err.message().into()),
+        }
+    }
+    fn choose_manual_model(&mut self){
+        let Some(menu)=self.model_menu.take()else{return;};
+        if self.memory_write_blocked()||!self.model_menu_current(&menu){self.notice=Some("Model choices changed. Open the selector again; draft kept.".into());return;}
+        self.open_settings();
+    }
+    fn model_menu_ui(&mut self,ui:&Ui,pill:&egui::Response,p:Palette){
+        let popup_id=egui::Id::new(("native-model-pick",self.profile_generation,self.view_generation));
+        if pill.clicked(){
+            if self.model_menu.is_some(){self.model_menu=None;ui.memory_mut(|m|m.close_popup());}
+            else if self.open_model_menu(){ui.memory_mut(|m|m.open_popup(popup_id));}
+        }
+        let Some(menu)=self.model_menu.as_ref()else{return;};
+        if !self.model_menu_current(menu)||!ui.memory(|m|m.is_popup_open(popup_id)){
+            self.model_menu=None;ui.memory_mut(|m|{if m.is_popup_open(popup_id){m.close_popup();}});return;
+        }
+        let candidates=menu.selection.as_ref().and_then(|selection|
+            self.store.as_ref().and_then(|store|selection.entries(store.home()))).map(|rows|rows.to_vec());
+        if let Some(selection)=menu.selection.as_ref(){
+            ui.ctx().request_repaint_after(selection.expires().saturating_duration_since(std::time::Instant::now()));
+            if candidates.is_none(){self.model_menu=None;ui.memory_mut(|m|m.close_popup());return;}
+        }
+        let mut chosen=None;let mut manual=false;
+        egui::popup::popup_above_or_below_widget(ui,popup_id,pill,egui::AboveOrBelow::Above,
+            egui::popup::PopupCloseBehavior::CloseOnClickOutside,|ui|{
+                let width=(ui.ctx().screen_rect().width()-32.).clamp(132.,270.);
+                ui.set_width(width);ui.set_max_width(width);
+                ui.label(RichText::new("Configured local models").strong());
+                ui.label(RichText::new("Configured, not connectivity tested.").small().color(p.muted));
+                self.last_layout.model_menu_visible=true;
+                if let Some(rows)=candidates.as_ref(){
+                    ScrollArea::vertical().id_salt("configured-model-candidates")
+                        .max_height((ui.ctx().screen_rect().height()*0.35).clamp(72.,260.)).auto_shrink([false,true]).show(ui,|ui|{
+                            for row in rows{
+                                let label=if row.selected{format!("✓ {} · saved selection",row.model)}else{row.model.clone()};
+                                let provider=row.route.split_once(':').map(|(provider,_)|provider).unwrap_or("");
+                                let response=ui.add_enabled(!row.selected,egui::Button::new(format!("{label} · {provider}")).wrap())
+                                    .on_hover_text(format!("{} · {}",row.route,row.endpoint));
+                                response.widget_info(||egui::WidgetInfo::labeled(egui::WidgetType::Button,!row.selected,
+                                    format!("{} · {}",if row.selected{"Saved selection"}else{"Review model"},row.route)));
+                                self.last_layout.model_menu_rows.push((row.route.clone(),row.selected,response.rect));
+                                if response.clicked(){chosen=Some(row.route.clone());}
+                            }
+                            if rows.is_empty(){ui.label("No eligible configured local models.");}
+                        });
+                }else{ui.label("Configured model metadata unavailable.");}
+                ui.separator();
+                let button=ui.button("Review another local model…");
+                self.last_layout.model_menu_manual=Some(button.rect);
+                manual=button.clicked();
+            });
+        // No stale selection or projection, even if config changes during
+        // paint. Closing a popup only discards metadata.
+        if !self.model_menu.as_ref().is_some_and(|menu|self.model_menu_current(menu)){
+            self.model_menu=None;self.last_layout.model_menu_visible=false;self.last_layout.model_menu_rows.clear();self.last_layout.model_menu_manual=None;
+            ui.memory_mut(|m|m.close_popup());ui.ctx().request_repaint();return;
+        }
+        if let Some(route)=chosen{ui.memory_mut(|m|m.close_popup());self.choose_configured_model(&route);}
+        else if manual{ui.memory_mut(|m|m.close_popup());self.choose_manual_model();}
+        else if !ui.memory(|m|m.is_popup_open(popup_id)){self.model_menu=None;}
+    }
     fn review_local_model(&mut self){
-        self.model_review=None;self.model_notice=None;
+        self.model_review=None;self.configured_review_scope=None;self.model_notice=None;
         if !self.may_edit_model(){return;}
         let Some(port)=self.model_port.parse::<u16>().ok().filter(|p|*p>0)else{self.model_notice=Some(local_model_setup::SetupError::Invalid.message());return;};
         let Some(store)=self.store.as_ref()else{return;};
@@ -875,7 +1031,7 @@ impl Desktop {
         }
     }
     fn review_agent_setting(&mut self,enabled:bool){
-        self.model_review=None;self.model_notice=None;
+        self.model_review=None;self.configured_review_scope=None;self.model_notice=None;
         if !self.may_edit_model(){return;}
         let Some(store)=self.store.as_ref()else{return;};
         if !matches!(local_model_setup::conversation_mode_status(store.home()),Some(ConversationMode::OnDemand|ConversationMode::LegacyChatOnly)){return;}
@@ -885,7 +1041,7 @@ impl Desktop {
         }
     }
     fn review_conversation_setting(&mut self,choice:ConversationChoice){
-        self.model_review=None;self.model_notice=None;
+        self.model_review=None;self.configured_review_scope=None;self.model_notice=None;
         if !self.may_edit_model(){return;}
         let Some(store)=self.store.as_ref()else{return;};
         match local_model_setup::review_conversation_default(store.home(),choice){
@@ -894,7 +1050,7 @@ impl Desktop {
         }
     }
     fn review_history_setting(&mut self,enabled:bool){
-        self.model_review=None;self.model_notice=None;
+        self.model_review=None;self.configured_review_scope=None;self.model_notice=None;
         if !self.may_edit_model(){return;}
         let Some(store)=self.store.as_ref()else{return;};
         match local_model_setup::review_history_mode(store.home(),enabled){
@@ -904,7 +1060,9 @@ impl Desktop {
     }
     fn save_local_model(&mut self){
         if self.memory_write_blocked(){self.model_notice=Some("Acknowledge the pending memory result in its original private profile before saving settings.");return;}
+        if self.discard_stale_configured_review(){return;}
         let Some((profile,view,review))=self.model_review.take()else{return;};
+        let configured_scope=self.configured_review_scope.take();
         if !self.may_edit_model()||profile!=self.profile_generation||view!=self.view_generation{return;}
         let Some(store)=self.store.as_ref()else{return;};
         // Keep the same cross-process write/claim exclusion as browser settings.
@@ -925,6 +1083,11 @@ impl Desktop {
         if !idle{self.model_notice=Some("Finish the active model request before reviewing settings again.");return;}
         if nero_agent::session_scope::open_existing_http_db(store.home(),false).ok().is_none_or(|(_,current)|current!=_identity){
             self.model_notice=Some("Selected conversation store changed. Review again.");return;
+        }
+        if review.configured_route()&&configured_scope.as_ref().is_none_or(|scope|
+            scope.identity!=_identity||!self.configured_review_current(&review,scope)){
+            self.model_notice=Some("The selected conversation or model configuration changed. Open the selector and review again. Your draft is kept.");
+            return;
         }
         let agent_change=review.agent_enabled().is_some();
         let conversation_change=review.conversation_choice().is_some();
@@ -2217,6 +2380,7 @@ impl Desktop {
             .zip(self.selected.as_ref())
             .and_then(|(store, session)| self.approvals.review(store.home(), &session.id));
         review.is_none()
+            && self.model_menu.is_none()
             && self.pending.is_none()
             && self.utc_turn.is_none()
             && self.agent_ordinary_allowed()
@@ -2905,14 +3069,13 @@ impl Desktop {
         self.last_layout.default_agent_composer=agent_default&&self.default_composer.is_some();
         self.last_layout.sending = pending;
         let mut clicked = false;
-        let mut configure_clicked=false;
         // The model label comes from the same already-validated composer
         // projection as the exact send ticket, never a guessed route or fresh
         // profile read. A label click opens the existing reviewed settings.
         let model_label=if agent_default{self.default_composer.as_ref().map(|c|c.model.clone())}
             else{self.composer.as_ref().and_then(|c|c.model_label()).map(str::to_owned)};
         let model_label=model_label.unwrap_or_else(||if pending{"Sending…".into()}else if self.model_reload_required{"Model needs reload".into()}else if agent_default||self.conversation_mode==Some(ConversationMode::ReviewRequired){"Review required".into()}else{"Configure model".into()});
-        let model_enabled=self.store.is_some()&&!pending&&self.utc_turn.is_none()&&review.is_none();
+        let model_enabled=self.model_menu_idle();
         let composer_frame=Frame::new()
             .fill(p.composer)
             .corner_radius(egui::CornerRadius::same(25))
@@ -2945,7 +3108,7 @@ impl Desktop {
                         self.last_layout.composer_model_pill=Some(pill.rect);
                         self.last_layout.composer_model_label=Some(model_label.clone());
                         self.last_layout.configure_model=Some(pill.rect);
-                        configure_clicked=pill.clicked();
+                        self.model_menu_ui(ui,&pill,p);
                     });
                 });
             });
@@ -2956,8 +3119,6 @@ impl Desktop {
         }
         if clicked {
             self.start_send(ui.ctx());
-        }else if configure_clicked{
-            self.open_settings();
         }
         if pending {
             ui.label(RichText::new(if local_pending{"Waiting for the configured model…"}else{"Waiting for the previous conversation’s request to finish…"}).size(11.).color(p.muted));
@@ -3034,8 +3195,9 @@ impl Desktop {
         ui.heading("Local model");
         ui.label("Configure an installed Ollama model for this profile. No connection or message is sent during setup.");
         ui.label(RichText::new("Use the exact on-device model tag. Known cloud tags are refused; Nero cannot verify whether a loopback service relays requests elsewhere.").small().color(p.muted));
+        self.discard_stale_configured_review();
         if self.model_review.as_ref().is_some_and(|(_,_,r)|r.expires()<=std::time::Instant::now()){
-            self.model_review=None;self.model_notice=Some(local_model_setup::SetupError::Expired.message());
+            self.model_review=None;self.configured_review_scope=None;self.model_notice=Some(local_model_setup::SetupError::Expired.message());
         }
         if let Some((_,_,review))=&self.model_review{
             self.last_layout.model_review_visible=true;
@@ -3055,16 +3217,22 @@ impl Desktop {
                 ui.label(RichText::new(if enabled{"Enable Agent mode"}else{"Disable Agent mode"}).strong());
                 ui.label("Changes the saved Agent setting after reload; disabling also clears its history preference. Other config values are preserved; YAML comments and formatting may change. No model request is made. Other running clients may need restart.");
                 ui.label("Agent mode requires explicit selection. A question-only send omits history. Selected history, notes, skill and bounded project reads require their own exact reviews. One memory addition may be proposed and requires separate approval before saving. Successful reviewed turns are saved; final replies may echo approved content. The local endpoint may relay requests. No general command, arbitrary file or worker access.");
+            }else if review.configured_route(){
+                ui.label("Select this exact already-configured keyless local route. This changes the saved model and clears the old reviewed history preference. An explicit conversation preference bound to a different route requires review again before sending. Existing provider settings and unrelated values are preserved. No connectivity test, model request or tool runs during setup. The local endpoint may relay requests. Reload after saving; other running clients may need restart.");
             }else{
                 ui.label("Changes this profile's default model and clears the reviewed history preference after reload. An explicit conversation preference for a different route must be reviewed again before sending. Other config values are preserved; YAML comments and formatting may change. No key is used by this route. Other running clients may need restart.");
             }
             let save_label=if review.conversation_choice().is_some(){"Save reviewed conversation preference"}else if review.history_enabled().is_some(){"Save reviewed history setting"}else if review.agent_enabled().is_some(){"Save reviewed Agent setting"}else{"Save reviewed model"};
+            let mut save_clicked=false;let mut cancel_clicked=false;
             ui.horizontal_wrapped(|ui|{
                 let save=ui.add_enabled(!memory_blocked&&self.may_edit_model(),egui::Button::new(save_label));
-                self.last_layout.model_save_button=Some(save.rect);
-                if save.clicked(){self.save_local_model();}
-                if ui.button("Cancel").clicked(){self.model_review=None;}
+                self.last_layout.model_save_button=Some(save.rect);save_clicked=save.clicked();
+                cancel_clicked=ui.button("Cancel").clicked();
             });
+            if self.discard_stale_configured_review(){
+                self.last_layout.model_review_visible=false;self.last_layout.model_save_button=None;ui.ctx().request_repaint();
+            }else if save_clicked{self.save_local_model();}
+            else if cancel_clicked{self.model_review=None;self.configured_review_scope=None;}
         }else{
             ui.label("Ollama model name");
             let enabled=!memory_blocked&&self.may_edit_model();
@@ -3837,10 +4005,10 @@ fn model_pill(ui:&mut Ui,label:&str,enabled:bool,p:Palette)->egui::Response{
             ui.painter().line_segment([center+egui::vec2(-3.,-1.5),center+egui::vec2(0.,1.5)],stroke);
             ui.painter().line_segment([center+egui::vec2(0.,1.5),center+egui::vec2(3.,-1.5)],stroke);
         }
-        response.widget_info(||egui::WidgetInfo::labeled(egui::WidgetType::Button,enabled,format!("Model settings: {label}")));
+        response.widget_info(||egui::WidgetInfo::labeled(egui::WidgetType::Button,enabled,format!("Choose configured model: {label}")));
         response
     }).inner;
-    response.on_hover_text(if enabled{format!("{label} · Open reviewed model settings")}else{label.to_owned()})
+    response.on_hover_text(if enabled{format!("{label} · Choose or review a local model")}else{label.to_owned()})
 }
 fn draw_icon(ui: &Ui, rect: Rect, name: &str, color: Color32) {
     let paths: &[&[(f32, f32)]] = match name {
@@ -6186,7 +6354,9 @@ mod native_desktop_text_tests {
         for _ in 0..2{paint(&mut app,&ctx,vec![]);}
         check(&app);assert_eq!(app.last_layout.composer_model_label.as_deref(),Some("local-desktop"));
         assert_eq!(ep.count(),0);assert_eq!(rows(&home,"native-one"),before);
-        let pill=app.last_layout.composer_model_pill.unwrap();click(&mut app,&ctx,pill);
+        let pill=app.last_layout.composer_model_pill.unwrap();click(&mut app,&ctx,pill);paint(&mut app,&ctx,vec![]);
+        assert!(app.last_layout.model_menu_visible&&!app.show_settings);
+        let manual=app.last_layout.model_menu_manual.unwrap();click(&mut app,&ctx,manual);
         assert!(app.show_settings&&app.model_review.is_none());
         assert_eq!(app.drafts.get("native-one").map(String::as_str),Some("Keep this unsent draft"));
         assert_eq!(std::fs::read(home.path().join("config.yaml")).unwrap(),config);assert_eq!(ep.count(),0);
@@ -6220,6 +6390,148 @@ mod native_desktop_text_tests {
         assert_eq!(app.last_layout.composer_model_label.as_deref(),Some("Configure model"));assert!(!app.can_send());
     }
 
+    fn configured_model_fixture(ep:&Endpoint,alternate:&Endpoint)->(tempfile::TempDir,tempfile::TempDir){
+        let(home,project)=reviewed_agent_home(ep);
+        let config=format!("model: 'fixture:fixture-model'\nnative_reviewed_agent: true\nllm_providers:\n  fixture:\n    base_url: 'http://{}/v1'\n    model: 'fixture-model'\n  alternate:\n    base_url: 'http://{}/v1'\n    model: 'alternate-model'\n  hidden:\n    base_url: 'http://{}/v1'\n    model: 'hidden-model'\n    api_key: 'FIXTURE_PRIVATE_KEY'\n",ep.addr,alternate.addr,ep.addr);
+        nero_config::private_file::write_private_file(&home.path().join("config.yaml"),config.as_bytes()).unwrap();
+        (home,project)
+    }
+
+    #[test]
+    fn actual_configured_model_menu_review_save_reload_and_no_implicit_route(){
+        let ep=Endpoint::new(Mode::SkillAdvisory);let alternate=Endpoint::new(Mode::Success);
+        let(home,_project)=configured_model_fixture(&ep,&alternate);
+        local_model_setup::save(home.path(),local_model_setup::review_conversation_default(home.path(),ConversationChoice::AgentDefault).unwrap()).unwrap();
+        local_model_setup::save(home.path(),local_model_setup::review_history_mode(home.path(),true).unwrap()).unwrap();
+        let path=home.path().join("config.yaml");let initial=std::fs::read(&path).unwrap();let before=rows(&home,"native-one");
+        let mut app=Desktop::from_store(Store::new(home.path().to_path_buf()));app.select("native-one");app.draft="Draft across model selection".into();
+        let ctx=Context::default();paint(&mut app,&ctx,vec![]);paint(&mut app,&ctx,vec![]);
+        assert_eq!(app.last_layout.composer_model_label.as_deref(),Some("fixture-model"));assert!(app.can_send());
+        let pill=app.last_layout.composer_model_pill.unwrap();click(&mut app,&ctx,pill);paint(&mut app,&ctx,vec![]);
+        assert!(app.last_layout.model_menu_visible&&app.model_menu.is_some()&&!app.show_settings&&!app.can_send());
+        assert_eq!(app.last_layout.model_menu_rows.iter().map(|(route,selected,_)|(route.as_str(),*selected)).collect::<Vec<_>>(),
+            vec![("alternate:alternate-model",false),("fixture:fixture-model",true)]);
+        let current=app.last_layout.model_menu_rows.iter().find(|(_,selected,_)|*selected).unwrap().2;
+        click(&mut app,&ctx,current);paint(&mut app,&ctx,vec![]);
+        assert!(!app.show_settings&&app.model_review.is_none());assert_eq!(ep.count()+alternate.count(),0);
+        // Disabled current selection cannot begin a review; reopen the menu
+        // only if the native popup closed after that actual click.
+        if !app.last_layout.model_menu_visible{
+            let pill=app.last_layout.composer_model_pill.unwrap();click(&mut app,&ctx,pill);paint(&mut app,&ctx,vec![]);
+        }
+        let option=app.last_layout.model_menu_rows.iter().find(|(name,_,_)|name=="alternate:alternate-model").unwrap().2;
+        click(&mut app,&ctx,option);paint(&mut app,&ctx,vec![]);
+        assert!(app.show_settings&&app.last_layout.model_review_visible&&app.model_menu.is_none());
+        let review=&app.model_review.as_ref().unwrap().2;
+        assert!(review.configured_route());assert_eq!(review.route(),"alternate:alternate-model");
+        assert_eq!(review.endpoint(),format!("http://{}/v1",alternate.addr));
+        assert_eq!(app.drafts.get("native-one").map(String::as_str),Some("Draft across model selection"));
+        assert_eq!(std::fs::read(&path).unwrap(),initial);assert_eq!(ep.count()+alternate.count(),0);
+        let save=app.last_layout.model_save_button.unwrap();click(&mut app,&ctx,save);paint(&mut app,&ctx,vec![]);paint(&mut app,&ctx,vec![]);
+        assert!(app.model_reload_required&&app.composer.is_none()&&app.default_composer.is_none());assert_eq!(ep.count()+alternate.count(),0);
+        let changed=std::fs::read_to_string(&path).unwrap();assert!(changed.contains("alternate:alternate-model")&&changed.contains("FIXTURE_PRIVATE_KEY"));
+        assert_eq!(local_model_setup::conversation_mode_status(home.path()),Some(ConversationMode::ReviewRequired));
+        let reload=app.last_layout.model_reload_button.unwrap();click(&mut app,&ctx,reload);paint(&mut app,&ctx,vec![]);
+        assert!(app.composer.is_none()&&app.default_composer.is_none()&&!app.can_send());
+        assert_eq!(app.draft,"Draft across model selection");
+        assert_eq!(ep.count()+alternate.count(),0);assert_eq!(rows(&home,"native-one"),before);
+        // An exact new conversation choice is separately reviewed after route
+        // change. For this fixture choose text-only to verify real send to
+        // the newly selected local model, with no fallback to old endpoint.
+        app.open_settings();paint(&mut app,&ctx,vec![]);paint(&mut app,&ctx,vec![]);
+        let choice=app.last_layout.conversation_mode_choices.iter().find(|(choice,_)|*choice==ConversationChoice::ChatOnly).unwrap().1;
+        click(&mut app,&ctx,choice);paint(&mut app,&ctx,vec![]);
+        let save=app.last_layout.model_save_button.unwrap();click(&mut app,&ctx,save);paint(&mut app,&ctx,vec![]);paint(&mut app,&ctx,vec![]);
+        let reload=app.last_layout.model_reload_button.unwrap();click(&mut app,&ctx,reload);paint(&mut app,&ctx,vec![]);paint(&mut app,&ctx,vec![]);
+        assert_eq!(app.last_layout.composer_model_label.as_deref(),Some("alternate-model"));assert!(app.can_send());
+        assert_eq!(app.draft,"Draft across model selection");assert_eq!(ep.count()+alternate.count(),0);
+        let send=app.last_layout.send_button.unwrap();click(&mut app,&ctx,send);await_turn(&mut app,&ctx);
+        assert_eq!(ep.count(),0);assert_eq!(alternate.count(),1);
+        assert_eq!(alternate.requests.lock().unwrap()[0]["model"],"alternate-model");assert_eq!(rows(&home,"native-one").len(),before.len()+2);
+    }
+
+    #[test]
+    fn actual_configured_model_menu_rejects_stale_config_and_foreign_profile(){
+        let ep=Endpoint::new(Mode::Success);let alternate=Endpoint::new(Mode::Success);
+        let(home,_project)=configured_model_fixture(&ep,&alternate);
+        let(other,_project)=configured_model_fixture(&ep,&alternate);
+        let path=home.path().join("config.yaml");let original=std::fs::read(&path).unwrap();
+        let foreign=std::fs::read(other.path().join("config.yaml")).unwrap();
+        let mut app=Desktop::from_store(Store::new(home.path().to_path_buf()));app.select("native-one");app.draft="Original draft".into();
+        let ctx=Context::default();paint(&mut app,&ctx,vec![]);paint(&mut app,&ctx,vec![]);
+        let pill=app.last_layout.composer_model_pill.unwrap();click(&mut app,&ctx,pill);paint(&mut app,&ctx,vec![]);
+        assert!(app.last_layout.model_menu_visible);
+        // Same-byte replacement invalidates the old physical config roster.
+        nero_config::private_file::write_private_file(&path,&original).unwrap();
+        app.choose_configured_model("alternate:alternate-model");paint(&mut app,&ctx,vec![]);
+        assert!(app.model_menu.is_none()&&!app.last_layout.model_menu_visible&&!app.show_settings&&app.model_review.is_none());
+        assert_eq!(app.draft,"Original draft");assert_eq!(std::fs::read(&path).unwrap(),original);assert_eq!(ep.count()+alternate.count(),0);
+        app.refresh();paint(&mut app,&ctx,vec![]);paint(&mut app,&ctx,vec![]);
+        let pill=app.last_layout.composer_model_pill.unwrap();click(&mut app,&ctx,pill);paint(&mut app,&ctx,vec![]);
+        assert!(app.last_layout.model_menu_visible);
+        app.set_store(Store::new(other.path().to_path_buf()));app.select("native-one");
+        app.choose_configured_model("alternate:alternate-model");paint(&mut app,&ctx,vec![]);
+        assert!(app.model_menu.is_none()&&!app.last_layout.model_menu_visible&&!app.show_settings&&app.model_review.is_none());
+        assert_eq!(std::fs::read(other.path().join("config.yaml")).unwrap(),foreign);assert_eq!(ep.count()+alternate.count(),0);
+    }
+
+    #[test]
+    fn actual_configured_model_review_revalidates_original_session_and_config_before_paint_and_save(){
+        for case in ["history-revision","same-id-replaced","physical-db","same-byte-config"]{
+            for direct_save in [false,true]{
+                let ep=Endpoint::new(Mode::Success);let alternate=Endpoint::new(Mode::Success);
+                let(home,_project)=configured_model_fixture(&ep,&alternate);
+                let path=home.path().join("config.yaml");let original=std::fs::read(&path).unwrap();
+                let mut app=Desktop::from_store(Store::new(home.path().to_path_buf()));app.select("native-one");
+                app.draft="Keep exact unsent draft".into();let ctx=Context::default();paint(&mut app,&ctx,vec![]);paint(&mut app,&ctx,vec![]);
+                let pill=app.last_layout.composer_model_pill.unwrap();click(&mut app,&ctx,pill);paint(&mut app,&ctx,vec![]);
+                let row=app.last_layout.model_menu_rows.iter().find(|(route,_,_)|route=="alternate:alternate-model").unwrap().2;
+                click(&mut app,&ctx,row);paint(&mut app,&ctx,vec![]);
+                assert!(app.show_settings&&app.last_layout.model_review_visible&&app.configured_review_scope.is_some());
+                assert!(app.model_review.as_ref().unwrap().2.still_current(home.path()));
+                assert_eq!(app.drafts.get("native-one").map(String::as_str),Some("Keep exact unsent draft"));
+                let snapshot=snapshot_http_session(home.path(),"native-one").unwrap();
+                match case{
+                    "history-revision"=>{nero_agent::session_scope::append_http_turn(home.path(),"native-one",&snapshot.identity,&snapshot.revision,"External user","External answer",None).unwrap();}
+                    "same-id-replaced"=>{
+                        nero_agent::session_scope::delete_http_session(home.path(),"native-one").unwrap();
+                        nero_agent::session_scope::create_http_session(home.path(),"native-one","Replacement",None).unwrap();
+                        let current=snapshot_http_session(home.path(),"native-one").unwrap();
+                        nero_agent::session_scope::append_http_turn(home.path(),"native-one",&current.identity,&current.revision,"Different user","Different answer",None).unwrap();
+                    }
+                    "physical-db"=>{
+                        use std::os::unix::fs::PermissionsExt;
+                        let db=home.path().join("sessions.db");let copy=home.path().join("replacement.sqlite");
+                        {let conn=rusqlite::Connection::open(&db).unwrap();conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);").unwrap();}
+                        std::fs::copy(&db,&copy).unwrap();std::fs::set_permissions(&copy,std::fs::Permissions::from_mode(0o600)).unwrap();
+                        std::fs::rename(&copy,&db).unwrap();
+                        let current=snapshot_http_session(home.path(),"native-one").unwrap();
+                        assert!(current.identity!=snapshot.identity);
+                    }
+                    "same-byte-config"=>{
+                        nero_config::private_file::write_private_file(&path,&original).unwrap();
+                        assert!(!app.model_review.as_ref().unwrap().2.still_current(home.path()));
+                    }
+                    _=>unreachable!(),
+                }
+                let rows_before=rows(&home,"native-one");
+                if direct_save{app.save_local_model();}
+                // Even without a direct save, the next paint must not expose
+                // the now-obsolete selected configured route review.
+                let output=ctx.run(egui::RawInput{screen_rect:Some(Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(1440.,900.))),..Default::default()},|c|app.paint(c));
+                fn contains(shape:&egui::Shape,text:&str)->bool{
+                    match shape{egui::Shape::Text(value)=>value.galley.text().contains(text),egui::Shape::Vec(children)=>children.iter().any(|s|contains(s,text)),_=>false}
+                }
+                assert!(!output.shapes.iter().any(|s|contains(&s.shape,"alternate:alternate-model")),"stale configured review literal: {case}");
+                assert!(app.model_review.is_none()&&app.configured_review_scope.is_none()&&!app.last_layout.model_review_visible&&app.last_layout.model_save_button.is_none());
+                app.save_local_model();assert_eq!(std::fs::read(&path).unwrap(),original);
+                assert_eq!(app.drafts.get("native-one").map(String::as_str),Some("Keep exact unsent draft"));
+                assert_eq!(ep.count()+alternate.count(),0);assert_eq!(rows(&home,"native-one"),rows_before);
+                assert!(!app.model_reload_required&&app.model_saved.is_none());
+            }
+        }
+    }
+
     #[test]
     fn local_model_setup_actual_review_save_reload_and_explicit_chat_send(){
         let ep=Endpoint::new(Mode::Success);let home=home(&ep,"local model setup fixture");
@@ -6229,7 +6541,9 @@ mod native_desktop_text_tests {
         app.draft="Preserved setup draft".into();
         let ctx=Context::default();paint(&mut app,&ctx,vec![]);paint(&mut app,&ctx,vec![]);
         let configure=app.last_layout.configure_model.expect("configured chat has real model settings access");
-        click(&mut app,&ctx,configure);assert!(app.show_settings);
+        click(&mut app,&ctx,configure);paint(&mut app,&ctx,vec![]);
+        assert!(app.last_layout.model_menu_visible&&!app.show_settings);
+        let manual=app.last_layout.model_menu_manual.unwrap();click(&mut app,&ctx,manual);assert!(app.show_settings);
         app.model_name="qwen3.5:0.8b".into();app.model_port=ep.addr.port().to_string();
         paint(&mut app,&ctx,vec![]);paint(&mut app,&ctx,vec![]);
         let review=app.last_layout.model_review_button.unwrap();click(&mut app,&ctx,review);

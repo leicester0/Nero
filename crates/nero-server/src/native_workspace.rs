@@ -331,6 +331,7 @@ pub struct ProfileSummary {
     pub(crate) utc_reply_available: bool,
     pub(crate) model_setup_available:bool,
     pub(crate) model_restart_required:bool,
+    pub(crate) model_picker:Option<crate::native_model_setup_web::ModelPickerView>,
     pub(crate) reviewed_agent_available:bool,
     pub(crate) reviewed_agent_view:Option<crate::reviewed_agent_ui::AgentView>,
     pub(crate) default_agent_composer:Option<crate::native_chat::reviewed_agent::DefaultAgentComposer>,
@@ -672,6 +673,22 @@ fn composer_model_pill(model:Option<&str>,setup_available:bool,restart_required:
     }
 }
 
+/// Script-free anchored popover; model rows submit only an external form,
+/// never the surrounding chat textarea.
+fn configured_model_pill(model:Option<&str>,data:&ProfileSummary)->String{
+    let Some(picker)=&data.model_picker else{return composer_model_pill(model,data.model_setup_available,data.model_restart_required);};
+    let Some(label)=model else{return composer_model_pill(model,data.model_setup_available,data.model_restart_required);};
+    let mut out=format!(r#"<details class="composer-model-menu"><summary class="composer-model-pill" aria-label="Configured model: {}. Choose configured local model." aria-describedby="native-model-draft-warning" title="Choose configured local model"><span>{}</span>{}</summary><div class="composer-model-options"><p>Configured local models</p>"#,escape(label),escape(label),icon("chevron"));
+    for row in &picker.entries{
+        if row.selected{
+            let _=write!(out,r#"<span class="configured-model-row selected" aria-current="true"><span>{}</span><small>{}</small><span aria-label="Current model">✓</span></span>"#,escape(&row.model),escape(&row.route));
+        }else{
+            let _=write!(out,r#"<button class="configured-model-row" type="submit" form="configured-model-picker-form" name="configured_route" value="{}"><span>{}</span><small>{}</small></button>"#,escape(&row.route),escape(&row.model),escape(&row.route));
+        }
+    }
+    out.push_str(r#"<a class="configured-model-settings" href="/native/settings/model" target="_blank" rel="noopener">Review another local model…</a></div></details>"#);out
+}
+
 pub fn render_chat(
     sessions: &[Session],
     selected: &Session,
@@ -789,7 +806,7 @@ pub(crate) fn render_chat_with_panels_artifact(
         content.push_str(&reviewed_agent_composer(&selected.id,&tabs,agent,data.local_skill_candidates.as_ref(),data.agent_default));
     }else if let Some(display)=&data.default_agent_composer{
         let _=write!(content,r#"<form class="chat-composer text-composer" method="post" action="/native/chat/{}/agent/default-send"><input type="hidden" name="default_ticket" value="{}">{}<label for="native-message">Message Nero</label><textarea id="native-message" name="text" required maxlength="8192" aria-describedby="native-destination native-sharing" placeholder="Message Nero"></textarea><div class="text-composer-actions">"#,escape(&selected.id),escape(&display.ticket),agent_preview_fields(&tabs));
-        content.push_str(&composer_model_pill(Some(&display.model),data.model_setup_available,false));
+        content.push_str(&configured_model_pill(Some(&display.model),data));
         let _=write!(content,r#"<button type="submit" aria-label="Send message">{}<span>Send</span></button></div></form><p class="composer-status" id="native-destination">Reviewed local assistant · <strong>{}</strong></p><p class="composer-status" id="native-sharing">{} The local model may relay requests; aggregate project counts require separate approval. No general file, command, or memory access.</p>"#,icon("send"),escape(&display.destination),if display.review_history{"Send opens exact prior visible conversation history and question for review. No model request until you separately approve that transfer."}else{"This question only, no prior conversation history."});
     } else if let Some(composer) = composer.filter(|_| review.is_none()) {
         let _ = write!(
@@ -818,7 +835,7 @@ pub(crate) fn render_chat_with_panels_artifact(
             }
         }
         content.push_str(r#"<label for="native-message">Message Nero</label><textarea id="native-message" name="text" required maxlength="8192" aria-describedby="native-destination native-sharing" placeholder="Message Nero"></textarea><div class="text-composer-actions">"#);
-        content.push_str(&composer_model_pill(composer.model_label(),data.model_setup_available,data.model_restart_required));
+        content.push_str(&configured_model_pill(composer.model_label(),data));
         content.push_str(r#"<button type="submit" aria-label="Send text message">"#);
         content.push_str(&icon("send"));
         let _ = write!(
@@ -841,6 +858,9 @@ pub(crate) fn render_chat_with_panels_artifact(
         content.push_str(&icon("send"));
         content.push_str(r#"<span>Send</span></button></div></div><details class="composer-details"><summary>Model not connected · Read-only chat <span class="details-label">Details</span></summary><p>Read-only restoration mode. Configure an explicit supported OpenAI-compatible provider and model in a private profile (directory 0700, sensitive files 0600) to enable text sending. Tool execution remains disabled.</p></details>"#);
     }
+    if let Some(picker)=&data.model_picker{
+        let _=write!(content,r#"<form id="configured-model-picker-form" action="/native/chat/{}/model-picker/review" method="post" target="_blank" rel="noopener"><input type="hidden" name="picker_ticket" value="{}"></form>"#,escape(&selected.id),escape(&picker.ticket));
+    }
     if let Some(ticket)=&data.default_context_entry{
         let _=write!(content,r#"<details class="composer-details"><summary>Details</summary><p>Deliberately review one selected context before sending. Opening prepares no selected skill, file, memory or prior-conversation attachment and makes no model request. Reloads this page; unsent text is not saved.</p><form method="post" action="/native/chat/{}/agent/default-context"><input type="hidden" name="context_ticket" value="{}">{}<button type="submit">Review selected context or history</button></form></details>"#,escape(&selected.id),escape(ticket),agent_preview_fields(&tabs));
     }
@@ -855,6 +875,8 @@ pub(crate) fn render_chat_with_panels_artifact(
             // Pending review has no ordinary composer. Preserve the existing
             // admitted model-settings link and its navigation disclosure.
             content.push_str(r#"<p class="composer-status"><a href="/native/settings/model" class="model-setup-link">Configure model</a> <span>Opens Settings; unsent text is not saved.</span></p>"#);
+        }else if data.model_picker.is_some(){
+            content.push_str(r#"<p class="composer-status" id="native-model-draft-warning">Model selection opens a separate reviewed Settings tab. This draft is not submitted; keep this page open and copy unsent text before refreshing or restarting.</p>"#);
         }else{
             content.push_str(r#"<p class="composer-status" id="native-model-draft-warning">Model pill opens Settings; unsent text is not saved.</p>"#);
         }

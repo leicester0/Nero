@@ -4,9 +4,10 @@
 //! one intent/worker, exact existing native SQLite turn claim, exact broker
 //! review, and atomic claim + history CAS persistence. No ambient routes.
 use super::*;
-use futures::stream::BoxStream;
+use futures::{stream::BoxStream,FutureExt};
+use nero_skills::{ReviewedPortableSkillCreate,PortableSkillCreateOutcome};
 use nero_agent::{
-    approval_broker::{ApprovalBroker, ApprovalReview, ReviewDecision, ScopedReadReview,ScopedMemoryWriteReview},
+    approval_broker::{ApprovalBroker, ApprovalReview, ReviewDecision, ScopedReadReview,ScopedMemoryWriteReview,ScopedSkillCreateReview},
     host_reviewed_agent::{ReviewedProjectAgent, SelectedSkillReview, ApprovedSkillContext,
         ProjectContextReview, ApprovedProjectContext, ReviewedSkillCompletion, ReviewedProjectContextCompletion,
         MemoryContextReview, ApprovedMemoryContext, ReviewedMemoryContextCompletion,
@@ -61,6 +62,7 @@ impl Guard {
 }
 struct LoopbackProvider {
     guard: Arc<Guard>,
+    allowed_create_skill:Option<String>,
 }
 #[async_trait::async_trait]
 impl LlmProvider for LoopbackProvider {
@@ -81,10 +83,11 @@ impl LlmProvider for LoopbackProvider {
     ) -> Result<LlmResponse, AgentError> {
         self.guard.verify().map_err(|_| rejected())?;
         let config = local_provider_config(&self.guard.context.config).map_err(|_| rejected())?;
+        let memory_enabled=self.allowed_create_skill.is_none()&&tools.len()==3&&tools.iter().any(|t|t.name=="memory");
+        let skill_enabled=self.allowed_create_skill.is_some()&&tools.len()==3&&tools.iter().any(|t|t.name=="skill_manage");
         let scoped=matches!(tools.len(),2|3)&&tools.iter().any(|t|t.name=="skill_view")&&tools.iter().any(|t|t.name=="read_file")
-            &&(tools.len()==2||tools.iter().any(|t|t.name=="memory"));
-        let memory_enabled=scoped&&tools.len()==3;
-        let aggregate=tools.len()==1&&tools[0].name=="project_summary";
+            &&(tools.len()==2&&self.allowed_create_skill.is_none()||memory_enabled||skill_enabled);
+        let aggregate=self.allowed_create_skill.is_none()&&tools.len()==1&&tools[0].name=="project_summary";
         if model != Some(config.model.as_str())
             || extra.is_some()
             || max_tokens != Some(1024)
@@ -138,7 +141,7 @@ impl LlmProvider for LoopbackProvider {
             bytes.extend_from_slice(&chunk);
         }
         self.guard.verify().map_err(|_| rejected())?;
-        parse_response_mode(&bytes, &config.model,scoped,memory_enabled)
+        parse_response_mode(&bytes, &config.model,scoped,memory_enabled,self.allowed_create_skill.as_deref().filter(|_|skill_enabled))
     }
     fn chat_completion_stream(
         &self,
@@ -153,8 +156,8 @@ impl LlmProvider for LoopbackProvider {
     }
 }
 #[cfg(test)]
-fn parse_response(bytes: &[u8], model: &str) -> Result<LlmResponse, AgentError> {parse_response_mode(bytes,model,false,false)}
-fn parse_response_mode(bytes: &[u8], model: &str,scoped:bool,memory_enabled:bool) -> Result<LlmResponse, AgentError> {
+fn parse_response(bytes: &[u8], model: &str) -> Result<LlmResponse, AgentError> {parse_response_mode(bytes,model,false,false,None)}
+fn parse_response_mode(bytes: &[u8], model: &str,scoped:bool,memory_enabled:bool,create_skill:Option<&str>) -> Result<LlmResponse, AgentError> {
     let UniqueJson(root) = serde_json::from_slice(bytes).map_err(|_| rejected())?;
     if root.get("model").and_then(Value::as_str) != Some(model) {
         return Err(rejected());
@@ -230,6 +233,11 @@ fn parse_response_mode(bytes: &[u8], model: &str,scoped:bool,memory_enabled:bool
                         args.len()>8192||serde_json::from_str::<UniqueJson>(args).ok().is_none_or(|UniqueJson(value)|
                             !value.as_object().is_some_and(|p|p.len()==3&&p.get("action").and_then(Value::as_str)==Some("add")
                                 &&p.get("target").and_then(Value::as_str).is_some()&&p.get("content").and_then(Value::as_str).is_some()))
+                    }else if name=="skill_manage"&&create_skill.is_some(){
+                        args.len()>64*1024||serde_json::from_str::<UniqueJson>(args).ok().is_none_or(|UniqueJson(value)|
+                            !value.as_object().is_some_and(|p|p.len()==3&&p.get("action").and_then(Value::as_str)==Some("create")
+                                &&p.get("name").and_then(Value::as_str)==create_skill
+                                &&p.get("content").and_then(Value::as_str).is_some_and(|doc|doc.len()<=2*nero_skills::MAX_REVIEWED_PROMPT_SKILL_BYTES)))
                     }else{
                         let key=match name{"skill_view"=>"name","read_file"=>"path",_=>return Err(rejected())};
                         args.len()>1024||serde_json::from_str::<UniqueJson>(args).ok().is_none_or(|UniqueJson(value)|
@@ -329,6 +337,7 @@ pub struct ReviewedScopedIntent{
     pub history:Option<Vec<Message>>,pub memory:Option<ReviewedScopedMemory>,pub revision:[u8;32],pub question:String,
     pub route:String,pub destination:String,
     pub write_target:Option<nero_config::curated_memory::Target>,pub write_revision:Option<String>,
+    pub create_skill:Option<String>,pub create_revision:Option<String>,
 }
 enum IntentAttachment {
     Skill(SkillIntent),
@@ -415,13 +424,34 @@ impl ScopedMemoryTerminalReceipt{
         })
     }
 }
+/// Historical skill write outcome. Separate from memory and chat, never
+/// an approval or an instruction to retry, and no raw proposed document.
 #[derive(Clone,Copy,PartialEq,Eq)]
-enum MemoryAttempt{NotAttempted,Entered,DefinitiveRefusal}
+pub enum SkillTerminalPublication{NotPublished,Saved,Uncertain}
+#[derive(Clone,PartialEq,Eq)]
+pub struct ScopedSkillReceiptProjection{
+    pub id:String,pub name:String,pub publication:SkillTerminalPublication,pub chat_saved:bool,
+}
+pub struct ScopedSkillTerminalReceipt{
+    id:String,name:String,publication:SkillTerminalPublication,chat_saved:bool,
+    origin_home:PathBuf,origin_profile:ProfileStamp,
+}
+impl ScopedSkillTerminalReceipt{
+    pub fn for_profile(&self,home:&Path)->Option<ScopedSkillReceiptProjection>{
+        matches_historical_profile(home,&self.origin_home,&self.origin_profile).then(||ScopedSkillReceiptProjection{
+            id:self.id.clone(),name:self.name.clone(),publication:self.publication,chat_saved:self.chat_saved,
+        })
+    }
+}
+#[derive(Clone,Copy,PartialEq,Eq)]
+enum WriteAttempt{NotAttempted,Entered,DefinitiveRefusal}
 struct CommitState {
     cancelled: bool,
     committed: bool,
     memory:Option<(nero_config::curated_memory::Target,MemoryWritePublication)>,
-    memory_attempt:MemoryAttempt,
+    memory_attempt:WriteAttempt,
+    skill:Option<SkillTerminalPublication>,
+    skill_attempt:WriteAttempt,
 }
 struct Active {
     id: String,
@@ -431,6 +461,7 @@ struct Active {
     scoped: Option<ScopedToolController>,
     commit: Arc<Mutex<CommitState>>,
     write_target:Option<nero_config::curated_memory::Target>,
+    create_skill:Option<String>,
     origin_profile:ProfileStamp,
     receipt_taken:bool,
     worker: Option<std::thread::JoinHandle<Result<CommittedHttpAgentResult, ChatFailure>>>,
@@ -462,13 +493,32 @@ impl Active {
         let publication=match state.memory{
             Some((actual,MemoryWritePublication::Saved)) if actual==target=>MemoryTerminalPublication::Saved,
             Some((_,_))=>MemoryTerminalPublication::Uncertain,
-            None if !poisoned&&matches!(state.memory_attempt,MemoryAttempt::NotAttempted|MemoryAttempt::DefinitiveRefusal)=>MemoryTerminalPublication::NotPublished,
+            None if !poisoned&&matches!(state.memory_attempt,WriteAttempt::NotAttempted|WriteAttempt::DefinitiveRefusal)=>MemoryTerminalPublication::NotPublished,
             None=>MemoryTerminalPublication::Uncertain,
         };
         let receipt=ScopedMemoryTerminalReceipt{id:self.id.clone(),target,publication,chat_saved:state.committed,
             origin_home:home.to_path_buf(),origin_profile:self.origin_profile.clone()};
         self.receipt_taken=true;
         Some(receipt)
+    }
+    fn terminal_skill_receipt(&mut self,home:&Path)->Option<ScopedSkillTerminalReceipt>{
+        self.reap();
+        if self.worker.is_some()||self.result.is_none()||self.receipt_taken{return None;}
+        let name=self.create_skill.clone()?;
+        let poisoned=self.commit.is_poisoned();
+        let state=self.commit.lock().unwrap_or_else(|e|e.into_inner());
+        let publication=match state.skill{
+            Some(SkillTerminalPublication::Saved)=>SkillTerminalPublication::Saved,
+            Some(_)=>SkillTerminalPublication::Uncertain,
+            None if !poisoned&&matches!(state.skill_attempt,WriteAttempt::NotAttempted|WriteAttempt::DefinitiveRefusal)=>SkillTerminalPublication::NotPublished,
+            None=>SkillTerminalPublication::Uncertain,
+        };
+        let receipt=ScopedSkillTerminalReceipt{id:self.id.clone(),name,publication,chat_saved:state.committed,
+            origin_home:home.to_owned(),origin_profile:self.origin_profile.clone()};
+        self.receipt_taken=true;Some(receipt)
+    }
+    fn has_undrained_write(&self)->bool{
+        (self.write_target.is_some()||self.create_skill.is_some())&&!self.receipt_taken
     }
     fn reap(&mut self) {
         if self.worker.as_ref().is_some_and(|w| w.is_finished()) {
@@ -603,7 +653,7 @@ impl NativeReviewedAgentHost {
         Some(review)
     }
     fn default_idle(state:&HostState)->bool{
-        !state.closed&&state.intent.is_none()&&state.active.as_ref().is_none_or(|a|a.worker.is_none()&&(a.write_target.is_none()||a.receipt_taken))
+        !state.closed&&state.intent.is_none()&&state.active.as_ref().is_none_or(|a|a.worker.is_none()&&!a.has_undrained_write())
     }
     fn snapshot_default_matches(ticket:&DefaultComposerTicket,session:&str,snapshot:&HttpSessionSnapshot)->bool{
         ticket.session==session&&ticket.identity==snapshot.identity&&ticket.revision==snapshot.revision&&ticket.expires>Instant::now()
@@ -892,19 +942,30 @@ impl NativeReviewedAgentHost {
     /// Owner must see exact registered root, selected skill IDs, optional
     /// prior visible pairs and model destination before separate decision.
     pub fn issue_scoped(&self,session:&str,project:&str,skills:Vec<String>,question:String,include_history:bool,memory_target:Option<nero_config::curated_memory::Target>)->Result<ReviewedScopedIntent,ChatFailure>{
-        self.issue_scoped_inner(session,project,skills,question,include_history,memory_target,None)
+        self.issue_scoped_inner(session,project,skills,question,include_history,memory_target,None,None)
     }
     /// Held trusted host-only explicit proposal scope. Existing web/desktop
     /// scoped turns never enable a write target.
     pub fn issue_scoped_with_memory_add(&self,session:&str,project:&str,skills:Vec<String>,question:String,include_history:bool,memory_target:Option<nero_config::curated_memory::Target>,write_target:nero_config::curated_memory::Target)->Result<ReviewedScopedIntent,ChatFailure>{
-        self.issue_scoped_inner(session,project,skills,question,include_history,memory_target,Some(write_target))
+        self.issue_scoped_inner(session,project,skills,question,include_history,memory_target,Some(write_target),None)
     }
-    fn issue_scoped_inner(&self,session:&str,project:&str,skills:Vec<String>,question:String,include_history:bool,memory_target:Option<nero_config::curated_memory::Target>,write_target:Option<nero_config::curated_memory::Target>)->Result<ReviewedScopedIntent,ChatFailure>{
+    /// Held host only. Initial approval authorizes one proposal, not any
+    /// publication or automatic use; no existing UI/route calls this.
+    pub fn issue_scoped_with_skill_create(&self,session:&str,project:&str,skills:Vec<String>,question:String,include_history:bool,
+        memory_target:Option<nero_config::curated_memory::Target>,name:String)->Result<ReviewedScopedIntent,ChatFailure>{
+        self.issue_scoped_inner(session,project,skills,question,include_history,memory_target,None,Some(name))
+    }
+    fn issue_scoped_inner(&self,session:&str,project:&str,skills:Vec<String>,question:String,include_history:bool,memory_target:Option<nero_config::curated_memory::Target>,write_target:Option<nero_config::curated_memory::Target>,create_skill:Option<String>)->Result<ReviewedScopedIntent,ChatFailure>{
         if !valid_text(&question,MAX_PROMPT_BYTES){return Err(ChatFailure::bad("Enter a bounded non-empty question."));}
         self.context.stamp()?;
-        let review=ScopedTurnReview::prepare(self.context.home.clone(),session.into(),project,skills,question,include_history,memory_target,write_target).map_err(|_|ChatFailure::unavailable())?;
+        let review=match create_skill{
+            Some(name) if write_target.is_none()=>ScopedTurnReview::prepare_skill_create(self.context.home.clone(),session.into(),project,skills,question,include_history,memory_target,name),
+            None=>ScopedTurnReview::prepare(self.context.home.clone(),session.into(),project,skills,question,include_history,memory_target,write_target),
+            _=>return Err(ChatFailure::conflict()),
+        }.map_err(|_|ChatFailure::unavailable())?;
         let mut projection=ReviewedScopedIntent{id:String::new(),project_id:review.project_id().into(),folder:review.folder().to_owned(),
-            skills:review.skills().to_vec(),history:review.history().map(|h|h.to_vec()),memory:review.memory().map(|m|ReviewedScopedMemory{target:m.target(),revision:m.revision().into(),body:m.body().into()}),revision:review.revision(),question:review.question().into(),route:review.route().into(),destination:review.destination().into(),write_target:review.write_target(),write_revision:review.write_revision().map(str::to_owned)};
+            skills:review.skills().to_vec(),history:review.history().map(|h|h.to_vec()),memory:review.memory().map(|m|ReviewedScopedMemory{target:m.target(),revision:m.revision().into(),body:m.body().into()}),revision:review.revision(),question:review.question().into(),route:review.route().into(),destination:review.destination().into(),write_target:review.write_target(),write_revision:review.write_revision().map(str::to_owned),
+            create_skill:review.create_skill().map(str::to_owned),create_revision:review.create_revision().map(str::to_owned)};
         projection.id=self.issue_inner(session,Some(IntentAttachment::Scoped(review)))?.id;
         if !self.scoped_intent_current(session,&projection.id,None){self.cancel(session,&projection.id);return Err(ChatFailure::conflict());}
         Ok(projection)
@@ -921,8 +982,18 @@ impl NativeReviewedAgentHost {
             &&self.context.stamp().is_ok()&&intent.expires>Instant::now()
     }
     pub fn decide_scoped(&self,session:&str,id:&str,decision:ReviewDecision)->Result<(),ChatFailure>{
+        self.decide_scoped_kind(session,id,decision,false)
+    }
+    pub fn decide_scoped_skill_create_scope(&self,session:&str,id:&str,decision:ReviewDecision)->Result<(),ChatFailure>{
+        self.decide_scoped_kind(session,id,decision,true)
+    }
+    fn decide_scoped_kind(&self,session:&str,id:&str,decision:ReviewDecision,create_scope:bool)->Result<(),ChatFailure>{
         self.context.stamp()?;
         let mut state=self.state.lock().map_err(|_|ChatFailure::unavailable())?;
+        if !state.intent.as_ref().is_some_and(|intent|intent.session==session&&intent.id==id
+            &&matches!(intent.attachment.as_ref(),Some(IntentAttachment::Scoped(r)) if r.create_skill().is_some()==create_scope)){
+            return Err(ChatFailure::conflict());
+        }
         let mut intent=Self::take_intent(&mut state,session,id)?;
         let Some(IntentAttachment::Scoped(review))=intent.attachment.take()else{return Err(ChatFailure::conflict());};
         if decision==ReviewDecision::Deny{return Ok(());}
@@ -984,7 +1055,7 @@ impl NativeReviewedAgentHost {
         let Ok(state)=self.state.lock()else{return false;};
         let Some(active)=state.active.as_ref().filter(|a|a.session==session&&a.id==id&&a.worker.is_some())else{return false;};
         if self.context.stamp().is_err(){active.cancel();return false;}
-        if active.commit.lock().map_or(true,|c|c.cancelled||c.committed||c.memory.is_some()||c.memory_attempt!=MemoryAttempt::NotAttempted){return false;}
+        if active.commit.lock().map_or(true,|c|c.cancelled||c.committed||c.memory.is_some()||c.memory_attempt!=WriteAttempt::NotAttempted){return false;}
         let Some(scoped)=active.scoped.as_ref()else{return false;};
         // A stale artifact must wake the waiting broker. A wrong/old review
         // ID by itself must not cancel a still-current legitimate request.
@@ -994,6 +1065,48 @@ impl NativeReviewedAgentHost {
             return false;
         }
         scoped.decide_memory_write(review_id,decision)
+    }
+    /// Separate held skill proposal projection, never the generic/read or
+    /// memory approval. The body is literal and kept off the saved ledger.
+    pub fn scoped_skill_create_review(&self,session:&str,id:&str)->Option<ScopedSkillCreateReview>{
+        self.context.stamp().ok()?;
+        let state=self.state.lock().ok()?;
+        let active=state.active.as_ref().filter(|a|a.session==session&&a.id==id&&a.worker.is_some()&&a.create_skill.is_some())?;
+        let scoped=active.scoped.as_ref()?;
+        if !scoped.still_current(){active.cancel();return None;}
+        let review=scoped.skill_create_review()?;
+        self.context.stamp().ok()?;
+        Some(review)
+    }
+    pub fn scoped_skill_create_review_current(&self,session:&str,id:&str,review_id:&str,snapshot:Option<&HttpSessionSnapshot>)->bool{
+        let Ok(state)=self.state.lock()else{return false;};
+        let Some(active)=state.active.as_ref().filter(|a|a.session==session&&a.id==id&&a.worker.is_some()&&a.create_skill.is_some())else{return false;};
+        let Some(scoped)=active.scoped.as_ref()else{return false;};
+        if self.context.stamp().is_err()||!scoped.still_current(){active.cancel();return false;}
+        let current=scoped.skill_create_review_matches(review_id,snapshot)&&self.context.stamp().is_ok();
+        if !current&&(self.context.stamp().is_err()||!scoped.still_current()){active.cancel();}
+        current
+    }
+    pub fn decide_scoped_skill_create(&self,session:&str,id:&str,review_id:&str,decision:ReviewDecision)->bool{
+        let Ok(state)=self.state.lock()else{return false;};
+        let Some(active)=state.active.as_ref().filter(|a|a.session==session&&a.id==id&&a.worker.is_some()&&a.create_skill.is_some())else{return false;};
+        if self.context.stamp().is_err(){active.cancel();return false;}
+        if active.commit.lock().map_or(true,|c|c.cancelled||c.committed||c.skill.is_some()||c.skill_attempt!=WriteAttempt::NotAttempted){return false;}
+        let Some(scoped)=active.scoped.as_ref()else{return false;};
+        if !scoped.still_current(){active.cancel();return false;}
+        if !scoped.skill_create_review_matches(review_id,None){
+            if !scoped.still_current(){active.cancel();}
+            return false;
+        }
+        scoped.decide_skill_create(review_id,decision)
+    }
+    /// Only after worker join. The opaque receipt survives leaving the view,
+    /// cancellation and terminal chat errors; projection is physical-profile
+    /// scoped. Caller must retain it without automatic retry/rollback.
+    pub fn take_scoped_skill_receipt(&self,session:&str,id:&str)->Option<ScopedSkillTerminalReceipt>{
+        let mut state=self.state.lock().ok()?;
+        let active=state.active.as_mut().filter(|a|a.session==session&&a.id==id)?;
+        active.terminal_skill_receipt(&self.context.home)
     }
     /// Owner-only historical result of this exact active turn, including a
     /// durable write followed by cancellation/failure of chat persistence.
@@ -1024,7 +1137,7 @@ impl NativeReviewedAgentHost {
         }
         if let Some(active) = state.active.as_mut() {
             active.reap();
-            if active.worker.is_some() || (active.write_target.is_some()&&!active.receipt_taken) {
+            if active.worker.is_some() || active.has_undrained_write() {
                 return Err(ChatFailure::conflict());
             }
         }
@@ -1102,6 +1215,8 @@ impl NativeReviewedAgentHost {
         let profile = self.context.stamp()?;
         let origin_profile=profile.clone();
         let write_target=match attachment.as_ref(){Some(ApprovedAttachment::Scoped(grant))=>grant.write_target(),_=>None};
+        let create_skill=match attachment.as_ref(){Some(ApprovedAttachment::Scoped(grant))=>grant.create_skill().map(str::to_owned),_=>None};
+        if write_target.is_some()&&create_skill.is_some(){return Err(ChatFailure::conflict());}
         let selected = local_provider_config(&self.context.config)?;
         let session = intent.session.as_str();
         let id = intent.id.as_str();
@@ -1125,7 +1240,7 @@ impl NativeReviewedAgentHost {
             interrupt: interrupt.clone(),
         });
         let broker = Arc::new(ApprovalBroker::default());
-        let commit=Arc::new(Mutex::new(CommitState{cancelled:false,committed:false,memory:None,memory_attempt:MemoryAttempt::NotAttempted}));
+        let commit=Arc::new(Mutex::new(CommitState{cancelled:false,committed:false,memory:None,memory_attempt:WriteAttempt::NotAttempted,skill:None,skill_attempt:WriteAttempt::NotAttempted}));
         let (attachment,scoped)=match attachment{
             Some(ApprovedAttachment::Scoped(grant))=>{
                 let selected_guard=Arc::downgrade(&guard);
@@ -1135,18 +1250,45 @@ impl NativeReviewedAgentHost {
                     use nero_config::curated_memory::MemoryAdditionOutcome;
                     let target=addition.target();
                     let Ok(mut state)=publication_state.lock()else{return MemoryAdditionOutcome::Refused;};
-                    if state.cancelled||state.committed||state.memory.is_some()||state.memory_attempt!=MemoryAttempt::NotAttempted{return MemoryAdditionOutcome::Refused;}
-                    state.memory_attempt=MemoryAttempt::Entered;
+                    if state.cancelled||state.committed||state.memory.is_some()||state.memory_attempt!=WriteAttempt::NotAttempted{return MemoryAdditionOutcome::Refused;}
+                    state.memory_attempt=WriteAttempt::Entered;
                     let result=addition.commit(||current()&&publication_guard.upgrade().is_some_and(|g|g.verify().is_ok()));
                     state.memory=match &result{
                         MemoryAdditionOutcome::Saved(_)=>Some((target,MemoryWritePublication::Saved)),
                         MemoryAdditionOutcome::PublishedUncertain=>Some((target,MemoryWritePublication::PublishedUncertain)),
-                        MemoryAdditionOutcome::Refused=>{state.memory_attempt=MemoryAttempt::DefinitiveRefusal;None},
+                        MemoryAdditionOutcome::Refused=>{state.memory_attempt=WriteAttempt::DefinitiveRefusal;None},
                     };
                     result
                 });
-                let controller=ScopedToolController::new(grant,broker.clone(),interrupt.clone(),Arc::new(move||selected_guard.upgrade().is_some_and(|g|g.verify().is_ok())),publication)
-                    .map_err(|_|ChatFailure::conflict())?;
+                let external=Arc::new(move||selected_guard.upgrade().is_some_and(|g|g.verify().is_ok()));
+                let controller=if let Some(name)=create_skill.clone(){
+                    let skill_state=commit.clone();
+                    let skill_guard=Arc::downgrade(&guard);
+                    let home=self.context.home.clone();let policy=self.context.config.skills.clone();
+                    let skill_publication=Arc::new(move|candidate:ReviewedPortableSkillCreate,current:&(dyn Fn()->bool+Send+Sync)|{
+                        let Ok(mut state)=skill_state.lock()else{return PortableSkillCreateOutcome::PublishedUncertain;};
+                        if state.cancelled||state.committed||state.skill.is_some()||state.skill_attempt!=WriteAttempt::NotAttempted
+                            ||candidate.name()!=name{return PortableSkillCreateOutcome::NotPublished;}
+                        state.skill_attempt=WriteAttempt::Entered;
+                        // Strict portable create does only synchronous checked
+                        // descriptor work, with a ready before-publish future.
+                        // Never block a reactor, spawn or detach a future. An
+                        // unexpected Pending is dropped; its owned stage guard
+                        // cleans only exact temporary entries, and publication
+                        // remains conservatively uncertain.
+                        let result=candidate.commit(&home,&policy,||current()&&skill_guard.upgrade().is_some_and(|g|g.verify().is_ok()))
+                            .now_or_never().unwrap_or(PortableSkillCreateOutcome::PublishedUncertain);
+                        state.skill=match &result{
+                            PortableSkillCreateOutcome::Saved(_)=>Some(SkillTerminalPublication::Saved),
+                            PortableSkillCreateOutcome::PublishedUncertain=>Some(SkillTerminalPublication::Uncertain),
+                            PortableSkillCreateOutcome::NotPublished=>{state.skill_attempt=WriteAttempt::DefinitiveRefusal;None},
+                        };
+                        result
+                    });
+                    ScopedToolController::new_with_skill_create(grant,broker.clone(),interrupt.clone(),external,publication,skill_publication)
+                }else{
+                    ScopedToolController::new(grant,broker.clone(),interrupt.clone(),external,publication)
+                }.map_err(|_|ChatFailure::conflict())?;
                 (None,Some(controller))
             },
             other=>(other,None),
@@ -1163,7 +1305,7 @@ impl NativeReviewedAgentHost {
             Some(grant)
         });
         let provider = Arc::new(LoopbackProvider {
-            guard: guard.clone(),
+            guard: guard.clone(),allowed_create_skill:create_skill.clone(),
         });
         let agent = ReviewedProjectAgent::new(
             self.context.home.clone(),
@@ -1232,7 +1374,7 @@ impl NativeReviewedAgentHost {
             broker,
             scoped,
             commit,
-            write_target,
+            write_target,create_skill,
             origin_profile,
             receipt_taken:false,
             worker: Some(worker),
@@ -1453,6 +1595,44 @@ Review the supplied diff. Distinguish observed findings from unrun tests.";
         mock.requests.lock().unwrap().push(body.clone());
         let messages = body["messages"].as_array().unwrap();
         if let Some(answer)=diff_reply(messages) { return Json(answer); }
+        if body["tools"].as_array().unwrap().iter().any(|tool|tool["function"]["name"]=="skill_manage"){
+            let question=messages.iter().find_map(|m|m["content"].as_str().filter(|s|m["role"]=="user"&&s.starts_with("Skill create fixture"))).expect("skill proposal question");
+            let calls=messages.iter().filter(|m|m["role"]=="tool").collect::<Vec<_>>();
+            let emit=|id:&str,name:&str,args:Value|Json(json!({"model":"fixture-model","choices":[{"index":0,"finish_reason":"tool_calls","message":{"role":"assistant","content":null,"tool_calls":[{"id":id,"type":"function","function":{"name":name,"arguments":args.to_string()}}]}}]}));
+            assert_eq!(body["tools"].as_array().unwrap().len(),3);
+            assert!(!body.to_string().contains("OTHER_PROFILE_MEMORY"));
+            if question.ends_with("full"){
+                match calls.len(){
+                    0=>return emit("creation-skill","skill_view",json!({"name":"review/advisory"})),
+                    1=>return emit("creation-file","read_file",json!({"path":"fixture.rs"})),
+                    2=>return emit("creation-write","skill_manage",json!({"action":"create","name":CREATE_NAME,"content":CREATE_DOCUMENT})),
+                    3=>{},_=>panic!("unexpected proposal continuation")
+                }
+            }else if calls.is_empty(){
+                let name=if question.ends_with("wrong-name"){"wrong-name"}else{CREATE_NAME};
+                let action=if question.ends_with("patch"){"patch"}else{"create"};
+                let document=if question.ends_with("unsafe"){CREATE_DOCUMENT.replace("Confirm evidence","postgres://fixture:syntheticSecret@localhost/example")}else{CREATE_DOCUMENT.into()};
+                return emit("creation-write","skill_manage",json!({"action":action,"name":name,"content":document}));
+            }
+            let receipt:Value=serde_json::from_str(calls.last().unwrap()["content"].as_str().unwrap()).unwrap();
+            assert_eq!(receipt,json!({"status":"saved","name":CREATE_NAME}));
+            if question.ends_with("partial"){return Json(json!({"model":"wrong-model","choices":[]}));}
+            if question.ends_with("repeat"){return emit("duplicate-create","skill_manage",json!({"action":"create","name":CREATE_NAME,"content":CREATE_DOCUMENT}));}
+            if question.ends_with("cancel-after-write"){tokio::time::sleep(Duration::from_secs(2)).await;}
+            return Json(json!({"model":"fixture-model","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"Reusable method saved; tests not run."}}]}));
+        }
+        if messages.iter().any(|m|m["role"]=="user"&&m["content"]=="Reuse reviewed skill fixture"){
+            assert_eq!(body["tools"].as_array().unwrap().len(),2);
+            let calls=messages.iter().filter(|m|m["role"]=="tool").collect::<Vec<_>>();
+            if calls.is_empty(){
+                assert!(!body.to_string().contains(CREATE_BODY));
+                return Json(json!({"model":"fixture-model","choices":[{"index":0,"finish_reason":"tool_calls","message":{"role":"assistant","content":null,"tool_calls":[{"id":"reuse-created","type":"function","function":{"name":"skill_view","arguments":json!({"name":CREATE_NAME}).to_string()}}]}}]}));
+            }
+            assert_eq!(calls.len(),1);
+            let reviewed:Value=serde_json::from_str(calls[0]["content"].as_str().unwrap()).unwrap();
+            assert_eq!(reviewed["content"],CREATE_BODY);
+            return Json(json!({"model":"fixture-model","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"Reused the separately reviewed method."}}]}));
+        }
         if body["tools"].as_array().unwrap().len()==3{
             let question=messages.iter().find_map(|m|m["content"].as_str().filter(|s|m["role"]=="user"&&s.starts_with("Memory write fixture"))).unwrap();
             let calls=messages.iter().filter(|m|m["role"]=="tool").collect::<Vec<_>>();
@@ -2385,6 +2565,156 @@ Review the supplied diff. Distinguish observed findings from unrun tests.";
         assert_eq!(omitted,vec![true,false,false],"historyless opt-out must not silently replay");
     }
 
+    const CREATE_NAME:&str="new-review-guide";
+    const CREATE_BODY:&str="# Review method\nConfirm evidence before advice.";
+    const CREATE_DOCUMENT:&str="---\nname: new-review-guide\ndescription: Reusable local review.\nversion: v1\n---\n# Review method\nConfirm evidence before advice.";
+    async fn skill_create_review(host:&NativeReviewedAgentHost,id:&str)->ScopedSkillCreateReview{
+        let until=Instant::now()+Duration::from_secs(7);
+        loop{
+            if let Some(review)=host.scoped_skill_create_review("owned",id){return review;}
+            assert!(Instant::now()<until,"skill create review timed out");
+            assert!(!matches!(host.poll("owned",id).unwrap_or_else(|_|panic!("poll")),ReviewedAgentStatus::Failed(_)),"skill proposal failed before review");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+    fn begin_skill_create(host:&NativeReviewedAgentHost,question:&str)->ReviewedScopedIntent{
+        let i=host.issue_scoped_with_skill_create("owned","project-k",vec!["review/advisory".into()],question.into(),false,None,CREATE_NAME.into())
+            .unwrap_or_else(|_|panic!("skill create scope"));
+        assert_eq!(i.create_skill.as_deref(),Some(CREATE_NAME));assert!(i.create_revision.is_some());
+        assert!(i.write_target.is_none());
+        assert!(host.decide_scoped("owned",&i.id,ReviewDecision::Approve).is_err(),"generic scope cannot enable creation");
+        assert!(host.decide_scoped_skill_create_scope("owned",&i.id,ReviewDecision::Approve).is_ok());
+        i
+    }
+    #[tokio::test(flavor="multi_thread",worker_threads=2)]
+    async fn held_scoped_skill_create_actual_loopback_review_save_and_independent_reuse(){
+        let f=Fixture::new().await;prepare_scoped_fixture(&f);let other=f.prepare_memory();
+        let host=f.open();
+        let proposed=host.issue_scoped_with_skill_create("owned","project-k",vec!["review/advisory".into()],
+            "Skill create fixture full".into(),false,None,CREATE_NAME.into()).ok().expect("scope");
+        assert_eq!(f.calls(),0);
+        assert!(host.decide_scoped_skill_create_scope("owned",&proposed.id,ReviewDecision::Deny).is_ok());
+        assert_eq!(f.calls(),0);
+        let i=begin_skill_create(&host,"Skill create fixture full");
+        let file=f.home.join("skills").join(CREATE_NAME).join("SKILL.md");
+        for expected in ["skill_view","read_file"]{
+            let read=scoped_review(&host,&i.id).await;assert_eq!(read.tool,expected);
+            assert!(!host.decide_scoped_skill_create("owned",&i.id,&read.id,ReviewDecision::Approve));
+            assert!(host.decide_scoped_tool("owned",&i.id,&read.id,ReviewDecision::Approve));
+        }
+        let write=skill_create_review(&host,&i.id).await;
+        let own=snapshot_http_session(&f.home,"owned").unwrap();let wrong=snapshot_http_session(&f.home,"other").unwrap();
+        assert_eq!(write.name,CREATE_NAME);assert_eq!(write.document,CREATE_DOCUMENT);
+        assert!(host.scoped_skill_create_review_current("owned",&i.id,&write.id,Some(&own)));
+        assert!(!host.scoped_skill_create_review_current("owned",&i.id,&write.id,Some(&wrong)));
+        assert!(!host.decide("owned",&i.id,&write.id,ReviewDecision::Approve));
+        assert!(!host.decide_scoped_tool("owned",&i.id,&write.id,ReviewDecision::Approve));
+        assert!(!host.decide_scoped_memory_write("owned",&i.id,&write.id,ReviewDecision::Approve));
+        assert!(!host.decide_scoped_skill_create("other",&i.id,&write.id,ReviewDecision::Approve));
+        assert!(!host.decide_scoped_skill_create("owned",&i.id,"wrong-id",ReviewDecision::Approve));
+        assert_eq!(f.calls(),3);assert!(!file.exists());
+        assert!(host.take_scoped_skill_receipt("owned",&i.id).is_none());
+        assert!(host.decide_scoped_skill_create("owned",&i.id,&write.id,ReviewDecision::Approve));
+        assert!(matches!(finish(&host,&i.id).await,ReviewedAgentStatus::Saved{message_count:8}));
+        assert_eq!(f.calls(),4);assert_eq!(std::fs::read(&file).unwrap(),CREATE_DOCUMENT.as_bytes());
+        assert!(host.issue("owned").is_err(),"joined receipt must be drained first");
+        assert!(host.take_scoped_memory_receipt("owned",&i.id).is_none());
+        let receipt=host.take_scoped_skill_receipt("owned",&i.id).unwrap();
+        let status=receipt.for_profile(&f.home).unwrap();
+        assert!(status.name==CREATE_NAME&&status.publication==SkillTerminalPublication::Saved&&status.chat_saved);
+        assert!(receipt.for_profile(&other).is_none());
+        assert!(host.take_scoped_skill_receipt("owned",&i.id).is_none());
+        assert!(!host.decide_scoped_skill_create("owned",&i.id,&write.id,ReviewDecision::Approve));
+        let rows=snapshot_http_session(&f.home,"owned").unwrap().messages;
+        assert!(rows.iter().all(|m|!m.content.as_deref().unwrap_or("").contains(CREATE_BODY)
+            &&!m.tool_calls.as_deref().unwrap_or("").contains(CREATE_NAME)));
+        // New separate turn explicitly selects the now persisted skill; no
+        // automatic use and no implicit body relay from the creation receipt.
+        let i=host.issue_scoped("owned","project-k",vec![CREATE_NAME.into()],"Reuse reviewed skill fixture".into(),false,None)
+            .ok().expect("reuse scope");
+        assert!(host.decide_scoped("owned",&i.id,ReviewDecision::Approve).is_ok());
+        let read=scoped_review(&host,&i.id).await;
+        assert_eq!(read.name,CREATE_NAME);assert_eq!(read.body,CREATE_BODY);
+        assert_eq!(f.calls(),5);assert!(host.decide_scoped_tool("owned",&i.id,&read.id,ReviewDecision::Approve));
+        assert!(matches!(finish(&host,&i.id).await,ReviewedAgentStatus::Saved{..}));assert_eq!(f.calls(),6);
+    }
+    #[tokio::test(flavor="multi_thread",worker_threads=2)]
+    async fn held_scoped_skill_create_denial_cancel_stale_invalid_never_publish(){
+        for mode in 0..7{
+            let f=Fixture::new().await;prepare_scoped_fixture(&f);let host=f.open();
+            let q=match mode{3=>"Skill create fixture wrong-name",4=>"Skill create fixture unsafe",5=>"Skill create fixture patch",_=>"Skill create fixture"};
+            let i=begin_skill_create(&host,q);
+            let file=f.home.join("skills").join(CREATE_NAME).join("SKILL.md");
+            if mode<3||mode==6{
+                let write=skill_create_review(&host,&i.id).await;assert!(!file.exists());
+                match mode{
+                    0=>assert!(host.decide_scoped_skill_create("owned",&i.id,&write.id,ReviewDecision::Deny)),
+                    1=>assert!(host.cancel("owned",&i.id)),
+                    6=>{f.write_config();assert!(!host.decide_scoped_skill_create("owned",&i.id,&write.id,ReviewDecision::Approve));},
+                    _=>{
+                        nero_config::private_file::ensure_private_directory(&f.home.join("skills/category/NEW-REVIEW-GUIDE")).unwrap();
+                        assert!(!host.decide_scoped_skill_create("owned",&i.id,&write.id,ReviewDecision::Approve));
+                    },
+                }
+                assert!(!host.decide_scoped_skill_create("owned",&i.id,&write.id,ReviewDecision::Approve));
+            }
+            assert!(matches!(finish(&host,&i.id).await,ReviewedAgentStatus::Failed(_)));
+            assert_eq!(f.calls(),1);assert!(!file.exists());
+            let receipt=host.take_scoped_skill_receipt("owned",&i.id).unwrap();
+            let status=receipt.for_profile(&f.home).unwrap();
+            assert!(status.publication==SkillTerminalPublication::NotPublished&&!status.chat_saved);
+            assert!(snapshot_http_session(&f.home,"owned").unwrap().messages.is_empty());
+        }
+    }
+    #[tokio::test(flavor="multi_thread",worker_threads=2)]
+    async fn held_scoped_skill_create_partial_after_real_save_and_chat_failure_or_cancel(){
+        for q in ["Skill create fixture partial","Skill create fixture cancel-after-write","Skill create fixture repeat"]{
+            let f=Fixture::new().await;prepare_scoped_fixture(&f);let host=f.open();
+            let cancel=q.ends_with("cancel-after-write");
+            let i=begin_skill_create(&host,q);let write=skill_create_review(&host,&i.id).await;
+            assert!(host.decide_scoped_skill_create("owned",&i.id,&write.id,ReviewDecision::Approve));
+            if cancel{
+                let until=Instant::now()+Duration::from_secs(7);
+                while f.calls()<2{assert!(Instant::now()<until);tokio::time::sleep(Duration::from_millis(10)).await;}
+                assert!(host.cancel("owned",&i.id));
+            }
+            assert!(matches!(finish(&host,&i.id).await,ReviewedAgentStatus::Failed(_)));
+            assert_eq!(f.calls(),2);
+            let receipt=host.take_scoped_skill_receipt("owned",&i.id).unwrap();
+            let status=receipt.for_profile(&f.home).unwrap();
+            assert!(status.publication==SkillTerminalPublication::Saved&&!status.chat_saved);
+            assert_eq!(std::fs::read(f.home.join("skills").join(CREATE_NAME).join("SKILL.md")).unwrap(),CREATE_DOCUMENT.as_bytes());
+            assert!(snapshot_http_session(&f.home,"owned").unwrap().messages.is_empty());
+        }
+    }
+
+    #[tokio::test(flavor="multi_thread",worker_threads=2)]
+    async fn held_scoped_skill_create_stale_initial_scope_never_dispatches_and_panic_receipt_uncertain(){
+        let f=Fixture::new().await;prepare_scoped_fixture(&f);let host=f.open();
+        let proposal=host.issue_scoped_with_skill_create("owned","project-k",vec!["review/advisory".into()],
+            "Skill create fixture".into(),false,None,CREATE_NAME.into()).ok().expect("scope");
+        nero_config::private_file::ensure_private_directory(&f.home.join("skills/category/NEW-REVIEW-GUIDE")).unwrap();
+        assert!(!host.scoped_intent_current("owned",&proposal.id,None));
+        assert!(host.decide_scoped_skill_create_scope("owned",&proposal.id,ReviewDecision::Approve).is_err());
+        assert_eq!(f.calls(),0);
+        let commit=Arc::new(Mutex::new(CommitState{cancelled:false,committed:false,memory:None,memory_attempt:WriteAttempt::NotAttempted,
+            skill:None,skill_attempt:WriteAttempt::NotAttempted}));
+        let worker_commit=commit.clone();
+        let worker=std::thread::spawn(move||->Result<CommittedHttpAgentResult,ChatFailure>{
+            let mut state=worker_commit.lock().unwrap();state.skill_attempt=WriteAttempt::Entered;
+            panic!("synthetic post-attempt worker failure without actual publication");
+        });
+        let mut active=Active{id:"synthetic".into(),session:"owned".into(),interrupt:InterruptController::new(),broker:Arc::new(ApprovalBroker::default()),
+            scoped:None,commit,write_target:None,create_skill:Some(CREATE_NAME.into()),
+            origin_profile:profile_stamp(&f.home).unwrap_or_else(|_|panic!("private profile")),receipt_taken:false,worker:Some(worker),result:None};
+        let until=Instant::now()+Duration::from_secs(2);
+        while active.worker.as_ref().is_some_and(|w|!w.is_finished()){assert!(Instant::now()<until);tokio::time::sleep(Duration::from_millis(5)).await;}
+        let receipt=active.terminal_skill_receipt(&f.home).unwrap();
+        let status=receipt.for_profile(&f.home).unwrap();
+        assert!(status.publication==SkillTerminalPublication::Uncertain&&!status.chat_saved);
+        assert!(active.terminal_skill_receipt(&f.home).is_none());
+    }
+
     const WRITE_ENTRY:&str="Use verified owner access evidence in future.";
     async fn memory_write_review(host:&NativeReviewedAgentHost,id:&str)->ScopedMemoryWriteReview{
         let until=Instant::now()+Duration::from_secs(7);
@@ -2539,16 +2869,16 @@ Review the supplied diff. Distinguish observed findings from unrun tests.";
     async fn scoped_memory_terminal_receipt_conservatively_classifies_attempted_worker_panic(){
         use nero_config::curated_memory::Target;
         let f=Fixture::new().await;
-        let commit=Arc::new(Mutex::new(CommitState{cancelled:false,committed:false,memory:None,memory_attempt:MemoryAttempt::NotAttempted}));
+        let commit=Arc::new(Mutex::new(CommitState{cancelled:false,committed:false,memory:None,memory_attempt:WriteAttempt::NotAttempted,skill:None,skill_attempt:WriteAttempt::NotAttempted}));
         let worker_commit=commit.clone();
         // Synthetic worker failure after marking attempt, not an actual
         // publication or fsync failure. No memory data is written by this test.
         let worker=std::thread::spawn(move||->Result<CommittedHttpAgentResult,ChatFailure>{
-            let mut state=worker_commit.lock().unwrap();state.memory_attempt=MemoryAttempt::Entered;
+            let mut state=worker_commit.lock().unwrap();state.memory_attempt=WriteAttempt::Entered;
             panic!("synthetic post-attempt worker failure");
         });
         let mut active=Active{id:"synthetic".into(),session:"owned".into(),interrupt:InterruptController::new(),broker:Arc::new(ApprovalBroker::default()),
-            scoped:None,commit,write_target:Some(Target::Memory),origin_profile:profile_stamp(&f.home).unwrap_or_else(|_|panic!("private profile")),
+            scoped:None,commit,write_target:Some(Target::Memory),create_skill:None,origin_profile:profile_stamp(&f.home).unwrap_or_else(|_|panic!("private profile")),
             receipt_taken:false,worker:Some(worker),result:None};
         let until=Instant::now()+Duration::from_secs(2);
         while active.worker.as_ref().is_some_and(|w|!w.is_finished()){assert!(Instant::now()<until);tokio::time::sleep(Duration::from_millis(5)).await;}

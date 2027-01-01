@@ -9,14 +9,14 @@ use crate::{
     HttpServerState,
 };
 use axum::{
-    extract::{Form,State},
+    extract::{Form,Path,State},
     http::StatusCode,
     response::{IntoResponse,Response},
     routing::{get,post},
     Router,
 };
-use nero_agent::session_scope::{open_existing_http_db,SessionDbIdentity};
-use nero_config::local_model_setup::{self,LocalModelReview,SetupError};
+use nero_agent::session_scope::{open_existing_http_db,snapshot_http_session,HttpSessionSnapshot,SessionDbIdentity};
+use nero_config::local_model_setup::{self,ConfiguredModelCandidate,ConfiguredModelSelection,LocalModelReview,SetupError};
 use serde::Deserialize;
 use nero_config::{config::ConversationChoice,local_model_setup::ConversationMode};
 use std::time::{Duration,Instant};
@@ -44,11 +44,26 @@ struct Pending {
     expires:Instant,
     scope:Scope,
     phase:Phase,
+    selected:Option<SelectedChat>,
+}
+struct SelectedChat{session:String,revision:[u8;32]}
+impl SelectedChat{
+    fn current(&self,state:&HttpServerState,identity:&SessionDbIdentity)->bool{
+        snapshot_http_session(&state.nero_home,&self.session).is_ok_and(|s|&s.identity==identity&&s.revision==self.revision)
+    }
+}
+struct Picker{
+    id:String,scope:Scope,selected:SelectedChat,agent_ticket:Option<String>,selection:ConfiguredModelSelection,
+}
+#[derive(Clone)]
+pub(crate) struct ModelPickerView{
+    pub ticket:String,pub entries:Vec<ConfiguredModelCandidate>,
 }
 #[derive(Default)]
 pub(crate) struct Flow{
     selected_db:Option<SessionDbIdentity>,
     pending:Option<Pending>,
+    picker:Option<Picker>,
 }
 impl Flow{
     pub(crate) fn for_listener(home:&std::path::Path)->Self{
@@ -58,7 +73,8 @@ impl Flow{
         self.selected_db.is_some()&&self.pending.as_ref().is_some_and(|p|
             p.id==id&&p.expires>Instant::now()&&self.selected_db.as_ref()==Some(&p.scope.db)
                 &&matches!((&p.phase,save),(Phase::Intent,false)|(Phase::Save(_),true))
-                &&Scope::current(state).is_some_and(|scope|scope==p.scope))
+                &&Scope::current(state).is_some_and(|scope|scope==p.scope)
+                &&p.selected.as_ref().is_none_or(|selected|selected.current(state,&p.scope.db)))
     }
 }
 pub(crate) fn available(state:&HttpServerState)->bool{
@@ -70,12 +86,13 @@ pub(crate) fn restart_required(state:&HttpServerState)->bool{
         || state.model_restart_latch.load(std::sync::atomic::Ordering::Acquire)
 }
 pub(crate) fn leave_view(state:&HttpServerState){
-    if let Ok(mut flow)=state.native_model_setup.lock(){flow.pending=None;}
+    if let Ok(mut flow)=state.native_model_setup.lock(){flow.pending=None;flow.picker=None;}
 }
 pub(crate) fn router()->Router<HttpServerState>{
     Router::new()
         .route("/native/settings/model",get(page))
         .route("/native/settings/model/review",post(review))
+        .route("/native/chat/{session}/model-picker/review",post(review_picker))
         .route("/native/settings/model/agent-review",post(review_agent))
         .route("/native/settings/model/conversation-review",post(review_conversation))
         .route("/native/settings/model/history-review",post(review_history))
@@ -99,6 +116,98 @@ fn frame(state:&HttpServerState,content:&str)->Response{
         Ok(html)=>html.into_response(),
         Err(status)=>(status,"Selected profile settings unavailable.").into_response(),
     }
+}
+/// Metadata-only selected conversation picker. Never connect to a provider
+/// and never accept a draft or model name outside the opaque reviewed roster.
+fn picker_admitted(state:&HttpServerState,session:&str,snapshot:&HttpSessionSnapshot,agent_ticket:Option<&str>)->bool{
+    if restart_required(state)||!crate::native_mode_admission::agent_start_allowed(state)
+        ||!crate::native_reviewed_agent_web::no_pending_memory_receipt(state)
+        ||state.native_approvals.review(&state.nero_home,session).is_some(){return false;}
+    match agent_ticket{
+        Some(ticket)=>crate::native_reviewed_agent_web::default_composer_current(state,session,ticket,snapshot),
+        None=>crate::native_reviewed_agent_web::text_mode_allowed(state)&&crate::native_reviewed_agent_web::ordinary_allowed(state),
+    }
+}
+pub(crate) fn model_picker(state:&HttpServerState,session:&str,snapshot:&HttpSessionSnapshot,agent_ticket:Option<&str>)->Option<ModelPickerView>{
+    if !picker_admitted(state,session,snapshot,agent_ticket){return None;}
+    let scope=Scope::current(state)?;
+    if scope.db!=snapshot.identity{return None;}
+    let selected=SelectedChat{session:session.into(),revision:snapshot.revision};
+    let selection=local_model_setup::configured_models(&state.nero_home).ok()?;
+    let entries=selection.entries(&state.nero_home)?.to_vec();
+    // Never show a roster as current unless it actually matches the loaded
+    // immutable selected route. Existing Settings remains available otherwise.
+    if !entries.iter().any(|e|e.selected&&state.config.model.as_deref()==Some(e.route.as_str())){return None;}
+    let id=uuid::Uuid::new_v4().to_string();
+    let mut flow=state.native_model_setup.lock().ok()?;
+    if flow.selected_db.as_ref()!=Some(&scope.db)||flow.pending.is_some()
+        ||!selected.current(state,&scope.db)||!selection.still_current(&state.nero_home)
+        ||Scope::current(state).is_none_or(|s|s!=scope){return None;}
+    flow.picker=Some(Picker{id:id.clone(),scope,selected,agent_ticket:agent_ticket.map(str::to_owned),selection});
+    Some(ModelPickerView{ticket:id,entries})
+}
+pub(crate) fn model_picker_current(state:&HttpServerState,session:&str,snapshot:&HttpSessionSnapshot,view:&ModelPickerView)->bool{
+    // Do not call the other admission gates while holding the model flow lock.
+    let agent_ticket={
+        let Ok(flow)=state.native_model_setup.lock()else{return false;};
+        let Some(p)=flow.picker.as_ref().filter(|p|p.id==view.ticket&&p.selected.session==session&&p.selected.revision==snapshot.revision&&p.scope.db==snapshot.identity)else{return false;};
+        p.agent_ticket.clone()
+    };
+    if !picker_admitted(state,session,snapshot,agent_ticket.as_deref()){return false;}
+    state.native_model_setup.lock().is_ok_and(|flow|flow.pending.is_none()&&flow.picker.as_ref().is_some_and(|p|
+        p.id==view.ticket&&p.selected.session==session&&p.selected.revision==snapshot.revision&&p.scope.db==snapshot.identity
+        &&p.selected.current(state,&p.scope.db)&&Scope::current(state).is_some_and(|s|s==p.scope)
+        &&p.selection.entries(&state.nero_home)==Some(view.entries.as_slice())))
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PickerForm{picker_ticket:String,configured_route:String}
+async fn review_picker(State(state):State<HttpServerState>,Path(session):Path<String>,Form(form):Form<PickerForm>)->Response{
+    if !available(&state)||!token_ok(&form.picker_ticket){return conflict();}
+    let _admission=match crate::native_mode_admission::lock(&state){Ok(g)=>g,Err(response)=>return response};
+    let Ok(snapshot)=snapshot_http_session(&state.nero_home,&session)else{return conflict();};
+    let agent_ticket={
+        let Ok(flow)=state.native_model_setup.lock()else{return conflict();};
+        let Some(p)=flow.picker.as_ref().filter(|p|p.id==form.picker_ticket&&p.selected.session==session&&p.selected.revision==snapshot.revision&&p.scope.db==snapshot.identity)else{return conflict();};
+        p.agent_ticket.clone()
+    };
+    if !picker_admitted(&state,&session,&snapshot,agent_ticket.as_deref()){return conflict();}
+    let pending={
+        let Ok(mut flow)=state.native_model_setup.lock()else{return conflict();};
+        if flow.pending.is_some()||!flow.picker.as_ref().is_some_and(|p|p.id==form.picker_ticket&&p.selected.session==session&&p.selected.current(&state,&p.scope.db)
+            &&flow.selected_db.as_ref()==Some(&p.scope.db)&&Scope::current(&state).is_some_and(|s|s==p.scope)){return conflict();}
+        let Some(p)=flow.picker.take()else{return conflict();};
+        p
+    };
+    let selection_expiry=pending.selection.expires();
+    let reviewed=match local_model_setup::review_configured_route(&state.nero_home,pending.selection,&form.configured_route){Ok(r)=>r,Err(err)=>return error(err)};
+    if !picker_admitted(&state,&session,&snapshot,agent_ticket.as_deref())||!pending.selected.current(&state,&pending.scope.db){return conflict();}
+    // Retire only the now-verified idle selected composer, never an active
+    // worker. Opening Settings in a new tab leaves the textarea DOM alone.
+    crate::native_reviewed_agent_web::leave_view(&state);
+    let id=uuid::Uuid::new_v4().to_string();
+    let content=format!(r#"<section class="card model-setup-card"><h2>Review exact configured model change</h2><dl><dt>Model</dt><dd>{}</dd><dt>Default route</dt><dd>{}</dd><dt>Endpoint</dt><dd>{}</dd></dl><p>This selects an already configured local model; no connection or model request has occurred. The local service may relay requests. Save clears the previous reviewed history preference; any existing explicit conversation default needs separate review for the changed route. Other configured providers and unrelated values are preserved. Restart the local Nero server before using the saved selection. The original chat draft was not submitted; keep that tab open to retain it locally, and copy it before refreshing or restarting. Refreshing or reopening is not guaranteed to retain the draft.</p><form method="post" action="/native/settings/model/save"><input type="hidden" name="model_save_token" value="{}"><button type="submit">Save reviewed configured model</button></form><p><a href="/native/settings/model">Cancel or configure another model</a></p></section>"#,escape(reviewed.model()),escape(&reviewed.route()),escape(&reviewed.endpoint()),escape(&id));
+    let expires=selection_expiry.min(reviewed.expires());
+    let Ok(mut flow)=state.native_model_setup.lock()else{return conflict();};
+    if flow.pending.is_some()||flow.picker.is_some()||expires<=Instant::now()||!pending.selected.current(&state,&pending.scope.db)
+        ||Scope::current(&state).is_none_or(|s|s!=pending.scope){return conflict();}
+    if !reviewed.still_current(&state.nero_home){return conflict();}
+    flow.pending=Some(Pending{id:id.clone(),expires,scope:pending.scope,phase:Phase::Save(reviewed),selected:Some(pending.selected)});
+    drop(flow);
+    // Construct the page in memory, then confirm the exact registered review
+    // still names the same private config revision and selected conversation.
+    // Render/navigation races must not return stale literal route metadata;
+    // this is a read-only recheck, not another authorization or renewal.
+    let response=frame(&state,&content);
+    let Ok(mut flow)=state.native_model_setup.lock()else{return conflict();};
+    let current=flow.accepts(&id,&state,true)&&flow.pending.as_ref().is_some_and(|p|
+        p.selected.as_ref().is_some_and(|s|s.session==session&&s.current(&state,&p.scope.db))
+        &&matches!(&p.phase,Phase::Save(r) if r.configured_route()&&r.still_current(&state.nero_home)));
+    if !current{
+        if flow.pending.as_ref().is_some_and(|p|p.id==id){flow.pending=None;}
+        return conflict();
+    }
+    response
 }
 async fn page(State(state):State<HttpServerState>)->Response{
     if !available(&state){return absent();}
@@ -128,7 +237,7 @@ async fn page(State(state):State<HttpServerState>)->Response{
     }
     let Ok(mut flow)=state.native_model_setup.lock()else{return conflict();};
     if flow.selected_db.as_ref()!=Some(&scope.db)||Scope::current(&state).is_none_or(|s|s!=scope){return conflict();}
-    flow.pending=Some(Pending{id,expires:Instant::now()+TTL,scope,phase:Phase::Intent});
+    flow.pending=Some(Pending{id,expires:Instant::now()+TTL,scope,phase:Phase::Intent,selected:None});
     drop(flow);
     frame(&state,&content)
 }
@@ -154,7 +263,7 @@ async fn review_conversation(State(state):State<HttpServerState>,Form(form):Form
     let id=uuid::Uuid::new_v4().to_string();
     let (label,detail)=if choice==ConversationChoice::AgentDefault{("Agent default (recommended)","After restart, the main composer sends only the exact question and fixed instructions to this local destination when history is disabled. With valid reviewed history enabled, Send opens an exact prior-conversation and question review; no model request occurs before separate approval. Aggregate project counts require a separate approval. Stale history blocks sending until explicitly reviewed; Nero never silently omits requested history. No general file, command, memory or worker access.")}else{("Chat only","After restart, the main composer sends this message and bounded prior visible text to the configured model. No Agent tools. This explicit choice clears the reviewed Agent history preference.")};
     let content=format!(r#"<section class="card model-setup-card"><h2>Review exact conversation default</h2><p><strong>{}</strong></p><dl><dt>Model</dt><dd>{}</dd><dt>Default route</dt><dd>{}</dd><dt>Endpoint</dt><dd>{}</dd></dl><p>{} The local endpoint may relay requests. No message or tool is run by setup. Save only if you approve this exact profile and destination. Restart the local Nero server before the change is used.</p><form method="post" action="/native/settings/model/save"><input type="hidden" name="model_save_token" value="{}"><button type="submit">Save reviewed conversation default</button></form><p><a href="/native/settings/model">Cancel</a></p></section>"#,label,escape(reviewed.model()),escape(&reviewed.route()),escape(&reviewed.endpoint()),detail,escape(&id));
-    let expires=pending.expires.min(reviewed.expires());flow.pending=Some(Pending{id,expires,scope:pending.scope,phase:Phase::Save(reviewed)});drop(flow);frame(&state,&content)
+    let expires=pending.expires.min(reviewed.expires());flow.pending=Some(Pending{id,expires,scope:pending.scope,phase:Phase::Save(reviewed),selected:pending.selected});drop(flow);frame(&state,&content)
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -178,7 +287,7 @@ async fn review(State(state):State<HttpServerState>,Form(form):Form<ReviewForm>)
         escape(reviewed.model()),escape(&reviewed.route()),escape(&reviewed.endpoint()),escape(&id)
     );
     let expires=pending.expires.min(reviewed.expires());
-    flow.pending=Some(Pending{id,expires,scope:pending.scope,phase:Phase::Save(reviewed)});
+    flow.pending=Some(Pending{id,expires,scope:pending.scope,phase:Phase::Save(reviewed),selected:pending.selected});
     drop(flow);
     frame(&state,&content)
 }
@@ -201,7 +310,7 @@ async fn review_agent(State(state):State<HttpServerState>,Form(form):Form<AgentR
     let action=if enabled{"Enable Agent mode"}else{"Disable Agent mode"};
     let content=format!(r#"<section class="card model-setup-card"><h2>Review exact change</h2><p><strong>{}</strong></p><dl><dt>Model</dt><dd>{}</dd><dt>Default route</dt><dd>{}</dd><dt>Endpoint</dt><dd>{}</dd></dl><p>Changes the saved Agent mode setting; disabling also clears its history preference. Other values are preserved; YAML comments and formatting may change. No model request or tool is run by setup. Restart the local Nero server before using the saved setting. After restart, Agent mode still requires explicit selection. Choose a question-only send without prior history or a separate reviewed context. When the history preference is enabled, each transfer of prior conversation history requires its own exact review. Aggregate project counts require separate approval before being sent to this local endpoint, which may relay requests. Successful reviewed turns are saved. Ordinary chat remains separate.</p><form method="post" action="/native/settings/model/save"><input type="hidden" name="model_save_token" value="{}"><button type="submit">Save reviewed Agent setting</button></form><p><a href="/native/settings/model">Cancel</a></p></section>"#,action,escape(reviewed.model()),escape(&reviewed.route()),escape(&reviewed.endpoint()),escape(&id));
     let expires=pending.expires.min(reviewed.expires());
-    flow.pending=Some(Pending{id,expires,scope:pending.scope,phase:Phase::Save(reviewed)});
+    flow.pending=Some(Pending{id,expires,scope:pending.scope,phase:Phase::Save(reviewed),selected:pending.selected});
     drop(flow);
     frame(&state,&content)
 }
@@ -220,7 +329,7 @@ async fn review_history(State(state):State<HttpServerState>,Form(form):Form<Hist
     let id=uuid::Uuid::new_v4().to_string();
     let content=format!(r#"<section class="card model-setup-card"><h2>Review exact change</h2><p><strong>{}</strong></p><dl><dt>Model</dt><dd>{}</dd><dt>Default route</dt><dd>{}</dd><dt>Endpoint</dt><dd>{}</dd></dl><p>This changes only the history review preference for the exact local destination. The service may relay requests. It does not allow transfer: each question and prior visible history still require a separate owner review. No model request or tool has run. Restart the local Nero server before using this change.</p><form method="post" action="/native/settings/model/save"><input type="hidden" name="model_save_token" value="{}"><button type="submit">Save reviewed history setting</button></form><p><a href="/native/settings/model">Cancel</a></p></section>"#,if enabled{"Enable reviewed conversation history"}else{"Disable reviewed conversation history"},escape(reviewed.model()),escape(&reviewed.route()),escape(&reviewed.endpoint()),escape(&id));
     let expires=pending.expires.min(reviewed.expires());
-    flow.pending=Some(Pending{id,expires,scope:pending.scope,phase:Phase::Save(reviewed)});
+    flow.pending=Some(Pending{id,expires,scope:pending.scope,phase:Phase::Save(reviewed),selected:pending.selected});
     drop(flow);frame(&state,&content)
 }
 #[derive(Deserialize)]
@@ -251,7 +360,7 @@ async fn save(State(state):State<HttpServerState>,Form(form):Form<SaveForm>)->Re
     if !idle{return (StatusCode::CONFLICT,"Finish the active native model request before reviewing and saving model settings.").into_response();}
     // Scope confirmation inside the transaction; profile metadata check
     // does not read credentials or acquire a second SQLite write lock.
-    if pending.expires<=Instant::now()||profile_stamp(&state.nero_home).ok().is_none_or(|s|s!=pending.scope.profile)
+    if pending.expires<=Instant::now()||pending.selected.as_ref().is_some_and(|selected|!selected.current(&state,&identity))||profile_stamp(&state.nero_home).ok().is_none_or(|s|s!=pending.scope.profile)
         ||open_existing_http_db(&state.nero_home,false).ok().is_none_or(|(_,id)|id!=identity){
         return conflict();
     }

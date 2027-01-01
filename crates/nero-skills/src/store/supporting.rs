@@ -138,11 +138,27 @@ impl StrictCreateRoot {
         let p=profile.metadata()?;let r=root.metadata()?;
         Ok(Self{home:home.to_owned(),profile:(p.dev(),p.ino()),root:(r.dev(),r.ino())})
     }
-    fn current_root(&self)->Result<File,SkillError>{
+    pub(super) fn current_root(&self)->Result<File,SkillError>{
         let (profile,root)=Self::open(&self.home)?;
         let p=profile.metadata()?;let r=root.metadata()?;
         if (p.dev(),p.ino())!=self.profile||(r.dev(),r.ino())!=self.root{return Err(refusal());}
         Ok(root)
+    }
+}
+#[cfg(any(target_os="linux",target_os="macos"))]
+pub(super) struct StrictPublishedIdentity{dir:(u64,u64),doc:(u64,u64)}
+#[cfg(any(target_os="linux",target_os="macos"))]
+impl StrictPublishedIdentity{
+    pub(super) fn current(&self,scope:&StrictCreateRoot,name:&str)->bool{
+        let result:Result<bool,SkillError>=(||{
+            let root=scope.current_root()?;
+            let child=child_dir(&root,name,root.metadata()?.dev())?.ok_or_else(refusal)?;
+            let m=child.metadata()?;
+            let f=rfs::statat(&child,"SKILL.md",AtFlags::SYMLINK_NOFOLLOW).map_err(|_|refusal())?;
+            Ok((m.dev(),m.ino())==self.dir&&(f.st_dev as u64,f.st_ino as u64)==self.doc
+                &&FileType::from_raw_mode(f.st_mode)==FileType::RegularFile&&f.st_nlink==1)
+        })();
+        result.unwrap_or(false)
     }
 }
 #[cfg(any(target_os="linux",target_os="macos"))]
@@ -458,14 +474,27 @@ impl FileSkillStore {
         Ok((relative,root,parent,device,proof))
     }
     #[cfg(any(target_os="linux",target_os="macos"))]
+    pub(super) fn strict_target_revision(&self,scope:&StrictCreateRoot,name:&str)->Result<String,SkillError>{
+        if self.skills_dir!=scope.home.join("skills")||!crate::text_import::identifier(name){return Err(refusal());}
+        let root=scope.current_root()?;
+        refuse_catalog(&root)?;
+        if !matches!(rfs::statat(&root,"SKILL.md",AtFlags::SYMLINK_NOFOLLOW),Err(rustix::io::Errno::NOENT)){return Err(refusal());}
+        let namespace=strict_absence(&root,name,root.metadata()?.dev(),None)?;
+        if !ImportStage::identical(&root,&scope.current_root()?){return Err(refusal());}
+        let stamp=format!("held-create-target-v1/{:?}/{:?}/{namespace}",scope.profile,scope.root);
+        Ok(revision(&stamp,name,b""))
+    }
+    #[cfg(any(target_os="linux",target_os="macos"))]
     pub(super) fn review_strict_create(&self,scope:&StrictCreateRoot,skill:&Skill,raw:&str)->Result<String,SkillError>{
         self.strict_import_destination(scope,skill,raw,None).map(|(_,_,_,_,proof)|proof)
     }
     #[cfg(any(target_os="linux",target_os="macos"))]
     pub(super) async fn publish_strict_create(&self,scope:&StrictCreateRoot,skill:&Skill,raw:&str,snapshot:&str,
-        current:impl Fn()->bool+Send+Sync)->TextImportPublication{
-        self.publish_import_guarded_inner(skill,raw,&[],snapshot,|_|Ok(()),std::future::ready(()),current,
-            |parent|parent.sync_all().map_err(Into::into),Some(scope)).await
+        current:impl Fn()->bool+Send+Sync)->(TextImportPublication,Option<StrictPublishedIdentity>){
+        let mut identity=None;
+        let outcome=self.publish_import_guarded_inner(skill,raw,&[],snapshot,|_|Ok(()),std::future::ready(()),current,
+            |parent|parent.sync_all().map_err(Into::into),Some(scope),Some(&mut identity)).await;
+        (outcome,identity)
     }
     #[cfg(any(target_os="linux",target_os="macos"))]
     async fn import_destination(
@@ -557,7 +586,7 @@ impl FileSkillStore {
         current:impl Fn()->bool+Send+Sync,
         sync_parent:impl FnOnce(&File)->Result<(),SkillError>+Send,
     )->TextImportPublication{
-        self.publish_import_guarded_inner(skill,raw,refs,snapshot,after_reference,before_publish,current,sync_parent,None).await
+        self.publish_import_guarded_inner(skill,raw,refs,snapshot,after_reference,before_publish,current,sync_parent,None,None).await
     }
     #[cfg(any(target_os="linux",target_os="macos"))]
     #[allow(clippy::too_many_arguments)]
@@ -568,6 +597,7 @@ impl FileSkillStore {
         current:impl Fn()->bool+Send+Sync,
         sync_parent:impl FnOnce(&File)->Result<(),SkillError>+Send,
         strict:Option<&StrictCreateRoot>,
+        strict_identity:Option<&mut Option<StrictPublishedIdentity>>,
     )->TextImportPublication{
         use std::io::Write;
         let mut may_have_published=false;
@@ -671,6 +701,10 @@ impl FileSkillStore {
             if (a.dev(),a.ino(),b.dev(),b.ino())!=(c.dev(),c.ino(),d.dev(),d.ino()){return Err(refusal());}
             let published=child_dir(&final_parent,skill.name.as_str(),device)?.ok_or_else(refusal)?;
             exact_import_stage(&stage,&published,raw,refs)?;
+            if let Some(slot)=strict_identity{
+                let m=stage.dir.metadata()?;
+                *slot=Some(StrictPublishedIdentity{dir:(m.dev(),m.ino()),doc:stage.document.ok_or_else(refusal)?});
+            }
             Ok(())
         }
         }.await;
@@ -1303,7 +1337,7 @@ mod bundle_stage_tests{
         let outcome=store.publish_import_guarded_inner(&skill,SINGLE_RAW,&[],&proof,|_|Ok(()),async{
             nero_config::private_file::ensure_private_directory(&alias).unwrap();
             nero_config::private_file::write_private_file(&alias.join("SKILL.md"),b"existing fixture").unwrap();
-        },||true,|parent|parent.sync_all().map_err(Into::into),Some(&scope)).await;
+        },||true,|parent|parent.sync_all().map_err(Into::into),Some(&scope),None).await;
         assert!(matches!(outcome,TextImportPublication::NotPublished(_)));
         assert!(!root.join("example").exists());assert!(pending_dirs(&root).is_empty());
         assert_eq!(std::fs::read(alias.join("SKILL.md")).unwrap(),b"existing fixture");
@@ -1313,7 +1347,7 @@ mod bundle_stage_tests{
         let scope=StrictCreateRoot::capture(root.parent().unwrap()).unwrap();
         let proof=store.review_strict_create(&scope,&skill,SINGLE_RAW).unwrap();
         let outcome=store.publish_import_guarded_inner(&skill,SINGLE_RAW,&[],&proof,|_|Ok(()),std::future::ready(()),
-            ||true,|_|Err(refusal()),Some(&scope)).await;
+            ||true,|_|Err(refusal()),Some(&scope),None).await;
         assert!(matches!(outcome,TextImportPublication::PublishedUncertain));
         assert_eq!(std::fs::read(root.join("example/SKILL.md")).unwrap(),SINGLE_RAW.as_bytes());
         assert!(pending_dirs(&root).is_empty());

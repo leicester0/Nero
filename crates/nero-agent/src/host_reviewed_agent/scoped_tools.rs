@@ -11,7 +11,7 @@ use super::{
 use crate::{
     agent_loop::ToolRegistry,
     approval_broker::{
-        ApprovalBroker, ReviewDecision, ScopedMemoryWriteReview, ScopedReadReview, ScopedReview,
+        ApprovalBroker, ReviewDecision, ScopedMemoryWriteReview, ScopedReadReview, ScopedReview, ScopedSkillCreateReview,
     },
     approval_policy::{ApprovalCallback, ApprovalRequest},
     AgentLoop, InterruptController,
@@ -32,7 +32,7 @@ use nero_core::{
     AgentError, AgentResult, JsonSchema, LlmProvider, LlmResponse, Message, MessageRole,
     StreamChunk, ToolCall, ToolError, ToolSchema,
 };
-use nero_skills::{FileSkillStore, ReviewedPromptSkill};
+use nero_skills::{FileSkillStore, ReviewedPromptSkill, PortableSkillCreateTarget, ReviewedPortableSkillCreate, PortableSkillCreateOutcome, PortableSkillCreateReceipt};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -79,11 +79,19 @@ struct MemoryArgs {
     target: String,
     content: String,
 }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SkillCreateArgs {
+    action:String,
+    name:String,
+    content:String,
+}
 #[derive(Clone, PartialEq, Eq)]
 enum Selection {
     Skill(String),
     File(String),
     Memory(Target, String),
+    SkillCreate(String,String),
 }
 impl Selection {
     fn tool(&self) -> &'static str {
@@ -91,12 +99,14 @@ impl Selection {
             Self::Skill(_) => "skill_view",
             Self::File(_) => "read_file",
             Self::Memory(..) => "memory",
+            Self::SkillCreate(..) => "skill_manage",
         }
     }
     fn name(&self) -> &str {
         match self {
             Self::Skill(s) | Self::File(s) => s,
             Self::Memory(target, _) => target.as_str(),
+            Self::SkillCreate(name,_)=>name,
         }
     }
     fn from_call(call: &ToolCall) -> Option<Self> {
@@ -107,10 +117,10 @@ impl Selection {
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
             || call.function.arguments.len()
-                > if call.function.name == "memory" {
-                    8192
-                } else {
-                    1024
+                > match call.function.name.as_str(){
+                    "memory"=>8192,
+                    "skill_manage"=>64*1024,
+                    _=>1024,
                 }
         {
             return None;
@@ -137,6 +147,11 @@ impl Selection {
                         .filter(|t| t.as_str() == a.target)
                         .map(|target| Self::Memory(target, a.content))
                 }),
+            "skill_manage"=>serde_json::from_str::<SkillCreateArgs>(&call.function.arguments).ok()
+                .filter(|a|a.action=="create"&&safe_part(&a.name)&&a.name.len()<=64
+                    &&!a.content.trim().is_empty()&&a.content.len()<=2*nero_skills::MAX_REVIEWED_PROMPT_SKILL_BYTES
+                    &&safe_reviewed_conversation_text(&a.content))
+                .map(|a|Self::SkillCreate(a.name,a.content)),
             _ => None,
         }
     }
@@ -147,6 +162,7 @@ impl Selection {
             Self::Memory(target, entry) => {
                 json!({"action":"add","target":target.as_str(),"content":entry})
             }
+            Self::SkillCreate(name,document)=>json!({"action":"create","name":name,"content":document}),
         }
     }
 }
@@ -160,6 +176,7 @@ struct Binding {
     policy: SkillsSettings,
     question: String,
     write_target: Option<Target>,
+    create_skill: Option<String>,
     expires: Instant,
 }
 impl Binding {
@@ -193,6 +210,7 @@ pub struct ScopedTurnReview {
     history: Option<HistoryReview>,
     memory: Option<MemoryContextReview>,
     write_baseline: Option<MemoryAddBaseline>,
+    create_baseline:Option<PortableSkillCreateTarget>,
 }
 impl ScopedTurnReview {
     pub fn prepare(
@@ -205,10 +223,24 @@ impl ScopedTurnReview {
         memory_target: Option<Target>,
         write_target: Option<Target>,
     ) -> Result<Self, AgentError> {
+        Self::prepare_inner(home,session,project,skills,question,include_history,memory_target,write_target,None)
+    }
+    /// Held explicit scope: proposes one exact new bare skill only. No
+    /// overwrite, memory write or automatic skill use.
+    pub fn prepare_skill_create(home:PathBuf,session:String,project:&str,skills:Vec<String>,question:String,
+        include_history:bool,memory_target:Option<Target>,create_skill:String)->Result<Self,AgentError>{
+        Self::prepare_inner(home,session,project,skills,question,include_history,memory_target,None,Some(create_skill))
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_inner(home:PathBuf,session:String,project:&str,skills:Vec<String>,question:String,
+        include_history:bool,memory_target:Option<Target>,write_target:Option<Target>,create_skill:Option<String>)->Result<Self,AgentError>{
         if question.trim().is_empty()
             || question.len() > MAX_QUESTION
             || question.contains('\0')
             || write_target.is_some_and(|t| Some(t) == memory_target)
+            || (write_target.is_some()&&create_skill.is_some())
+            || create_skill.as_ref().is_some_and(|name|skills.iter().any(|id|
+                id.rsplit('/').next().is_some_and(|leaf|leaf.eq_ignore_ascii_case(name))))
             || skills.is_empty()
             || skills.len() > MAX_SKILLS
             || skills.iter().any(|s| !skill_name(s))
@@ -262,6 +294,12 @@ impl ScopedTurnReview {
                 return Err(refused());
             }
         }
+        let create_baseline=create_skill.as_ref().map(|name|{
+            let mut approval=profile.config.approval.clone();approval.require_approval=true;
+            if crate::approval_policy::decide(Some(&approval),"skill_manage",&json!({"action":"create","name":name,"content":"proposal"}))
+                !=Ok(crate::approval_policy::PolicyVerb::Ask){return Err(refused());}
+            PortableSkillCreateTarget::prepare(&scope.home,&profile.config.skills,name).map_err(|_|refused())
+        }).transpose()?;
         let binding = Binding {
             scope,
             hash: profile.hash,
@@ -271,7 +309,7 @@ impl ScopedTurnReview {
             skills,
             policy: profile.config.skills,
             question,
-            write_target,
+            write_target,create_skill,
             expires: Instant::now() + TTL,
         };
         let result = Self {
@@ -279,7 +317,7 @@ impl ScopedTurnReview {
             project,
             history,
             memory,
-            write_baseline,
+            write_baseline,create_baseline,
         };
         if !result.still_current() {
             return Err(refused());
@@ -307,6 +345,8 @@ impl ScopedTurnReview {
     pub fn write_target(&self) -> Option<Target> {
         self.binding.write_target
     }
+    pub fn create_skill(&self)->Option<&str>{self.binding.create_skill.as_deref()}
+    pub fn create_revision(&self)->Option<&str>{self.create_baseline.as_ref().map(PortableSkillCreateTarget::revision)}
     pub fn write_revision(&self) -> Option<&str> {
         self.write_baseline
             .as_ref()
@@ -335,6 +375,7 @@ impl ScopedTurnReview {
                 .write_baseline
                 .as_ref()
                 .is_none_or(MemoryAddBaseline::still_current)
+            &&self.create_baseline.as_ref().is_none_or(PortableSkillCreateTarget::still_current)
             && ProjectStore::open(&self.binding.scope.home)
                 .is_ok_and(|s| s.inventory_review_current(&self.project))
             && self.binding.current()
@@ -358,7 +399,7 @@ impl ScopedTurnReview {
             inventory,
             history,
             memory,
-            write_baseline: self.write_baseline,
+            write_baseline: self.write_baseline,create_baseline:self.create_baseline,
         })
     }
 }
@@ -368,15 +409,19 @@ pub struct ApprovedScopedTurn {
     history: Option<ApprovedHistory>,
     memory: Option<ApprovedMemoryContext>,
     write_baseline: Option<MemoryAddBaseline>,
+    create_baseline:Option<PortableSkillCreateTarget>,
 }
 impl ApprovedScopedTurn{
     pub fn write_target(&self)->Option<Target>{self.binding.write_target}
+    pub fn create_skill(&self)->Option<&str>{self.binding.create_skill.as_deref()}
 }
 enum Artifact {
     Skill(ReviewedPromptSkill),
     File(ReviewedProjectText),
     MemoryProposal(ReviewedMemoryAddition),
     MemorySaved(CommittedMemoryAddition),
+    SkillProposal(ReviewedPortableSkillCreate),
+    SkillSaved(PortableSkillCreateReceipt),
 }
 impl Artifact {
     fn body(&self) -> &str {
@@ -385,6 +430,8 @@ impl Artifact {
             Self::File(f) => f.text(),
             Self::MemoryProposal(m) => m.entry(),
             Self::MemorySaved(_) => "",
+            Self::SkillProposal(candidate)=>candidate.document(),
+            Self::SkillSaved(_)=>"",
         }
     }
     fn revision(&self) -> String {
@@ -393,6 +440,8 @@ impl Artifact {
             Self::File(f) => format!("{:x}", Sha256::digest(f.text().as_bytes())),
             Self::MemoryProposal(m) => m.revision().to_owned(),
             Self::MemorySaved(_) => String::new(),
+            Self::SkillProposal(candidate)=>candidate.candidate_revision().into(),
+            Self::SkillSaved(receipt)=>receipt.candidate_revision().into(),
         }
     }
     fn current(&self, b: &Binding) -> bool {
@@ -405,6 +454,8 @@ impl Artifact {
             }
             Self::MemoryProposal(m) => m.still_current(),
             Self::MemorySaved(m) => m.still_current(),
+            Self::SkillProposal(candidate)=>candidate.still_current(&b.scope.home,&b.policy),
+            Self::SkillSaved(receipt)=>receipt.still_current(&b.scope.home,&b.policy),
         }
     }
 }
@@ -418,6 +469,7 @@ struct Captured {
 struct TurnState {
     inventory: Option<ProjectInventory>,
     write_baseline: Option<MemoryAddBaseline>,
+    create_baseline:Option<PortableSkillCreateTarget>,
     pending: Option<ToolCall>,
     prepared: Option<Captured>,
     completed: Vec<Captured>,
@@ -427,6 +479,7 @@ struct TurnState {
 /// commit state, records durable/uncertain outcome, and returns the receipt.
 pub type ScopedMemoryCommit =
     Arc<dyn Fn(ReviewedMemoryAddition, &dyn Fn() -> bool) -> MemoryAdditionOutcome + Send + Sync>;
+pub type ScopedSkillCreateCommit=Arc<dyn Fn(ReviewedPortableSkillCreate,&(dyn Fn()->bool+Send+Sync))->PortableSkillCreateOutcome+Send+Sync>;
 struct Runtime {
     binding: Binding,
     history: Option<ApprovedHistory>,
@@ -435,6 +488,7 @@ struct Runtime {
     broker: Arc<ApprovalBroker>,
     external_current: Arc<dyn Fn() -> bool + Send + Sync>,
     memory_commit: ScopedMemoryCommit,
+    skill_commit:ScopedSkillCreateCommit,
     interrupt: InterruptController,
     started: AtomicBool,
 }
@@ -454,6 +508,7 @@ impl Runtime {
             && s.write_baseline
                 .as_ref()
                 .is_none_or(MemoryAddBaseline::still_current)
+            &&s.create_baseline.as_ref().is_none_or(PortableSkillCreateTarget::still_current)
             && s.inventory.as_ref().is_none_or(|i| {
                 ProjectStore::open(&self.binding.scope.home)
                     .is_ok_and(|store| store.inventory_entries(i).is_ok())
@@ -523,6 +578,16 @@ impl Runtime {
                 }
                 Artifact::MemoryProposal(baseline.review(entry.clone()).ok()?)
             }
+            Selection::SkillCreate(name,doc)=>{
+                if self.binding.create_skill.as_ref()!=Some(name){return None;}
+                let mut approval=selected_profile(&self.binding.scope.home).ok()?.config.approval;
+                approval.require_approval=true;
+                if crate::approval_policy::decide(Some(&approval),"skill_manage",&selection.arguments())
+                    !=Ok(crate::approval_policy::PolicyVerb::Ask){return None;}
+                let baseline=s.create_baseline.take()?;
+                if baseline.name()!=name{return None;}
+                Artifact::SkillProposal(baseline.propose(doc).ok()?)
+            }
         };
         if artifact.body().len() > MAX_BODY
             || !safe_reviewed_conversation_text(artifact.body())
@@ -545,6 +610,9 @@ impl Runtime {
                 }),
                 String::new(),
             )
+        } else if let Selection::SkillCreate(name,_) = &selection{
+            (ScopedReview::SkillCreate(ScopedSkillCreateReview{id:String::new(),name:name.clone(),revision,
+                document:body,question:self.binding.question.clone(),destination:self.binding.destination.clone()}),String::new())
         } else {
             let result =
                 json!({"name":selection.name(),"revision":revision,"content":body}).to_string();
@@ -611,6 +679,20 @@ impl Runtime {
                     }
                 }
             }
+            Artifact::SkillProposal(candidate)=>{
+                let name=candidate.name().to_owned();
+                let guard=||self.scope_current()&&self.state_current(&s);
+                match (self.skill_commit)(candidate,&guard){
+                    PortableSkillCreateOutcome::Saved(receipt)=>{
+                        if !receipt.still_current(&self.binding.scope.home,&self.binding.policy){
+                            s.failed=true;return Err(err());
+                        }
+                        p.result=json!({"status":"saved","name":name}).to_string();
+                        Artifact::SkillSaved(receipt)
+                    },
+                    _=>{s.failed=true;return Err(err());},
+                }
+            },
             other => other,
         };
         let result = p.result.clone();
@@ -630,6 +712,12 @@ impl ScopedToolController {
         external_current: Arc<dyn Fn() -> bool + Send + Sync>,
         memory_commit: ScopedMemoryCommit,
     ) -> Result<Self, AgentError> {
+        if approved.create_skill().is_some(){return Err(refused());}
+        Self::new_with_skill_create(approved,broker,interrupt,external_current,memory_commit,
+            Arc::new(|_,_|PortableSkillCreateOutcome::NotPublished))
+    }
+    pub fn new_with_skill_create(approved:ApprovedScopedTurn,broker:Arc<ApprovalBroker>,interrupt:InterruptController,
+        external_current:Arc<dyn Fn()->bool+Send+Sync>,memory_commit:ScopedMemoryCommit,skill_commit:ScopedSkillCreateCommit)->Result<Self,AgentError>{
         let runtime = Arc::new(Runtime {
             binding: approved.binding,
             history: approved.history,
@@ -637,6 +725,7 @@ impl ScopedToolController {
             state: Mutex::new(TurnState {
                 inventory: Some(approved.inventory),
                 write_baseline: approved.write_baseline,
+                create_baseline:approved.create_baseline,
                 pending: None,
                 prepared: None,
                 completed: Vec::new(),
@@ -644,7 +733,7 @@ impl ScopedToolController {
             }),
             broker,
             external_current,
-            memory_commit,
+            memory_commit,skill_commit,
             interrupt,
             started: AtomicBool::new(false),
         });
@@ -722,6 +811,22 @@ impl ScopedToolController {
             decision,
         )
     }
+    pub fn skill_create_review(&self)->Option<ScopedSkillCreateReview>{
+        if !self.0.current(){return None;}
+        let review=self.0.broker.skill_create_review(&self.0.binding.scope.home,&self.0.binding.scope.session)?;
+        self.0.current().then_some(review)
+    }
+    pub fn skill_create_review_matches(&self,id:&str,snapshot:Option<&crate::session_scope::HttpSessionSnapshot>)->bool{
+        let scope=&self.0.binding.scope;
+        if snapshot.is_some_and(|s|s.identity!=scope.identity||s.revision!=scope.revision){return false;}
+        self.skill_create_review().is_some_and(|r|r.id==id)
+    }
+    pub fn decide_skill_create(&self,id:&str,decision:ReviewDecision)->bool{
+        if !self.0.current(){
+            self.0.interrupt.interrupt(None);self.0.broker.cancel_all();return false;
+        }
+        self.0.broker.decide_skill_create(&self.0.binding.scope.home,&self.0.binding.scope.session,id,decision)
+    }
     /// Trusted worker lifecycle cleanup after terminal commit/failure. The
     /// owner projection cannot retain content or keep the claim alive.
     pub fn close_receipts(&self) {
@@ -729,6 +834,7 @@ impl ScopedToolController {
             state.failed = true;
             state.inventory = None;
             state.write_baseline = None;
+            state.create_baseline=None;
             state.pending = None;
             state.prepared = None;
             state.completed.clear();
@@ -848,7 +954,7 @@ impl LlmProvider for ScopedProvider {
                 Ok(response)
             }
             [call]
-                if count < MAX_TOOL_READS + usize::from(b.write_target.is_some())
+                if count < MAX_TOOL_READS + usize::from(b.write_target.is_some()||b.create_skill.is_some())
                     && response.finish_reason.as_deref() == Some("tool_calls")
                     && response
                         .message
@@ -864,6 +970,7 @@ impl LlmProvider for ScopedProvider {
                     .any(|c| c.call.id == call.id || c.selection.tool() == selection.tool())
                     || matches!(&selection,Selection::Skill(name) if !b.skills.contains(name))
                     || matches!(&selection,Selection::Memory(target,_) if b.write_target!=Some(*target))
+                    || matches!(&selection,Selection::SkillCreate(name,_) if b.create_skill.as_ref()!=Some(name))
                 {
                     return Err(refused());
                 }
@@ -931,10 +1038,23 @@ impl ReviewedProjectAgent {
                 Arc::new(move |args| state.dispatch("memory", args)),
             );
         }
+        if let Some(name)=b.create_skill.as_ref(){
+            let schema=ToolSchema::new("skill_manage","Propose one new portable text SKILL.md. Separate exact owner approval required; no overwrite or automatic use.",
+                JsonSchema::object([
+                    ("action".into(),json!({"type":"string","enum":["create"]})),
+                    ("name".into(),json!({"type":"string","enum":[name]})),
+                    ("content".into(),json!({"type":"string","maxLength":2*nero_skills::MAX_REVIEWED_PROMPT_SKILL_BYTES})),
+                ].into_iter().collect(),vec!["action".into(),"name".into(),"content".into()]));
+            let state=runtime.clone();
+            registry.register("skill_manage",schema,Arc::new(move|args|state.dispatch("skill_manage",args)));
+        }
         let schemas = registry.schemas();
         let mut prompt=format!("You are Nero. Answer the owner's request from observed evidence. Selected portable skill IDs: {}. Use skill_view for an applicable selected skill, and read_file for one immediate file in the selected registered project. Each content read requires separate owner approval. No commands, project file modifications, tests or other tools; never claim executed work.",b.skills.join(", "));
         if let Some(target) = b.write_target {
             prompt.push_str(&format!(" You may additionally propose one literal memory addition to target {} with memory(action=add,target,content). Owner approval of the exact addition is required; claim saved only when tool result confirms it.",target.as_str()));
+        }
+        if let Some(name)=b.create_skill.as_ref(){
+            prompt.push_str(&format!(" You may propose one new local portable reusable method with skill_manage(action=create,name={},content=literal SKILL.md). The owner must separately approve the exact document; no overwrite, edits, attachments or automatic use. Claim saved only after the tool confirms. Never request another write.",name));
         }
         let mut prior = runtime
             .history
@@ -955,7 +1075,7 @@ impl ReviewedProjectAgent {
             &self.scope,
             self.model,
             self.approval,
-            if b.write_target.is_some() { 4 } else { 3 },
+            if b.write_target.is_some()||b.create_skill.is_some() { 4 } else { 3 },
         );
         config.skill_settings = b.policy.clone();
         let agent = AgentLoop::with_interrupt(config, Arc::new(registry), provider, self.interrupt)

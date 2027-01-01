@@ -68,6 +68,16 @@ impl LocalModelReview {
     pub fn conversation_choice(&self)->Option<ConversationChoice>{self.conversation_choice}
     pub fn configured_route(&self)->bool{self.configured_route}
     pub fn expires(&self)->Instant{self.expires}
+    /// Read-only exact private scope and TTL match. Callers may withhold a
+    /// stale review before rendering; save still performs independent CAS.
+    pub fn still_current(&self,home:&Path)->bool{
+        if home!=self.home||Instant::now()>=self.expires{return false;}
+        #[cfg(unix)]{
+            crate::private_file::read_reviewed_profile_config(home).is_ok_and(|(_,revision)|revision==self.revision)
+                &&Instant::now()<self.expires
+        }
+        #[cfg(not(unix))]{false}
+    }
 }
 
 #[cfg(unix)]

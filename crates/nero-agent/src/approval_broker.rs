@@ -123,15 +123,27 @@ pub struct ScopedMemoryWriteReview{
     pub question:String,
     pub destination:String,
 }
+/// Separate exact portable skill CREATE review. Not serializable; no read,
+/// memory or generic decision can authorize this mutation.
+#[derive(Clone)]
+pub struct ScopedSkillCreateReview{
+    pub id:String,
+    pub name:String,
+    pub revision:String,
+    pub document:String,
+    pub question:String,
+    pub destination:String,
+}
 #[derive(Clone)]
 pub(crate) enum ScopedReview{
     Read(ScopedReadReview),
     Memory(ScopedMemoryWriteReview),
+    SkillCreate(ScopedSkillCreateReview),
 }
 impl ScopedReview{
-    fn id(&self)->&str{match self{Self::Read(r)=>&r.id,Self::Memory(r)=>&r.id}}
-    fn set_id(&mut self,id:String){match self{Self::Read(r)=>r.id=id,Self::Memory(r)=>r.id=id}}
-    fn kind(&self)->u8{match self{Self::Read(_)=>1,Self::Memory(_)=>2}}
+    fn id(&self)->&str{match self{Self::Read(r)=>&r.id,Self::Memory(r)=>&r.id,Self::SkillCreate(r)=>&r.id}}
+    fn set_id(&mut self,id:String){match self{Self::Read(r)=>r.id=id,Self::Memory(r)=>r.id=id,Self::SkillCreate(r)=>r.id=id}}
+    fn kind(&self)->u8{match self{Self::Read(_)=>1,Self::Memory(_)=>2,Self::SkillCreate(_)=>3}}
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ReviewDecision {
@@ -292,6 +304,15 @@ impl ApprovalBroker {
         let p=state.pending.as_ref()?;
         if !p.scope.belongs(home,session)||p.decision.is_some()||Instant::now()>=p.deadline||!p.scope.current(){return None;}
         match p.scoped.as_ref()?{ScopedReview::Memory(r)=>Some(r.clone()),_=>None}
+    }
+    pub(crate) fn skill_create_review(&self,home:&Path,session:&str)->Option<ScopedSkillCreateReview>{
+        let state=self.state.lock().ok()?;
+        let p=state.pending.as_ref()?;
+        if !p.scope.belongs(home,session)||p.decision.is_some()||Instant::now()>=p.deadline||!p.scope.current(){return None;}
+        match p.scoped.as_ref()?{ScopedReview::SkillCreate(r)=>Some(r.clone()),_=>None}
+    }
+    pub(crate) fn decide_skill_create(&self,home:&Path,session:&str,id:&str,decision:ReviewDecision)->bool{
+        self.decide_inner(home,session,id,decision,3)
     }
     pub(crate) fn decide_memory_write(&self,home:&Path,session:&str,id:&str,decision:ReviewDecision)->bool{
         self.decide_inner(home,session,id,decision,2)

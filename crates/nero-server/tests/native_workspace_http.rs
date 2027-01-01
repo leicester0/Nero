@@ -873,6 +873,106 @@ mod native_send {
         let config=serde_yaml::from_slice(&std::fs::read(f.state.nero_home.join("config.yaml")).unwrap()).unwrap();
         let state=HttpServerState::build_for_listener(config).await.unwrap();f.app=nero_server::router(state.clone());f.state=state;
     }
+    async fn configured_model_picker_fixture()->(Fixture,tempfile::TempDir){
+        let(mut f,project)=history_preference_listener().await;
+        let path=f.state.nero_home.join("config.yaml");
+        let mut config:serde_yaml::Value=serde_yaml::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let endpoint=f.state.config.llm_providers["custom"].base_url.as_deref().unwrap();
+        let mut alternate=nero_config::LlmProviderConfig::default();
+        alternate.base_url=Some(endpoint.into());alternate.model=Some("alternate-fixture".into());
+        config["llm_providers"]["alternate"]=serde_yaml::to_value(alternate).unwrap();
+        let mut keyed=nero_config::LlmProviderConfig::default();
+        keyed.base_url=Some(endpoint.into());keyed.model=Some("keyed-hidden-model".into());keyed.api_key=Some("synthetic-private-picker-key".into());
+        config["llm_providers"]["keyed"]=serde_yaml::to_value(keyed).unwrap();
+        config["fixture_unknown"]=serde_yaml::from_str("nested: [1, {retained: true}]").unwrap();
+        nero_config::private_file::write_private_file(&path,serde_yaml::to_string(&config).unwrap().as_bytes()).unwrap();
+        let loaded=serde_yaml::from_value(config).unwrap();
+        let state=HttpServerState::build_for_listener(loaded).await.unwrap();f.app=nero_server::router(state.clone());f.state=state;
+        select_default_web(&mut f,"agent_default").await;
+        assert_eq!(nero_config::local_model_setup::history_mode_status(&f.state.nero_home),Some(true));
+        (f,project)
+    }
+    #[tokio::test]
+    async fn configured_model_picker_actual_review_save_restart_preserves_profile_and_draft_boundary(){
+        let(f,_project)=configured_model_picker_fixture().await;
+        let config_path=f.state.nero_home.join("config.yaml");
+        let before_raw=std::fs::read(&config_path).unwrap();let before:serde_yaml::Value=serde_yaml::from_slice(&before_raw).unwrap();
+        let rows_before=rows(&f,"native-one");let query="/native/chat/native-one";
+        let(status,page)=body(&f.app,get(query)).await;assert_eq!(status,StatusCode::OK);
+        let markup=page.split_once("</style></head>").unwrap().1;
+        assert!(markup.contains(r#"<details class="composer-model-menu">"#)&&markup.contains("Configured local models")&&markup.contains("aria-current=\"true\""));
+        assert!(markup.contains(">fixture-model</span>")&&markup.contains("alternate:alternate-fixture")&&!markup.contains("keyed-hidden-model")&&!markup.contains("synthetic-private-picker-key"));
+        let form=markup.split_once(r#"<form id="configured-model-picker-form""#).unwrap().1.split_once("</form>").unwrap().0;
+        assert!(form.contains(r#"target="_blank""#)&&form.contains(r#"rel="noopener""#)&&!form.contains("name=\"text\"")&&!form.contains("default_ticket"));
+        assert!(markup.contains(r#"form="configured-model-picker-form" name="configured_route" value="alternate:alternate-fixture""#));
+        assert!(!markup.contains(r#"name="configured_route" value="custom:fixture-model""#));
+        assert!(markup.contains("This draft is not submitted")&&markup.contains("/agent/default-send")&&!markup.contains("/agent/prepare"));
+        let old=model_token(&page,"default_ticket");let picker=model_token(&page,"picker_ticket");
+        let path="/native/chat/native-one/model-picker/review";
+        let args=[("picker_ticket",picker.as_str()),("configured_route","alternate:alternate-fixture")];
+        assert_eq!(body(&f.app,post_model(path,Some("http://wrong.local"),&args)).await.0,StatusCode::FORBIDDEN);
+        assert_eq!(body(&f.app,post_model("/native/chat/native-two/model-picker/review",ORIGIN,&args)).await.0,StatusCode::CONFLICT);
+        let(status,review)=body(&f.app,post_model(path,ORIGIN,&args)).await;assert_eq!(status,StatusCode::OK,"{review}");
+        assert!(review.contains("Review exact configured model change")&&review.contains("alternate:alternate-fixture")&&review.contains("clears the previous reviewed history preference")&&review.contains("separate review"));
+        assert!(!review.contains("synthetic-private-picker-key"));
+        assert_eq!(f.model.count(),0);assert_eq!(rows(&f,"native-one"),rows_before);assert_eq!(std::fs::read(&config_path).unwrap(),before_raw);
+        assert_eq!(body(&f.app,post_model(path,ORIGIN,&args)).await.0,StatusCode::CONFLICT);
+        let token=model_token(&review,"model_save_token");
+        assert_eq!(body(&f.app,post_model("/native/settings/model/save",Some("http://wrong.local"),&[("model_save_token",&token)])).await.0,StatusCode::FORBIDDEN);
+        let(status,saved)=body(&f.app,post_model("/native/settings/model/save",ORIGIN,&[("model_save_token",&token)])).await;assert_eq!(status,StatusCode::OK,"{saved}");assert!(saved.contains("Restart")&&saved.contains("No message has been sent"));
+        assert_eq!(body(&f.app,post_model("/native/settings/model/save",ORIGIN,&[("model_save_token",&token)])).await.0,StatusCode::CONFLICT);
+        let after:serde_yaml::Value=serde_yaml::from_slice(&std::fs::read(&config_path).unwrap()).unwrap();
+        let mut expected=before.clone();expected["model"]="alternate:alternate-fixture".into();
+        expected.as_mapping_mut().unwrap().remove(&serde_yaml::Value::String("native_reviewed_history".into()));
+        assert_eq!(after,expected);
+        assert_eq!(body(&f.app,post_model("/native/chat/native-one/agent/default-send",ORIGIN,&[("default_ticket",&old),("text","Never submitted old draft")])).await.0,StatusCode::CONFLICT);
+        let state=HttpServerState::build_for_listener(serde_yaml::from_value(after).unwrap()).await.unwrap();
+        let app=nero_server::router(state.clone());
+        let(status,blocked)=body(&app,get(query)).await;assert_eq!(status,StatusCode::OK);
+        assert!(blocked.contains("Conversation default needs review")&&!blocked.contains("/agent/default-send")&&!blocked.contains("/native/chat/native-one/send"));
+        assert_eq!(state.config.model.as_deref(),Some("alternate:alternate-fixture"));
+        assert_eq!(body(&app,post_model("/native/chat/native-one/agent/default-send",ORIGIN,&[("default_ticket",&old),("text","Old draft remains unsent")])).await.0,StatusCode::CONFLICT);
+        assert_eq!(rows(&f,"native-one"),rows_before);assert_eq!(f.model.count(),0);
+    }
+    #[tokio::test]
+    async fn configured_model_picker_stale_foreign_unlisted_and_changed_review_refuse(){
+        for change in 0..6{
+            let(f,_project)=configured_model_picker_fixture().await;
+            let query="/native/chat/native-one";let path="/native/chat/native-one/model-picker/review";
+            let(_,page)=body(&f.app,get(query)).await;let picker=model_token(&page,"picker_ticket");
+            let config_path=f.state.nero_home.join("config.yaml");let raw=std::fs::read(&config_path).unwrap();
+            let fields=[("picker_ticket",picker.as_str()),("configured_route","alternate:alternate-fixture")];
+            match change{
+                0=>{let _=body(&f.app,get("/native/chat/native-two")).await;},
+                1=>{nero_config::private_file::write_private_file(&config_path,&raw).unwrap();},
+                2=>{
+                    let(other,_project)=configured_model_picker_fixture().await;
+                    let(_,other_page)=body(&other.app,get(query)).await;
+                    assert_ne!(model_token(&other_page,"picker_ticket"),picker);
+                    assert_eq!(body(&other.app,post_model(path,ORIGIN,&fields)).await.0,StatusCode::CONFLICT);
+                    assert_eq!(other.model.count(),0);continue;
+                },
+                3=>{
+                    let status=body(&f.app,post_model(path,ORIGIN,&[("picker_ticket",&picker),("configured_route","alternate:invented")])).await.0;
+                    assert!(status.is_client_error());
+                },
+                _=>{
+                    let(status,review)=body(&f.app,post_model(path,ORIGIN,&fields)).await;assert_eq!(status,StatusCode::OK);
+                    let token=model_token(&review,"model_save_token");
+                    if change==4{
+                        rename_http_session(&f.state.nero_home,"native-one","Changed after configured review").unwrap();
+                    }else{
+                        // Even same bytes on a replacement private inode
+                        // invalidate the issued exact configured review.
+                        nero_config::private_file::write_private_file(&config_path,&raw).unwrap();
+                    }
+                    assert_eq!(body(&f.app,post_model("/native/settings/model/save",ORIGIN,&[("model_save_token",&token)])).await.0,StatusCode::CONFLICT);
+                },
+            }
+            assert_eq!(body(&f.app,post_model(path,ORIGIN,&fields)).await.0,StatusCode::CONFLICT);
+            assert_eq!(f.model.count(),0);assert_eq!(std::fs::read(&config_path).unwrap(),raw);
+        }
+    }
     #[tokio::test]
     async fn agent_default_actual_http_reviewed_preference_single_question_and_no_legacy_fallback(){
         let(mut f,_project)=reviewed_agent_listener().await;f.model.mode.store(17,Ordering::SeqCst);

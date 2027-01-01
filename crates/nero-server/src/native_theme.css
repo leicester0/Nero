@@ -566,3 +566,19 @@ a.composer-model-pill:hover{background:var(--composer-model-hover);color:var(--c
 .text-composer-actions>button>.workspace-icon{width:16px;height:16px}
 .chat-view .text-composer-actions>button:disabled{opacity:.55;cursor:not-allowed}
 @media(max-width:760px){.chat-view .chat-composer.text-composer{padding:8px 10px}.chat-view .text-composer textarea{min-height:50px}}
+
+/* Script-free compact model selection above the existing composer pill. */
+.composer-model-menu{position:relative;min-width:0;flex:0 1 auto;max-width:132px}
+.composer-model-menu>summary{list-style:none;cursor:pointer}
+.composer-model-menu>summary::-webkit-details-marker{display:none}
+.composer-model-menu>summary:hover{background:var(--composer-model-hover)}
+.composer-model-options{position:absolute;z-index:12;bottom:calc(100% + 8px);right:0;width:min(272px,calc(100vw - 32px));max-height:280px;overflow:auto;padding:6px;border:1px solid var(--line);border-radius:12px;background:var(--composer-model-pill);color:var(--composer-model-text);box-shadow:0 8px 24px #0003}
+.composer-model-options>p{font-size:11px;opacity:.75;margin:4px 8px 6px}
+.chat-view .composer-model-options .configured-model-row{display:grid;grid-template-columns:minmax(0,1fr) auto;grid-template-rows:auto auto;column-gap:8px;row-gap:2px;width:100%;text-align:left;padding:7px 8px;border:0;border-radius:8px;background:transparent;color:inherit;font-size:12px;line-height:1.3;margin:0}
+.configured-model-row>span:first-child{grid-column:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.configured-model-row>small{grid-column:1;grid-row:2;font-size:10px;opacity:.75;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.configured-model-row.selected>span:last-child{grid-column:2;grid-row:1 / span 2;align-self:center}
+.chat-view .composer-model-options button:hover,.configured-model-settings:hover{background:var(--composer-model-hover);color:inherit}
+.composer-model-options button:focus-visible,.configured-model-settings:focus-visible{outline:2px solid var(--accent);outline-offset:-2px}
+.configured-model-settings{display:block;color:inherit;font-size:12px;padding:8px;border-radius:8px;text-decoration:none}
+.chat-view .composer-model-options button span{position:static;width:auto;height:auto;overflow:hidden;clip-path:none}

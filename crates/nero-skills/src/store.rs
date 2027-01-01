@@ -13,10 +13,8 @@ use nero_core::types::{Skill, SkillMeta, SupportingText};
 use crate::skill::SkillError;
 #[cfg(unix)]
 mod supporting;
-#[cfg(any(target_os="linux",target_os="macos"))]
 mod reviewed_create;
-#[cfg(any(target_os="linux",target_os="macos"))]
-pub use reviewed_create::{ReviewedPortableSkillCreate,PortableSkillCreateOutcome,PortableSkillCreateReceipt};
+pub use reviewed_create::{ReviewedPortableSkillCreate,PortableSkillCreateOutcome,PortableSkillCreateReceipt,PortableSkillCreateTarget};
 
 // ---------------------------------------------------------------------------
 // SkillStore trait

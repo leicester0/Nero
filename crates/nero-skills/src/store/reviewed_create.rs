@@ -3,7 +3,8 @@
 //! plus the supplied candidate; callers must obtain actual explicit owner
 //! review before consuming it. It creates no root/category or remote skill.
 use super::*;
-use super::supporting::{StrictCreateRoot,TextImportPublication};
+#[cfg(any(target_os="linux",target_os="macos"))]
+use super::supporting::{StrictCreateRoot,StrictPublishedIdentity,TextImportPublication};
 use nero_config::SkillsSettings;
 use std::time::{Duration,Instant};
 
@@ -40,6 +41,55 @@ fn candidate(name:&str,raw:&str,policy:&SkillsSettings)->Result<Skill,SkillError
     Ok(skill)
 }
 
+/// Selected bare-name and exact private namespace absence snapshot. No
+/// content is read or proposed until a later model response. A scope review
+/// permits proposing only; it cannot authorize any publication.
+pub struct PortableSkillCreateTarget{
+    home:PathBuf,
+    #[cfg(any(target_os="linux",target_os="macos"))]
+    scope:StrictCreateRoot,
+    policy:SkillsSettings,
+    name:String,
+    revision:String,
+    expires:Instant,
+}
+impl PortableSkillCreateTarget{
+    pub fn prepare(home:&Path,policy:&SkillsSettings,name:&str)->Result<Self,SkillError>{
+        #[cfg(any(target_os="linux",target_os="macos"))]{
+            if name=="nero-agent"||!crate::text_import::identifier(name)
+                ||!nero_config::project_registry::safe_reviewed_conversation_text(name)
+                ||!policy.is_skill_enabled_in_category(name,None,Some("http"))
+                ||!policy.is_skill_enabled_in_category(name,None,Some("local")){return Err(refused());}
+            let scope=StrictCreateRoot::capture(home)?;
+            let revision=FileSkillStore::new(home.join("skills")).strict_target_revision(&scope,name)?;
+            Ok(Self{home:home.into(),scope,policy:policy.clone(),name:name.into(),revision,expires:Instant::now()+REVIEW_TTL})
+        }
+        #[cfg(not(any(target_os="linux",target_os="macos")))]{let _=(home,policy,name);Err(refused())}
+    }
+    pub fn name(&self)->&str{&self.name}
+    pub fn revision(&self)->&str{&self.revision}
+    pub fn still_current(&self)->bool{
+        #[cfg(any(target_os="linux",target_os="macos"))]{
+            Instant::now()<self.expires&&FileSkillStore::new(self.home.join("skills")).strict_target_revision(&self.scope,&self.name)
+                .is_ok_and(|revision|revision==self.revision)&&Instant::now()<self.expires
+        }
+        #[cfg(not(any(target_os="linux",target_os="macos")))]{false}
+    }
+    pub fn propose(self,raw:&str)->Result<ReviewedPortableSkillCreate,SkillError>{
+        #[cfg(any(target_os="linux",target_os="macos"))]{
+            let skill=candidate(&self.name,raw,&self.policy)?;
+            if !self.still_current(){return Err(refused());}
+            let store=FileSkillStore::new(self.home.join("skills"));
+            let proof=store.review_strict_create(&self.scope,&skill,raw)?;
+            let candidate_revision=store.reviewed_revision(Path::new(&self.name),raw.as_bytes()).map_err(|_|refused())?;
+            if !self.still_current(){return Err(refused());}
+            Ok(ReviewedPortableSkillCreate{home:self.home,scope:self.scope,policy:self.policy,skill,raw:raw.into(),
+                proof,candidate_revision,expires:self.expires.min(Instant::now()+REVIEW_TTL)})
+        }
+        #[cfg(not(any(target_os="linux",target_os="macos")))]{let _=raw;Err(refused())}
+    }
+}
+
 /// Exact private prepared candidate; neither serializable nor cloneable.
 /// This is not a grant by itself. Only the trusted host may consume it
 /// after explicit owner approval with its own live session/provider/claim
@@ -47,6 +97,7 @@ fn candidate(name:&str,raw:&str,policy:&SkillsSettings)->Result<Skill,SkillError
 /// transaction. The candidate screen is not a general secret detector.
 pub struct ReviewedPortableSkillCreate {
     home:PathBuf,
+    #[cfg(any(target_os="linux",target_os="macos"))]
     scope:StrictCreateRoot,
     policy:SkillsSettings,
     skill:Skill,
@@ -62,10 +113,26 @@ pub struct ReviewedPortableSkillCreate {
 pub struct PortableSkillCreateReceipt{
     name:String,
     candidate_revision:String,
+    #[cfg(any(target_os="linux",target_os="macos"))]
+    home:PathBuf,
+    #[cfg(any(target_os="linux",target_os="macos"))]
+    scope:StrictCreateRoot,
+    #[cfg(any(target_os="linux",target_os="macos"))]
+    identity:StrictPublishedIdentity,
 }
 impl PortableSkillCreateReceipt{
     pub fn name(&self)->&str{&self.name}
     pub fn candidate_revision(&self)->&str{&self.candidate_revision}
+    /// Check only the exact newly published skill. No relay to the provider.
+    pub fn still_current(&self,home:&Path,policy:&SkillsSettings)->bool{
+        #[cfg(any(target_os="linux",target_os="macos"))]{
+            home==self.home&&self.identity.current(&self.scope,&self.name)
+                &&FileSkillStore::new(home.join("skills")).reviewed_prompt_at(&self.name,policy)
+                    .is_ok_and(|s|s.revision()==self.candidate_revision)
+                &&self.identity.current(&self.scope,&self.name)
+        }
+        #[cfg(not(any(target_os="linux",target_os="macos")))]{let _=(home,policy);false}
+    }
 }
 
 pub enum PortableSkillCreateOutcome{
@@ -78,22 +145,19 @@ pub enum PortableSkillCreateOutcome{
 }
 impl ReviewedPortableSkillCreate{
     pub fn prepare(home:&Path,policy:&SkillsSettings,name:&str,raw:&str)->Result<Self,SkillError>{
-        let skill=candidate(name,raw,policy)?;
-        let scope=StrictCreateRoot::capture(home)?;
-        let store=FileSkillStore::new(home.join("skills"));
-        let proof=store.review_strict_create(&scope,&skill,raw)?;
-        let candidate_revision=store.reviewed_revision(Path::new(name),raw.as_bytes()).map_err(|_|refused())?;
-        Ok(Self{home:home.to_owned(),scope,policy:policy.clone(),skill,raw:raw.into(),proof,candidate_revision,
-            expires:Instant::now()+REVIEW_TTL})
+        PortableSkillCreateTarget::prepare(home,policy,name)?.propose(raw)
     }
     pub fn name(&self)->&str{&self.skill.name}
     pub fn document(&self)->&str{&self.raw}
     pub fn candidate_revision(&self)->&str{&self.candidate_revision}
     /// Exact owner projection only. No renewal, write, activation or grant.
     pub fn still_current(&self,home:&Path,policy:&SkillsSettings)->bool{
-        self.home==home&&self.policy==*policy&&Instant::now()<self.expires
-            &&FileSkillStore::new(self.home.join("skills")).review_strict_create(&self.scope,&self.skill,&self.raw)
-                .is_ok_and(|proof|proof==self.proof)
+        #[cfg(any(target_os="linux",target_os="macos"))]{
+            self.home==home&&self.policy==*policy&&Instant::now()<self.expires
+                &&FileSkillStore::new(self.home.join("skills")).review_strict_create(&self.scope,&self.skill,&self.raw)
+                    .is_ok_and(|proof|proof==self.proof)&&Instant::now()<self.expires
+        }
+        #[cfg(not(any(target_os="linux",target_os="macos")))]{let _=(home,policy);false}
     }
     /// Consume once. Host callback must be a trusted, synchronous, read-only
     /// current-authority check (selected profile/config/session, exact owner
@@ -103,20 +167,23 @@ impl ReviewedPortableSkillCreate{
     /// No async suspension occurs after the final current check before
     /// rename; a committed publication cannot be undone by cancellation.
     pub async fn commit(self,home:&Path,policy:&SkillsSettings,current:impl Fn()->bool+Send+Sync)->PortableSkillCreateOutcome{
+        #[cfg(any(target_os="linux",target_os="macos"))]{
         if !self.still_current(home,policy){return PortableSkillCreateOutcome::NotPublished;}
         let store=FileSkillStore::new(self.home.join("skills"));
         let guarded=||Instant::now()<self.expires&&current()&&Instant::now()<self.expires;
         match store.publish_strict_create(&self.scope,&self.skill,&self.raw,&self.proof,guarded).await{
-            TextImportPublication::NotPublished(_)=>PortableSkillCreateOutcome::NotPublished,
-            TextImportPublication::PublishedUncertain=>PortableSkillCreateOutcome::PublishedUncertain,
-            TextImportPublication::Saved=>PortableSkillCreateOutcome::Saved(PortableSkillCreateReceipt{
-                name:self.skill.name,candidate_revision:self.candidate_revision,
+            (TextImportPublication::NotPublished(_),_)=>PortableSkillCreateOutcome::NotPublished,
+            (TextImportPublication::Saved,Some(identity))=>PortableSkillCreateOutcome::Saved(PortableSkillCreateReceipt{
+                name:self.skill.name,candidate_revision:self.candidate_revision,home:self.home,scope:self.scope,identity,
             }),
+            _=>PortableSkillCreateOutcome::PublishedUncertain,
         }
+        }
+        #[cfg(not(any(target_os="linux",target_os="macos")))]{let _=(home,policy,current);PortableSkillCreateOutcome::NotPublished}
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test,any(target_os="linux",target_os="macos")))]
 mod tests{
     use super::*;
     use std::os::unix::fs::{PermissionsExt,symlink};
@@ -151,6 +218,10 @@ mod tests{
         assert_eq!(loaded.body(),"# Review\nConfirm evidence before giving advice.");
         assert_eq!(loaded.version(),Some("v1.0"));
         assert_eq!(loaded.revision(),revision);
+        assert!(receipt.still_current(&home,&policy));
+        std::fs::rename(&file,dir.join("retired-fixture.md")).unwrap();
+        nero_config::private_file::write_private_file(&file,DOC.as_bytes()).unwrap();
+        assert!(!receipt.still_current(&home,&policy),"same bytes on a replaced inode are not this publication");
         assert!(ReviewedPortableSkillCreate::prepare(&home,&policy,"review-guide",DOC).is_err());
     }
     #[tokio::test]

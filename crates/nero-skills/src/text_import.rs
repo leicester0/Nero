@@ -4,7 +4,7 @@ use crate::support_path::{safe_component,safe_text,MAX_TEXT};
 use nero_core::types::Skill;
 use serde_yaml::Value;
 
-fn identifier(value:&str)->bool{
+pub(crate) fn identifier(value:&str)->bool{
     !value.is_empty() && value.len()<=64 && safe_component(value) &&
         value.as_bytes().first().is_some_and(|b|b.is_ascii_lowercase()||b.is_ascii_digit()) &&
         value.bytes().all(|b|b.is_ascii_lowercase()||b.is_ascii_digit()||matches!(b,b'.'|b'_'|b'-'))
