@@ -16,7 +16,7 @@ pub use container_plan::{ContainerExecutionPlan, ContainerPlanReview, SourceExpo
 #[cfg(unix)]
 mod task_board;
 #[cfg(unix)]
-pub use task_board::{CandidateEvidenceReport, CandidateRoleEvidence, CandidateHandoff, TaskChange, TaskPlan, TaskProposal, TaskRole, TaskState, TaskSummary};
+pub use task_board::{SoftwareDeliveryProjection, SoftwareDeliverySelection, WorkflowSlot, WorkflowSlotState, CandidateEvidenceReport, CandidateRoleEvidence, CandidateHandoff, TaskChange, TaskPlan, TaskProposal, TaskRole, TaskState, TaskSummary};
 
 mod context;
 pub use context::{ProjectContextSnapshot, MAX_PROJECT_CONTEXT_BYTES};

@@ -2680,6 +2680,7 @@ dependencies = [
  "futures",
  "http-body-util",
  "libc",
+ "nero-acp",
  "nero-agent",
  "nero-config",
  "nero-core",

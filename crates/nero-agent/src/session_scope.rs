@@ -492,10 +492,18 @@ pub fn create_http_session(
     title: &str,
     model: Option<&str>,
 ) -> Result<String, ScopeError> {
+    create_http_session_inner(home,id,title,model,None,None)
+}
+/// Held explicit owner profile create, never upserts an external ID.
+pub fn create_http_session_guarded(home:&Path,id:&str,title:&str,model:Option<&str>,expected:&SessionDbIdentity,current:&dyn Fn()->bool)->Result<String,ScopeError>{
+    create_http_session_inner(home,id,title,model,Some(expected),Some(current))
+}
+fn create_http_session_inner(home:&Path,id:&str,title:&str,model:Option<&str>,expected:Option<&SessionDbIdentity>,current:Option<&dyn Fn()->bool>)->Result<String,ScopeError>{
     if !valid_http_session_id(id) || title.trim().is_empty() || title.len() > 1000 {
         return Err(ScopeError::Invalid);
     }
     let (mut conn, identity) = open_existing_http_db(home, true)?;
+    if expected.is_some_and(|v|v!=&identity){return Err(ScopeError::Conflict);}
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     refuse_active_native_turn(&tx,id)?;
     let now = Utc::now().to_rfc3339();
@@ -504,6 +512,7 @@ pub fn create_http_session(
     if identify(home)? != identity {
         return Err(ScopeError::Conflict);
     }
+    if current.is_some_and(|check|!std::panic::catch_unwind(std::panic::AssertUnwindSafe(check)).unwrap_or(false)){return Err(ScopeError::Conflict);}
     tx.commit()?;
     Ok(now)
 }
@@ -853,7 +862,7 @@ pub fn append_http_agent_result(
     result: &[Message],
     model: &str,
 ) -> Result<usize, ScopeError> {
-    append_http_agent_result_inner(home,id,expected,requested_text,result,model,None,false,None,None).map(|(count,_)|count)
+    append_http_agent_result_inner(home,id,expected,requested_text,result,model,None,false,None,None,None).map(|(count,_)|count)
 }
 
 /// Exact native reviewed worker append. The claim identity and expiry are
@@ -865,7 +874,7 @@ pub fn append_claimed_http_agent_result(
     if claim_id.len()!=36 || uuid::Uuid::parse_str(claim_id).is_err() {
         return Err(ScopeError::Conflict);
     }
-    append_http_agent_result_inner(home,id,expected,requested_text,result,model,Some(claim_id),false,None,None).map(|(count,_)|count)
+    append_http_agent_result_inner(home,id,expected,requested_text,result,model,Some(claim_id),false,None,None,None).map(|(count,_)|count)
 }
 
 /// Opaque proof of an exact committed native HTTP transcript. No raw
@@ -892,7 +901,7 @@ pub fn append_claimed_http_agent_result_with_receipt(
     home:&Path,id:&str,expected:&HttpSessionSnapshot,requested_text:&str,result:&[Message],model:&str,claim_id:&str,
 )->Result<CommittedHttpAgentResult,ScopeError>{
     if claim_id.len()!=36||uuid::Uuid::parse_str(claim_id).is_err(){return Err(ScopeError::Conflict);}
-    append_http_agent_result_inner(home,id,expected,requested_text,result,model,Some(claim_id),true,None,None)?
+    append_http_agent_result_inner(home,id,expected,requested_text,result,model,Some(claim_id),true,None,None,None)?
         .1.ok_or(ScopeError::Conflict)
 }
 /// Held native final-commit guard for trusted non-database source proofs.
@@ -904,7 +913,7 @@ pub fn append_claimed_http_agent_result_with_guarded_receipt(
     source_current:&dyn Fn()->bool,
 )->Result<CommittedHttpAgentResult,ScopeError>{
     if claim_id.len()!=36||uuid::Uuid::parse_str(claim_id).is_err(){return Err(ScopeError::Conflict);}
-    append_http_agent_result_inner(home,id,expected,requested_text,result,model,Some(claim_id),true,Some(source_current),None)?
+    append_http_agent_result_inner(home,id,expected,requested_text,result,model,Some(claim_id),true,Some(source_current),None,None)?
         .1.ok_or(ScopeError::Conflict)
 }
 /// Held profile-specific append: exact absence of any separate remembered
@@ -917,7 +926,19 @@ pub fn append_claimed_profile_agent_result_with_guarded_receipt(
 )->Result<CommittedHttpAgentResult,ScopeError>{
     if claim_id.len()!=36||uuid::Uuid::parse_str(claim_id).is_err(){return Err(ScopeError::Conflict);}
     let verify=|conn:&Connection,identity:&SessionDbIdentity|absence.matches_in_transaction(conn,home,identity,id);
-    append_http_agent_result_inner(home,id,expected,requested_text,result,model,Some(claim_id),true,Some(source_current),Some(&verify))?
+    append_http_agent_result_inner(home,id,expected,requested_text,result,model,Some(claim_id),true,Some(source_current),Some(&verify),None)?
+        .1.ok_or(ScopeError::Conflict)
+}
+/// Held owner-local transport only. The trusted final commit wrapper must
+/// invoke the single commit closure exactly once, or return a refusal.
+/// No additional DB or model work is permitted inside the wrapper.
+pub fn append_claimed_http_agent_result_with_commit_gate(
+    home:&Path,id:&str,expected:&HttpSessionSnapshot,requested_text:&str,result:&[Message],model:&str,claim_id:&str,
+    source_current:&dyn Fn()->bool,
+    commit_gate:&dyn Fn(&mut dyn FnMut()->Result<(),ScopeError>)->Result<(),ScopeError>,
+)->Result<CommittedHttpAgentResult,ScopeError>{
+    if claim_id.len()!=36||uuid::Uuid::parse_str(claim_id).is_err(){return Err(ScopeError::Conflict);}
+    append_http_agent_result_inner(home,id,expected,requested_text,result,model,Some(claim_id),true,Some(source_current),None,Some(commit_gate))?
         .1.ok_or(ScopeError::Conflict)
 }
 fn append_http_agent_result_inner(
@@ -925,6 +946,7 @@ fn append_http_agent_result_inner(
     result: &[Message], model: &str, claim_id: Option<&str>, capture_receipt:bool,
     source_current:Option<&dyn Fn()->bool>,
     preference_current:Option<&dyn Fn(&Connection,&SessionDbIdentity)->Result<bool,ScopeError>>,
+    commit_gate:Option<&dyn Fn(&mut dyn FnMut()->Result<(),ScopeError>)->Result<(),ScopeError>>,
 ) -> Result<(usize,Option<CommittedHttpAgentResult>), ScopeError> {
     let check_sources=||->Result<(),ScopeError>{
         if source_current.is_some_and(|guard|!std::panic::catch_unwind(std::panic::AssertUnwindSafe(guard)).unwrap_or(false)){
@@ -1005,7 +1027,15 @@ fn append_http_agent_result_inner(
         if let Some(claim_id)=claim_id{require_live_turn_claim(&tx,id,claim_id)?;}
         if let Some(check)=preference_current{if !check(&tx,&identity)?{return Err(ScopeError::Conflict);}}
     }
-    tx.commit()?;
+    if let Some(gate)=commit_gate{
+        let mut pending=Some(tx);
+        let mut committed=false;
+        gate(&mut ||{
+            pending.take().ok_or(ScopeError::Conflict)?.commit()?;
+            committed=true;Ok(())
+        })?;
+        if !committed{return Err(ScopeError::Conflict);}
+    }else{tx.commit()?;}
     Ok((count,receipt))
 }
 
@@ -1211,6 +1241,23 @@ mod tests {
         assert!(matches!(guarded,Err(ScopeError::Conflict)));
         assert_eq!(snapshot_http_session(&home,"owned").unwrap().revision,before.revision);
         let saved=append_claimed_http_agent_result_with_guarded_receipt(&home,"owned",&before,"New question",&result,"fixture",claim.id(),&||true).unwrap();
+        assert_eq!(saved.message_count(),before.messages.len()+2);assert!(saved.still_current(&home,"owned"));
+    }
+    #[test]
+    fn held_acp_final_commit_gate_veto_after_source_and_database_checks_rolls_back(){
+        use std::cell::Cell;
+        let (_tmp,home)=home();seed(&home);
+        let (claim,before)=LegacyHttpTurnClaim::acquire(&home,"owned").unwrap();
+        let result=[Message::user("New question"),Message::assistant("New answer")];
+        let checks=Cell::new(0);let attempted=Cell::new(0);
+        let veto=append_claimed_http_agent_result_with_commit_gate(&home,"owned",&before,"New question",&result,"fixture",claim.id(),
+            &||{checks.set(checks.get()+1);true},&|_|{assert_eq!(checks.get(),2);attempted.set(attempted.get()+1);Err(ScopeError::Conflict)});
+        assert!(matches!(veto,Err(ScopeError::Conflict)));assert_eq!(attempted.get(),1);
+        assert_eq!(snapshot_http_session(&home,"owned").unwrap().revision,before.revision);
+        let no_commit=append_claimed_http_agent_result_with_commit_gate(&home,"owned",&before,"New question",&result,"fixture",claim.id(),&||true,&|_|Ok(()));
+        assert!(matches!(no_commit,Err(ScopeError::Conflict)));
+        assert_eq!(snapshot_http_session(&home,"owned").unwrap().revision,before.revision);
+        let saved=append_claimed_http_agent_result_with_commit_gate(&home,"owned",&before,"New question",&result,"fixture",claim.id(),&||true,&|commit|commit()).unwrap();
         assert_eq!(saved.message_count(),before.messages.len()+2);assert!(saved.still_current(&home,"owned"));
     }
     #[test]

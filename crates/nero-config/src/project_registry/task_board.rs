@@ -15,6 +15,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod workflow;
+pub use workflow::{SoftwareDeliveryProjection, SoftwareDeliverySelection, WorkflowSlot, WorkflowSlotState};
+
 const BOARD: &str = "project.tasks.json";
 const LOCK: &str = "project.tasks.lock";
 const MAX_BYTES: usize = 1024 * 1024;
@@ -901,6 +904,178 @@ mod tests {
                 .unwrap()
         }
     }
+    #[test]
+    fn software_delivery_projection_exact_candidate_stays_held() {
+        let f = Fixture::new();
+        stdfs::set_permissions(&f.home, stdfs::Permissions::from_mode(0o700)).unwrap();
+        let store = f.store();
+        f.create(TaskRole::Developer, &[]);
+        f.create(TaskRole::Tester, &["dev"]);
+        f.create(TaskRole::Reviewer, &["dev"]);
+        let bytes = stdfs::read(f.home.join(BOARD)).unwrap();
+        let selection = store.select_software_delivery("project", ("dev", 1), ("test", 1), ("review", 1)).unwrap();
+        let result = store.project_software_delivery(selection).unwrap();
+        assert_eq!(result.template, "software-delivery.v1");
+        assert_eq!(result.slots.map(|slot| slot.state), [
+            WorkflowSlotState::AwaitingPlanReview,
+            WorkflowSlotState::WaitingForCandidate,
+            WorkflowSlotState::WaitingForCandidate,
+        ]);
+        assert_eq!(stdfs::read(f.home.join(BOARD)).unwrap(), bytes);
+        f.change("dev", 1, TaskChange::ReviewPlan);
+        f.change("dev", 2, TaskChange::RecordDeveloperCandidate {
+            sha256: "a".repeat(64), commit: f.commit.clone(),
+        });
+        let select = |test_rev, review_rev| store.select_software_delivery(
+            "project", ("dev", 3), ("test", test_rev), ("review", review_rev)).unwrap();
+        let ready = store.project_software_delivery(select(1, 1)).unwrap();
+        assert_eq!(ready.slots.map(|slot| slot.state), [
+            WorkflowSlotState::OwnerRecordedCandidate,
+            WorkflowSlotState::ReadyForCandidateReview,
+            WorkflowSlotState::ReadyForCandidateReview,
+        ]);
+        for id in ["test", "review"] {
+            f.change(id, 1, TaskChange::ReviewCandidate { developer_task_id: "dev".into() });
+            f.change(id, 2, TaskChange::RecordOwnerEvidence { sha256: "b".repeat(64) });
+        }
+        let bytes = stdfs::read(f.home.join(BOARD)).unwrap();
+        let finished = store.project_software_delivery(select(3, 3)).unwrap();
+        assert!(finished.owner_recorded_exact_evidence);
+        assert_eq!(finished.slots.map(|slot| slot.state), [
+            WorkflowSlotState::OwnerRecordedCandidate,
+            WorkflowSlotState::OwnerRecordedExactEvidence,
+            WorkflowSlotState::OwnerRecordedExactEvidence,
+        ]);
+        assert!(!finished.actual_execution_verified && !finished.runtime_isolation_verified
+            && !finished.acceptance_available && !finished.execution_authorized && !finished.merge_authorized);
+        assert_eq!(stdfs::read(f.home.join(BOARD)).unwrap(), bytes);
+    }
+
+    #[test]
+    fn software_delivery_projection_refuses_stale_and_foreign_selection() {
+        let f = Fixture::new();
+        stdfs::set_permissions(&f.home, stdfs::Permissions::from_mode(0o700)).unwrap();
+        let store = f.store();
+        f.create(TaskRole::Developer, &[]);
+        f.create(TaskRole::Tester, &["dev"]);
+        f.create(TaskRole::Reviewer, &["dev"]);
+        let select = || store.select_software_delivery("project", ("dev", 1), ("test", 1), ("review", 1));
+        assert!(store.select_software_delivery("project", ("test", 1), ("dev", 1), ("review", 1)).is_err());
+        assert!(store.select_software_delivery("project", ("dev", 1), ("test", 1), ("test", 1)).is_err());
+        assert!(store.select_software_delivery("foreign", ("dev", 1), ("test", 1), ("review", 1)).is_err());
+        assert!(store.select_software_delivery("project", ("dev", 1), ("test", 1), ("missing", 1)).is_err());
+        let foreign = ProjectStore::open(&f.other_home).unwrap();
+        assert!(foreign.project_software_delivery(select().unwrap()).is_err());
+        let mut expired = select().unwrap();
+        expired.expire_for_test();
+        assert!(store.project_software_delivery(expired).is_err());
+        stdfs::set_permissions(&f.home, stdfs::Permissions::from_mode(0o755)).unwrap();
+        assert!(select().is_err());
+        stdfs::set_permissions(&f.home, stdfs::Permissions::from_mode(0o700)).unwrap();
+        // Exact bytes copied to a distinct board inode are not a current selection.
+        let selected = select().unwrap();
+        let path = f.home.join(BOARD);
+        let replacement = f.home.join("replacement.json");
+        stdfs::write(&replacement, stdfs::read(&path).unwrap()).unwrap();
+        stdfs::set_permissions(&replacement, stdfs::Permissions::from_mode(0o600)).unwrap();
+        stdfs::rename(replacement, path).unwrap();
+        assert!(store.project_software_delivery(selected).is_err());
+        // Ordinary cooperative board mutation invalidates the selection.
+        let selected = select().unwrap();
+        f.change("dev", 1, TaskChange::Cancel);
+        assert!(store.project_software_delivery(selected).is_err());
+        let cancelled = store.select_software_delivery("project", ("dev", 2), ("test", 1), ("review", 1)).unwrap();
+        let result = store.project_software_delivery(cancelled).unwrap();
+        assert_eq!(result.slots[0].state, WorkflowSlotState::Cancelled);
+        assert_eq!(result.slots[1].state, WorkflowSlotState::BlockedByCancelledDependency);
+        assert_eq!(result.slots[2].state, WorkflowSlotState::BlockedByCancelledDependency);
+        assert!(!result.acceptance_available);
+        // Changed physical worker identity fails closed, even before any read.
+        let selected = store.select_software_delivery("project", ("dev", 2), ("test", 1), ("review", 1)).unwrap();
+        stdfs::rename(&f.workers[2], f.workers[2].with_extension("old")).unwrap();
+        stdfs::create_dir(&f.workers[2]).unwrap();
+        assert!(store.project_software_delivery(selected).is_err());
+    }
+
+    #[test]
+    fn software_delivery_projection_refuses_recycled_completed_worker() {
+        let f = Fixture::new();
+        stdfs::set_permissions(&f.home, stdfs::Permissions::from_mode(0o700)).unwrap();
+        let store = f.store();
+        f.create(TaskRole::Developer, &[]);
+        f.change("dev", 1, TaskChange::ReviewPlan);
+        f.change("dev", 2, TaskChange::RecordDeveloperCandidate {
+            sha256: "a".repeat(64), commit: f.commit.clone(),
+        });
+        // Board's ordinary proposed-task reservation permits reuse of a
+        // completed worker; the selected workflow requires independence.
+        let mut plan = f.plan(TaskRole::Tester, &["dev"]);
+        plan.worker_directory = f.workers[0].clone();
+        store.apply_reviewed_task(store.review_task_proposal(plan).unwrap()).unwrap();
+        f.create(TaskRole::Reviewer, &["dev"]);
+        assert!(store.select_software_delivery("project", ("dev", 3), ("test", 1), ("review", 1)).is_err());
+    }
+
+    #[test]
+    fn software_delivery_projection_refuses_unselected_historical_participant_reuse() {
+        let f = Fixture::new();
+        stdfs::set_permissions(&f.home, stdfs::Permissions::from_mode(0o700)).unwrap();
+        let store = f.store();
+        f.create(TaskRole::Developer, &[]);
+        f.change("dev", 1, TaskChange::ReviewPlan);
+        f.change("dev", 2, TaskChange::RecordDeveloperCandidate {
+            sha256: "a".repeat(64), commit: f.commit.clone(),
+        });
+        let mut earlier = f.plan(TaskRole::Tester, &["dev"]);
+        earlier.id = "earlier-test".into();
+        store.apply_reviewed_task(store.review_task_proposal(earlier).unwrap()).unwrap();
+        f.change("earlier-test", 1, TaskChange::ReviewCandidate { developer_task_id: "dev".into() });
+        f.change("earlier-test", 2, TaskChange::RecordOwnerEvidence { sha256: "b".repeat(64) });
+        // The board permits a new proposal on a completed worker. The actual
+        // candidate review rejects that historical participant being reused.
+        f.create(TaskRole::Tester, &["dev"]);
+        f.create(TaskRole::Reviewer, &["dev"]);
+        assert!(store.review_task_change("project", "test", 1,
+            TaskChange::ReviewCandidate { developer_task_id: "dev".into() }).is_err());
+        let bytes = stdfs::read(f.home.join(BOARD)).unwrap();
+        let result = store.project_software_delivery(store.select_software_delivery(
+            "project", ("dev", 3), ("test", 1), ("review", 1)).unwrap()).unwrap();
+        assert_eq!(result.slots[1].state, WorkflowSlotState::IneligibleCandidate);
+        assert_eq!(result.slots[2].state, WorkflowSlotState::ReadyForCandidateReview);
+        assert!(!result.owner_recorded_exact_evidence && !result.acceptance_available);
+        assert_eq!(stdfs::read(f.home.join(BOARD)).unwrap(), bytes);
+    }
+
+    #[test]
+    fn software_delivery_projection_refuses_non_template_edges_and_stale_candidate() {
+        let f = Fixture::new();
+        stdfs::set_permissions(&f.home, stdfs::Permissions::from_mode(0o700)).unwrap();
+        let store = f.store();
+        f.create(TaskRole::Developer, &[]);
+        f.create(TaskRole::Tester, &[]);
+        f.create(TaskRole::Reviewer, &["dev"]);
+        assert!(store.select_software_delivery("project", ("dev", 1), ("test", 1), ("review", 1)).is_err());
+
+        let f = Fixture::new();
+        stdfs::set_permissions(&f.home, stdfs::Permissions::from_mode(0o700)).unwrap();
+        let store = f.store();
+        f.create(TaskRole::Developer, &[]);
+        f.create(TaskRole::Tester, &["dev"]);
+        f.create(TaskRole::Reviewer, &["dev"]);
+        f.change("dev", 1, TaskChange::ReviewPlan);
+        stdfs::write(f.workers[0].join("fixture.txt"), "candidate").unwrap();
+        git(&f.workers[0], &["add", "fixture.txt"]);
+        git(&f.workers[0], &["commit", "-qm", "different candidate"]);
+        let candidate = git(&f.workers[0], &["rev-parse", "HEAD"]);
+        assert_ne!(candidate, f.commit);
+        f.change("dev", 2, TaskChange::RecordDeveloperCandidate { sha256: "a".repeat(64), commit: candidate });
+        let result = store.project_software_delivery(store.select_software_delivery(
+            "project", ("dev", 3), ("test", 1), ("review", 1)).unwrap()).unwrap();
+        assert_eq!(result.slots[1].state, WorkflowSlotState::StaleCandidate);
+        assert_eq!(result.slots[2].state, WorkflowSlotState::StaleCandidate);
+        assert!(!result.owner_recorded_exact_evidence && !result.acceptance_available);
+    }
+
     #[test]
     fn task_board_owner_evidence_and_dependencies_never_run_workers() {
         let f = Fixture::new();

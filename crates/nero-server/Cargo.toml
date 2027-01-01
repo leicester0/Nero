@@ -15,6 +15,7 @@ name = "nero-server"
 path = "src/main.rs"
 
 [dependencies]
+nero-acp = { workspace = true }
 nero-core = { workspace = true }
 nero-transport = { workspace = true }
 nero-agent = { workspace = true }

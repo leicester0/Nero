@@ -1,0 +1,3 @@
+# Held native agent interfaces
+
+This development checkpoint adds a held native ACP v1 stdio protocol runner, a restricted local ChatOnly protocol and durable claim/receipt fixture, a deterministic workflow readiness projection for exact owner-scoped boards, and provider settings display and review changes. These interfaces are not a registered production worker, remote execution mechanism, or automatic workflow dispatcher. No live model account, worker isolation, or production deployment is certified by their synthetic test coverage. The existing approval and owner checks remain required. External agents, real model integrations, and production authority require separate verification before activation.

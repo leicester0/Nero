@@ -13,6 +13,8 @@
 
 pub mod events;
 pub mod handler;
+// Held ACP v1 real-backend protocol proof; no CLI activation.
+pub mod held_v1;
 pub mod permissions;
 pub mod protocol;
 pub mod server;

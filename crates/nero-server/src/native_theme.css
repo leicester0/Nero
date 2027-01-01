@@ -777,3 +777,45 @@ a.composer-model-pill:hover{background:var(--composer-model-hover);color:var(--c
  .settings-content-body{overflow:visible}
  .chat-shell>main.settings-page{min-height:0;place-items:start center}
 }
+
+/* V5 managed local provider cards: keyboard-accessible native disclosures,
+   retaining the existing reviewed forms without scripts or requests. */
+.settings-content-body .provider-overview{padding:14px}
+.settings-content-body .provider-add{padding:0;box-shadow:none}
+.provider-add>details>summary,.provider-actions>summary{
+ display:flex;align-items:center;gap:8px;cursor:pointer;list-style:none;
+ width:fit-content;max-width:100%;padding:7px 10px;border-radius:7px;
+ font-size:13px;font-weight:550;line-height:1.4;
+}
+.provider-add>details>summary{width:100%;padding:12px 14px}
+.provider-add summary::-webkit-details-marker,.provider-actions summary::-webkit-details-marker{display:none}
+.provider-add summary:hover,.provider-actions summary:hover{background:var(--selection)}
+.provider-add summary:focus-visible,.provider-actions summary:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
+.provider-plus{font-size:19px;line-height:1;font-weight:400;flex:none}
+.provider-add>details>form{padding:4px 14px 14px}
+.settings-content-body .provider-card{padding:14px;box-shadow:none}
+.provider-card-heading{display:flex;align-items:flex-start;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:16px}
+.provider-identity{display:flex;align-items:flex-start;gap:10px;min-width:0}
+.provider-symbol{display:grid;place-items:center;border:1px solid var(--line);border-radius:9px;width:36px;height:36px;flex:none;color:var(--muted)}
+.provider-symbol svg{width:20px;height:20px}
+.provider-identity>div{min-width:0}
+.settings-content-body .provider-identity h2{font-size:14px;line-height:1.3;margin:0 0 4px;overflow-wrap:anywhere}
+.settings-content-body .provider-identity p{font-size:12px;line-height:1.45;margin:2px 0;color:var(--muted)}
+.provider-configured,.provider-selected{display:inline-block;font-size:11px;color:var(--muted);border:1px solid var(--line);border-radius:6px;padding:3px 6px}
+.settings-content-body .provider-card h3{font-size:12px;color:var(--muted);font-weight:550}
+.provider-models{padding:0;margin:0 0 5px;list-style:none}
+.provider-model-row{display:flex;flex-wrap:wrap;align-items:flex-start;justify-content:space-between;gap:6px;border-top:1px solid var(--line);padding:9px 0;min-width:0}
+.provider-model-identity{display:flex;align-items:center;flex-wrap:wrap;gap:8px;min-width:0;flex:1}
+.provider-model-identity strong{font-size:13px;font-weight:500;overflow-wrap:anywhere;min-width:0}
+.provider-actions{max-width:100%;min-width:0}
+.provider-model-row .provider-actions[open]{flex:0 0 100%}
+.provider-action-body{padding:8px 0 4px;border-top:1px solid var(--line);margin-top:4px}
+.provider-action-body form+form{border-top:1px solid var(--line);padding-top:8px;margin-top:8px}
+.provider-add-model,.provider-provider-actions{margin-top:6px}
+.provider-provider-actions{border-top:1px solid var(--line);padding-top:6px}
+.provider-action-body input:not([type=hidden]),.provider-add input:not([type=hidden]){max-width:100%;min-width:0}
+@media(max-width:440px){
+ .provider-card-heading{gap:8px}
+ .provider-symbol{width:30px;height:30px}
+ .provider-card .provider-actions>summary{padding-inline:5px}
+}

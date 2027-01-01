@@ -38,6 +38,8 @@ use crate::native_workspace::{ChatComposer, ResponseMode};
 pub(crate) mod reviewed_turn;
 pub mod reviewed_agent;
 mod held_https;
+#[cfg(unix)]
+pub mod held_acp;
 
 #[derive(Clone, Copy)]
 pub struct ChatFailure {

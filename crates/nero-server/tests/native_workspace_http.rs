@@ -850,6 +850,8 @@ mod native_send {
         let port_b=reqwest::Url::parse(other.state.config.llm_providers["custom"].base_url.as_deref().unwrap()).unwrap().port().unwrap().to_string();
         let path=f.state.nero_home.join("config.yaml");let initial=std::fs::read(&path).unwrap();
         let(_,page)=body(&f.app,get("/native/settings/providers")).await;assert!(page.contains("Add provider")&&!page.contains("synthetic-not-a-secret"));
+        assert!(page.contains(r#"<section class="card model-setup-card provider-add"><details><summary>"#));
+        assert!(page.contains("No managed local providers")&&!page.contains(r#"name="provider_save_token""#));
         let id=provider_intent(&page);let form=[("provider_intent",id.as_str()),("provider_action","add_provider"),("provider_id","alpha"),("port",port_a.as_str()),("model","fixture-model")];
         assert_eq!(body(&f.app,post_model("/native/settings/providers/review",Some("http://wrong.local"),&form)).await.0,StatusCode::FORBIDDEN);
         assert_eq!(body(&other.app,post_model("/native/settings/providers/review",ORIGIN,&form)).await.0,StatusCode::CONFLICT);
@@ -868,7 +870,27 @@ mod native_send {
         provider_management_save(&mut f,&[("provider_action","add_provider"),("provider_id","beta"),("port",&port_b),("model","fixture-model")]).await;
         assert_eq!(f.state.config.model.as_deref(),Some("custom:local-fixture"));
         assert_eq!(f.model.count(),0);assert_eq!(other.model.count(),0);
+        let before_cards=std::fs::read(&path).unwrap();
+        let(status,cards)=body(&f.app,get("/native/settings/providers")).await;
+        assert_eq!(status,StatusCode::OK);
+        let markup=cards.split_once("</style></head>").unwrap().1;
+        assert_eq!(markup.matches(r#"class="card model-setup-card provider-card""#).count(),2);
+        assert_eq!(markup.matches(r#"class="provider-model-row""#).count(),3);
+        assert_eq!(markup.matches(r#"class="provider-actions provider-add-model""#).count(),2);
+        assert_eq!(markup.matches(r#"class="provider-actions provider-provider-actions""#).count(),2);
+        assert!(markup.contains("Actions for model alternate-fixture")&&markup.contains("Configured, not tested"));
+        assert!(!markup.contains("<script")&&!markup.contains("name=\"api_key\"")&&!markup.contains("target=\"_blank\""));
+        let _=provider_intent(&cards); // all real action forms retain one exact scope
+        assert_eq!(f.model.count(),0);assert_eq!(other.model.count(),0);
+        assert_eq!(std::fs::read(&path).unwrap(),before_cards);
         provider_management_select(&mut f,A,"fixture-model").await;
+        let(status,selected_cards)=body(&f.app,get("/native/settings/providers")).await;
+        assert_eq!(status,StatusCode::OK);
+        let selected_markup=selected_cards.split_once("</style></head>").unwrap().1;
+        let selected_card=selected_markup.split(r#"class="card model-setup-card provider-card""#).skip(1).map(|card|card.split_once("</section>").unwrap().0).find(|card|card.contains(A)).unwrap();
+        assert!(selected_card.contains(A)&&selected_card.contains(r#"class="provider-selected">Selected"#));
+        assert!(!selected_card.contains("Actions for model fixture-model")&&!selected_card.contains("Review remove provider")&&!selected_card.contains("Review edit provider"));
+        assert!(selected_card.contains("Actions for model alternate-fixture")&&selected_card.contains("Review add model"));
         let(_,blocked)=body(&f.app,get("/native/chat/native-one")).await;
         assert!(!blocked.contains("/native/chat/native-one/send")&&!blocked.contains("/agent/default-send"));
         // Exact explicit modern ChatOnly choice, then actual keyless native

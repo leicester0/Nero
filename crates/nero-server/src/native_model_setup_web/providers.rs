@@ -123,31 +123,34 @@ pub(super) async fn page(State(state): State<HttpServerState>) -> Response {
     };
     let id = uuid::Uuid::new_v4().to_string();
     let mut out = String::from(
-        r#"<section class="card model-setup-card"><h2>Providers &amp; models</h2><p>Manage named local Ollama and OpenAI-compatible endpoints and their exact model IDs. Configured, not tested. No model discovery, download or connection is performed. The local endpoint may relay requests elsewhere. HTTPS cloud/provider credentials and direct cloud Agent setup are not supported by this manager yet.</p><p>Add and edit do not automatically select a model. Every change needs separate review and a local Nero server restart. Existing manually configured providers are not modified by this manager.</p><a href="/native/settings/model?section=models">Current local model settings</a></section>"#,
+        r#"<section class="card model-setup-card provider-overview"><h2>Local providers</h2><p>Manage named local Ollama and OpenAI-compatible endpoints and their exact model IDs. Configured, not tested. No model discovery, download or connection is performed. The local endpoint may relay requests elsewhere. HTTPS cloud/provider credentials and direct cloud Agent setup are not supported by this manager yet.</p><p>Add and edit do not automatically select a model. Every change needs separate review and a local Nero server restart. Existing manually configured providers are not modified by this manager.</p><a href="/native/settings/model?section=models">Current local model settings</a></section>"#,
     );
     if restart_required(&state) {
         out.push_str("<p role=\"status\">Model sending remains disabled until server restart.</p>");
     }
     let _ = write!(
         out,
-        r#"<section class="card model-setup-card"><h2>Add provider</h2><form method="post" action="/native/settings/providers/review" class="model-setup-form"><input type="hidden" name="provider_intent" value="{}"><input type="hidden" name="provider_action" value="add_provider"><label>Provider alias (lowercase letters, numbers, hyphens)<input name="provider_id" placeholder="ollama" maxlength="32" required autocomplete="off"></label><label>Numeric loopback port<input name="port" inputmode="numeric" pattern="[0-9]{{1,5}}" maxlength="5" value="11434" required></label>{}<button type="submit">Review add provider</button></form></section>"#,
+        r#"<section class="card model-setup-card provider-add"><details><summary><span class="provider-plus" aria-hidden="true">+</span> Add provider</summary><form method="post" action="/native/settings/providers/review" class="model-setup-form"><input type="hidden" name="provider_intent" value="{}"><input type="hidden" name="provider_action" value="add_provider"><label>Provider alias (lowercase letters, numbers, hyphens)<input name="provider_id" placeholder="ollama" maxlength="32" required autocomplete="off"></label><label>Numeric loopback port<input name="port" inputmode="numeric" pattern="[0-9]{{1,5}}" maxlength="5" value="11434" required></label>{}<button type="submit">Review add provider</button></form></details></section>"#,
         escape(&id),
         model_input("model", "First exact model ID", "")
     );
+    if entries.is_empty() {
+        out.push_str(r#"<section class="card model-setup-card"><h2>No managed local providers</h2><p>Add a provider above, or open current local model settings. Manually configured providers are not listed here.</p></section>"#);
+    }
     for p in entries {
         let _ = write!(
             out,
-            r#"<section class="card model-setup-card"><h2>{}</h2><p>Local OpenAI-compatible · Configured, not tested</p><p>http://127.0.0.1:{}/v1</p><h3>Models</h3>"#,
+            r#"<section class="card model-setup-card provider-card"><header class="provider-card-heading"><div class="provider-identity"><span class="provider-symbol" aria-hidden="true"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="3" y="3.5" width="14" height="5" rx="1.5"/><rect x="3" y="11.5" width="14" height="5" rx="1.5"/><path d="M6 6h.1M6 14h.1M9 6h5M9 14h5"/></svg></span><div><h2>{}</h2><p>Local OpenAI-compatible</p><p>http://127.0.0.1:{}/v1</p></div></div><span class="provider-configured">Configured, not tested</span></header><h3>Models</h3><ul class="provider-models">"#,
             escape(&p.id),
             p.port
         );
         for model in &p.models {
             let _ = write!(
                 out,
-                "<p><strong>{}</strong>{}</p>",
+                r#"<li class="provider-model-row"><div class="provider-model-identity"><strong>{}</strong>{}</div>"#,
                 escape(model),
                 if p.selected.as_ref() == Some(model) {
-                    " · Selected"
+                    r#"<span class="provider-selected">Selected</span>"#
                 } else {
                     ""
                 }
@@ -157,6 +160,7 @@ pub(super) async fn page(State(state): State<HttpServerState>) -> Response {
                 escape(model)
             );
             if p.selected.as_ref() != Some(model) {
+                let _ = write!(out, r#"<details class="provider-actions"><summary aria-label="Actions for model {}"><span aria-hidden="true">⋯</span><span>Actions</span></summary><div class="provider-action-body">"#, escape(model));
                 form(
                     &mut out,
                     &id,
@@ -186,8 +190,11 @@ pub(super) async fn page(State(state): State<HttpServerState>) -> Response {
                     &rename,
                     "Review edit model ID",
                 );
+                out.push_str("</div></details>");
             }
+            out.push_str("</li>");
         }
+        out.push_str(r#"</ul><details class="provider-actions provider-add-model"><summary><span class="provider-plus" aria-hidden="true">+</span> Add model</summary><div class="provider-action-body">"#);
         form(
             &mut out,
             &id,
@@ -196,7 +203,9 @@ pub(super) async fn page(State(state): State<HttpServerState>) -> Response {
             &model_input("model", "Exact model ID", ""),
             "Review add model",
         );
+        out.push_str("</div></details>");
         if p.selected.is_none() {
+            let _ = write!(out, r#"<details class="provider-actions provider-provider-actions"><summary aria-label="Actions for provider {}"><span aria-hidden="true">⋯</span> Provider actions</summary><div class="provider-action-body">"#, escape(&p.id));
             let fields = format!(
                 r#"<label>New numeric loopback port<input name="port" inputmode="numeric" pattern="[0-9]{{1,5}}" maxlength="5" value="{}" required></label>"#,
                 p.port
@@ -217,6 +226,7 @@ pub(super) async fn page(State(state): State<HttpServerState>) -> Response {
                 "",
                 "Review remove provider",
             );
+            out.push_str("</div></details>");
         } else {
             out.push_str("<p>To change or remove the active provider or model, first review and select an alternative route.</p>");
         }
