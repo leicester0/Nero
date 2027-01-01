@@ -54,7 +54,7 @@ impl ProfileSkillView {
     pub(super) fn from_call(context:&ApprovedProfileContext, provider:&dyn LlmProvider,
         call:&ToolCall, broker:Arc<ApprovalBroker>, interrupt:InterruptController,
         claim_current:Arc<dyn Fn()->bool+Send+Sync>)->Option<Self>{
-        if !context.persisted_policy_still_current()||interrupt.is_interrupted()||!claim_current()
+        if context.mode()!=super::ProfileContextMode::CandidateSkillView||!context.persisted_policy_still_current()||interrupt.is_interrupted()||!claim_current()
             ||!provider.reviewed_local_destination().is_some_and(|(route,endpoint)|
                 route==context.0.route&&endpoint==format!("{}/chat/completions",context.0.destination))
             ||call.function.name!="skill_view"||call.id.is_empty()||call.id.len()>128

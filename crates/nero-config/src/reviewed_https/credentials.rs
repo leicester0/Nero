@@ -36,13 +36,19 @@ fn selected_config(
     let reference = format!("${{{}}}", route.credential_ref());
     // Held text-only exact selected route, no generic model overrides.
     // Global validate_config intentionally refuses this reserved namespace
-    // until actual modern remote mode/transport integration.
+    // until actual modern remote mode/transport integration. The historical
+    // bare-key isolated fixture scope MUST NOT authenticate any registered
+    // catalog provider. Future active admission must prove the exact current
+    // generation/origin/profile binding marker via credential_management.
+    // Neither bare key nor a catalog entry is authorization.
     if config.model.as_deref() != Some(selected.as_str())
         || config.native_reviewed_agent
         || config.native_conversation_default.is_some()
         || config.native_reviewed_timing.is_some()
         || config.native_reviewed_history.is_some()
         || config.native_reviewed_profile_context.is_some()
+        || config.native_https_provider_catalog.is_some()
+        || value.get("native_https_provider_catalog").is_some()
         || config.native_utc_pilot
         || config.native_utc_reply_pilot
         || [
@@ -132,7 +138,7 @@ fn exact_bearer(bytes: &[u8], name: &str) -> Result<String, HeldCredentialError>
     }
     selected.ok_or(HeldCredentialError::Refused)
 }
-fn valid_bearer_token(value: &str) -> bool {
+pub(super) fn valid_bearer_token(value: &str) -> bool {
     // Initial bearer token syntax only, not a general dotenv parser.
     let unpadded = value.trim_end_matches('=');
     !unpadded.is_empty()
@@ -404,6 +410,8 @@ mod tests {
             raw.replace(&format!("${{{}}}", route().credential_ref()), SECRET),
             format!("{raw}    command: arbitrary\n"),
             format!("{raw}native_reviewed_history: null\n"),
+            format!("{raw}native_https_provider_catalog: null\n"),
+            format!("{raw}native_https_provider_catalog: {{version: 1, providers: {{}}, retired_providers: [], retired_routes: [], retired_generations: []}}\n"),
             raw.replace("vendor/model", "vendor/other"),
         ] {
             crate::private_file::write_private_file(&path, bad.as_bytes()).unwrap();

@@ -246,3 +246,12 @@ pub use catalog::{
     remote_catalog, review_remote_change, save_remote_change_if, RemoteCatalogReview,
     RemoteCatalogSaved, RemoteCatalogSelection, RemoteChange, RemoteProviderView, RemoteSetupError,
 };
+
+#[cfg(unix)]
+mod credential_management;
+#[cfg(unix)]
+pub use credential_management::{
+    review_remote_credential, save_remote_credential_if, RemoteCredentialAction,
+    RemoteCredentialChange, RemoteCredentialError, RemoteCredentialProjection,
+    RemoteCredentialReview, RemoteCredentialSaved,
+};

@@ -453,6 +453,61 @@ mod unix {
             expires: Instant::now() + TTL,
         })
     }
+    /// Internal exact provider-level credential target, selected from the
+    /// same current opaque catalog. No key, marker, or generic ID lookup.
+    pub(crate) struct CredentialTarget {
+        pub(crate) home: PathBuf,
+        pub(crate) revision: ProfileConfigRevision,
+        pub(crate) route: HeldHttpsRoute,
+        pub(crate) generation: String,
+    }
+    impl CredentialTarget {
+        pub(crate) fn still_current(&self, home: &Path) -> bool {
+            home == self.home
+                && crate::private_file::read_reviewed_profile_config(home)
+                    .is_ok_and(|(_, r)| r == self.revision)
+        }
+    }
+    pub(crate) fn select_credential_target(
+        home: &Path,
+        selection: RemoteCatalogSelection,
+        id: &str,
+    ) -> Result<CredentialTarget, RemoteSetupError> {
+        if !selection.still_current(home) || !selection.entries.iter().any(|v| v.id == id) {
+            return Err(RemoteSetupError::Changed);
+        }
+        let (raw, revision) = crate::private_file::read_reviewed_profile_config(home)
+            .map_err(|_| RemoteSetupError::Changed)?;
+        if revision != selection.revision {
+            return Err(RemoteSetupError::Changed);
+        }
+        let (value, cfg) = document(raw.as_deref())?;
+        if views(&cfg, &value)? != selection.entries {
+            return Err(RemoteSetupError::Changed);
+        }
+        let catalog = cfg
+            .native_https_provider_catalog
+            .as_ref()
+            .ok_or(RemoteSetupError::Incompatible)?;
+        let record = catalog
+            .providers
+            .get(id)
+            .ok_or(RemoteSetupError::Incompatible)?;
+        let model = record
+            .models
+            .first()
+            .ok_or(RemoteSetupError::Incompatible)?;
+        let selected = route(id, &record.base, model).ok_or(RemoteSetupError::Incompatible)?;
+        if !selection.still_current(home) {
+            return Err(RemoteSetupError::Changed);
+        }
+        Ok(CredentialTarget {
+            home: home.into(),
+            revision,
+            route: selected,
+            generation: record.generation.clone(),
+        })
+    }
     pub struct RemoteCatalogReview {
         home: PathBuf,
         revision: ProfileConfigRevision,
@@ -570,7 +625,12 @@ mod unix {
     }
 }
 #[cfg(unix)]
-pub use unix::*;
+pub use unix::{
+    remote_catalog, review_remote_change, save_remote_change_if, RemoteCatalogReview,
+    RemoteCatalogSaved, RemoteCatalogSelection, RemoteChange, RemoteProviderView, RemoteSetupError,
+};
+#[cfg(unix)]
+pub(crate) use unix::{select_credential_target, CredentialTarget};
 
 #[cfg(all(test, unix))]
 mod tests {

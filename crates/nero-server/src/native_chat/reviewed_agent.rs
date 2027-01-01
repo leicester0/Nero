@@ -856,10 +856,12 @@ impl NativeReviewedAgentHost {
     #[cfg(unix)]
     fn held_profile_default_stamp(&self,review_history:bool)->Result<ProfileStamp,ChatFailure>{
         use nero_config::{local_model_setup::{conversation_mode_status,history_mode_status,ConversationMode},
-            profile_context_policy::{profile_context_policy_status,ProfileContextPolicyStatus}};
+            profile_context_policy::{profile_context_policy_mode,ProfileContextMode}};
         let stamp=self.checked_timing_stamp()?;
         if self.context.config.native_reviewed_profile_context.is_none()
-            ||profile_context_policy_status(&self.context.home)!=Some(ProfileContextPolicyStatus::EnabledCheckSources)
+            // Existing active normal profile path is v1 only. Held v2
+            // metadata cannot silently reinterpret the aggregate schema.
+            ||profile_context_policy_mode(&self.context.home)!=Some(ProfileContextMode::AggregateOnly)
             ||conversation_mode_status(&self.context.home)!=Some(ConversationMode::AgentDefault)
             ||self.context.config.native_conversation_default.as_ref().is_none_or(|p|p.choice!=nero_config::config::ConversationChoice::AgentDefault)
             ||self.context.config.native_reviewed_history.is_some()!=review_history
@@ -2856,6 +2858,23 @@ Review the supplied diff. Distinguish observed findings from unrun tests.";
         let page=wait(&app,"name=\"default_ticket\"").await;no_profile(&page);
         assert!(!page.contains("Reviewed profile context enabled"));assert_eq!(profile_context_policy_status(&f.home),Some(ProfileContextPolicyStatus::Absent));
         assert_eq!(f.calls(),4);
+    }
+    #[tokio::test(flavor="multi_thread",worker_threads=2)]
+    async fn held_native_profile_v2_never_mints_existing_default_ticket(){
+        use nero_agent::host_reviewed_agent::{ProfileContextPolicyReview,ProfilePolicySaveOutcome};
+        let f=Fixture::new().await;prepare_normal_profile_policy(&f);
+        let before=snapshot_http_session(&f.home,"owned").unwrap();
+        let host=f.open();
+        let v1=host.held_profile_default_composer("owned",&before).expect("v1 exact default");
+        assert_eq!(ProfileContextPolicyReview::prepare_enable_candidate_skill_view(f.home.clone()).unwrap().save(||true),ProfilePolicySaveOutcome::SavedCurrent);
+        assert!(!host.held_profile_default_composer_current("owned",&v1.ticket,&before));
+        assert!(host.submit_held_profile_default("owned",&v1.ticket,"No stale v1 send".into()).is_err());drop(host);
+        let host=f.open();assert!(host.held_profile_default_composer("owned",&before).is_none());
+        assert!(host.conversation_default_composer("owned",&before).is_none());
+        assert_eq!(f.calls(),0);drop(host);
+        assert_eq!(ProfileContextPolicyReview::prepare_enable_aggregate_only(f.home.clone()).unwrap().save(||true),ProfilePolicySaveOutcome::SavedCurrent);
+        let host=f.open();assert!(host.held_profile_default_composer("owned",&before).is_some());
+        assert_eq!(f.calls(),0);
     }
     #[tokio::test(flavor="multi_thread",worker_threads=2)]
     async fn held_native_profile_default_real_loopback_repeated_policy_history_and_exact_tool(){

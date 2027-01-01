@@ -232,32 +232,60 @@ mod unix {
     #[derive(PartialEq,Eq)]
     pub(crate) struct HttpsEnvIdentity{
         root:(u64,u64),
-        file:(u64,u64,u64,i64,i64,i64,i64),
+        file:Option<(u64,u64,u64,i64,i64,i64,i64)>,
     }
-    impl HttpsEnvIdentity { pub(crate) fn root_identity(&self)->(u64,u64){self.root} }
+    impl HttpsEnvIdentity {
+        pub(crate) fn root_identity(&self)->(u64,u64){self.root}
+        pub(crate) fn exists(&self)->bool{self.file.is_some()}
+    }
     fn env_stat(dir:&File)->io::Result<HttpsEnvIdentity>{
         let root=config_root(dir)?;
-        let file=open_owned(dir,std::ffi::OsStr::new(".env"))?.ok_or_else(unsafe_path)?;
+        let Some(file)=open_owned(dir,std::ffi::OsStr::new(".env"))?else{return Ok(HttpsEnvIdentity{root,file:None});};
         let meta=checked(&file)?;
         if meta.mode()&0o777!=0o600||meta.len()>HTTPS_ENV_MAX as u64{return Err(unsafe_path());}
-        Ok(HttpsEnvIdentity{root,file:(meta.dev(),meta.ino(),meta.len(),meta.mtime(),meta.mtime_nsec(),meta.ctime(),meta.ctime_nsec())})
+        Ok(HttpsEnvIdentity{root,file:Some((meta.dev(),meta.ino(),meta.len(),meta.mtime(),meta.mtime_nsec(),meta.ctime(),meta.ctime_nsec()))})
     }
-    pub(crate) fn held_https_env_identity(home:&Path)->io::Result<HttpsEnvIdentity>{
+    // Explicit absence records the owner-private root identity, not a
+    // durable absence generation. Cooperating credential writer never
+    // removes the entire .env file. A noncooperating same-UID process can
+    // create/remove .env between observations; no hostile ABA guarantee.
+    pub(crate) fn held_https_env_optional_identity(home:&Path)->io::Result<HttpsEnvIdentity>{
         let before=env_stat(&directory(home,false)?)?;
         let after=env_stat(&directory(home,false)?)?;
         if before!=after{return Err(unsafe_path());}
         Ok(before)
     }
+    pub(crate) fn held_https_env_identity(home:&Path)->io::Result<HttpsEnvIdentity>{
+        let identity=held_https_env_optional_identity(home)?;
+        if !identity.exists(){return Err(unsafe_path());}
+        Ok(identity)
+    }
     /// Only after exact explicit owner approval. Existing descriptor-relative
     /// reader pins raw bytes and physical revision; no creation or mutation.
-    pub(crate) fn read_held_https_env(home:&Path,expected:&HttpsEnvIdentity)->io::Result<(Vec<u8>,ProfileConfigRevision)>{
+    /// Explicit absence is distinct from any existing file or unsafe path.
+    pub(crate) fn read_held_https_env_optional(home:&Path,expected:&HttpsEnvIdentity)->io::Result<(Option<Vec<u8>>,ProfileConfigRevision)>{
         let dir=directory(home,false)?;
         if &env_stat(&dir)?!=expected{return Err(unsafe_path());}
         let (bytes,revision)=config_snapshot_limit(&dir,std::ffi::OsStr::new(".env"),HTTPS_ENV_MAX)?;
-        let file=revision.file.as_ref().ok_or_else(unsafe_path)?;
-        let observed=HttpsEnvIdentity{root:revision.root,file:(file.dev,file.ino,file.len,file.mtime,file.mtime_nsec,file.ctime,file.ctime_nsec)};
-        if &observed!=expected||held_https_env_identity(home)?!=observed{return Err(unsafe_path());}
+        let observed=HttpsEnvIdentity{root:revision.root,file:revision.file.as_ref().map(|file|(file.dev,file.ino,file.len,file.mtime,file.mtime_nsec,file.ctime,file.ctime_nsec))};
+        if &observed!=expected||held_https_env_optional_identity(home)?!=observed{return Err(unsafe_path());}
+        Ok((bytes,revision))
+    }
+    pub(crate) fn read_held_https_env(home:&Path,expected:&HttpsEnvIdentity)->io::Result<(Vec<u8>,ProfileConfigRevision)>{
+        if !expected.exists(){return Err(unsafe_path());}
+        let (bytes,revision)=read_held_https_env_optional(home,expected)?;
         Ok((bytes.ok_or_else(unsafe_path)?,revision))
+    }
+    /// Exact fixed .env guarded CAS, including an explicitly approved absent
+    /// file. Same cooperating owner private profile lock as config writer.
+    /// Never a generic writable path or arbitrary key-name API.
+    pub(crate) fn update_held_https_env_guarded<T>(
+        home:&Path,revision:&ProfileConfigRevision,
+        edit:impl FnOnce(Option<Vec<u8>>)->io::Result<(Option<Vec<u8>>,T)>,
+        before_publish:&dyn Fn()->bool,published:&dyn Fn(u64,u64),
+    )->io::Result<T>{
+        update_private_file_inner(&home.join(".env"),Some(revision),edit,
+            Some(MemoryWriteHooks{limit:HTTPS_ENV_MAX,before_publish,published}))
     }
     pub(crate) fn update_reviewed_profile_config<T>(
         home:&Path,revision:&ProfileConfigRevision,
@@ -510,7 +538,7 @@ mod unix {
     }
 }
 #[cfg(unix)]
-pub(crate) use unix::{HttpsEnvIdentity,held_https_env_identity,read_held_https_env};
+pub(crate) use unix::{HttpsEnvIdentity,held_https_env_identity,read_held_https_env,held_https_env_optional_identity,read_held_https_env_optional,update_held_https_env_guarded};
 #[cfg(unix)]
 pub(crate) use unix::{ProfileConfigRevision,read_reviewed_profile_config,update_reviewed_profile_config,update_reviewed_profile_config_guarded,read_reviewed_memory_target,update_reviewed_memory_target};
 #[cfg(unix)]

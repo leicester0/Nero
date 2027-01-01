@@ -382,7 +382,10 @@ impl ReviewedProjectAgent {
     #[cfg(unix)]
     pub async fn run_with_profile_context_for_commit(self,context:ApprovedProfileContext)
         ->Result<(AgentResult,ReviewedProfileContextCompletion),AgentError>{
-        if !context.matches(&self.scope,&self.model,self.provider.as_ref())||!context.matches_approval(&self.approval){return Err(refused());}
+        // V2 is held until the exact skill wire + broker path is adopted.
+        // Never silently run an approved candidate mode as aggregate-only.
+        if context.mode()!=nero_config::profile_context_policy::ProfileContextMode::AggregateOnly
+            ||!context.matches(&self.scope,&self.model,self.provider.as_ref())||!context.matches_approval(&self.approval){return Err(refused());}
         let question=context.question().to_owned();
         let selected=Arc::new(ApprovedContext::Profile(context));
         let result=self.run_inner(question,Some(selected.clone())).await?;

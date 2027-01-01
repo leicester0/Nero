@@ -4,7 +4,7 @@
 //! bodies, arbitrary prompt files, external memory, or active host route.
 use super::{history::visible_pairs,refused,selected_skill::selected_profile,Scope,MAX_QUESTION};
 use crate::session_scope::{snapshot_http_session,HttpSessionSnapshot};
-use nero_config::profile_prompt::ProfilePromptFiles;
+use nero_config::{profile_prompt::ProfilePromptFiles,profile_context_policy::ProfileContextMode};
 use nero_core::{AgentError,LlmProvider,Message};
 use nero_skills::ProfileSkillIndex;
 use std::{path::PathBuf,sync::Arc,time::{Duration,Instant}};
@@ -15,27 +15,35 @@ mod skill_view;
 struct Selected{
     scope:Scope,files:ProfilePromptFiles,index:ProfileSkillIndex,
     route:String,model:String,destination:String,question:String,approval:nero_config::ApprovalConfig,
-    prompt:String,history:Vec<Message>,expires:Instant,
+    prompt:String,history:Vec<Message>,expires:Instant,mode:ProfileContextMode,
 }
 impl Selected{
+    fn legacy_mode_allowed(&self)->bool{
+        self.mode!=ProfileContextMode::AggregateOnly
+            ||nero_config::profile_context_policy::profile_context_allows_aggregate_review(&self.scope.home,self.files.config_hash())
+    }
     fn sources_current(&self)->bool{
-        self.expires>Instant::now()
+        self.expires>Instant::now()&&self.legacy_mode_allowed()
             &&selected_profile(&self.scope.home).is_ok_and(|p|{
                 p.hash==self.files.config_hash()&&p.route==self.route&&p.model==self.model
                     &&p.destination==self.destination&&p.config.approval==self.approval&&self.files.still_current()
                     &&self.index.still_current(&self.scope.home,&p.config.skills)
             })
-            &&self.files.still_current()&&self.expires>Instant::now()
+            &&self.files.still_current()&&self.legacy_mode_allowed()&&self.expires>Instant::now()
     }
     fn current(&self)->bool{self.scope.current()&&self.sources_current()&&self.scope.current()}
     fn policy_current(&self)->bool{
-        self.sources_current()&&source_binding(&self.files,&self.index,&self.prompt).is_some_and(|proof|
-            nero_config::profile_context_policy::profile_context_policy_matches(&self.scope.home,self.files.config_hash(),proof))
+        self.sources_current()&&source_binding(&self.files,&self.index,&self.prompt,self.mode).is_some_and(|proof|
+            nero_config::profile_context_policy::profile_context_policy_matches_mode(&self.scope.home,self.files.config_hash(),proof,self.mode))
             &&self.sources_current()
     }
 }
-fn assemble(files:&ProfilePromptFiles,index:&ProfileSkillIndex)->Result<String,AgentError>{
+fn assemble(files:&ProfilePromptFiles,index:&ProfileSkillIndex,mode:ProfileContextMode)->Result<String,AgentError>{
     let mut prompt=String::from("Owner-reviewed profile context for this question. Advisory identity, preferences, and skills metadata only. The fixed trusted tool scope and independent owner Ask remain authoritative. Skill names are candidate local metadata only; body and eligibility are not verified. These are not read, loaded, installed or executable skills.\n");
+    if mode==ProfileContextMode::CandidateSkillView{
+        if index.ids().is_empty(){return Err(refused());}
+        prompt.push_str("Held reviewed skill-loading policy: a future supported normal Agent turn may request one exact listed candidate name. Only the selected portable literal body may be prepared locally, and only a separate exact owner approval may relay it to the reviewed destination. A skill body can be ineligible or unsafe; no automatic body load, tool permission, dependency install, command, other file, linked file, plugin, memory or skill mutation is granted. The model may echo separately approved material in its saved answer.\n");
+    }
     // Stable identity/personality first; volatile skill index, then memory
     // and user profile, matching the original component ordering. Render as
     // one exact owner-reviewed advisory user message, not extra system authority.
@@ -58,24 +66,27 @@ fn assemble(files:&ProfilePromptFiles,index:&ProfileSkillIndex)->Result<String,A
 // Exact rendered bytes bind built-in wording/ordering and every viewed
 // literal. Fixed source and stat-only namespace proofs also detect physical
 // replacement and optional absence even when displayed text is unchanged.
-fn source_binding(files:&ProfilePromptFiles,index:&ProfileSkillIndex,prompt:&str)->Option<[u8;32]>{
+fn source_binding(files:&ProfilePromptFiles,index:&ProfileSkillIndex,prompt:&str,mode:ProfileContextMode)->Option<[u8;32]>{
     use sha2::{Digest,Sha256};
-    let mut hash=Sha256::new();hash.update(b"nero-reviewed-profile-context-v1\0");
+    let mut hash=Sha256::new();hash.update(match mode{
+        ProfileContextMode::AggregateOnly=>b"nero-reviewed-profile-context-v1\0",
+        ProfileContextMode::CandidateSkillView=>b"nero-reviewed-profile-context-v2\0",
+    });
     hash.update(files.policy_source_digest()?);hash.update(index.policy_source_digest()?);
     hash.update((prompt.len() as u64).to_be_bytes());hash.update(prompt.as_bytes());
     Some(hash.finalize().into())
 }
 struct PolicyEvidence{
-    home:PathBuf,files:ProfilePromptFiles,index:ProfileSkillIndex,prompt:String,
+    home:PathBuf,files:ProfilePromptFiles,index:ProfileSkillIndex,prompt:String,mode:ProfileContextMode,
 }
 impl PolicyEvidence{
-    fn capture(home:PathBuf)->Result<Self,AgentError>{
+    fn capture(home:PathBuf,mode:ProfileContextMode)->Result<Self,AgentError>{
         let profile=selected_profile(&home)?;
         let files=ProfilePromptFiles::capture(&home).map_err(|_|refused())?;
         if profile.hash!=files.config_hash(){return Err(refused());}
         let index=ProfileSkillIndex::capture(&home,&profile.config.skills).map_err(|_|refused())?;
-        let prompt=assemble(&files,&index)?;
-        let result=Self{home,files,index,prompt};
+        let prompt=assemble(&files,&index,mode)?;
+        let result=Self{home,files,index,prompt,mode};
         if !result.current(){return Err(refused());}
         Ok(result)
     }
@@ -84,7 +95,7 @@ impl PolicyEvidence{
             p.hash==self.files.config_hash()&&self.index.still_current(&self.home,&p.config.skills))
             &&self.files.still_current()
     }
-    fn binding(&self)->Option<[u8;32]>{source_binding(&self.files,&self.index,&self.prompt)}
+    fn binding(&self)->Option<[u8;32]>{source_binding(&self.files,&self.index,&self.prompt,self.mode)}
 }
 #[derive(Clone,Copy,PartialEq,Eq,Debug)]
 pub enum ProfilePolicySaveOutcome{SavedCurrent,SavedNeedsReview,Refused,PublicationUncertain}
@@ -98,10 +109,24 @@ pub struct ProfileContextPolicyReview{
 }
 impl ProfileContextPolicyReview{
     pub fn prepare_enable(home:PathBuf)->Result<Self,AgentError>{
-        let evidence=PolicyEvidence::capture(home.clone())?;
+        Self::prepare_enable_mode(home,ProfileContextMode::AggregateOnly,true)
+    }
+    /// Held explicit different policy. No active schema or body read, and no
+    /// automatic migration of an existing v1 policy.
+    pub fn prepare_enable_candidate_skill_view(home:PathBuf)->Result<Self,AgentError>{
+        Self::prepare_enable_mode(home,ProfileContextMode::CandidateSkillView,false)
+    }
+    /// Explicit version-aware choice of aggregate-only (including v2
+    /// downgrade). Not used by existing legacy Settings review.
+    pub fn prepare_enable_aggregate_only(home:PathBuf)->Result<Self,AgentError>{
+        Self::prepare_enable_mode(home,ProfileContextMode::AggregateOnly,false)
+    }
+    fn prepare_enable_mode(home:PathBuf,mode:ProfileContextMode,legacy:bool)->Result<Self,AgentError>{
+        let evidence=PolicyEvidence::capture(home.clone(),mode)?;
         let binding=evidence.binding().ok_or_else(refused)?;
-        let storage=nero_config::profile_context_policy::ProfileContextStorageReview::enable(&home,evidence.files.config_hash(),binding)
-            .map_err(|_|refused())?;
+        use nero_config::profile_context_policy::ProfileContextStorageReview;
+        let storage=if legacy{ProfileContextStorageReview::enable(&home,evidence.files.config_hash(),binding)}
+            else{ProfileContextStorageReview::enable_mode(&home,evidence.files.config_hash(),binding,mode)}.map_err(|_|refused())?;
         let review=Self{home,storage,evidence:Some(evidence)};
         if !review.still_current(){return Err(refused());}
         Ok(review)
@@ -111,6 +136,7 @@ impl ProfileContextPolicyReview{
         let storage=nero_config::profile_context_policy::ProfileContextStorageReview::clear(&home).map_err(|_|refused())?;
         Ok(Self{home,storage,evidence:None})
     }
+    pub fn mode(&self)->Option<ProfileContextMode>{self.evidence.as_ref().map(|e|e.mode)}
     pub fn prompt(&self)->Option<&str>{self.evidence.as_ref().map(|e|e.prompt.as_str())}
     pub fn route(&self)->&str{self.storage.route()}
     pub fn destination(&self)->&str{self.storage.destination()}
@@ -123,9 +149,9 @@ impl ProfileContextPolicyReview{
         self.save_with_source_check(owner_current,|evidence|evidence.is_none_or(PolicyEvidence::current))
     }
     fn save_with_source_check(self,owner_current:impl Fn()->bool,source_current:impl Fn(Option<&PolicyEvidence>)->bool)->ProfilePolicySaveOutcome{
-        use nero_config::profile_context_policy::{PolicySaveOutcome,ProfileContextPolicyStatus,profile_context_policy_status,profile_context_policy_matches};
+        use nero_config::profile_context_policy::{PolicySaveOutcome,ProfileContextPolicyStatus,profile_context_policy_status,profile_context_policy_matches_mode};
         let Self{home,storage,evidence}=self;
-        let binding=evidence.as_ref().and_then(PolicyEvidence::binding);
+        let binding=evidence.as_ref().and_then(|e|Some((e.binding()?,e.mode)));
         if evidence.is_some()&&binding.is_none(){return ProfilePolicySaveOutcome::Refused;}
         // The outer displayed owner token may expire before the storage
         // review. Re-sample source evidence first, then check the owner
@@ -135,9 +161,9 @@ impl ProfileContextPolicyReview{
             PolicySaveOutcome::Refused=>ProfilePolicySaveOutcome::Refused,
             PolicySaveOutcome::PublicationUncertain=>ProfilePolicySaveOutcome::PublicationUncertain,
             PolicySaveOutcome::Saved=>{
-                let current=if let Some(expected)=binding{
-                    PolicyEvidence::capture(home.clone()).is_ok_and(|e|e.binding()==Some(expected)
-                        &&profile_context_policy_matches(&home,e.files.config_hash(),expected)&&e.current())
+                let current=if let Some((expected,mode))=binding{
+                    PolicyEvidence::capture(home.clone(),mode).is_ok_and(|e|e.binding()==Some(expected)
+                        &&profile_context_policy_matches_mode(&home,e.files.config_hash(),expected,mode)&&e.current())
                 }else{profile_context_policy_status(&home)==Some(ProfileContextPolicyStatus::Absent)};
                 if current{ProfilePolicySaveOutcome::SavedCurrent}else{ProfilePolicySaveOutcome::SavedNeedsReview}
             }
@@ -152,25 +178,38 @@ impl ProfileContextPolicyReview{
 pub struct ProfileContextReview(Selected);
 impl ProfileContextReview{
     pub fn prepare(home:PathBuf,session:String,question:String,include_history:bool)->Result<Self,AgentError>{
+        // Existing active/default and ad-hoc host stays v1-only. A manually
+        // present v2 cannot be interpreted as weaker aggregate-only policy.
+        Self::prepare_mode(home,session,question,include_history,ProfileContextMode::AggregateOnly)
+    }
+    /// Held exact-mode source preparation. Later native adoption must
+    /// explicitly select this method, never infer authority from schema.
+    pub fn prepare_candidate_skill_view(home:PathBuf,session:String,question:String,include_history:bool)->Result<Self,AgentError>{
+        Self::prepare_mode(home,session,question,include_history,ProfileContextMode::CandidateSkillView)
+    }
+    fn prepare_mode(home:PathBuf,session:String,question:String,include_history:bool,mode:ProfileContextMode)->Result<Self,AgentError>{
         if question.trim().is_empty()||question.len()>MAX_QUESTION||question.contains('\0'){return Err(refused());}
         let scope=Scope::new(home,session)?;
         let profile=selected_profile(&scope.home)?;
+        if mode==ProfileContextMode::AggregateOnly
+            &&!nero_config::profile_context_policy::profile_context_allows_aggregate_review(&scope.home,profile.hash){return Err(refused());}
         let files=ProfilePromptFiles::capture(&scope.home).map_err(|_|refused())?;
         if files.config_hash()!=profile.hash{return Err(refused());}
         let index=ProfileSkillIndex::capture(&scope.home,&profile.config.skills).map_err(|_|refused())?;
         let snapshot=snapshot_http_session(&scope.home,&scope.session)?;
         if snapshot.identity!=scope.identity||snapshot.revision!=scope.revision{return Err(refused());}
         let history=if include_history{visible_pairs(&snapshot)?}else{Vec::new()};
-        let prompt=assemble(&files,&index)?;
+        let prompt=assemble(&files,&index,mode)?;
         // Aggregate cap across approved context and prior visible pairs.
         if prompt.len()+history.iter().filter_map(|m|m.content.as_ref()).map(String::len).sum::<usize>()+question.len()>64*1024{
             return Err(refused());
         }
         let selected=Selected{scope,files,index,route:profile.route,model:profile.model,destination:profile.destination,
-            question,prompt,history,approval:profile.config.approval,expires:Instant::now()+Duration::from_secs(120)};
+            question,prompt,history,approval:profile.config.approval,expires:Instant::now()+Duration::from_secs(120),mode};
         if !selected.current(){return Err(refused());}
         Ok(Self(selected))
     }
+    pub fn mode(&self)->ProfileContextMode{self.0.mode}
     pub fn question(&self)->&str{&self.0.question}
     pub fn session(&self)->&str{&self.0.scope.session}
     pub fn route(&self)->&str{&self.0.route}
@@ -185,7 +224,7 @@ impl ProfileContextReview{
     /// against the captured current sources; active default send is later.
     pub fn matches_persisted_policy(&self)->bool{self.0.current()&&self.0.policy_current()&&self.0.current()}
     pub fn approve(self)->Result<ApprovedProfileContext,AgentError>{
-        if !self.0.current(){return Err(refused());}
+        if self.0.mode!=ProfileContextMode::AggregateOnly||!self.0.current(){return Err(refused());}
         Ok(ApprovedProfileContext(Arc::new(self.0),false))
     }
     /// Trusted native host only after explicit Send and any separate exact
@@ -208,6 +247,7 @@ impl ProfilePolicyCurrentProof{
 impl ApprovedProfileContext{
     /// Held trusted native host admission recheck. No dispatch capability
     /// beyond this consuming grant and independent exact tool approvals.
+    pub fn mode(&self)->ProfileContextMode{self.0.mode}
     pub fn persisted_policy_still_current(&self)->bool{self.1&&self.current()}
     pub fn retained_policy_proof(&self)->Option<ProfilePolicyCurrentProof>{
         self.persisted_policy_still_current().then(||ProfilePolicyCurrentProof(self.0.clone()))
@@ -320,13 +360,13 @@ mod tests{
         for mode in ["approve","deny","cancel","same-byte","after-decision","foreign-snapshot","claim-stale","wrong-call","wrong-route","wrong-name","duplicate","unsafe"]{
             let f=Fixture::new();enable_default(&f.home);
             let skill=f.home.join("skills/selected-guide/SKILL.md");
-            let body=if mode=="unsafe"{"postgres://fixture:syntheticSecret@localhost/example"}else{BODY};
+            let body=if mode=="unsafe"{"# Fixture review\npostgres://fixture:syntheticSecret@example.invalid/example"}else{BODY};
             let doc=format!("---\nname: selected-guide\nversion: v1\n---\n{body}");
             private(&skill,&doc);
-            let review=ProfileContextPolicyReview::prepare_enable(f.home.clone()).unwrap();
+            let review=ProfileContextPolicyReview::prepare_enable_candidate_skill_view(f.home.clone()).unwrap();
             assert!(review.prompt().unwrap().contains("selected-guide"));assert!(!review.prompt().unwrap().contains(body));
             assert_eq!(review.save(||true),ProfilePolicySaveOutcome::SavedCurrent);
-            let review=f.review("Review synthetic diff",false);
+            let review=ProfileContextReview::prepare_candidate_skill_view(f.home.clone(),"owned".into(),"Review synthetic diff".into(),false).unwrap();
             let p=provider(&review,false,None);
             let context=review.approve_for_persisted_policy().unwrap();
             let mut call=ToolCall{id:"fixture-skill-1".into(),function:FunctionCall{name:"skill_view".into(),arguments:"{\"name\":\"selected-guide\"}".into()}};
@@ -401,6 +441,108 @@ mod tests{
             });
             assert!(view.authorize(&request).is_none());assert_eq!(p.calls.load(Ordering::SeqCst),0);
         }
+    }
+    #[tokio::test]
+    async fn held_profile_policy_v2_explicit_mode_exact_v1_compatibility_and_no_default_dispatch(){
+        use nero_config::profile_context_policy::{profile_context_policy_mode,profile_context_policy_status,
+            profile_context_policy_matches,profile_context_policy_matches_mode,ProfileContextPolicyStatus};
+        use sha2::{Digest,Sha256};
+        let f=Fixture::new();enable_default(&f.home);enable_default(&f.other);
+        std::fs::remove_file(f.other.join("skills/foreign-guide/SKILL.md")).unwrap();
+        // Leave the private writer's stable .credential-write.lock inode.
+        // A directory with no SKILL.md has no candidate even when the
+        // cooperating lock remains; prove the actual roster is empty.
+        assert!(ProfileSkillIndex::capture(&f.other,&selected_profile(&f.other).unwrap().config.skills).unwrap().ids().is_empty());
+        assert!(ProfileContextPolicyReview::prepare_enable_candidate_skill_view(f.other.clone()).is_err());
+        assert!(ProfileContextPolicyReview::prepare_enable(f.other.clone()).is_ok());
+        let file=f.home.join("config.yaml");let initial=std::fs::read(&file).unwrap();
+        let old=ProfileContextPolicyReview::prepare_enable(f.home.clone()).unwrap();
+        assert_eq!(old.mode(),Some(ProfileContextMode::AggregateOnly));
+        let files=ProfilePromptFiles::capture(&f.home).unwrap();
+        // Exact previous v1 assembly, including wording/ordering and digest
+        // domain. Use actual fixed source strings, no policy deserialization
+        // or new mode helper to construct this compatibility oracle.
+        let expected=format!("Owner-reviewed profile context for this question. Advisory identity, preferences, and skills metadata only. The fixed trusted tool scope and independent owner Ask remain authoritative. Skill names are candidate local metadata only; body and eligibility are not verified. These are not read, loaded, installed or executable skills.\n\nProfile identity:\nSELECTED identity fixture\n\nConfigured personality:\nSELECTED personality fixture\n\nCandidate local skill names (metadata only; body and eligibility not verified):\n- selected-guide\n\n\nPersistent memory:\n{}\n\nUser profile notes:\n{}",files.memory().unwrap(),files.user().unwrap());
+        assert_eq!(old.prompt(),Some(expected.as_str()));
+        let index=ProfileSkillIndex::capture(&f.home,&selected_profile(&f.home).unwrap().config.skills).unwrap();
+        let mut hash=Sha256::new();hash.update(b"nero-reviewed-profile-context-v1\0");
+        hash.update(files.policy_source_digest().unwrap());hash.update(index.policy_source_digest().unwrap());
+        hash.update((expected.len() as u64).to_be_bytes());hash.update(expected.as_bytes());
+        let v1_digest:[u8;32]=hash.finalize().into();
+        assert_eq!(old.evidence.as_ref().unwrap().binding(),Some(v1_digest));
+        assert_eq!(std::fs::read(&file).unwrap(),initial);
+        assert_eq!(old.save(||true),ProfilePolicySaveOutcome::SavedCurrent);
+        let v1_raw=std::fs::read(&file).unwrap();
+        let v1_hash:[u8;32]=Sha256::digest(&v1_raw).into();
+        assert_eq!(profile_context_policy_mode(&f.home),Some(ProfileContextMode::AggregateOnly));
+        assert!(profile_context_policy_matches(&f.home,v1_hash,v1_digest));
+        assert!(!profile_context_policy_matches_mode(&f.home,v1_hash,v1_digest,ProfileContextMode::CandidateSkillView));
+        assert!(f.review("V1 question",false).matches_persisted_policy());
+        // Existing actual v1 prompt and policy remain unchanged by merely
+        // preparing/dropping the explicitly different future skill choice.
+        let v2=ProfileContextPolicyReview::prepare_enable_candidate_skill_view(f.home.clone()).unwrap();
+        assert_eq!(v2.mode(),Some(ProfileContextMode::CandidateSkillView));
+        assert!(v2.prompt().unwrap().contains("separate exact owner approval"));
+        assert!(!v2.prompt().unwrap().contains("SYNTHETIC BODY NEVER RELAYED"));
+        let v2_digest=v2.evidence.as_ref().unwrap().binding().unwrap();assert_ne!(v1_digest,v2_digest);
+        drop(v2);assert_eq!(std::fs::read(&file).unwrap(),v1_raw);
+        // Genuine v2 state requires separate explicit save, not old v1
+        // mode or a prospective prompt captured before publication.
+        let stale=ProfileContextPolicyReview::prepare_enable(f.home.clone()).unwrap();
+        let old_ad_hoc_review=f.review("Old explicit aggregate-only review",false);
+        let preapproved_review=f.review("Old explicit aggregate-only approved",false);
+        let legacy_provider=provider(&preapproved_review,false,None);
+        let preapproved=preapproved_review.approve().unwrap();
+        let v2=ProfileContextPolicyReview::prepare_enable_candidate_skill_view(f.home.clone()).unwrap();
+        assert_eq!(v2.save(||true),ProfilePolicySaveOutcome::SavedCurrent);
+        assert_eq!(stale.save(||true),ProfilePolicySaveOutcome::Refused);
+        let v2_raw=std::fs::read(&file).unwrap();let v2_hash:[u8;32]=Sha256::digest(&v2_raw).into();
+        assert_eq!(profile_context_policy_mode(&f.home),Some(ProfileContextMode::CandidateSkillView));
+        assert!(profile_context_policy_matches_mode(&f.home,v2_hash,v2_digest,ProfileContextMode::CandidateSkillView));
+        assert!(!profile_context_policy_matches(&f.home,v2_hash,v2_digest));
+        assert!(ProfileContextPolicyReview::prepare_enable(f.home.clone()).is_err()); // old Settings
+        assert!(ProfileContextReview::prepare(f.home.clone(),"owned".into(),"Wrong v1 mode".into(),false).is_err());
+        assert!(old_ad_hoc_review.approve().is_err());
+        // A previously valid explicit v1 lower grant cannot replay under v2
+        // via the actual aggregate adapter, even with the old same-route
+        // provider object and trusted host approval callback.
+        assert!(agent(f.home.clone(),legacy_provider.clone(),Arc::new(|_|panic!("no stale lower tool")),InterruptController::new())
+            .run_with_profile_context_for_commit(preapproved).await.is_err());
+        assert_eq!(legacy_provider.calls.load(Ordering::SeqCst),0);
+        let v2_review=||ProfileContextReview::prepare_candidate_skill_view(f.home.clone(),"owned".into(),"Explicit held skill mode".into(),false).unwrap();
+        assert!(v2_review().approve().is_err()); // no standalone or absent policy grant
+        let review=v2_review();assert!(review.matches_persisted_policy());
+        let p=provider(&review,false,None);
+        let context=review.approve_for_persisted_policy().unwrap();
+        assert_eq!(context.mode(),ProfileContextMode::CandidateSkillView);
+        // Existing aggregate-only real adapter refuses v2 before any actual
+        // provider call, even if a trusted caller obtains held v2 grant.
+        assert!(agent(f.home.clone(),p.clone(),Arc::new(|_|panic!("not active")),InterruptController::new())
+            .run_with_profile_context_for_commit(context).await.is_err());
+        assert_eq!(p.calls.load(Ordering::SeqCst),0);
+        // Unknown version/malformed policy remains present review-required,
+        // never legacy or v1 fallback. Source mode mismatch is rejected.
+        let mut invalid:serde_yaml::Value=serde_yaml::from_slice(&v2_raw).unwrap();
+        invalid["native_reviewed_profile_context"]["version"]=serde_yaml::to_value(999u16).unwrap();
+        private(&file,&serde_yaml::to_string(&invalid).unwrap());
+        assert_eq!(profile_context_policy_status(&f.home),Some(ProfileContextPolicyStatus::ReviewRequired));
+        assert_eq!(profile_context_policy_mode(&f.home),None);assert!(!v2_review().matches_persisted_policy());
+        assert!(ProfileContextReview::prepare(f.home.clone(),"owned".into(),"Unknown policy".into(),false).is_err());
+        invalid["native_reviewed_profile_context"]=serde_yaml::Value::Null;
+        private(&file,&serde_yaml::to_string(&invalid).unwrap());
+        assert_eq!(profile_context_policy_status(&f.home),Some(ProfileContextPolicyStatus::ReviewRequired));
+        assert!(ProfileContextReview::prepare(f.home.clone(),"owned".into(),"Malformed policy".into(),false).is_err());
+        private(&file,std::str::from_utf8(&v2_raw).unwrap());
+        assert!(v2_review().matches_persisted_policy());
+        let skill=f.home.join("skills/selected-guide/SKILL.md");
+        private(&skill,"SYNTHETIC BODY NEVER RELAYED"); // same literal, new inode
+        assert!(!v2_review().matches_persisted_policy());
+        let explicit=ProfileContextPolicyReview::prepare_enable_aggregate_only(f.home.clone()).unwrap();
+        assert_eq!(explicit.mode(),Some(ProfileContextMode::AggregateOnly));
+        assert_eq!(explicit.save(||true),ProfilePolicySaveOutcome::SavedCurrent);
+        assert_eq!(profile_context_policy_mode(&f.home),Some(ProfileContextMode::AggregateOnly));
+        assert!(f.review("Restored aggregate-only",false).matches_persisted_policy());
+        assert!(!v2_review().matches_persisted_policy());
     }
     #[test]
     fn held_profile_policy_own_config_write_and_sqlite_commit_keep_exact_source_binding(){
