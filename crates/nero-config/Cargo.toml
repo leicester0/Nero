@@ -8,6 +8,8 @@ description = "Configuration management for Nero Agent"
 
 [dependencies]
 nero-core = { workspace = true }
+# Exact sensitive authorization HeaderValue; already locked via reqwest.
+http = "=1.4.0"
 serde = { workspace = true }
 serde_json = { workspace = true }
 serde_yaml = { workspace = true }

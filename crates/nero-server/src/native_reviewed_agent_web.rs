@@ -81,11 +81,11 @@ pub(crate) fn default_context_entry_current(state:&HttpServerState,session:&str,
 }
 pub(crate) fn default_composer(state:&HttpServerState,session:&str,snapshot:&nero_agent::session_scope::HttpSessionSnapshot)->Option<crate::native_chat::reviewed_agent::DefaultAgentComposer>{
     if conversation_mode(state)!=ConversationMode::AgentDefault||!crate::native_mode_admission::agent_start_allowed(state)||!no_pending_memory_receipt(state){return None;}
-    state.native_reviewed_agent.lock().ok()?.as_mut()?.conversation_default_composer(session,snapshot)
+    state.native_reviewed_agent.lock().ok()?.as_mut()?.web_default_composer(session,snapshot)
 }
 pub(crate) fn default_composer_current(state:&HttpServerState,session:&str,id:&str,snapshot:&nero_agent::session_scope::HttpSessionSnapshot)->bool{
     conversation_mode(state)==ConversationMode::AgentDefault&&crate::native_mode_admission::agent_start_allowed(state)&&no_pending_memory_receipt(state)
-        &&state.native_reviewed_agent.lock().is_ok_and(|slot|slot.as_ref().is_some_and(|a|a.conversation_default_composer_current(session,id,snapshot)))
+        &&state.native_reviewed_agent.lock().is_ok_and(|slot|slot.as_ref().is_some_and(|a|a.web_default_composer_current(session,id,snapshot)))
 }
 pub(crate) fn available(state:&HttpServerState)->bool{
     !crate::native_model_setup_web::restart_required(state)&&state.native_reviewed_agent.lock().is_ok_and(|slot|
@@ -120,6 +120,11 @@ pub(crate) fn project_context_review_matches(state:&HttpServerState,session:&str
 pub(crate) fn memory_context_review_matches(state:&HttpServerState,session:&str,id:&str,snapshot:&nero_agent::session_scope::HttpSessionSnapshot)->bool{
     !crate::native_model_setup_web::restart_required(state)&&state.native_reviewed_agent.lock().is_ok_and(|mut slot|
         slot.as_mut().is_some_and(|agent|agent.memory_context_review_current(session,id,Some(snapshot))))
+}
+#[cfg(unix)]
+pub(crate) fn profile_history_review_matches(state:&HttpServerState,session:&str,id:&str,snapshot:&nero_agent::session_scope::HttpSessionSnapshot)->bool{
+    conversation_mode(state)==ConversationMode::AgentDefault&&state.native_reviewed_agent.lock().is_ok_and(|mut slot|
+        slot.as_mut().is_some_and(|agent|agent.profile_history_review_current(session,id,Some(snapshot))))
 }
 pub(crate) fn history_review_matches(state:&HttpServerState,session:&str,id:&str,snapshot:&nero_agent::session_scope::HttpSessionSnapshot)->bool{
     !crate::native_model_setup_web::restart_required(state)&&state.native_reviewed_agent.lock().is_ok_and(|mut slot|
@@ -277,9 +282,12 @@ async fn default_send(State(state):State<HttpServerState>,Path(session):Path<Str
     let Ok(snapshot)=nero_agent::session_scope::snapshot_http_session(&state.nero_home,&session)else{return conflict();};
     native_web::clear_panels(&state);
     let Ok(mut slot)=state.native_reviewed_agent.lock()else{return conflict();};
-    if slot.as_mut().is_some_and(|agent|agent.conversation_default_composer_current(&session,&form.default_ticket,&snapshot)&&agent.submit_default_conversation(&session,&form.default_ticket,form.text)){
+    if slot.as_mut().is_some_and(|agent|agent.web_default_composer_current(&session,&form.default_ticket,&snapshot)&&agent.submit_web_default(&session,&form.default_ticket,form.text)){
         drop(slot);crate::native_model_setup_web::retire_sent_draft(&state,&session,&snapshot);
         Redirect::to(&href).into_response()
+    }else if nero_config::profile_context_policy::profile_context_policy_status(&state.nero_home)
+        .is_some_and(|p|p!=nero_config::profile_context_policy::ProfileContextPolicyStatus::Absent){
+        (StatusCode::CONFLICT,"Reviewed profile context or selected conversation changed. Review Agent context in Settings and return to the conversation. No model request was started by this submission.").into_response()
     }else{conflict()}
 }
 #[derive(Deserialize)]
@@ -467,14 +475,25 @@ struct HistoryDecisionForm{agent_id:String,decision:String,tabs:Option<String>,a
 async fn history_decision(State(state):State<HttpServerState>,Path(session):Path<String>,Form(form):Form<HistoryDecisionForm>)->Response{
     if !available(&state){return absent();}
     if !uuid_ok(&form.agent_id){return conflict();}
-    let decision=match form.decision.as_str(){"approve_history"=>ReviewDecision::Approve,"deny_history"=>ReviewDecision::Deny,_=>return conflict()};
+    let (decision,profile)=match form.decision.as_str(){
+        "approve_history"=>(ReviewDecision::Approve,false),"deny_history"=>(ReviewDecision::Deny,false),
+        #[cfg(unix)] "approve_profile_history"=>(ReviewDecision::Approve,true),
+        #[cfg(unix)] "deny_profile_history"=>(ReviewDecision::Deny,true),
+        _=>return conflict(),
+    };
+    if profile&&conversation_mode(&state)!=ConversationMode::AgentDefault{return conflict();}
+
     let Ok(href)=native_web::reviewed_agent_href(&state,&session,form.tabs,form.active)else{return conflict();};
     let _admission=match crate::native_mode_admission::lock(&state){Ok(guard)=>guard,Err(response)=>return response};
     if decision==ReviewDecision::Approve&&(!crate::native_mode_admission::agent_start_allowed(&state)||state.native_approvals.review(&state.nero_home,&session).is_some()||!no_pending_memory_receipt(&state)){
         return crate::native_mode_admission::conflict();
     }
     let Ok(mut slot)=state.native_reviewed_agent.lock()else{return conflict();};
-    if slot.as_mut().is_some_and(|agent|agent.decide_history(&session,&form.agent_id,decision)){
+    if slot.as_mut().is_some_and(|agent|{
+        #[cfg(unix)]
+        if profile{return agent.decide_profile_history(&session,&form.agent_id,decision);}
+        agent.decide_history(&session,&form.agent_id,decision)
+    }){
         Redirect::to(&href).into_response()
     }else{conflict()}
 }

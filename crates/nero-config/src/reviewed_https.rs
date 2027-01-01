@@ -86,6 +86,7 @@ fn sensitive_label(label: &str) -> bool {
 
 /// Unserializable, opaque canonical metadata only. An instance is NOT an
 /// approval, connection result or credential. No arbitrary reference names.
+#[derive(Clone, PartialEq, Eq)]
 pub struct HeldHttpsRoute {
     provider: String,
     model: String,

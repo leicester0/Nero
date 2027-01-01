@@ -19,9 +19,10 @@ const BODY: &[u8] = br#"{"model":"vendor/model","messages":[{"role":"user","cont
 const REPLY: &[u8] =
     br#"{"model":"vendor/model","choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"fixture"}}]}"#;
 #[derive(Clone, Copy)]
-enum Mode {
+pub(super) enum Mode {
     Ok,
     TextPayload(&'static [u8]),
+    GatedReply,
     Redirect,
     DropBeforeHeaders,
     PausedHeaders,
@@ -38,6 +39,7 @@ struct Counters {
     arrival: Notify,
     paused: Notify,
     closed: Notify,
+    release: Notify,
 }
 
 struct DenyDns(Arc<Counters>);
@@ -48,7 +50,7 @@ impl reqwest::dns::Resolve for DenyDns {
     }
 }
 
-struct Fixture {
+pub(super) struct Fixture {
     addr: SocketAddr,
     count: Arc<Counters>,
     task: JoinHandle<()>,
@@ -60,6 +62,16 @@ impl Drop for Fixture {
 }
 impl Fixture {
     async fn start(mode: Mode, wrong_san: bool) -> Self {
+        Self::start_inner(mode, wrong_san, None).await
+    }
+    pub(super) async fn authenticated(mode: Mode, body: serde_json::Value) -> Self {
+        Self::start_inner(mode, false, Some(body)).await
+    }
+    async fn start_inner(
+        mode: Mode,
+        wrong_san: bool,
+        expected_authenticated_body: Option<serde_json::Value>,
+    ) -> Self {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = rustls::ServerConfig::builder_with_provider(Arc::new(
@@ -106,7 +118,7 @@ impl Fixture {
                     let exact_line = lines.next() == Some("POST /v1/chat/completions HTTP/1.1");
                     let mut length = None;
                     let mut host = false;
-                    let mut auth = false;
+                    let mut auth = None;
                     for line in lines {
                         let Some((name, value)) = line.split_once(':') else {
                             continue;
@@ -121,7 +133,10 @@ impl Fixture {
                             host = value.trim() == HOST;
                         }
                         if name.eq_ignore_ascii_case("authorization") {
-                            auth = true;
+                            if auth.is_some() {
+                                return None;
+                            }
+                            auth = Some(value.trim() == "Bearer SYNTHETIC_ONLY_fixture_token");
                         }
                     }
                     let length = length?;
@@ -130,7 +145,15 @@ impl Fixture {
                     }
                     let mut body = vec![0; length];
                     stream.read_exact(&mut body).await.ok()?;
-                    Some(exact_line && sni && host && !auth && body == BODY)
+                    let valid = match &expected_authenticated_body {
+                        Some(expected) => {
+                            auth == Some(true)
+                                && serde_json::from_slice::<serde_json::Value>(&body)
+                                    .is_ok_and(|value| &value == expected)
+                        }
+                        None => auth.is_none() && body == BODY,
+                    };
+                    Some(exact_line && sni && host && valid)
                 })
                 .await;
                 let Ok(Some(exact)) = request else {
@@ -164,7 +187,19 @@ impl Fixture {
                         let _=stream.write_all(b"HTTP/1.1 307 Temporary Redirect\r\nLocation: /forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
                         let _ = stream.shutdown().await;
                     }
-                    Mode::Ok | Mode::TextPayload(_) => {
+                    Mode::Ok | Mode::TextPayload(_) | Mode::GatedReply => {
+                        if matches!(mode, Mode::GatedReply) {
+                            shared.paused.notify_one();
+                            if tokio::time::timeout(
+                                Duration::from_secs(3),
+                                shared.release.notified(),
+                            )
+                            .await
+                            .is_err()
+                            {
+                                continue;
+                            }
+                        }
                         let reply = match mode {
                             Mode::TextPayload(bytes) => bytes,
                             _ => REPLY,
@@ -190,6 +225,24 @@ impl Fixture {
         assert!(self.addr.ip().is_loopback());
         let route =
             HeldHttpsRoute::from_supplied_metadata("fixture", BASE, "vendor/model").unwrap();
+        self.pinned_exact(&route, Instant::now() + budget, trust, proxy)
+    }
+    pub(super) fn authenticated_pin(
+        &self,
+        route: &HeldHttpsRoute,
+        deadline: Instant,
+    ) -> PinnedHttps {
+        self.pinned_exact(route, deadline, true, None)
+    }
+    fn pinned_exact(
+        &self,
+        route: &HeldHttpsRoute,
+        deadline: Instant,
+        trust: bool,
+        proxy: Option<SocketAddr>,
+    ) -> PinnedHttps {
+        assert!(self.addr.ip().is_loopback());
+        assert!(route.base() == BASE && route.host() == HOST);
         // No production override, no global trust or environment change.
         // Exact fixture root only; every unpinned hostname fails before DNS.
         let mut builder = reqwest::Client::builder()
@@ -203,14 +256,31 @@ impl Fixture {
             assert!(proxy.ip().is_loopback());
             builder = builder.proxy(reqwest::Proxy::all(format!("http://{proxy}")).unwrap());
         }
-        PinnedHttps::from_validated_pin(&route, self.addr, Instant::now() + budget, builder)
-            .unwrap()
+        PinnedHttps::from_validated_pin(route, self.addr, deadline, builder).unwrap()
     }
-    fn assert_counts(&self, requests: usize, exact: usize) {
+    pub(super) fn assert_counts(&self, requests: usize, exact: usize) {
         assert_eq!(self.count.tcp.load(Ordering::SeqCst), 1);
         assert_eq!(self.count.requests.load(Ordering::SeqCst), requests);
         assert_eq!(self.count.exact.load(Ordering::SeqCst), exact);
         assert_eq!(self.count.dns.load(Ordering::SeqCst), 0);
+    }
+    pub(super) fn assert_zero(&self) {
+        assert_eq!(self.count.tcp.load(Ordering::SeqCst), 0);
+        assert_eq!(self.count.requests.load(Ordering::SeqCst), 0);
+        assert_eq!(self.count.dns.load(Ordering::SeqCst), 0);
+    }
+    pub(super) async fn wait_paused(&self) {
+        tokio::time::timeout(Duration::from_secs(3), self.count.paused.notified())
+            .await
+            .unwrap();
+    }
+    pub(super) fn release(&self) {
+        self.count.release.notify_one();
+    }
+    pub(super) async fn wait_closed(&self) {
+        tokio::time::timeout(Duration::from_secs(3), self.count.closed.notified())
+            .await
+            .unwrap();
     }
 }
 

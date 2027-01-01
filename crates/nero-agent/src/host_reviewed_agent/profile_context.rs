@@ -1,5 +1,5 @@
 //! Held normal profile context for the existing AgentLoop. Frozen owner
-//! selected profile identity/notes and eligible skill names, optional exact
+//! selected profile identity/notes and candidate skill names, optional exact
 //! visible history. Advisory only; no auto policy, tool grants, use of skill
 //! bodies, arbitrary prompt files, external memory, or active host route.
 use super::{history::visible_pairs,refused,selected_skill::selected_profile,Scope,MAX_QUESTION};
@@ -32,7 +32,7 @@ impl Selected{
     }
 }
 fn assemble(files:&ProfilePromptFiles,index:&ProfileSkillIndex)->Result<String,AgentError>{
-    let mut prompt=String::from("Owner-reviewed profile context for this question. Advisory identity, preferences, and skills metadata only. The fixed trusted tool scope and independent owner Ask remain authoritative. Skill names are eligible local metadata, not read, loaded, installed or executable skills.\n");
+    let mut prompt=String::from("Owner-reviewed profile context for this question. Advisory identity, preferences, and skills metadata only. The fixed trusted tool scope and independent owner Ask remain authoritative. Skill names are candidate local metadata only; body and eligibility are not verified. These are not read, loaded, installed or executable skills.\n");
     // Stable identity/personality first; volatile skill index, then memory
     // and user profile, matching the original component ordering. Render as
     // one exact owner-reviewed advisory user message, not extra system authority.
@@ -42,7 +42,7 @@ fn assemble(files:&ProfilePromptFiles,index:&ProfileSkillIndex)->Result<String,A
         let persona=files.personality().or_else(||crate::context::builtin_personality(name)).ok_or_else(refused)?;
         prompt.push_str("\n\nConfigured personality:\n");prompt.push_str(persona);
     }
-    prompt.push_str("\n\nEligible local skill names (metadata only):\n");
+    prompt.push_str("\n\nCandidate local skill names (metadata only; body and eligibility not verified):\n");
     if index.ids().is_empty(){prompt.push_str("(none)");}
     for name in index.ids(){prompt.push_str("- ");prompt.push_str(name);prompt.push('\n');}
     for (label,value) in [("Persistent memory",files.memory()),("User profile notes",files.user())]{
@@ -117,11 +117,17 @@ impl ProfileContextPolicyReview{
     /// Guard must be synchronous/read-only and not re-enter config writer or
     /// an already held database transaction. Drop/deny do nothing.
     pub fn save(self,owner_current:impl Fn()->bool)->ProfilePolicySaveOutcome{
+        self.save_with_source_check(owner_current,|evidence|evidence.is_none_or(PolicyEvidence::current))
+    }
+    fn save_with_source_check(self,owner_current:impl Fn()->bool,source_current:impl Fn(Option<&PolicyEvidence>)->bool)->ProfilePolicySaveOutcome{
         use nero_config::profile_context_policy::{PolicySaveOutcome,ProfileContextPolicyStatus,profile_context_policy_status,profile_context_policy_matches};
         let Self{home,storage,evidence}=self;
         let binding=evidence.as_ref().and_then(PolicyEvidence::binding);
         if evidence.is_some()&&binding.is_none(){return ProfilePolicySaveOutcome::Refused;}
-        let result=storage.save(||owner_current()&&evidence.as_ref().is_none_or(PolicyEvidence::current));
+        // The outer displayed owner token may expire before the storage
+        // review. Re-sample source evidence first, then check the owner
+        // scope/deadline as the final trusted callback before publication.
+        let result=storage.save(||source_current(evidence.as_ref())&&owner_current());
         match result{
             PolicySaveOutcome::Refused=>ProfilePolicySaveOutcome::Refused,
             PolicySaveOutcome::PublicationUncertain=>ProfilePolicySaveOutcome::PublicationUncertain,
@@ -335,6 +341,32 @@ mod tests{
         assert_eq!(ProfileContextPolicyReview::prepare_clear(f.home.clone()).unwrap().save(||true),ProfilePolicySaveOutcome::SavedCurrent);
         assert_eq!(profile_context_policy_status(&f.home),Some(ProfileContextPolicyStatus::Absent));
         assert!(!f.review("Question",false).matches_persisted_policy());
+    }
+    #[test]
+    fn held_profile_policy_outer_token_expires_during_final_source_recapture(){
+        use std::cell::Cell;
+        let f=Fixture::new();enable_default(&f.home);
+        let file=f.home.join("config.yaml");let baseline=std::fs::read(&file).unwrap();
+        let displayed_deadline=Instant::now()+Duration::from_secs(1);
+        let displayed_clock=Cell::new(displayed_deadline-Duration::from_millis(1));
+        let review=ProfileContextPolicyReview::prepare_enable(f.home.clone()).unwrap();
+        let checks=Cell::new(0);
+        let owner_calls=Cell::new(0);
+        let outcome=review.save_with_source_check(||{
+            owner_calls.set(owner_calls.get()+1);
+            displayed_clock.get()<displayed_deadline
+        },|evidence|{
+            let current=evidence.is_some_and(PolicyEvidence::current);
+            checks.set(checks.get()+1);
+            // Exact real policy storage final prepublication callback (after
+            // staging/fsync/CAS). Only the earlier outer browser deadline
+            // advances, not the more recent storage review's clock.
+            if checks.get()==3{displayed_clock.set(displayed_deadline);}
+            current
+        });
+        assert_eq!(checks.get(),3);assert_eq!(owner_calls.get(),3);
+        assert_eq!(outcome,ProfilePolicySaveOutcome::Refused);
+        assert_eq!(std::fs::read(&file).unwrap(),baseline);
     }
     #[test]
     fn held_profile_policy_deny_late_veto_stale_and_explicit_invalid_clear(){

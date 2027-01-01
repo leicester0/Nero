@@ -637,6 +637,7 @@ pub struct DefaultAgentComposer{
     pub model:String,
     pub destination:String,
     pub review_history:bool,
+    pub profile_context:bool,
 }
 #[derive(Default)]
 struct HostState {
@@ -803,7 +804,7 @@ impl NativeReviewedAgentHost {
             state.default_composer=Some(DefaultComposerTicket{id:uuid::Uuid::new_v4().to_string(),session:session.into(),profile,identity:snapshot.identity.clone(),revision:snapshot.revision,review_history,#[cfg(unix)] profile_absence:None,expires:Instant::now()+INTENT_TTL});
         }
         let ticket=state.default_composer.as_ref()?;
-        Some(DefaultAgentComposer{ticket:ticket.id.clone(),model:selected.model.clone(),destination:format!("{} · {}",selected.url.origin().ascii_serialization(),selected.route),review_history})
+        Some(DefaultAgentComposer{ticket:ticket.id.clone(),model:selected.model.clone(),destination:format!("{} · {}",selected.url.origin().ascii_serialization(),selected.route),review_history,profile_context:false})
     }
     /// Literal pre/post-render recheck. No renewal or grant on a stale view.
     pub fn default_composer_current(&self,session:&str,id:&str,snapshot:&HttpSessionSnapshot)->bool{
@@ -886,7 +887,7 @@ impl NativeReviewedAgentHost {
         let t=state.default_composer.as_ref()?;
         if !t.profile_absence.as_ref().is_some_and(|a|a.pending_current())
             ||self.held_profile_default_stamp(review_history).ok()!=Some(t.profile.clone()){return None;}
-        Some(DefaultAgentComposer{ticket:t.id.clone(),model:selected.model.clone(),destination:format!("{} · {}",selected.url.origin().ascii_serialization(),selected.route),review_history})
+        Some(DefaultAgentComposer{ticket:t.id.clone(),model:selected.model.clone(),destination:format!("{} · {}",selected.url.origin().ascii_serialization(),selected.route),review_history,profile_context:true})
     }
     #[cfg(unix)]
     pub fn held_profile_default_composer_current(&self,session:&str,id:&str,snapshot:&HttpSessionSnapshot)->bool{
@@ -2708,8 +2709,7 @@ Review the supplied diff. Distinguish observed findings from unrun tests.";
         use nero_config::local_model_setup::{review_conversation_default,save,ConversationChoice};
         save(home,review_conversation_default(home,ConversationChoice::AgentDefault).unwrap()).unwrap();
     }
-    fn prepare_normal_profile_policy(f:&Fixture){
-        use nero_agent::host_reviewed_agent::{ProfileContextPolicyReview,ProfilePolicySaveOutcome};
+    fn prepare_normal_profile_sources(f:&Fixture){
         use nero_config::curated_memory::{CuratedMemory,Edit,Target};
         enable_default(&f.home);
         let private=|path:&Path,body:&str|nero_config::private_file::write_private_file(path,body.as_bytes()).unwrap();
@@ -2720,10 +2720,142 @@ Review the supplied diff. Distinguish observed findings from unrun tests.";
         private(&f.home.join("skills/profile-guide/SKILL.md"),"PROFILE SKILL BODY PRIVATE");
         CuratedMemory::new(f.home.clone()).edit(Target::Memory,Edit::Add("PROFILE MEMORY FIXTURE")).unwrap();
         CuratedMemory::new(f.home.clone()).edit(Target::User,Edit::Add("PROFILE USER FIXTURE")).unwrap();
+    }
+    fn prepare_normal_profile_policy(f:&Fixture){
+        use nero_agent::host_reviewed_agent::{ProfileContextPolicyReview,ProfilePolicySaveOutcome};
+        prepare_normal_profile_sources(f);
         let policy=ProfileContextPolicyReview::prepare_enable(f.home.clone()).unwrap();
         assert!(policy.prompt().unwrap().contains("PROFILE IDENTITY FIXTURE"));
         assert_eq!(policy.save(||true),ProfilePolicySaveOutcome::SavedCurrent);
         assert_eq!(f.calls(),0);
+    }
+    #[tokio::test(flavor="multi_thread",worker_threads=2)]
+    async fn active_web_profile_policy_actual_settings_restart_main_send_and_exact_history(){
+        use axum::{body::Body,extract::ConnectInfo,http::{Request,StatusCode}};
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+        use nero_config::profile_context_policy::{profile_context_policy_status,ProfileContextPolicyStatus};
+        async fn call_origin(app:&Router,method:&str,path:&str,form:&str,origin:&str)->(StatusCode,String){
+            let req=Request::builder().method(method).uri(path).header("Host","127.0.0.1:8080")
+                .header("Origin",origin).header("content-type","application/x-www-form-urlencoded")
+                .extension(ConnectInfo("127.0.0.1:54321".parse::<std::net::SocketAddr>().unwrap()))
+                .body(Body::from(form.to_owned())).unwrap();
+            let response=app.clone().oneshot(req).await.unwrap();let status=response.status();
+            (status,String::from_utf8(response.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap())
+        }
+        async fn call(app:&Router,method:&str,path:&str,form:&str)->(StatusCode,String){
+            call_origin(app,method,path,form,"http://127.0.0.1:8080").await
+        }
+        fn token(html:&str,field:&str)->String{
+            html.split_once(&format!("name=\"{field}\" value=\"")).expect("exact typed owner token").1.split('"').next().unwrap().into()
+        }
+        async fn wait(app:&Router,marker:&str)->String{
+            let deadline=Instant::now()+Duration::from_secs(10);
+            loop{
+                let(status,html)=call(app,"GET","/native/chat/owned","").await;
+                if status==StatusCode::OK&&html.contains(marker){return html;}
+                assert!(Instant::now()<deadline,"waiting for {marker}; HTTP {status}");
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        }
+        async fn listener(f:&Fixture)->Router{
+            let loaded=serde_yaml::from_slice(&std::fs::read(f.home.join("config.yaml")).unwrap()).unwrap();
+            crate::router(crate::HttpServerState::build_for_listener(loaded).await.unwrap())
+        }
+        fn no_profile(html:&str){assert!(!html.contains("PROFILE IDENTITY FIXTURE")&&!html.contains("PROFILE MEMORY FIXTURE")&&!html.contains("PROFILE USER FIXTURE")&&!html.contains("PROFILE SKILL BODY PRIVATE"));}
+        let f=Fixture::new().await;prepare_normal_profile_sources(&f);
+        let path=f.home.join("config.yaml");
+        let mut loaded:GatewayConfig=serde_yaml::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        loaded.home_dir=Some(f.home.to_string_lossy().into());
+        nero_config::private_file::write_private_file(&path,serde_yaml::to_string(&loaded).unwrap().as_bytes()).unwrap();
+        let mut app=listener(&f).await;
+        let initial=wait(&app,"name=\"default_ticket\"").await;no_profile(&initial);
+        assert!(initial.contains("This question only, no prior conversation history"));
+        let old_default=token(&initial,"default_ticket");
+        // Existing Settings destination: metadata only, explicit review
+        // contains literal source values but not skill body or provider call.
+        let(_,settings)=call(&app,"GET","/native/settings/model","").await;no_profile(&settings);
+        let intent=token(&settings,"profile_context_intent");
+        let review_form=format!("profile_context_intent={intent}&action=enable");
+        let(status,wrong)=call_origin(&app,"POST","/native/settings/model/profile-context-review",&review_form,"http://127.0.0.1:9876").await;
+        assert_eq!(status,StatusCode::FORBIDDEN);no_profile(&wrong);
+        let(status,review)=call(&app,"POST","/native/settings/model/profile-context-review",&review_form).await;
+        assert_eq!(status,StatusCode::OK);
+        assert!(review.contains("PROFILE IDENTITY FIXTURE")&&review.contains("PROFILE MEMORY FIXTURE")&&review.contains("PROFILE USER FIXTURE")&&review.contains("profile-guide"));
+        assert!(!review.contains("PROFILE SKILL BODY PRIVATE"));assert_eq!(f.calls(),0);
+        let save_token=token(&review,"profile_context_save_token");
+        let save_form=format!("profile_context_save_token={save_token}");
+        assert_eq!(call(&app,"POST","/native/settings/model/save",&format!("model_save_token={save_token}")).await.0,StatusCode::CONFLICT);
+        let _=call(&app,"GET","/native/chat/other","").await;
+        assert_eq!(call(&app,"POST","/native/settings/model/profile-context-save",&save_form).await.0,StatusCode::CONFLICT);
+        assert_eq!(profile_context_policy_status(&f.home),Some(ProfileContextPolicyStatus::Absent));
+        let(_,settings)=call(&app,"GET","/native/settings/model","").await;
+        let(_,review)=call(&app,"POST","/native/settings/model/profile-context-review",&format!("profile_context_intent={}&action=enable",token(&settings,"profile_context_intent"))).await;
+        let save_form=format!("profile_context_save_token={}",token(&review,"profile_context_save_token"));
+        assert_eq!(call_origin(&app,"POST","/native/settings/model/profile-context-save",&save_form,"http://127.0.0.1:9876").await.0,StatusCode::FORBIDDEN);
+        let(status,saved)=call(&app,"POST","/native/settings/model/profile-context-save",&save_form).await;
+        assert_eq!(status,StatusCode::OK);assert!(saved.contains("Agent context preference saved")&&saved.contains("Restart"));
+        assert!(call(&app,"POST","/native/chat/owned/agent/default-send",&format!("default_ticket={old_default}&text=No+stale+send")).await.0.is_client_error());
+        assert_eq!(f.calls(),0);assert_eq!(profile_context_policy_status(&f.home),Some(ProfileContextPolicyStatus::EnabledCheckSources));
+        drop(app);app=listener(&f).await;
+        for turn in 0..3{
+            if turn==1{
+                // Use existing history Settings and actual listener restart,
+                // not an ambient or hidden change to conversation replay.
+                let(_,settings)=call(&app,"GET","/native/settings/model","").await;
+                let form=format!("history_intent={}&history_action=enable",token(&settings,"history_intent"));
+                let(status,r)=call(&app,"POST","/native/settings/model/history-review",&form).await;assert_eq!(status,StatusCode::OK);
+                let form=format!("model_save_token={}",token(&r,"model_save_token"));
+                assert_eq!(call(&app,"POST","/native/settings/model/save",&form).await.0,StatusCode::OK);
+                drop(app);app=listener(&f).await;
+            }
+            let page=wait(&app,"name=\"default_ticket\"").await;no_profile(&page);
+            assert!(page.contains("Reviewed profile context enabled"));
+            let question=if turn==0{"Normal profile fixture first tool".to_owned()}else{format!("Normal profile fixture turn {turn}")};
+            let submit=|page:&str|format!("default_ticket={}&text={}",token(page,"default_ticket"),question.replace(' ',"+"));
+            let before=f.calls();
+            assert_eq!(call(&app,"POST","/native/chat/owned/agent/default-send",&submit(&page)).await.0,StatusCode::SEE_OTHER);
+            if turn==0{
+                let r=wait(&app,"approve_project_counts").await;no_profile(&r);assert_eq!(f.calls(),before+1);
+                let decision=format!("agent_id={}&review_id={}&decision=approve_project_counts",token(&r,"agent_id"),token(&r,"review_id"));
+                assert_eq!(call(&app,"POST","/native/chat/owned/agent/decide",&decision).await.0,StatusCode::SEE_OTHER);
+            }else{
+                let r=wait(&app,"approve_profile_history").await;assert!(r.contains("PROFILE USER FIXTURE"));assert_eq!(f.calls(),before);
+                let wrong=format!("agent_id={}&decision=approve_history",token(&r,"agent_id"));
+                assert_eq!(call(&app,"POST","/native/chat/owned/agent/history-decision",&wrong).await.0,StatusCode::CONFLICT);
+                if turn==1{
+                    let deny=format!("agent_id={}&decision=deny_profile_history",token(&r,"agent_id"));
+                    assert_eq!(call(&app,"POST","/native/chat/owned/agent/history-decision",&deny).await.0,StatusCode::SEE_OTHER);
+                    assert_eq!(f.calls(),before);
+                    let page=wait(&app,"name=\"default_ticket\"").await;no_profile(&page);
+                    assert_eq!(call(&app,"POST","/native/chat/owned/agent/default-send",&submit(&page)).await.0,StatusCode::SEE_OTHER);
+                }
+                let r=wait(&app,"approve_profile_history").await;
+                let approve=format!("agent_id={}&decision=approve_profile_history",token(&r,"agent_id"));
+                assert_eq!(call_origin(&app,"POST","/native/chat/owned/agent/history-decision",&approve,"http://127.0.0.1:9876").await.0,StatusCode::FORBIDDEN);
+                assert_eq!(call(&app,"POST","/native/chat/owned/agent/history-decision",&approve).await.0,StatusCode::SEE_OTHER);
+            }
+            let saved=wait(&app,"name=\"default_ticket\"").await;no_profile(&saved);
+            assert!(saved.contains(&format!("Reviewed answer for {question}.")));
+            assert_eq!(f.calls(),before+if turn==0{2}else{1});
+            let rows=snapshot_http_session(&f.home,"owned").unwrap().messages;
+            assert_eq!(rows.len(),4+turn*2);
+            assert!(rows.iter().all(|r|!r.content.as_deref().unwrap_or_default().contains("PROFILE IDENTITY FIXTURE")));
+            drop(app);app=listener(&f).await;
+        }
+        // Stale same-byte source replacement cannot fall back or send.
+        let page=wait(&app,"name=\"default_ticket\"").await;
+        nero_config::private_file::write_private_file(&f.home.join("SOUL.md"),b"PROFILE IDENTITY FIXTURE").unwrap();
+        assert_eq!(call(&app,"POST","/native/chat/owned/agent/default-send",&format!("default_ticket={}&text=Normal+profile+fixture+stale",token(&page,"default_ticket"))).await.0,StatusCode::CONFLICT);
+        assert_eq!(f.calls(),4);
+        let(_,settings)=call(&app,"GET","/native/settings/model","").await;no_profile(&settings);
+        let(status,clear)=call(&app,"POST","/native/settings/model/profile-context-review",&format!("profile_context_intent={}&action=clear",token(&settings,"profile_context_intent"))).await;
+        assert_eq!(status,StatusCode::OK);no_profile(&clear);
+        assert_eq!(call(&app,"POST","/native/settings/model/profile-context-save",&format!("profile_context_save_token={}",token(&clear,"profile_context_save_token"))).await.0,StatusCode::OK);
+        drop(app);app=listener(&f).await;
+        let page=wait(&app,"name=\"default_ticket\"").await;no_profile(&page);
+        assert!(!page.contains("Reviewed profile context enabled"));assert_eq!(profile_context_policy_status(&f.home),Some(ProfileContextPolicyStatus::Absent));
+        assert_eq!(f.calls(),4);
     }
     #[tokio::test(flavor="multi_thread",worker_threads=2)]
     async fn held_native_profile_default_real_loopback_repeated_policy_history_and_exact_tool(){

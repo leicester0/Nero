@@ -171,12 +171,31 @@ impl HeldCredentialReview {
             expires: Instant::now() + TTL,
         })
     }
-    fn current(&self, home: &Path) -> bool {
+    /// Bound to the immutable exact loaded config (no ambient environment
+    /// merge or normalization). This held mode is not an active loader yet.
+    pub fn prepare_for_loaded(
+        home: &Path,
+        route: HeldHttpsRoute,
+        loaded: &crate::GatewayConfig,
+    ) -> Result<Self, HeldCredentialError> {
+        let review = Self::prepare(home, route)?;
+        let (raw, revision) =
+            read_reviewed_profile_config(home).map_err(|_| HeldCredentialError::Refused)?;
+        let observed: crate::GatewayConfig =
+            serde_yaml::from_slice(raw.as_deref().ok_or(HeldCredentialError::Refused)?)
+                .map_err(|_| HeldCredentialError::Refused)?;
+        if &observed != loaded || revision != review.config || !review.current(home) {
+            return refuse();
+        }
+        Ok(review)
+    }
+    fn same_sources(&self, home: &Path) -> bool {
         home == self.home
-            && Instant::now() < self.expires
             && selected_config(home, &self.route).is_ok_and(|r| r == self.config)
             && held_https_env_identity(home).is_ok_and(|r| r == self.env)
-            && Instant::now() < self.expires
+    }
+    fn current(&self, home: &Path) -> bool {
+        Instant::now() < self.expires && self.same_sources(home) && Instant::now() < self.expires
     }
     /// Consumes the exact owner-reviewed metadata token. Caller must supply
     /// its own trusted current session/admission guard; this held scope has
@@ -199,17 +218,21 @@ impl HeldCredentialReview {
             review: self,
             revision,
             bearer,
+            issued: false,
+            execution_deadline: Instant::now() + Duration::from_secs(40),
         })
     }
 }
 
 /// Held approved exact credential proof, no Debug/Serialize/raw bearer
-/// accessor. Next transport integration must introduce a private one-use
-/// header construction with actual selected session/claim/admission guards.
+/// accessor. Only a single sensitive typed authorization header can be
+/// issued to the held exact route and trusted transport claim.
 pub struct HeldCredentialScope {
     review: HeldCredentialReview,
     revision: ProfileConfigRevision,
     bearer: String,
+    issued: bool,
+    execution_deadline: Instant,
 }
 impl HeldCredentialScope {
     /// Exact selected bearer must not appear in returned text. No key getter.
@@ -217,8 +240,40 @@ impl HeldCredentialScope {
     pub fn text_excludes_bearer(&self, text: &str) -> bool {
         !text.contains(&self.bearer)
     }
+    /// One-use sensitive header, no raw bearer getter. Only trusted host
+    /// Rust code with the exact selected route and live transport guard;
+    /// never expose to UI/API/logs. The caller must own its live session
+    /// claim and recheck source/claim immediately before dispatch.
+    pub fn take_authorization_header(
+        &mut self,
+        home: &Path,
+        route: &HeldHttpsRoute,
+        guard: &dyn Fn() -> bool,
+    ) -> Result<http::HeaderValue, HeldCredentialError> {
+        if self.issued {
+            return refuse();
+        }
+        self.issued = true;
+        if route != &self.review.route
+            || !self.still_current(home)
+            || !allowed(guard)
+            || !self.still_current(home)
+        {
+            return refuse();
+        }
+        let mut value = http::HeaderValue::from_str(&format!("Bearer {}", self.bearer))
+            .map_err(|_| HeldCredentialError::Refused)?;
+        value.set_sensitive(true);
+        if !allowed(guard) || !self.still_current(home) {
+            return refuse();
+        }
+        Ok(value)
+    }
+    pub fn execution_deadline(&self) -> Instant {
+        self.execution_deadline
+    }
     pub fn still_current(&self, home: &Path) -> bool {
-        if !self.review.current(home) {
+        if Instant::now() >= self.execution_deadline || !self.review.same_sources(home) {
             return false;
         }
         let Ok((bytes, revision)) = read_held_https_env(home, &self.review.env) else {
@@ -227,7 +282,8 @@ impl HeldCredentialScope {
         revision == self.revision
             && exact_bearer(&bytes, self.review.route.credential_ref())
                 .is_ok_and(|s| s == self.bearer)
-            && self.review.current(home)
+            && self.review.same_sources(home)
+            && Instant::now() < self.execution_deadline
     }
 }
 
@@ -277,7 +333,15 @@ mod tests {
         let mut expired = f.review();
         expired.expires = Instant::now();
         assert!(expired.approve_if(&f.home, &|| true).is_err());
-        let scope = f.review().approve_if(&f.home, &|| true).unwrap();
+        let mut scope = f.review().approve_if(&f.home, &|| true).unwrap();
+        let header = scope
+            .take_authorization_header(&f.home, &route(), &|| true)
+            .unwrap();
+        assert!(header.is_sensitive());
+        assert!(scope
+            .take_authorization_header(&f.home, &route(), &|| true)
+            .is_err());
+        scope.review.expires = Instant::now(); // approval TTL no longer controls active scope
         assert!(scope.bearer == SECRET);
         assert!(!scope.text_excludes_bearer(SECRET));
         assert!(scope.text_excludes_bearer("ordinary text"));

@@ -3,6 +3,8 @@
 //! drift. No provider, registry, credentials, prompt history or raw grant
 //! enters this presentation adapter.
 use crate::native_chat::reviewed_agent::{NativeReviewedAgentHost,DefaultAgentComposer,ReviewedAgentStatus,ReviewedSkillIntent,ReviewedProjectContextIntent,ReviewedMemoryContextIntent,ReviewedHistoryIntent,ReviewedScopedIntent,ScopedMemoryTerminalReceipt,ScopedMemoryReceiptProjection,ScopedSkillTerminalReceipt,ScopedSkillReceiptProjection,ScopedSkillPatchTerminalReceipt};
+#[cfg(unix)]
+use crate::native_chat::reviewed_agent::{ReviewedProfileHistoryIntent,HeldProfileDefaultSubmission};
 use nero_agent::approval_broker::{ApprovalReview,ReviewDecision,ScopedReadReview,ScopedMemoryWriteReview,ScopedSkillCreateReview,ScopedSkillPatchReview};
 use std::{path::{Path,PathBuf},sync::{Arc,Mutex},time::{Duration,Instant}};
 
@@ -47,6 +49,8 @@ pub enum HeldSelectedFilesView{
 pub enum AgentView {
     Ready { id:String,destination:String, project_ids:Vec<String>,history_enabled:bool },
     HistoryReview { review:Arc<ReviewedHistoryIntent>,session:String,expires:Instant },
+    #[cfg(unix)]
+    ProfileHistoryReview { review:Arc<ReviewedProfileHistoryIntent>,session:String,expires:Instant },
     SelectedFilesScopeReview { review:Arc<ReviewedScopedIntent>,session:String,expires:Instant },
     SelectedFilesToolReview { id:String,destination:String,review:ScopedReadReview,files:Vec<nero_config::project_registry::SelectedProjectFileMetadata> },
     ScopedScopeReview { review:Arc<ReviewedScopedIntent>,session:String,expires:Instant },
@@ -68,11 +72,11 @@ pub enum AgentView {
 }
 impl AgentView {
     pub fn active_id(&self)->Option<&str>{
-        match self{Self::Ready{id,..}|Self::Running{id,..}|Self::Review{id,..}|Self::ScopedToolReview{id,..}|Self::SelectedFilesToolReview{id,..}|Self::ScopedMemoryWriteReview{id,..}|Self::ScopedSkillCreateReview{id,..}|Self::ScopedSkillPatchReview{id,..}|Self::Cancelling{id,..}|Self::Saved{id,..}|Self::Failed{id}=>Some(id),Self::SkillReview{review,..}=>Some(&review.id),Self::ProjectContextReview{review,..}=>Some(&review.id),Self::MemoryContextReview{review,..}=>Some(&review.id),Self::HistoryReview{review,..}=>Some(&review.id),Self::ScopedScopeReview{review,..}|Self::SelectedFilesScopeReview{review,..}|Self::ScopedSkillCreateScopeReview{review,..}|Self::ScopedSkillPatchScopeReview{review,..}=>Some(&review.id),Self::ClosingPrior=>None}
+        match self{Self::Ready{id,..}|Self::Running{id,..}|Self::Review{id,..}|Self::ScopedToolReview{id,..}|Self::SelectedFilesToolReview{id,..}|Self::ScopedMemoryWriteReview{id,..}|Self::ScopedSkillCreateReview{id,..}|Self::ScopedSkillPatchReview{id,..}|Self::Cancelling{id,..}|Self::Saved{id,..}|Self::Failed{id}=>Some(id),Self::SkillReview{review,..}=>Some(&review.id),Self::ProjectContextReview{review,..}=>Some(&review.id),Self::MemoryContextReview{review,..}=>Some(&review.id),Self::HistoryReview{review,..}=>Some(&review.id),#[cfg(unix)] Self::ProfileHistoryReview{review,..}=>Some(&review.id),Self::ScopedScopeReview{review,..}|Self::SelectedFilesScopeReview{review,..}|Self::ScopedSkillCreateScopeReview{review,..}|Self::ScopedSkillPatchScopeReview{review,..}=>Some(&review.id),Self::ClosingPrior=>None}
     }
 }
 struct Chosen{session:String,id:String,destination:String}
-enum Attachment{Skill(Arc<ReviewedSkillIntent>),Project(Arc<ReviewedProjectContextIntent>),Memory(Arc<ReviewedMemoryContextIntent>),History(Arc<ReviewedHistoryIntent>),Scoped(Arc<ReviewedScopedIntent>)}
+enum Attachment{Skill(Arc<ReviewedSkillIntent>),Project(Arc<ReviewedProjectContextIntent>),Memory(Arc<ReviewedMemoryContextIntent>),History(Arc<ReviewedHistoryIntent>),#[cfg(unix)] ProfileHistory(Arc<ReviewedProfileHistoryIntent>),Scoped(Arc<ReviewedScopedIntent>)}
 struct DefaultContextEntry{
     ticket:String,session:String,identity:nero_agent::session_scope::SessionDbIdentity,
     revision:[u8;32],expires:Instant,
@@ -290,6 +294,76 @@ impl ReviewedAgentUi{
             },
             None=>false,
         }
+    }
+    /// Profile-aware shared controller, explicitly adopted by the browser
+    /// surface. Older desktop adapter remains fail-closed until it owns
+    /// matching profile-history projection and Settings lifecycle.
+    pub fn web_default_composer(&mut self,session:&str,snapshot:&nero_agent::session_scope::HttpSessionSnapshot)->Option<DefaultAgentComposer>{
+        use nero_config::profile_context_policy::{profile_context_policy_status,ProfileContextPolicyStatus};
+        match profile_context_policy_status(&self.home){
+            Some(ProfileContextPolicyStatus::Absent)=>self.conversation_default_composer(session,snapshot),
+            #[cfg(unix)]
+            Some(ProfileContextPolicyStatus::EnabledCheckSources)=>{
+                if self.ready.is_some()||self.busy()||self.retained_write_receipt_pending()||self.active.as_ref().is_some_and(|a|a.visible&&a.chosen.session!=session){return None;}
+                let display=self.host.held_profile_default_composer(session,snapshot)?;
+                self.default_session=Some(session.into());Some(display)
+            },
+            _=>None,
+        }
+    }
+    pub fn web_default_composer_current(&self,session:&str,id:&str,snapshot:&nero_agent::session_scope::HttpSessionSnapshot)->bool{
+        use nero_config::profile_context_policy::{profile_context_policy_status,ProfileContextPolicyStatus};
+        match profile_context_policy_status(&self.home){
+            Some(ProfileContextPolicyStatus::Absent)=>self.conversation_default_composer_current(session,id,snapshot),
+            #[cfg(unix)]
+            Some(ProfileContextPolicyStatus::EnabledCheckSources)=>self.default_session.as_deref()==Some(session)
+                &&self.ready.is_none()&&!self.retained_write_receipt_pending()
+                &&self.active.as_ref().is_none_or(|a|!a.visible||a.chosen.session==session)
+                &&self.host.held_profile_default_composer_current(session,id,snapshot),
+            _=>false,
+        }
+    }
+    pub fn submit_web_default(&mut self,session:&str,id:&str,question:String)->bool{
+        use nero_config::profile_context_policy::{profile_context_policy_status,ProfileContextPolicyStatus};
+        match profile_context_policy_status(&self.home){
+            Some(ProfileContextPolicyStatus::Absent)=>self.submit_default_conversation(session,id,question),
+            #[cfg(unix)]
+            Some(ProfileContextPolicyStatus::EnabledCheckSources)=>{
+                if self.default_session.as_deref()!=Some(session)||self.ready.is_some()||self.busy()||self.retained_write_receipt_pending()
+                    ||self.active.as_ref().is_some_and(|a|a.visible&&a.chosen.session!=session){return false;}
+                let Some(Ok(result))=self.with_skill_idle(|host|host.submit_held_profile_default(session,id,question))else{return false;};
+                self.default_session=None;self.default_context_entry=None;self.default_context_ready=None;self.clear_local_skills();self.active=None;
+                match result{
+                    HeldProfileDefaultSubmission::Started(intent)=>{
+                        self.active=Some(Running{chosen:Chosen{session:session.into(),id:intent.id,destination:intent.destination},visible:true,write_capable:false,skill_create:false,skill_patch:false,selected_files:None});
+                    },
+                    HeldProfileDefaultSubmission::HistoryReview(review)=>{
+                        let chosen=Chosen{session:session.into(),id:review.id.clone(),destination:format!("{} · {}",review.destination,review.route)};
+                        self.ready=Some(Ready{chosen,attachment:Some(Attachment::ProfileHistory(Arc::new(review))),expires:Instant::now()+Duration::from_secs(60)});
+                    }
+                }
+                true
+            },
+            _=>false,
+        }
+    }
+    #[cfg(unix)]
+    pub fn profile_history_review_current(&mut self,session:&str,id:&str,snapshot:Option<&nero_agent::session_scope::HttpSessionSnapshot>)->bool{
+        if !self.ready.as_ref().is_some_and(|r|matches!(r.attachment,Some(Attachment::ProfileHistory(_)))&&r.chosen.session==session&&r.chosen.id==id){return false;}
+        let current=!self.retained_write_receipt_pending()&&self.host.held_profile_history_current(session,id,snapshot)
+            &&self.ready.as_ref().is_some_and(|r|r.expires>Instant::now());
+        if !current{self.ready=None;self.host.cancel(session,id);}
+        current
+    }
+    #[cfg(unix)]
+    pub fn decide_profile_history(&mut self,session:&str,id:&str,decision:ReviewDecision)->bool{
+        if self.active.is_some()||!self.profile_history_review_current(session,id,None){return false;}
+        let Some(ready)=self.ready.take()else{return false;};
+        if !matches!(self.with_skill_idle(|host|host.decide_held_profile_history(session,id,decision)),Some(Ok(()))){
+            self.host.cancel(session,id);return false;
+        }
+        if decision==ReviewDecision::Approve{self.active=Some(Running{chosen:ready.chosen,visible:true,write_capable:false,skill_create:false,skill_patch:false,selected_files:None});}
+        true
     }
     fn with_skill_idle<T>(&self,action:impl FnOnce(&NativeReviewedAgentHost)->T)->Option<T>{
         if let Some(inbox)=self.skill_inbox.as_ref(){inbox.admit_idle(||action(&self.host))}
@@ -959,6 +1033,10 @@ impl ReviewedAgentUi{
         if let Some(id)=self.ready.as_ref().filter(|r|matches!(r.attachment,Some(Attachment::History(_)))).map(|r|r.chosen.id.clone()){
             if !self.history_review_current(session,&id,None){return None;}
         }
+        #[cfg(unix)]
+        if let Some(id)=self.ready.as_ref().filter(|r|matches!(r.attachment,Some(Attachment::ProfileHistory(_)))).map(|r|r.chosen.id.clone()){
+            if !self.profile_history_review_current(session,&id,None){return None;}
+        }
         if let Some((id,skill_create,skill_patch,selected_files))=self.ready.as_ref().and_then(|r|match r.attachment.as_ref(){
             Some(Attachment::Scoped(review))=>Some((r.chosen.id.clone(),review.create_skill.is_some(),review.patch_skill.is_some(),review.selected_files.is_some())),_=>None,
         }){
@@ -976,6 +1054,8 @@ impl ReviewedAgentUi{
                 Some(Attachment::Project(review))=>AgentView::ProjectContextReview{review:review.clone(),session:r.chosen.session.clone(),expires:r.expires},
                 Some(Attachment::Memory(review))=>AgentView::MemoryContextReview{review:review.clone(),session:r.chosen.session.clone(),expires:r.expires},
                 Some(Attachment::History(review))=>AgentView::HistoryReview{review:review.clone(),session:r.chosen.session.clone(),expires:r.expires},
+                #[cfg(unix)]
+                Some(Attachment::ProfileHistory(review))=>AgentView::ProfileHistoryReview{review:review.clone(),session:r.chosen.session.clone(),expires:r.expires},
                 Some(Attachment::Scoped(review)) if review.selected_files.is_some()=>AgentView::SelectedFilesScopeReview{review:review.clone(),session:r.chosen.session.clone(),expires:r.expires},
                 Some(Attachment::Scoped(review)) if review.patch_skill.is_some()=>AgentView::ScopedSkillPatchScopeReview{review:review.clone(),session:r.chosen.session.clone(),expires:r.expires},
                 Some(Attachment::Scoped(review)) if review.create_skill.is_some()=>AgentView::ScopedSkillCreateScopeReview{review:review.clone(),session:r.chosen.session.clone(),expires:r.expires},

@@ -232,6 +232,8 @@ fn parse_text_response(
     Ok(text.into())
 }
 
+#[cfg(unix)]
+mod chat_turn;
 #[cfg(test)]
 mod fixture_der;
 #[cfg(test)]

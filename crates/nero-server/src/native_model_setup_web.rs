@@ -22,6 +22,8 @@ use nero_config::{config::{ConversationChoice,AgentTimingChoice},local_model_set
 use std::time::{Duration,Instant};
 
 mod providers;
+#[cfg(unix)]
+mod profile_policy;
 
 const TTL:Duration=Duration::from_secs(120);
 const DRAFT_TTL:Duration=Duration::from_secs(30*60);
@@ -43,6 +45,8 @@ enum Phase{
     Save(LocalModelReview),
     ProviderIntent(nero_config::provider_model_setup::ProviderSelection),
     ProviderSave(nero_config::provider_model_setup::ProviderReview),
+    #[cfg(unix)]
+    ProfileContextSave(nero_agent::host_reviewed_agent::ProfileContextPolicyReview),
 }
 struct Pending {
     id:String,
@@ -113,7 +117,7 @@ pub(crate) fn leave_view(state:&HttpServerState){
     if let Ok(mut flow)=state.native_model_setup.lock(){flow.pending=None;flow.picker=None;}
 }
 pub(crate) fn router()->Router<HttpServerState>{
-    Router::new()
+    let router=Router::new()
         .route("/native/settings/providers",get(providers::page))
         .route("/native/settings/providers/review",post(providers::review))
         .route("/native/settings/providers/save",post(providers::save))
@@ -126,7 +130,11 @@ pub(crate) fn router()->Router<HttpServerState>{
         .route("/native/settings/model/conversation-review",post(review_conversation))
         .route("/native/settings/model/history-review",post(review_history))
         .route("/native/settings/model/timing-review",post(review_timing))
-        .route("/native/settings/model/save",post(save))
+        .route("/native/settings/model/save",post(save));
+    #[cfg(unix)]
+    let router=router.route("/native/settings/model/profile-context-review",post(profile_policy::review))
+        .route("/native/settings/model/profile-context-save",post(profile_policy::save));
+    router
 }
 fn absent()->Response{(StatusCode::NOT_FOUND,"Local model setup requires the selected local server.").into_response()}
 fn conflict()->Response{
@@ -368,6 +376,8 @@ async fn page(State(state):State<HttpServerState>)->Response{
         let (action,label)=if enabled||stale{("disable","Disable reviewed conversation history")}else{("enable","Enable reviewed conversation history")};
         content.push_str(&format!(r#"<section class="card model-setup-card"><h2>Conversation history</h2><p>Saved preference: {}. Agent chat can continue prior visible conversation using an exact review before every send. This applies only to the configured local model and endpoint; it does not authorize sending history or tools. {} </p><form method="post" action="/native/settings/model/history-review"><input type="hidden" name="history_intent" value="{}"><button name="history_action" value="{}" type="submit">Review: {}</button></form></section>"#,if stale{"Needs review (stale)"}else if enabled{"Enabled"}else{"Disabled"},if saved_mode==Some(ConversationMode::AgentDefault){"With Agent default, Send opens the exact history and question for separate approval when history is enabled. A stale preference blocks sending until explicitly reviewed."}else{"Choose no prior conversation for a question-only turn."},escape(&id),action,label));
     }
+    #[cfg(unix)]
+    profile_policy::write_section(&mut content,&state,&id,saved_mode);
     write_agent_timing_settings(&mut content,&id,local_model_setup::agent_timing_status(&state.nero_home),
         local_model_setup::agent_mode_status(&state.nero_home).is_some(),saved_mode);
     let Ok(mut flow)=state.native_model_setup.lock()else{return conflict();};
@@ -393,7 +403,7 @@ fn write_agent_timing_settings(content:&mut String,id:&str,status:Option<AgentTi
     content.push_str("</section>");
 }
 fn write_conversation_settings(content:&mut String,id:&str,saved_label:&str,eligible:bool,saved_mode:Option<ConversationMode>){
-    content.push_str(&format!(r#"<section class="card model-setup-card"><h2>Default conversation</h2><p>Saved preference: {}.</p><p>Agent default (recommended) uses the same ordinary composer with the selected local model. With history disabled it sends this exact question only; with valid reviewed history enabled, Send opens the exact prior visible conversation and question, and no model request occurs until separate approval. A separate approval is required for aggregate project counts. The endpoint may relay requests. Chat only sends the question and bounded prior visible text, without tools. Neither choice takes effect until separately reviewed, saved, and the server restarted.</p>"#,escape(saved_label)));
+    content.push_str(&format!(r#"<section class="card model-setup-card"><h2>Default conversation</h2><p>Saved preference: {}.</p><p>Agent default (recommended) uses the same ordinary composer with the selected local model. With history disabled it sends this exact question only; with valid reviewed history enabled, Send opens the exact prior visible conversation and question, and no model request occurs until separate approval. A separate approval is required for aggregate project counts. The endpoint may relay requests. Chat only sends the question and bounded prior visible text, without tools. Clear a retained Agent context preference separately before choosing Chat only. Neither choice takes effect until separately reviewed, saved, and the server restarted.</p>"#,escape(saved_label)));
     if eligible{
         content.push_str(&format!(r#"<form method="post" action="/native/settings/model/conversation-review"><input type="hidden" name="conversation_intent" value="{}"><button type="submit" name="conversation_choice" value="agent_default"{}>Review Agent default (recommended)</button><button type="submit" name="conversation_choice" value="chat_only"{}>Review Chat only</button></form>"#,escape(id),if saved_mode==Some(ConversationMode::AgentDefault){" disabled"}else{""},if saved_mode==Some(ConversationMode::ChatOnly){" disabled"}else{""}));
     }else{content.push_str("<p>Configure a compatible keyless local model before choosing this preference.</p>");}

@@ -2377,6 +2377,10 @@ impl Desktop {
                     if !current{if let Some(a)=self.reviewed_agent.as_mut(){a.cancel(session,&review.id);}self.agent_view=None;self.draft.clear();self.composer=None;self.agent_context=AgentContextChoice::None;ui.ctx().request_repaint();}
                 }
             }
+            #[cfg(unix)]
+            AgentView::ProfileHistoryReview{..}=>{
+                ui.label("Reviewed profile history is not available in this desktop adapter. Close this review; no approval or send is enabled.");
+            }
             AgentView::HistoryReview{review,session,expires}=>{
                 let valid=self.store.as_ref().and_then(|s|s.load_snapshot(session).ok()).is_some_and(|(_,_,snapshot)|
                     self.reviewed_agent.as_mut().is_some_and(|a|a.history_review_current(session,&review.id,Some(&snapshot))));

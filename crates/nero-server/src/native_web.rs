@@ -177,6 +177,7 @@ fn summary(state: &HttpServerState) -> ProfileSummary {
         reviewed_agent_available:false,
         reviewed_agent_view:None,
         default_agent_composer:None,
+        profile_policy_present:nero_config::profile_context_policy::profile_context_policy_status(&state.nero_home).is_some_and(|p|p!=nero_config::profile_context_policy::ProfileContextPolicyStatus::Absent),
         default_context_entry:None,
         agent_default:false,
         conversation_block:None,
@@ -387,6 +388,10 @@ fn render_chat_page_artifact(
     if let Some(crate::reviewed_agent_ui::AgentView::HistoryReview{review,..})=&agent_view{
         if !crate::native_reviewed_agent_web::history_review_matches(state,&session_id,&review.id,&snapshot){agent_view=None;}
     }
+    #[cfg(unix)]
+    if let Some(crate::reviewed_agent_ui::AgentView::ProfileHistoryReview{review,..})=&agent_view{
+        if !crate::native_reviewed_agent_web::profile_history_review_matches(state,&session_id,&review.id,&snapshot){agent_view=None;}
+    }
     if let Some(crate::reviewed_agent_ui::AgentView::SelectedFilesScopeReview{review,..})=&agent_view{
         if !crate::native_reviewed_agent_web::selected_files_scope_matches(state,&session_id,&review.id,&snapshot){agent_view=None;}
     }
@@ -478,6 +483,7 @@ fn render_chat_page_artifact(
                 else if data.skill_receipt.is_some(){"Acknowledge the pending reusable skill outcome before sending."}
                 else if data.memory_receipt.is_some(){"Acknowledge the pending memory outcome before sending."}
                 else if nero_config::local_model_setup::stale_history_preference(&state.nero_home)||nero_config::local_model_setup::history_mode_status(&state.nero_home).is_none(){"Reviewed history needs review. Review its stale setting in Settings. Prior history will not be silently omitted."}
+                else if data.profile_policy_present{"Reviewed profile context or remembered selection needs review. Open Agent context in Settings. No text-only fallback."}
                 else{"The selected Agent composer is unavailable. Return to this conversation or review its settings. No text-only fallback."});
         }
         // Saved is a terminal receipt; the default path must never expose
@@ -540,6 +546,10 @@ fn render_chat_page_artifact(
     }
     if let Some(crate::reviewed_agent_ui::AgentView::MemoryContextReview{review,..})=&data.reviewed_agent_view {
         if !crate::native_reviewed_agent_web::memory_context_review_matches(state,&session_id,&review.id,&snapshot){return Err(StatusCode::CONFLICT);}
+    }
+    #[cfg(unix)]
+    if let Some(crate::reviewed_agent_ui::AgentView::ProfileHistoryReview{review,..})=&data.reviewed_agent_view{
+        if !crate::native_reviewed_agent_web::profile_history_review_matches(state,&session_id,&review.id,&snapshot){return Err(StatusCode::CONFLICT);}
     }
     if let Some(crate::reviewed_agent_ui::AgentView::HistoryReview{review,..})=&data.reviewed_agent_view {
         if !crate::native_reviewed_agent_web::history_review_matches(state,&session_id,&review.id,&snapshot){return Err(StatusCode::CONFLICT);}

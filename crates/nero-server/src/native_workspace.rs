@@ -336,6 +336,7 @@ pub struct ProfileSummary {
     pub(crate) reviewed_agent_available:bool,
     pub(crate) reviewed_agent_view:Option<crate::reviewed_agent_ui::AgentView>,
     pub(crate) default_agent_composer:Option<crate::native_chat::reviewed_agent::DefaultAgentComposer>,
+    pub(crate) profile_policy_present:bool,
     pub(crate) default_context_entry:Option<String>,
     pub(crate) agent_default:bool,
     pub(crate) conversation_block:Option<&'static str>,
@@ -837,7 +838,14 @@ pub(crate) fn render_chat_with_panels_artifact(
 {}</textarea><div class="text-composer-actions">"#,escape(&selected.id),escape(&display.ticket),agent_preview_fields(&tabs),escape(data.restored_draft.as_ref().map(|d|d.text.as_str()).unwrap_or("")));
         let _=write!(content,r#"<button type="submit" aria-label="Send message">{}<span>Send</span></button>"#,icon("send"));
         content.push_str(&configured_model_pill(Some(&display.model),data,&selected.id));
-        let _=write!(content,r#"</div></form><p class="composer-status" id="native-destination">Reviewed local assistant · <strong>{}</strong></p><p class="composer-status" id="native-sharing">{} The local model may relay requests; aggregate project counts require separate approval. No general file, command, or memory access.</p>"#,escape(&display.destination),if display.review_history{"Send opens exact prior visible conversation history and question for review. No model request until you separately approve that transfer."}else{"This question only, no prior conversation history."});
+        let sharing=match (display.profile_context,display.review_history){
+            (true,true)=>"Reviewed profile context enabled. Send checks exact saved identity, notes and candidate skill names (metadata only; body and eligibility are not verified), then opens the exact prior visible conversation and question for separate history approval. Nothing is sent before that decision.",
+            (true,false)=>"Reviewed profile context enabled. Send checks the exact unchanged identity, notes and candidate skill names (metadata only; body and eligibility are not verified) that you reviewed in Settings, then sends them with this question. No prior history.",
+            (false,true)=>"Send opens exact prior visible conversation history and question for review. No model request until you separately approve that transfer.",
+            (false,false)=>"This question only, no prior conversation history.",
+        };
+        let limits=if display.profile_context{"The local model may relay requests and echo reviewed context in its saved reply. Aggregate project counts require separate approval. No skill body, general file access, command execution or memory writes."}else{"The local model may relay requests; aggregate project counts require separate approval. No general file, command, or memory access."};
+        let _=write!(content,r#"</div></form><p class="composer-status" id="native-destination">Reviewed local assistant · <strong>{}</strong></p><p class="composer-status" id="native-sharing">{} {}</p>"#,escape(&display.destination),escape(sharing),escape(limits));
     } else if let Some(composer) = composer.filter(|_| review.is_none()) {
         let _ = write!(
             content,
@@ -893,6 +901,9 @@ pub(crate) fn render_chat_with_panels_artifact(
         let _=write!(content,r#"<p class="composer-status" role="status">Restored unsent text for this exact conversation. Local only; expires after 30 minutes. Edits are not automatically saved.</p><form method="post" action="/native/chat/{}/model-picker/discard-draft"><input type="hidden" name="draft_id" value="{}"><button type="submit">Discard retained draft</button></form>"#,escape(&selected.id),escape(&draft.id));
     }
     if let Some(ticket)=&data.default_context_entry{
+        if data.profile_policy_present{
+            content.push_str(r#"<p class="composer-status">Details opens a separate explicit one-turn scope; it does not automatically include the stored profile context.</p>"#);
+        }
         let _=write!(content,r#"<details class="composer-details"><summary>Details</summary><p>Deliberately review one selected context before sending. Opening prepares no selected skill, file, memory or prior-conversation attachment and makes no model request. Reloads this page; unsent text is not saved.</p><form method="post" action="/native/chat/{}/agent/default-context"><input type="hidden" name="context_ticket" value="{}">{}<button type="submit">Review selected context or history</button></form></details>"#,escape(&selected.id),escape(ticket),agent_preview_fields(&tabs));
     }
     if data.reviewed_agent_available&&!data.agent_default&&data.reviewed_agent_view.is_none()&&review.is_none(){
@@ -991,6 +1002,15 @@ fn reviewed_agent_composer(session:&str,tabs:&PreviewTabs,view:&crate::reviewed_
         AgentView::MemoryContextReview{review,session:chosen,..}=>{
             let target=match review.target{nero_config::curated_memory::Target::Memory=>"Memory notes (MEMORY.md)",nero_config::curated_memory::Target::User=>"User notes (USER.md)"};
             let _=write!(out,r#"<section class="agent-inline-review agent-skill-review"><h3>Review exact memory and question</h3><p>{}</p><dl><dt>Conversation</dt><dd>{}</dd><dt>Memory target</dt><dd>{}</dd><dt>Revision</dt><dd>{}</dd><dt>Model route</dt><dd>{}</dd><dt>Destination</dt><dd>{}</dd></dl><h4>Exact question</h4><div class="agent-skill-literal" tabindex="0" aria-label="Exact question">{}</div><h4>Full reviewed memory</h4><div class="agent-skill-literal" tabindex="0" aria-label="Full reviewed memory">{}</div><p>One-use owner review, expires within 60 seconds. Nothing has been sent yet.</p><form method="post" action="/native/chat/{}/agent/memory-context-decision"><input type="hidden" name="agent_id" value="{}">{}<button type="submit" name="decision" value="approve_memory_context">Approve sending exact memory and question</button><button type="submit" name="decision" value="deny_memory_context">Deny</button></form></section>"#,escape(MEMORY_CONTEXT_DISCLOSURE),escape(chosen),escape(target),escape(&review.revision),escape(&review.route),escape(&review.destination),escape(&review.question),escape(&review.body),session,escape(&review.id),fields);
+        }
+        #[cfg(unix)]
+        AgentView::ProfileHistoryReview{review,session:chosen,..}=>{
+            let _=write!(out,r#"<section class="agent-inline-review agent-skill-review"><h3>Review exact history with saved profile context</h3><p>Your unchanged owner-reviewed profile context is included. Only these visible history messages and the exact question may accompany it. No extra tool authority, no skill bodies; the local model may relay or echo approved content into its saved reply. Aggregate project counts need separate approval.</p><dl><dt>Conversation</dt><dd>{}</dd><dt>Route</dt><dd>{}</dd><dt>Destination</dt><dd>{}</dd></dl><h4>Previously reviewed exact profile context</h4><div class="agent-skill-literal" tabindex="0">{}</div><h4>Prior visible messages ({})</h4><div class="agent-skill-literal" tabindex="0">"#,escape(chosen),escape(&review.route),escape(&review.destination),escape(&review.prompt),review.history.len());
+            for message in &review.history{
+                let role=match message.role{nero_core::MessageRole::User=>"You",nero_core::MessageRole::Assistant=>"Nero",_=>""};
+                let _=write!(out,"<p><strong>{}</strong></p><div>{}</div>",role,escape(message.content.as_deref().unwrap_or("")));
+            }
+            let _=write!(out,r#"</div><h4>Exact question</h4><div class="agent-skill-literal" tabindex="0">{}</div><p>One-use review. Nothing has been sent yet.</p><form method="post" action="/native/chat/{}/agent/history-decision"><input type="hidden" name="agent_id" value="{}">{}<button type="submit" name="decision" value="approve_profile_history">Approve history and question with reviewed profile</button><button type="submit" name="decision" value="deny_profile_history">Deny</button></form></section>"#,escape(&review.question),session,escape(&review.id),fields);
         }
         AgentView::HistoryReview{review,session:chosen,..}=>{
             let _=write!(out,r#"<section class="agent-inline-review agent-skill-review"><h3>Review exact conversation history and question</h3><p>{}</p><dl><dt>Conversation</dt><dd>{}</dd><dt>Model route</dt><dd>{}</dd><dt>Destination</dt><dd>{}</dd></dl><h4>Prior visible messages ({})</h4><div class="agent-skill-literal" tabindex="0" aria-label="Full reviewed conversation history">"#,escape(HISTORY_DISCLOSURE),escape(chosen),escape(&review.route),escape(&review.destination),review.history.len());

@@ -54,6 +54,12 @@ pub struct SessionDbIdentity {
     db_ino: u64,
 }
 
+impl SessionDbIdentity{
+    /// Exact physical profile/database check without opening SQLite, for
+    /// trusted final settings guards holding an existing writer reservation.
+    pub fn physical_still_current(&self,home:&Path)->bool{identify(home).is_ok_and(|current|current==*self)}
+}
+
 #[cfg(unix)]
 fn validate_profile_directory(home: &Path) -> Result<std::fs::Metadata, ScopeError> {
     use std::os::unix::fs::MetadataExt;
