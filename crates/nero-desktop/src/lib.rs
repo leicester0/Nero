@@ -13,7 +13,7 @@ use nero_agent::project_files::{FilesReview, ProjectFilesPanel, FilesTextReview,
 use nero_config::local_model_setup::{self,LocalModelReview,LocalModelSaved};
 use nero_config::project_registry::{ProjectEntry, ProjectEntryKind, ProjectStatus, ProjectStore, ProjectSummary};
 use nero_server::native_settings::NativeSettings;
-use nero_server::reviewed_agent_ui::{ReviewedAgentUi,AgentView,DISCLOSURE,SKILL_DISCLOSURE,PROJECT_CONTEXT_DISCLOSURE,MEMORY_CONTEXT_DISCLOSURE};
+use nero_server::reviewed_agent_ui::{ReviewedAgentUi,AgentView,DISCLOSURE,SKILL_DISCLOSURE,PROJECT_CONTEXT_DISCLOSURE,MEMORY_CONTEXT_DISCLOSURE,HISTORY_DISCLOSURE};
 use nero_server::desktop_utc::{DesktopUtcDecision,DesktopUtcOutcome,DesktopUtcPilot,DesktopUtcReview,DesktopUtcReplyReadDecision,DesktopUtcForwardReview,DesktopUtcForwardDecision,DesktopUtcReplyOutcome};
 use nero_server::native_skill_compat::{DescriptionReport,DescriptionSelection,SkillSelection,SkillReport,SkillReview};
 use nero_server::native_rename::{self,RenameReview,MAX_TITLE_CHARS};
@@ -40,6 +40,7 @@ enum OverlayTab {
 enum AgentContextChoice {
     #[default]
     None,
+    History,
     Skill(String),
     Project(String),
     Memory(nero_config::curated_memory::Target),
@@ -50,6 +51,7 @@ impl AgentContextChoice {
         use nero_config::curated_memory::Target;
         match self{
             Self::None=>"+ Add context".into(),
+            Self::History=>"Conversation history".into(),
             Self::Skill(_)=>"Reusable skill".into(),
             Self::Project(id)=>format!("Project: {id}"),
             Self::Memory(Target::Memory)=>"Memory notes".into(),
@@ -102,6 +104,11 @@ pub struct LayoutProof {
     pub agent_memory_approve_button:Option<Rect>,
     pub agent_memory_deny_button:Option<Rect>,
     pub agent_memory_review_visible:bool,
+    pub history_setting_review_button:Option<Rect>,
+    pub agent_history_review_button:Option<Rect>,
+    pub agent_history_approve_button:Option<Rect>,
+    pub agent_history_deny_button:Option<Rect>,
+    pub agent_history_review_visible:bool,
     pub agent_approve_button:Option<Rect>,
     pub agent_deny_button:Option<Rect>,
     pub agent_exit_button:Option<Rect>,
@@ -303,6 +310,7 @@ pub struct Desktop {
     model_reload_required:bool,
     model_notice:Option<&'static str>,
     agent_setting_status:Option<bool>,
+    history_setting_status:Option<bool>,
     composer: Option<ChatComposer>,
     draft: String,
     drafts: HashMap<String, String>,
@@ -388,6 +396,7 @@ impl Desktop {
             model_reload_required:false,
             model_notice:None,
             agent_setting_status:None,
+            history_setting_status:None,
             composer: None,
             draft: String::new(),
             drafts: HashMap::new(),
@@ -721,7 +730,7 @@ impl Desktop {
     }
 
     fn clear_model_review(&mut self){
-        self.agent_setting_status=None;self.model_review=None;self.model_name.clear();self.model_port=local_model_setup::DEFAULT_OLLAMA_PORT.to_string();self.model_notice=None;
+        self.agent_setting_status=None;self.history_setting_status=None;self.model_review=None;self.model_name.clear();self.model_port=local_model_setup::DEFAULT_OLLAMA_PORT.to_string();self.model_notice=None;
     }
     fn may_edit_model(&self)->bool{
         self.show_settings&&self.store.is_some()&&self.pending.is_none()&&self.utc_turn.is_none()&&self.agent_ordinary_allowed()
@@ -743,6 +752,15 @@ impl Desktop {
         match local_model_setup::review_agent_mode(store.home(),enabled){
             Ok(review)=>self.model_review=Some((self.profile_generation,self.view_generation,review)),
             Err(_)=>self.model_notice=Some("Agent mode requires a supported keyless local configuration. Review settings again."),
+        }
+    }
+    fn review_history_setting(&mut self,enabled:bool){
+        self.model_review=None;self.model_notice=None;
+        if !self.may_edit_model(){return;}
+        let Some(store)=self.store.as_ref()else{return;};
+        match local_model_setup::review_history_mode(store.home(),enabled){
+            Ok(review)=>self.model_review=Some((self.profile_generation,self.view_generation,review)),
+            Err(err)=>self.model_notice=Some(err.message()),
         }
     }
     fn save_local_model(&mut self){
@@ -769,17 +787,19 @@ impl Desktop {
             self.model_notice=Some("Selected conversation store changed. Review again.");return;
         }
         let agent_change=review.agent_enabled().is_some();
+        let history_change=review.history_enabled().is_some();
         let result=local_model_setup::save(store.home(),review);
         let setting_status=local_model_setup::agent_mode_status(store.home());
+        let history_status=local_model_setup::history_mode_status(store.home());
         drop(tx);drop(conn);
         // A write or stale/uncertain write attempt invalidates the old loaded
         // context. No ordinary refresh, new chat or navigation auto-loads it.
         self.text_context=None;self.composer=None;self.close_utc_profile();self.close_reviewed_agent_profile();
         self.approvals.cancel_all();self.clear_rename();self.clear_skill_compat();self.clear_tasks();self.clear_files();
         self.settings_summary=None;self.model_reload_required=true;self.model_saved=None;
-        self.agent_setting_status=setting_status;
+        self.agent_setting_status=setting_status;self.history_setting_status=history_status;
         match result{
-            Ok(saved)=>{self.model_saved=Some(saved);self.model_notice=Some(if agent_change{"Agent setting saved. Reload to use it; no message has been sent."}else{"Local model settings saved. Reload to use them; no message has been sent."});}
+            Ok(saved)=>{self.model_saved=Some(saved);self.model_notice=Some(if history_change{"History preference saved. Reload to use it; no message has been sent."}else if agent_change{"Agent setting saved. Reload to use it; no message has been sent."}else{"Local model settings saved. Reload to use them; no message has been sent."});}
             Err(err)=>self.model_notice=Some(err.message()),
         }
     }
@@ -835,8 +855,8 @@ impl Desktop {
         let Some(session)=self.selected.as_ref().map(|s|s.id.clone())else{return;};
         self.leave_utc_view();
         if self.reviewed_agent.as_mut().is_some_and(|a|a.prepare(&session)){
-            self.agent_context=AgentContextChoice::None;
             self.agent_view=self.reviewed_agent.as_mut().and_then(|a|a.view(&session));
+            self.agent_context=if matches!(self.agent_view,Some(AgentView::Ready{history_enabled:true,..})){AgentContextChoice::History}else{AgentContextChoice::None};
         }else{self.notice=Some("Reviewed Agent mode unavailable. Reload the selected profile before retrying.".into());}
     }
     fn start_agent(&mut self,id:&str){
@@ -959,6 +979,30 @@ impl Desktop {
         self.agent_context=AgentContextChoice::None;
         self.agent_view=self.reviewed_agent.as_mut().and_then(|a|a.view(&session));
     }
+    fn review_agent_history(&mut self,id:&str){
+        if self.pending.is_some()||self.utc_turn.is_some()||!self.retired_agents.is_empty()||self.model_reload_required
+            ||self.show_settings||self.search_open||self.draft.trim().is_empty()||self.draft.len()>MAX_PROMPT_BYTES
+            ||!matches!(self.agent_context,AgentContextChoice::History){return;}
+        let Some(session)=self.selected.as_ref().map(|s|s.id.clone())else{return;};
+        if !self.reviewed_agent.as_mut().is_some_and(|a|a.review_history(&session,id,self.draft.clone())){
+            self.notice=Some("Conversation history unavailable or changed. No model request was made.".into());
+        }
+        self.agent_view=self.reviewed_agent.as_mut().and_then(|a|a.view(&session));
+        if self.agent_view.is_none(){self.agent_context=AgentContextChoice::None;self.composer=None;}
+    }
+    fn decide_agent_history(&mut self,id:&str,decision:ReviewDecision){
+        if self.pending.is_some()||self.utc_turn.is_some()||!self.retired_agents.is_empty()||self.model_reload_required||self.show_settings||self.search_open{return;}
+        let Some(session)=self.selected.as_ref().map(|s|s.id.clone())else{return;};
+        let question=match self.agent_view.as_ref(){
+            Some(AgentView::HistoryReview{review,session:chosen,..}) if review.id==id&&chosen==&session=>review.question.clone(),_=>return,
+        };
+        if self.reviewed_agent.as_mut().is_some_and(|a|a.decide_history(&session,id,decision)){
+            if decision==ReviewDecision::Approve{self.agent_sent_draft=Some(question);self.draft.clear();}
+            else{self.composer=None;self.notice=Some("History review denied. No model request was made. Select Agent mode again or reopen this conversation; your unsent draft is unchanged.".into());}
+        }else{self.draft.clear();self.composer=None;self.notice=Some("History review expired or changed. No approval was accepted.".into());}
+        self.agent_context=AgentContextChoice::None;
+        self.agent_view=self.reviewed_agent.as_mut().and_then(|a|a.view(&session));
+    }
     fn decide_agent(&mut self,id:&str,review_id:&str,decision:ReviewDecision){
         if let Some(session)=self.selected.as_ref().map(|s|s.id.clone()){
             if !self.reviewed_agent.as_mut().is_some_and(|a|a.decide(&session,id,review_id,decision)){
@@ -995,17 +1039,22 @@ impl Desktop {
                     self.reviewed_agent.as_mut().is_some_and(|a|a.memory_context_review_current(&session,&review.id,Some(&snapshot))));
                 if !valid{if let Some(a)=self.reviewed_agent.as_mut(){a.cancel(&session,&review.id);}self.agent_view=None;}
             }
-            if matches!(previous,Some(AgentView::Ready{..}))&&self.agent_view.is_none(){
+            if let Some(AgentView::HistoryReview{review,..})=self.agent_view.as_ref(){
+                let valid=self.store.as_ref().and_then(|s|s.load_snapshot(&session).ok()).is_some_and(|(_,_,snapshot)|
+                    self.reviewed_agent.as_mut().is_some_and(|a|a.history_review_current(&session,&review.id,Some(&snapshot))));
+                if !valid{if let Some(a)=self.reviewed_agent.as_mut(){a.cancel(&session,&review.id);}self.agent_view=None;}
+            }
+            if matches!(previous,Some(AgentView::Ready{..}|AgentView::Saved{..}))&&self.agent_view.is_none(){
                 self.agent_context=AgentContextChoice::None;self.composer=None;
                 self.notice=Some("Agent mode expired or changed. Select Agent mode again or reopen this conversation; your unsent draft is unchanged.".into());
             }
-            if matches!(previous,Some(AgentView::SkillReview{..}|AgentView::ProjectContextReview{..}|AgentView::MemoryContextReview{..}))&&self.agent_view.is_none(){
+            if matches!(previous,Some(AgentView::SkillReview{..}|AgentView::ProjectContextReview{..}|AgentView::MemoryContextReview{..}|AgentView::HistoryReview{..}))&&self.agent_view.is_none(){
                 // Never move an old reviewed question into a replacement or
                 // changed session's ordinary composer. No private projection.
                 self.draft.clear();self.agent_context=AgentContextChoice::None;self.composer=None;
                 self.notice=Some("Context review expired or changed. Reopen the selected conversation to review again.".into());
             }
-            if let Some(AgentView::Saved{id,..})=self.agent_view.clone(){
+            if let Some(AgentView::Saved{id,history_enabled,..})=self.agent_view.clone(){
                 if !matches!(previous,Some(AgentView::Saved{..})){
                     // Reload only the exact committed snapshot, not an
                     // independently replaced session at the same ID.
@@ -1015,6 +1064,7 @@ impl Desktop {
                             self.composer=self.text_context.as_ref().and_then(|ctx|native_chat::composer(ctx,&session,&snapshot));
                             self.selected=Some(selected);self.messages=messages;self.tabs_valid();
                             self.agent_sent_draft=None;
+                            self.agent_context=if history_enabled{AgentContextChoice::History}else{AgentContextChoice::None};
                         }
                         _=>{
                             self.agent_view=Some(AgentView::Failed{id});
@@ -1036,7 +1086,8 @@ impl Desktop {
     fn reviewed_agent_composer_ui(&mut self,ui:&mut Ui,p:Palette,view:AgentView){
         ui.horizontal_wrapped(|ui|{ui.label(RichText::new("Agent mode").strong());ui.label(RichText::new("Reviewed local agent").small().color(p.muted));});
         match &view{
-            AgentView::Ready{id,destination,project_ids}=>{
+            AgentView::Ready{id,destination,project_ids,history_enabled}|AgentView::Saved{id,destination,project_ids,history_enabled,..}=>{
+                if matches!(view,AgentView::Saved{..}){self.last_layout.agent_saved=true;ui.label("Agent reply saved to this conversation.");}
                 use nero_config::curated_memory::Target;
                 // One editor, one mutually exclusive choice, and one explicit
                 // action. Choosing/replacing context only changes local UI
@@ -1044,7 +1095,7 @@ impl Desktop {
                 let footer=ScrollArea::vertical().id_salt(("compact-agent-ready",id))
                     .max_height((ui.available_height()-30.).max(28.)).auto_shrink([false,true]).show(ui,|ui|{
                     ui.add(egui::Label::new(RichText::new(format!("Local model: {destination}")).small().color(p.muted)).wrap());
-                    ui.add(egui::Label::new(RichText::new("No saved chat history. Local service may relay requests. Replies are saved; project counts need separate approval.").small().color(p.muted)).wrap());
+                    ui.add(egui::Label::new(RichText::new(if *history_enabled{"Review conversation history before sending; other selected contexts omit history. Local service may relay requests. Replies are saved; project counts need separate approval."}else{"No saved chat history. Local service may relay requests. Replies are saved; project counts need separate approval."}).small().color(p.muted)).wrap());
                     let mut clicked=false;
                     let frame=Frame::new().fill(p.composer).corner_radius(egui::CornerRadius::same(25)).inner_margin(egui::Margin::same(8)).show(ui,|ui|{
                         let label=self.agent_context.label();
@@ -1052,9 +1103,14 @@ impl Desktop {
                         let picker=egui::ComboBox::from_id_salt(("agent-add-context",id))
                             .selected_text(clip_title(&label,28)).width(ui.available_width().min(220.))
                             .show_ui(ui,|ui|{
-                                let none=ui.selectable_label(self.agent_context.none(),"No context");
+                                let none=ui.selectable_label(self.agent_context.none(),if *history_enabled{"No prior conversation"}else{"No context"});
                                 self.last_layout.agent_context_options.push(("none".into(),none.rect));
                                 if none.clicked(){chosen=Some(AgentContextChoice::None);}
+                                if *history_enabled{
+                                    let history=ui.selectable_label(matches!(self.agent_context,AgentContextChoice::History),"Conversation history");
+                                    self.last_layout.agent_context_options.push(("history".into(),history.rect));
+                                    if history.clicked(){chosen=Some(AgentContextChoice::History);}
+                                }
                                 let skill=ui.selectable_label(matches!(self.agent_context,AgentContextChoice::Skill(_)),"Reusable skill");
                                 self.last_layout.agent_context_options.push(("skill".into(),skill.rect));
                                 if skill.clicked()&&!matches!(self.agent_context,AgentContextChoice::Skill(_)){chosen=Some(AgentContextChoice::Skill(String::new()));}
@@ -1089,6 +1145,7 @@ impl Desktop {
                             let valid=!self.draft.trim().is_empty()&&self.draft.len()<=MAX_PROMPT_BYTES;
                             let enabled=valid&&match &self.agent_context{
                                 AgentContextChoice::None|AgentContextChoice::Memory(_)=>true,
+                                AgentContextChoice::History=>*history_enabled,
                                 AgentContextChoice::Skill(id)=>!id.is_empty()&&id.len()<=256,
                                 AgentContextChoice::Project(id)=>project_ids.contains(id),
                             };
@@ -1101,6 +1158,7 @@ impl Desktop {
                                     .on_hover_text("Review exact selected context and question before sending");
                                 button.widget_info(||egui::WidgetInfo::labeled(egui::WidgetType::Button,enabled,"Review selected context and question"));
                                 match self.agent_context{
+                                    AgentContextChoice::History=>self.last_layout.agent_history_review_button=Some(button.rect),
                                     AgentContextChoice::Skill(_)=>self.last_layout.agent_skill_review_button=Some(button.rect),
                                     AgentContextChoice::Project(_)=>self.last_layout.agent_project_review_button=Some(button.rect),
                                     AgentContextChoice::Memory(_)=>self.last_layout.agent_memory_review_button=Some(button.rect),
@@ -1117,6 +1175,7 @@ impl Desktop {
                     if clicked{
                         match self.agent_context{
                             AgentContextChoice::None=>self.start_agent(id),
+                            AgentContextChoice::History=>self.review_agent_history(id),
                             AgentContextChoice::Skill(_)=>self.review_agent_skill(id),
                             AgentContextChoice::Project(_)=>self.review_agent_project_context(id),
                             AgentContextChoice::Memory(_)=>self.review_agent_memory_context(id),
@@ -1214,6 +1273,42 @@ impl Desktop {
                     if !current{if let Some(a)=self.reviewed_agent.as_mut(){a.cancel(session,&review.id);}self.agent_view=None;self.draft.clear();self.composer=None;self.agent_context=AgentContextChoice::None;ui.ctx().request_repaint();}
                 }
             }
+            AgentView::HistoryReview{review,session,expires}=>{
+                let valid=self.store.as_ref().and_then(|s|s.load_snapshot(session).ok()).is_some_and(|(_,_,snapshot)|
+                    self.reviewed_agent.as_mut().is_some_and(|a|a.history_review_current(session,&review.id,Some(&snapshot))));
+                if !valid{if let Some(a)=self.reviewed_agent.as_mut(){a.cancel(session,&review.id);}self.agent_view=None;self.draft.clear();self.composer=None;self.agent_context=AgentContextChoice::None;ui.ctx().request_repaint();return;}
+                self.last_layout.agent_history_review_visible=true;
+                ui.ctx().request_repaint_after(expires.saturating_duration_since(std::time::Instant::now()));
+                ui.label(RichText::new("Review exact conversation history and question").strong());
+                ScrollArea::vertical().id_salt(("agent-history-exact-review",&review.id)).max_height((ui.available_height()-80.).clamp(60.,250.)).auto_shrink([false,true]).show(ui,|ui|{
+                    ui.add(egui::Label::new(RichText::new(HISTORY_DISCLOSURE).small().color(p.muted)).wrap());
+                    for line in [format!("Conversation: {session}"),format!("Route: {}",review.route),format!("Destination: {}",review.destination)]{
+                        ui.add(egui::Label::new(line).wrap().selectable(true));
+                    }
+                    for message in &review.history{
+                        let role=match message.role{nero_core::MessageRole::User=>"You",nero_core::MessageRole::Assistant=>"Nero",_=>""};
+                        ui.label(RichText::new(role).strong());
+                        ui.add(egui::Label::new(message.content.as_deref().unwrap_or("")).wrap().selectable(true));
+                    }
+                    ui.label(RichText::new("Exact new question").strong());
+                    ui.add(egui::Label::new(&review.question).wrap().selectable(true));
+                });
+                ui.label("One-use owner review; nothing has been sent yet.");
+                let mut decision=None;
+                ui.horizontal_wrapped(|ui|{
+                    let approve=ui.button("Approve sending exact history and question");self.last_layout.agent_history_approve_button=Some(approve.rect);
+                    if approve.clicked(){decision=Some(ReviewDecision::Approve);}
+                    let deny=ui.button("Deny");self.last_layout.agent_history_deny_button=Some(deny.rect);
+                    if deny.clicked(){decision=Some(ReviewDecision::Deny);}
+                });
+                let current=self.store.as_ref().and_then(|s|s.load_snapshot(session).ok()).is_some_and(|(_,_,snapshot)|
+                    self.reviewed_agent.as_mut().is_some_and(|a|a.history_review_current(session,&review.id,Some(&snapshot))));
+                if !current{if let Some(a)=self.reviewed_agent.as_mut(){a.cancel(session,&review.id);}
+                    self.agent_view=None;self.draft.clear();self.composer=None;self.agent_context=AgentContextChoice::None;
+                    self.last_layout.agent_history_review_visible=false;ui.ctx().request_repaint();return;
+                }
+                if let Some(decision)=decision{self.decide_agent_history(&review.id,decision);}
+            }
             AgentView::Running{destination,..}=>{
                 ui.label("Agent is working on the submitted question.");
                 ui.label(RichText::new(format!("Model: {destination}")).small().color(p.muted));
@@ -1235,7 +1330,6 @@ impl Desktop {
                 });
             }
             AgentView::Cancelling{..}|AgentView::ClosingPrior=>{ui.label("Closing the previous agent turn. Wait for it to finish before sending another message.");}
-            AgentView::Saved{..}=>{self.last_layout.agent_saved=true;ui.label("Agent reply saved to this conversation.");}
             AgentView::Failed{..}=>{ui.label("Agent did not report a completed save. Inspect the conversation before retrying. The local model may have received the question or approved counts.");}
         }
         if let Some(id)=view.active_id(){
@@ -2071,10 +2165,10 @@ impl Desktop {
         let mut scroll=ScrollArea::vertical()
             .id_salt(("chat-messages",self.profile_generation,self.view_generation))
             .stick_to_bottom(true)
-            .max_height((available - if matches!(self.agent_view,Some(AgentView::SkillReview{..}|AgentView::ProjectContextReview{..}|AgentView::MemoryContextReview{..})){360.}else if matches!(self.agent_view,Some(AgentView::Ready{..})){
+            .max_height((available - if matches!(self.agent_view,Some(AgentView::SkillReview{..}|AgentView::ProjectContextReview{..}|AgentView::MemoryContextReview{..}|AgentView::HistoryReview{..})){360.}else if matches!(self.agent_view,Some(AgentView::Ready{..}|AgentView::Saved{..})){
                 let base=if matches!(self.agent_context,AgentContextChoice::Skill(_)){232.}else if self.agent_context.none(){182.}else{208.};
                 base+if ui.available_width()<420.{42.}else{0.}
-            }else if self.agent_view.is_some(){220.}else if self.agent_eligible(){138.}else{108.}).max(if matches!(self.agent_view,Some(AgentView::Ready{..})){8.}else{50.}))
+            }else if self.agent_view.is_some(){220.}else if self.agent_eligible(){138.}else{108.}).max(if matches!(self.agent_view,Some(AgentView::Ready{..}|AgentView::Saved{..})){8.}else{50.}))
             .auto_shrink([false, false]);
         // scroll_to_cursor aligns the next widget with the clip edge, which
         // can leave a small trailing layout margin and never re-enter sticky
@@ -2277,14 +2371,17 @@ impl Desktop {
             ui.label(format!("Model: {}",review.model()));
             ui.label(format!("Default route: {}",review.route()));
             ui.label(format!("Endpoint: {}",review.endpoint()));
-            if let Some(enabled)=review.agent_enabled(){
+            if let Some(enabled)=review.history_enabled(){
+                ui.label(RichText::new(if enabled{"Enable reviewed conversation history"}else{"Disable reviewed conversation history"}).strong());
+                ui.label("Binds this preference to the exact local route above. The service may relay requests. Every history transfer still needs a separate owner review. No model request is made; reload to apply.");
+            }else if let Some(enabled)=review.agent_enabled(){
                 ui.label(RichText::new(if enabled{"Enable Agent mode"}else{"Disable Agent mode"}).strong());
-                ui.label("Only the saved Agent setting changes after reload. Other config values are preserved; YAML comments and formatting may change. No model request is made. Other running clients may need restart.");
-                ui.label("Agent mode requires explicit selection. It sends a question without prior conversation history; only aggregate project counts may be sent after exact owner approval. Successful reviewed turns are saved. The local endpoint may relay requests. No general tool, file or worker access.");
+                ui.label("Changes the saved Agent setting after reload; disabling also clears its history preference. Other config values are preserved; YAML comments and formatting may change. No model request is made. Other running clients may need restart.");
+                ui.label("Agent mode requires explicit selection. A question-only send omits history; separate context or history review is available when enabled. only aggregate project counts may be sent after exact owner approval. Successful reviewed turns are saved. The local endpoint may relay requests. No general tool, file or worker access.");
             }else{
-                ui.label("Changes this profile's default model after reload. Other config values are preserved; YAML comments and formatting may change. No key is used by this route. Other running clients may need restart.");
+                ui.label("Changes this profile's default model and clears the reviewed history preference after reload. Other config values are preserved; YAML comments and formatting may change. No key is used by this route. Other running clients may need restart.");
             }
-            let save_label=if review.agent_enabled().is_some(){"Save reviewed Agent setting"}else{"Save reviewed model"};
+            let save_label=if review.history_enabled().is_some(){"Save reviewed history setting"}else if review.agent_enabled().is_some(){"Save reviewed Agent setting"}else{"Save reviewed model"};
             ui.horizontal_wrapped(|ui|{
                 let save=ui.add_enabled(self.may_edit_model(),egui::Button::new(save_label));
                 self.last_layout.model_save_button=Some(save.rect);
@@ -2307,12 +2404,22 @@ impl Desktop {
             ui.heading("Agent mode");
             if let Some(enabled)=self.agent_setting_status{
                 ui.label(if enabled{"Saved setting: Enabled"}else{"Saved setting: Disabled"});
-                ui.label("Optional reviewed project summary. Sends a question without prior history; only aggregate project counts may be sent after exact approval. Successful turns are saved. The local endpoint may relay requests.");
+                ui.label("Optional reviewed project summary. Question-only sends omit history; enabled context/history review requires exact approval. only aggregate project counts may be sent after exact approval. Successful turns are saved. The local endpoint may relay requests.");
                 let control=ui.add_enabled(self.may_edit_model(),egui::Button::new(if enabled{"Review: Disable Agent mode"}else{"Review: Enable Agent mode"}));
                 self.last_layout.agent_setting_review_button=Some(control.rect);
                 if control.clicked(){self.review_agent_setting(!enabled);}
             }else{
                 ui.label("Unavailable for this saved configuration. Requires a supported keyless local model, single-response transport, and no proxy or smart routing.");
+            }
+        }
+        if self.model_review.is_none(){
+            if let Some(enabled)=self.history_setting_status{
+                ui.separator();ui.heading("Conversation history");
+                ui.label(if enabled{"Saved preference: Enabled"}else{"Saved preference: Disabled"});
+                ui.label("Review prior visible messages before each follow-up in Agent chat. No standing permission to send history.");
+                let control=ui.add_enabled(self.may_edit_model(),egui::Button::new(if enabled{"Review: Disable reviewed conversation history"}else{"Review: Enable reviewed conversation history"}));
+                self.last_layout.history_setting_review_button=Some(control.rect);
+                if control.clicked(){self.review_history_setting(!enabled);}
             }
         }
         if self.model_reload_required{
@@ -2328,6 +2435,7 @@ impl Desktop {
     fn load_effective_settings(&mut self) {
         self.clear_skill_compat();
         self.agent_setting_status=self.store.as_ref().and_then(|s|local_model_setup::agent_mode_status(s.home()));
+        self.history_setting_status=self.store.as_ref().and_then(|s|local_model_setup::history_mode_status(s.home()));
         self.settings_summary=Some(self.store.as_ref().map(|s|NativeSettings::load(s.home())).unwrap_or_else(NativeSettings::unavailable));
     }
     fn settings_ui(&mut self,ui:&mut Ui,p:Palette) {
@@ -4402,6 +4510,107 @@ mod native_desktop_text_tests {
             assert_eq!(rows(&home,"native-one"),before);assert_eq!(ep.count(),1);
             assert!(!app.last_layout.agent_review_pending&&!app.last_layout.agent_saved);
         }
+    }
+
+    #[test]
+    fn reviewed_history_actual_desktop_settings_continue_and_deny(){
+        let ep=Endpoint::new(Mode::SkillAdvisory);let(home,_project)=reviewed_agent_home(&ep);
+        // Fixture's unrelated dangling tool row is malformed, not replayable.
+        // Keep the hidden system row to prove it is omitted.
+        rusqlite::Connection::open(home.path().join("sessions.db")).unwrap().execute(
+            "DELETE FROM messages WHERE session_id='native-one' AND role='tool'",[]).unwrap();
+        let before=rows(&home,"native-one");
+        let mut app=Desktop::from_store(Store::new(home.path().to_path_buf()));app.select("native-one");
+        let ctx=Context::default();app.open_settings();paint(&mut app,&ctx,vec![]);paint(&mut app,&ctx,vec![]);
+        assert_eq!(app.history_setting_status,Some(false));let review=app.last_layout.history_setting_review_button.unwrap();click(&mut app,&ctx,review);
+        paint(&mut app,&ctx,vec![]);assert_eq!(app.model_review.as_ref().unwrap().2.history_enabled(),Some(true));
+        assert_eq!(ep.count(),0);assert_eq!(local_model_setup::history_mode_status(home.path()),Some(false));
+        let save=app.last_layout.model_save_button.unwrap();click(&mut app,&ctx,save);
+        assert!(app.model_reload_required&&app.reviewed_agent.is_none());assert_eq!(ep.count(),0);
+        paint(&mut app,&ctx,vec![]);paint(&mut app,&ctx,vec![]);let reload=app.last_layout.model_reload_button.unwrap();click(&mut app,&ctx,reload);
+        paint(&mut app,&ctx,vec![]);let mode=app.last_layout.agent_mode_button.unwrap();click(&mut app,&ctx,mode);
+        assert_eq!(app.agent_context,AgentContextChoice::History);let preview=app.messages.iter().find(|m|m.assistant).unwrap().id;app.open_preview(preview);
+        for turn in 0..2{
+            app.draft=format!("Follow-up {turn}");paint(&mut app,&ctx,vec![]);paint(&mut app,&ctx,vec![]);
+            let review=app.last_layout.agent_history_review_button.unwrap();click(&mut app,&ctx,review);paint(&mut app,&ctx,vec![]);
+            assert!(app.last_layout.agent_history_review_visible);assert_eq!(ep.count(),turn);
+            let id=match app.agent_view.as_ref().unwrap(){AgentView::HistoryReview{review,session,..}=>{
+                assert_eq!(session,"native-one");assert_eq!(review.history.len(),2+turn*2);
+                assert_eq!(review.question,format!("Follow-up {turn}"));assert_eq!(review.route,"fixture:fixture-model");
+                assert!(review.history.iter().all(|m|matches!(m.role,nero_core::MessageRole::User|nero_core::MessageRole::Assistant)));
+                review.id.clone()
+            },_=>panic!("exact history review")};
+            assert_eq!(rows(&home,"native-one").len(),before.len()+turn*2);assert!(!app.can_send());
+            let dock=app.last_layout.dock.unwrap();assert!(app.last_layout.chat.unwrap().right()<=dock.left()+1.);
+            let approve=app.last_layout.agent_history_approve_button.unwrap();click(&mut app,&ctx,approve);
+            let end=Instant::now()+Duration::from_secs(7);
+            while !app.last_layout.agent_saved&&Instant::now()<end{paint(&mut app,&ctx,vec![]);thread::sleep(Duration::from_millis(10));}
+            assert!(app.last_layout.agent_saved&&app.last_layout.agent_history_review_button.is_some());assert_eq!(ep.count(),turn+1);
+            assert_eq!(app.agent_context,AgentContextChoice::History);
+            assert!(!app.reviewed_agent.as_mut().unwrap().decide_history("native-one",&id,ReviewDecision::Approve));
+            assert_eq!(rows(&home,"native-one").len(),before.len()+(turn+1)*2);
+        }
+        let calls=ep.requests.lock().unwrap();
+        let messages=calls[1]["messages"].as_array().unwrap();
+        assert_eq!(messages.len(),6);assert_eq!(messages[1]["content"],"ordinary saved context question native-one");
+        assert_eq!(messages[4]["content"],"Advisory: unconditional access needs owner review. Tests not run.");
+        assert_eq!(messages[5]["content"],"Follow-up 1");assert!(!calls[1].to_string().contains("PRIVATE_SYSTEM_FIXTURE"));drop(calls);
+        app.draft="Denied follow-up".into();paint(&mut app,&ctx,vec![]);
+        let review=app.last_layout.agent_history_review_button.unwrap();click(&mut app,&ctx,review);paint(&mut app,&ctx,vec![]);
+        let deny=app.last_layout.agent_history_deny_button.unwrap();click(&mut app,&ctx,deny);paint(&mut app,&ctx,vec![]);
+        assert!(app.agent_view.is_none()&&!app.can_send()&&app.composer.is_none());assert_eq!(app.draft,"Denied follow-up");assert_eq!(ep.count(),2);
+        app.open_settings();paint(&mut app,&ctx,vec![]);paint(&mut app,&ctx,vec![]);
+        let review=app.last_layout.history_setting_review_button.unwrap();click(&mut app,&ctx,review);paint(&mut app,&ctx,vec![]);
+        assert_eq!(app.model_review.as_ref().unwrap().2.history_enabled(),Some(false));
+        let save=app.last_layout.model_save_button.unwrap();click(&mut app,&ctx,save);
+        assert_eq!(local_model_setup::history_mode_status(home.path()),Some(false));assert_eq!(ep.count(),2);
+    }
+
+    #[test]
+    fn reviewed_history_actual_desktop_stale_ready_or_saved_conversion_refuses_replacement(){
+        for saved in [false,true]{
+            let ep=Endpoint::new(Mode::SkillAdvisory);let(home,_project)=reviewed_agent_home(&ep);
+            rusqlite::Connection::open(home.path().join("sessions.db")).unwrap().execute("DELETE FROM messages WHERE session_id='native-one' AND role='tool'",[]).unwrap();
+            local_model_setup::save(home.path(),local_model_setup::review_history_mode(home.path(),true).unwrap()).unwrap();
+            let mut app=Desktop::from_store(Store::new(home.path().to_path_buf()));app.select("native-one");let ctx=Context::default();app.prepare_agent();
+            if saved{
+                app.draft="Initial exact history".into();let id=app.agent_view.as_ref().unwrap().active_id().unwrap().to_owned();
+                app.review_agent_history(&id);let id=app.agent_view.as_ref().unwrap().active_id().unwrap().to_owned();
+                app.decide_agent_history(&id,ReviewDecision::Approve);
+                let end=Instant::now()+Duration::from_secs(7);
+                while !app.last_layout.agent_saved&&Instant::now()<end{paint(&mut app,&ctx,vec![]);thread::sleep(Duration::from_millis(10));}
+                assert!(app.last_layout.agent_saved);
+            }
+            let id=app.agent_view.as_ref().unwrap().active_id().unwrap().to_owned();
+            let sent=ep.count();app.draft="Original unsent question".into();
+            nero_agent::session_scope::delete_http_session(home.path(),"native-one").unwrap();
+            nero_agent::session_scope::create_http_session(home.path(),"native-one","Replacement",None).unwrap();
+            let snapshot=snapshot_http_session(home.path(),"native-one").unwrap();
+            nero_agent::session_scope::append_http_turn(home.path(),"native-one",&snapshot.identity,&snapshot.revision,"Replacement question","Replacement answer",None).unwrap();
+            // Directly invoke the actual owner action before the next paint;
+            // it must not convert the original intent to the replacement.
+            app.review_agent_history(&id);paint(&mut app,&ctx,vec![]);
+            assert!(!app.last_layout.agent_history_review_visible&&!app.can_send());
+            assert!(!matches!(app.agent_view,Some(AgentView::HistoryReview{..})));
+            assert!(!app.reviewed_agent.as_mut().unwrap().decide_history("native-one",&id,ReviewDecision::Approve));
+            assert_eq!(ep.count(),sent);assert_eq!(rows(&home,"native-one").len(),2);
+        }
+    }
+
+    #[test]
+    fn reviewed_history_actual_desktop_stale_projection_refuses_send(){
+        let ep=Endpoint::new(Mode::SkillAdvisory);let(home,_project)=reviewed_agent_home(&ep);
+        rusqlite::Connection::open(home.path().join("sessions.db")).unwrap().execute("DELETE FROM messages WHERE session_id='native-one' AND role='tool'",[]).unwrap();
+        local_model_setup::save(home.path(),local_model_setup::review_history_mode(home.path(),true).unwrap()).unwrap();
+        let mut app=Desktop::from_store(Store::new(home.path().to_path_buf()));app.select("native-one");
+        let ctx=Context::default();app.prepare_agent();app.draft="Review before sending".into();
+        paint(&mut app,&ctx,vec![]);paint(&mut app,&ctx,vec![]);let review=app.last_layout.agent_history_review_button.unwrap();click(&mut app,&ctx,review);
+        paint(&mut app,&ctx,vec![]);let id=app.agent_view.as_ref().unwrap().active_id().unwrap().to_owned();
+        let snapshot=snapshot_http_session(home.path(),"native-one").unwrap();
+        nero_agent::session_scope::append_http_turn(home.path(),"native-one",&snapshot.identity,&snapshot.revision,"New question","New answer",None).unwrap();
+        paint(&mut app,&ctx,vec![]);
+        assert!(!app.last_layout.agent_history_review_visible&&app.agent_view.is_none()&&!app.can_send());
+        assert!(!app.reviewed_agent.as_mut().unwrap().decide_history("native-one",&id,ReviewDecision::Approve));assert_eq!(ep.count(),0);
     }
 
     #[test]

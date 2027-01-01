@@ -108,9 +108,16 @@ fn arb_gateway_config() -> impl Strategy<Value = GatewayConfig> {
         any::<bool>(),
         any::<bool>(),
         any::<bool>(),
+        proptest::option::of(("[a-z0-9-]{3,12}", 1024u16..49151).prop_map(|(model, port)| {
+            nero_config::config::ReviewedHistoryPreference {
+                route: format!("nero-local:{model}"),
+                model,
+                endpoint: format!("http://127.0.0.1:{port}/v1"),
+            }
+        })),
     )
         .prop_map(
-            |(model, personality, max_turns, session, streaming, native_utc_pilot, native_utc_reply_pilot, native_reviewed_agent)| GatewayConfig {
+            |(model, personality, max_turns, session, streaming, native_utc_pilot, native_utc_reply_pilot, native_reviewed_agent, native_reviewed_history)| GatewayConfig {
                 model,
                 personality,
                 max_turns,
@@ -123,6 +130,7 @@ fn arb_gateway_config() -> impl Strategy<Value = GatewayConfig> {
                 native_utc_pilot,
                 native_utc_reply_pilot,
                 native_reviewed_agent,
+                native_reviewed_history,
                 terminal: TerminalConfig::default(),
                 web: ToolCapabilityConfig::default(),
                 image_gen: ToolCapabilityConfig::default(),

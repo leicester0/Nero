@@ -18,7 +18,7 @@ pub(super) struct Profile {
     pub(super) route: String,
     pub(super) model: String,
     pub(super) destination: String,
-    config: GatewayConfig,
+    pub(super) config: GatewayConfig,
 }
 pub(super) fn selected_profile(home: &Path) -> Result<Profile, AgentError> {
     let raw = nero_config::private_file::read_private_file(&home.join("config.yaml"))

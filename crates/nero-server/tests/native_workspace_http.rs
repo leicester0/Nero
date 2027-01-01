@@ -1056,6 +1056,130 @@ mod native_send {
         assert_eq!(first.len(),3);assert_eq!(second.len(),5);assert_eq!(&second[..3],first.as_slice());
         let counts:Value=serde_json::from_str(second[4]["content"].as_str().unwrap()).unwrap();assert_eq!(counts,json!({"registered":1,"ready":1,"missing_or_changed":0}));
     }
+    async fn history_preference_listener()->(Fixture,tempfile::TempDir){
+        let(mut f,project)=reviewed_agent_listener().await;
+        // The default test fixture has an unrelated orphan tool row; history
+        // safely refuses it. Keep the system sentinel, remove only that
+        // malformed synthetic row for this valid conversation.
+        rusqlite::Connection::open(f.state.nero_home.join("sessions.db")).unwrap().execute(
+            "DELETE FROM messages WHERE session_id='native-one' AND role='tool'",[]).unwrap();
+        assert_eq!(nero_config::local_model_setup::history_mode_status(&f.state.nero_home),Some(false));
+        let ready=prepare_native_agent(&f,"/native/chat/native-one",&[]).await;
+        assert_eq!(body(&f.app,post_model("/native/chat/native-one/agent/compose",ORIGIN,&[("agent_id",&ready),("context","history"),("action","review"),("question","Unavailable history")])).await.0,StatusCode::CONFLICT);
+        assert_eq!(f.model.count(),0);
+        let(status,page)=body(&f.app,get("/native/settings/model")).await;assert_eq!(status,StatusCode::OK);
+        let intent=model_token(&page,"history_intent");
+        let fields=[("history_intent",intent.as_str()),("history_action","enable")];
+        assert_eq!(body(&f.app,post_model("/native/settings/model/history-review",Some("http://wrong.local"),&fields)).await.0,StatusCode::FORBIDDEN);
+        let(status,review)=body(&f.app,post_model("/native/settings/model/history-review",ORIGIN,&fields)).await;assert_eq!(status,StatusCode::OK);
+        assert!(review.contains("Enable reviewed conversation history")&&review.contains("custom:fixture-model")&&review.contains("separate owner review"));
+        assert_eq!(nero_config::local_model_setup::history_mode_status(&f.state.nero_home),Some(false));
+        let save=model_token(&review,"model_save_token");
+        let(status,saved)=body(&f.app,post_model("/native/settings/model/save",ORIGIN,&[("model_save_token",&save)])).await;
+        assert_eq!(status,StatusCode::OK);assert!(saved.contains("History preference saved")&&saved.contains("Restart"));
+        assert_eq!(f.model.count(),0);assert_eq!(nero_config::local_model_setup::history_mode_status(&f.state.nero_home),Some(true));
+        assert_eq!(body(&f.app,post_model("/native/chat/native-one/agent/prepare",ORIGIN,&[])).await.0,StatusCode::NOT_FOUND);
+        let config=serde_yaml::from_slice(&std::fs::read(f.state.nero_home.join("config.yaml")).unwrap()).unwrap();
+        let state=HttpServerState::build_for_listener(config).await.unwrap();f.app=nero_server::router(state.clone());f.state=state;
+        f.model.mode.store(17,Ordering::SeqCst);
+        (f,project)
+    }
+
+    #[tokio::test]
+    async fn reviewed_history_actual_native_http_continue_same_composer_and_policy(){
+        let(f,_project)=history_preference_listener().await;let before=rows(&f,"native-one");
+        let query="/native/chat/native-one";
+        assert_eq!(body(&f.app,post_model("/native/chat/native-one/agent/prepare",ORIGIN,&[])).await.0,StatusCode::SEE_OTHER);
+        let(_,mut page)=body(&f.app,get(query)).await;
+        for turn in 0..2{
+            assert!(page.contains("value=\"history\" selected")&&page.contains("value=\"none\"")&&!page.contains("/native/chat/native-one/send"));
+            assert_eq!(page.matches("name=\"question\"").count(),1);
+            let key=agent_token(&page,"/native/chat/native-one/agent/compose","agent_id");
+            let question=format!("Follow-up {turn}");
+            let fields=[("agent_id",key.as_str()),("context","history"),("action","review"),("question",question.as_str())];
+            let path="/native/chat/native-one/agent/compose";
+            assert_eq!(body(&f.app,post_model(path,Some("http://wrong.local"),&fields)).await.0,StatusCode::FORBIDDEN);
+            assert_eq!(body(&f.app,post_model(path,ORIGIN,&[("agent_id",&key),("context","history"),("action","send"),("question",&question)])).await.0,StatusCode::CONFLICT);
+            assert_eq!(body(&f.app,post_model(path,ORIGIN,&fields)).await.0,StatusCode::SEE_OTHER);
+            let(status,review)=body(&f.app,get(query)).await;assert_eq!(status,StatusCode::OK);
+            assert!(review.contains("Review exact conversation history and question")&&review.contains("visible previous answer")&&review.contains(&question)&&review.contains("custom:fixture-model"));
+            assert!(!review.contains("SYNTHETIC_SYSTEM_PRIVATE")&&!review.contains("SYNTHETIC_TOOL_PRIVATE"));
+            assert_eq!(f.model.count(),turn);
+            let token=agent_token(&review,"/native/chat/native-one/agent/history-decision","agent_id");assert_ne!(token,key);
+            let path="/native/chat/native-one/agent/history-decision";
+            let fields=[("agent_id",token.as_str()),("decision","approve_history")];
+            assert_eq!(body(&f.app,post_model(path,Some("http://wrong.local"),&fields)).await.0,StatusCode::FORBIDDEN);
+            assert_eq!(body(&f.app,post_model("/native/chat/native-two/agent/history-decision",ORIGIN,&fields)).await.0,StatusCode::CONFLICT);
+            assert_eq!(body(&f.app,post_model(path,ORIGIN,&fields)).await.0,StatusCode::SEE_OTHER);
+            page=wait_native_agent(&f,query,"Agent reply saved to this conversation.").await;
+            assert!(!page.contains("Full reviewed conversation history"));assert_eq!(f.model.count(),turn+1);
+            assert_eq!(body(&f.app,post_model(path,ORIGIN,&fields)).await.0,StatusCode::CONFLICT);
+        }
+        let after=rows(&f,"native-one");assert_eq!(after.len(),before.len()+4);assert_eq!(&after[..before.len()],before.as_slice());
+        let calls=f.model.requests.lock().unwrap();
+        let messages=calls[1].1["messages"].as_array().unwrap();
+        assert_eq!(messages.len(),6);assert_eq!(messages[1]["content"],"visible question");assert_eq!(messages[2]["content"],"visible previous answer");
+        assert_eq!(messages[3]["content"],"Follow-up 0");assert_eq!(messages[5]["content"],"Follow-up 1");
+        assert!(!calls[1].1.to_string().contains("SYNTHETIC_SYSTEM_PRIVATE"));drop(calls);
+        let key=agent_token(&page,"/native/chat/native-one/agent/compose","agent_id");
+        assert_eq!(body(&f.app,post_model("/native/chat/native-one/agent/compose",ORIGIN,&[("agent_id",&key),("context","history"),("action","review"),("question","Denied question")])).await.0,StatusCode::SEE_OTHER);
+        let(_,review)=body(&f.app,get(query)).await;
+        let token=agent_token(&review,"/native/chat/native-one/agent/history-decision","agent_id");
+        assert_eq!(body(&f.app,post_model("/native/chat/native-one/agent/history-decision",ORIGIN,&[("agent_id",&token),("decision","deny_history")])).await.0,StatusCode::SEE_OTHER);
+        assert_eq!(f.model.count(),2);assert_eq!(rows(&f,"native-one"),after);
+        let(_,settings)=body(&f.app,get("/native/settings/model")).await;let intent=model_token(&settings,"history_intent");
+        let(status,review)=body(&f.app,post_model("/native/settings/model/history-review",ORIGIN,&[("history_intent",&intent),("history_action","disable")])).await;
+        assert_eq!(status,StatusCode::OK);let token=model_token(&review,"model_save_token");
+        assert_eq!(body(&f.app,post_model("/native/settings/model/save",ORIGIN,&[("model_save_token",&token)])).await.0,StatusCode::OK);
+        assert_eq!(nero_config::local_model_setup::history_mode_status(&f.state.nero_home),Some(false));assert_eq!(f.model.count(),2);
+    }
+
+    #[tokio::test]
+    async fn reviewed_history_actual_native_http_stale_ready_or_saved_conversion_refuses_replacement(){
+        for saved in [false,true]{
+            let(f,_project)=history_preference_listener().await;let query="/native/chat/native-one";
+            assert_eq!(body(&f.app,post_model("/native/chat/native-one/agent/prepare",ORIGIN,&[])).await.0,StatusCode::SEE_OTHER);
+            let(_,mut page)=body(&f.app,get(query)).await;
+            if saved{
+                let key=agent_token(&page,"/native/chat/native-one/agent/compose","agent_id");
+                assert_eq!(body(&f.app,post_model("/native/chat/native-one/agent/compose",ORIGIN,&[("agent_id",&key),("context","history"),("action","review"),("question","Initial exact history")])).await.0,StatusCode::SEE_OTHER);
+                let(_,review)=body(&f.app,get(query)).await;let token=agent_token(&review,"/native/chat/native-one/agent/history-decision","agent_id");
+                assert_eq!(body(&f.app,post_model("/native/chat/native-one/agent/history-decision",ORIGIN,&[("agent_id",&token),("decision","approve_history")])).await.0,StatusCode::SEE_OTHER);
+                page=wait_native_agent(&f,query,"Agent reply saved to this conversation.").await;
+            }
+            let action=page.split_once("class=\"agent-composer-actions\"").unwrap().1;
+            assert!(action.find("value=\"review\"").unwrap()<action.find("value=\"send\"").unwrap());
+            let token=agent_token(&page,"/native/chat/native-one/agent/compose","agent_id");
+            let sent=f.model.count();let home=&f.state.nero_home;
+            nero_agent::session_scope::delete_http_session(home,"native-one").unwrap();
+            nero_agent::session_scope::create_http_session(home,"native-one","Replacement",None).unwrap();
+            let snapshot=nero_agent::session_scope::snapshot_http_session(home,"native-one").unwrap();
+            nero_agent::session_scope::append_http_turn(home,"native-one",&snapshot.identity,&snapshot.revision,"Replacement question","Replacement answer",None).unwrap();
+            // Submit stale old Ready/Saved token directly before the browser
+            // has a chance to refresh or invalidate its projected state.
+            assert_eq!(body(&f.app,post_model("/native/chat/native-one/agent/compose",ORIGIN,&[("agent_id",&token),("context","history"),("action","review"),("question","Original unsent question")])).await.0,StatusCode::CONFLICT);
+            let(_,page)=body(&f.app,get(query)).await;
+            assert!(!page.contains("Full reviewed conversation history")&&!page.contains("Original unsent question"));
+            assert_eq!(f.model.count(),sent);assert_eq!(rows(&f,"native-one").len(),2);
+        }
+    }
+
+    #[tokio::test]
+    async fn reviewed_history_actual_native_http_stale_snapshot_refuses_projection(){
+        let(f,_project)=history_preference_listener().await;
+        let query="/native/chat/native-one";
+        assert_eq!(body(&f.app,post_model("/native/chat/native-one/agent/prepare",ORIGIN,&[])).await.0,StatusCode::SEE_OTHER);
+        let(_,page)=body(&f.app,get(query)).await;let key=agent_token(&page,"/native/chat/native-one/agent/compose","agent_id");
+        assert_eq!(body(&f.app,post_model("/native/chat/native-one/agent/compose",ORIGIN,&[("agent_id",&key),("context","history"),("action","review"),("question","Stale question")])).await.0,StatusCode::SEE_OTHER);
+        let(_,page)=body(&f.app,get(query)).await;let token=agent_token(&page,"/native/chat/native-one/agent/history-decision","agent_id");
+        let home=&f.state.nero_home;
+        nero_agent::session_scope::delete_http_session(home,"native-one").unwrap();
+        nero_agent::session_scope::create_http_session(home,"native-one","Replacement",None).unwrap();
+        let(_,page)=body(&f.app,get(query)).await;assert!(!page.contains("Full reviewed conversation history")&&!page.contains("Stale question")&&!page.contains(&token));
+        assert_eq!(body(&f.app,post_model("/native/chat/native-one/agent/history-decision",ORIGIN,&[("agent_id",&token),("decision","approve_history")])).await.0,StatusCode::CONFLICT);
+        assert_eq!(f.model.count(),0);assert!(rows(&f,"native-one").is_empty());
+    }
+
     #[tokio::test]
     async fn compact_agent_composer_rejects_mixed_actions_before_consuming_exact_ready(){
         let(f,_project)=reviewed_agent_listener().await;

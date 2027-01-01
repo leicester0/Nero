@@ -6,11 +6,12 @@
 use super::*;
 use futures::stream::BoxStream;
 use nero_agent::{
-    approval_broker::{ApprovalBroker, ApprovalReview, ReviewDecision},
+    approval_broker::{ApprovalBroker, ApprovalReview, ReviewDecision, ScopedReadReview},
     host_reviewed_agent::{ReviewedProjectAgent, SelectedSkillReview, ApprovedSkillContext,
         ProjectContextReview, ApprovedProjectContext, ReviewedSkillCompletion, ReviewedProjectContextCompletion,
         MemoryContextReview, ApprovedMemoryContext, ReviewedMemoryContextCompletion,
-        HistoryReview, ApprovedHistory, ReviewedHistoryCompletion},
+        HistoryReview, ApprovedHistory, ReviewedHistoryCompletion,
+        ScopedTurnReview,ApprovedScopedTurn,ScopedToolController},
     session_scope::{append_claimed_http_agent_result_with_receipt,CommittedHttpAgentResult},
     InterruptController,
 };
@@ -80,11 +81,12 @@ impl LlmProvider for LoopbackProvider {
     ) -> Result<LlmResponse, AgentError> {
         self.guard.verify().map_err(|_| rejected())?;
         let config = local_provider_config(&self.guard.context.config).map_err(|_| rejected())?;
+        let scoped=tools.len()==2&&tools.iter().any(|t|t.name=="skill_view")&&tools.iter().any(|t|t.name=="read_file");
+        let aggregate=tools.len()==1&&tools[0].name=="project_summary";
         if model != Some(config.model.as_str())
             || extra.is_some()
             || max_tokens != Some(1024)
-            || tools.len() != 1
-            || tools[0].name != "project_summary"
+            || !(scoped||aggregate)
         {
             return Err(rejected());
         }
@@ -95,7 +97,7 @@ impl LlmProvider for LoopbackProvider {
             MessageRole::Tool=>json!({"role":"tool","content":m.content,"tool_call_id":m.tool_call_id}),
         }).collect();
         let body = json!({"model":config.model,"stream":false,"max_tokens":config.max_tokens.min(1024),"messages":wire,
-            "tools":[{"type":"function","function":{"name":tools[0].name,"description":tools[0].description,"parameters":tools[0].parameters}}]});
+            "tools":tools.iter().map(|t|json!({"type":"function","function":{"name":t.name,"description":t.description,"parameters":t.parameters}})).collect::<Vec<_>>()});
         let client = reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
@@ -134,7 +136,7 @@ impl LlmProvider for LoopbackProvider {
             bytes.extend_from_slice(&chunk);
         }
         self.guard.verify().map_err(|_| rejected())?;
-        parse_response(&bytes, &config.model)
+        parse_response_mode(&bytes, &config.model,scoped)
     }
     fn chat_completion_stream(
         &self,
@@ -148,7 +150,9 @@ impl LlmProvider for LoopbackProvider {
         Box::pin(futures::stream::once(async { Err(rejected()) }))
     }
 }
-fn parse_response(bytes: &[u8], model: &str) -> Result<LlmResponse, AgentError> {
+#[cfg(test)]
+fn parse_response(bytes: &[u8], model: &str) -> Result<LlmResponse, AgentError> {parse_response_mode(bytes,model,false)}
+fn parse_response_mode(bytes: &[u8], model: &str,scoped:bool) -> Result<LlmResponse, AgentError> {
     let UniqueJson(root) = serde_json::from_slice(bytes).map_err(|_| rejected())?;
     if root.get("model").and_then(Value::as_str) != Some(model) {
         return Err(rejected());
@@ -219,8 +223,11 @@ fn parse_response(bytes: &[u8], model: &str) -> Result<LlmResponse, AgentError> 
                 || !id
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-                || name != "project_summary"
-                || args.trim() != "{}"
+                || if scoped {
+                    let key=match name{"skill_view"=>"name","read_file"=>"path",_=>return Err(rejected())};
+                    args.len()>1024||serde_json::from_str::<UniqueJson>(args).ok().is_none_or(|UniqueJson(value)|
+                        !value.as_object().is_some_and(|p|p.len()==1&&p.get(key).and_then(Value::as_str).is_some()))
+                }else{name!="project_summary"||args.trim()!="{}"}
             {
                 return Err(rejected());
             }
@@ -303,27 +310,36 @@ pub struct ReviewedHistoryIntent {
     pub route:String,
     pub destination:String,
 }
+/// Exact selected local scope; content reads require separate owner decisions.
+pub struct ReviewedScopedIntent{
+    pub id:String,pub project_id:String,pub folder:PathBuf,pub skills:Vec<String>,
+    pub history:Option<Vec<Message>>,pub revision:[u8;32],pub question:String,
+    pub route:String,pub destination:String,
+}
 enum IntentAttachment {
     Skill(SkillIntent),
     Project(ProjectContextReview),
     Memory(MemoryContextReview),
     History(HistoryReview),
+    Scoped(ScopedTurnReview),
 }
 enum ApprovedAttachment {
     Skill(ApprovedSkillContext),
     Project(ApprovedProjectContext),
     Memory(ApprovedMemoryContext),
     History(ApprovedHistory),
+    Scoped(ApprovedScopedTurn),
 }
 enum TurnCompletion {
     Skill(ReviewedSkillCompletion),
     Project(ReviewedProjectContextCompletion),
     Memory(ReviewedMemoryContextCompletion),
     History(ReviewedHistoryCompletion),
+    Scoped(ScopedToolController),
 }
 impl TurnCompletion {
     fn still_current(&self) -> bool {
-        match self {Self::Skill(c)=>c.still_current(),Self::Project(c)=>c.still_current(),Self::Memory(c)=>c.still_current(),Self::History(c)=>c.still_current()}
+        match self {Self::Skill(c)=>c.still_current(),Self::Project(c)=>c.still_current(),Self::Memory(c)=>c.still_current(),Self::History(c)=>c.still_current(),Self::Scoped(c)=>c.still_current()}
     }
 }
 struct Intent {
@@ -334,6 +350,10 @@ struct Intent {
     expires: Instant,
     attachment: Option<IntentAttachment>,
 }
+struct ScopedCleanup(Option<ScopedToolController>);
+impl Drop for ScopedCleanup{
+    fn drop(&mut self){if let Some(controller)=self.0.take(){controller.close_receipts();}}
+}
 struct CommitState {
     cancelled: bool,
     committed: bool,
@@ -343,6 +363,7 @@ struct Active {
     session: String,
     interrupt: InterruptController,
     broker: Arc<ApprovalBroker>,
+    scoped: Option<ScopedToolController>,
     commit: Arc<Mutex<CommitState>>,
     worker: Option<std::thread::JoinHandle<Result<CommittedHttpAgentResult, ChatFailure>>>,
     result: Option<Result<CommittedHttpAgentResult, ChatFailure>>,
@@ -369,6 +390,9 @@ impl Active {
                     .join()
                     .unwrap_or_else(|_| Err(ChatFailure::conflict())),
             );
+            // Drop the scoped controller's retained claim and private body
+            // receipts as soon as the worker has finished.
+            self.scoped=None;
         }
     }
 }
@@ -426,6 +450,20 @@ impl NativeReviewedAgentHost {
     }
     pub fn issue(&self, session: &str) -> Result<ReviewedIntent, ChatFailure> {
         self.issue_inner(session, None)
+    }
+
+    /// Read-only check for an unconsumed question-only intent. The
+    /// owner controller must carry this exact snapshot across any conversion
+    /// to another typed review; checking only the public session ID is unsafe.
+    pub fn ready_intent_current(&self,session:&str,id:&str,snapshot:&HttpSessionSnapshot)->bool{
+        if self.context.stamp().is_err(){return false;}
+        let Ok(state)=self.state.lock()else{return false;};
+        if state.closed||state.active.is_some(){return false;}
+        let Some(intent)=state.intent.as_ref().filter(|i|
+            i.session==session&&i.id==id&&i.expires>Instant::now()&&i.attachment.is_none())else{return false;};
+        let matched=|s:&HttpSessionSnapshot|s.identity==intent.identity&&s.revision==intent.revision;
+        matched(snapshot)&&snapshot_http_session(&self.context.home,session).is_ok_and(|s|matched(&s))
+            &&self.context.stamp().is_ok()&&intent.expires>Instant::now()
     }
 
     /// Review the exact user-selected canonical skill and exact question.
@@ -590,6 +628,58 @@ impl NativeReviewedAgentHost {
         let grant=review.approve().map_err(|_|ChatFailure::conflict())?;
         self.start_intent(&mut state,intent,question,Some(ApprovedAttachment::History(grant)))
     }
+    /// Held scoped runtime entry point: no UI route currently issues this.
+    /// Owner must see exact registered root, selected skill IDs, optional
+    /// prior visible pairs and model destination before separate decision.
+    pub fn issue_scoped(&self,session:&str,project:&str,skills:Vec<String>,question:String,include_history:bool)->Result<ReviewedScopedIntent,ChatFailure>{
+        if !valid_text(&question,MAX_PROMPT_BYTES){return Err(ChatFailure::bad("Enter a bounded non-empty question."));}
+        self.context.stamp()?;
+        let review=ScopedTurnReview::prepare(self.context.home.clone(),session.into(),project,skills,question,include_history).map_err(|_|ChatFailure::unavailable())?;
+        let mut projection=ReviewedScopedIntent{id:String::new(),project_id:review.project_id().into(),folder:review.folder().to_owned(),
+            skills:review.skills().to_vec(),history:review.history().map(|h|h.to_vec()),revision:review.revision(),question:review.question().into(),route:review.route().into(),destination:review.destination().into()};
+        projection.id=self.issue_inner(session,Some(IntentAttachment::Scoped(review)))?.id;
+        if !self.scoped_intent_current(session,&projection.id,None){self.cancel(session,&projection.id);return Err(ChatFailure::conflict());}
+        Ok(projection)
+    }
+    pub fn scoped_intent_current(&self,session:&str,id:&str,snapshot:Option<&HttpSessionSnapshot>)->bool{
+        if self.context.stamp().is_err(){return false;}
+        let Ok(state)=self.state.lock()else{return false;};
+        if state.closed||state.active.is_some(){return false;}
+        let Some(intent)=state.intent.as_ref().filter(|i|i.session==session&&i.id==id&&i.expires>Instant::now())else{return false;};
+        let Some(IntentAttachment::Scoped(review))=intent.attachment.as_ref()else{return false;};
+        let matched=|s:&HttpSessionSnapshot|s.identity==intent.identity&&s.revision==intent.revision;
+        if review.revision()!=intent.revision||snapshot.is_some_and(|s|!matched(s)){return false;}
+        review.still_current()&&snapshot_http_session(&self.context.home,session).is_ok_and(|s|matched(&s))
+            &&self.context.stamp().is_ok()&&intent.expires>Instant::now()
+    }
+    pub fn decide_scoped(&self,session:&str,id:&str,decision:ReviewDecision)->Result<(),ChatFailure>{
+        self.context.stamp()?;
+        let mut state=self.state.lock().map_err(|_|ChatFailure::unavailable())?;
+        let mut intent=Self::take_intent(&mut state,session,id)?;
+        let Some(IntentAttachment::Scoped(review))=intent.attachment.take()else{return Err(ChatFailure::conflict());};
+        if decision==ReviewDecision::Deny{return Ok(());}
+        if review.revision()!=intent.revision{return Err(ChatFailure::conflict());}
+        let question=review.question().to_owned();
+        let grant=review.approve().map_err(|_|ChatFailure::conflict())?;
+        self.start_intent(&mut state,intent,question,Some(ApprovedAttachment::Scoped(grant)))
+    }
+    /// Separate exact owner-only content review. Generic poll/decide cannot
+    /// expose/approve it. Consumers must render body and destination literally.
+    pub fn scoped_tool_review(&self,session:&str,id:&str)->Option<ScopedReadReview>{
+        self.context.stamp().ok()?;
+        let state=self.state.lock().ok()?;
+        let active=state.active.as_ref().filter(|a|a.session==session&&a.id==id&&a.worker.is_some())?;
+        let review=active.scoped.as_ref()?.review()?;
+        self.context.stamp().ok()?;
+        Some(review)
+    }
+    pub fn decide_scoped_tool(&self,session:&str,id:&str,review_id:&str,decision:ReviewDecision)->bool{
+        let Ok(state)=self.state.lock()else{return false;};
+        let Some(active)=state.active.as_ref().filter(|a|a.session==session&&a.id==id&&a.worker.is_some())else{return false;};
+        if self.context.stamp().is_err(){active.cancel();return false;}
+        if active.commit.lock().map_or(true,|c|c.cancelled||c.committed){return false;}
+        active.scoped.as_ref().is_some_and(|s|s.decide(review_id,decision))
+    }
     fn issue_inner(&self, session: &str, attachment: Option<IntentAttachment>) -> Result<ReviewedIntent, ChatFailure> {
         self.context.stamp()?;
         let config = local_provider_config(&self.context.config)?;
@@ -698,6 +788,16 @@ impl NativeReviewedAgentHost {
             interrupt: interrupt.clone(),
         });
         let broker = Arc::new(ApprovalBroker::default());
+        let (attachment,scoped)=match attachment{
+            Some(ApprovedAttachment::Scoped(grant))=>{
+                let selected_guard=Arc::downgrade(&guard);
+                let controller=ScopedToolController::new(grant,broker.clone(),interrupt.clone(),Arc::new(move||selected_guard.upgrade().is_some_and(|g|g.verify().is_ok())))
+                    .map_err(|_|ChatFailure::conflict())?;
+                (None,Some(controller))
+            },
+            other=>(other,None),
+        };
+        let worker_scoped=scoped.clone();
         let callback = broker
             .callback(self.context.home.clone(), session.into())
             .map_err(scope_error)?;
@@ -730,12 +830,16 @@ impl NativeReviewedAgentHost {
         let worker = std::thread::Builder::new()
             .name("nero-reviewed-agent".into())
             .spawn(move || {
+                let _scoped_cleanup=ScopedCleanup(worker_scoped.clone());
                 let runtime = tokio::runtime::Builder::new_multi_thread()
                     .enable_all()
                     .worker_threads(2)
                     .build()
                     .map_err(|_| ChatFailure::unavailable())?;
                 let (result, completion) = runtime.block_on(async {
+                    if let Some(controller)=worker_scoped{
+                        return agent.run_scoped(controller).await.map(|(result,completion)|(result,Some(TurnCompletion::Scoped(completion))));
+                    }
                     match attachment {
                         Some(ApprovedAttachment::Skill(skill)) => agent.run_with_reviewed_skill_for_commit(question.clone(), skill)
                             .await.map(|(result, completion)| (result, Some(TurnCompletion::Skill(completion)))),
@@ -745,6 +849,7 @@ impl NativeReviewedAgentHost {
                             .await.map(|(result, completion)| (result, Some(TurnCompletion::Memory(completion)))),
                         Some(ApprovedAttachment::History(history)) => agent.run_with_history_for_commit(history)
                             .await.map(|(result, completion)| (result, Some(TurnCompletion::History(completion)))),
+                        Some(ApprovedAttachment::Scoped(_))=>Err(rejected()),
                         None => agent.run(question.clone()).await.map(|result| (result, None)),
                     }
                 }).map_err(|_| ChatFailure::upstream())?;
@@ -775,6 +880,7 @@ impl NativeReviewedAgentHost {
             session: session.into(),
             interrupt,
             broker,
+            scoped,
             commit,
             worker: Some(worker),
             result: None,
@@ -992,6 +1098,38 @@ Review the supplied diff. Distinguish observed findings from unrun tests.";
         rows.push(body.clone());
         let messages = body["messages"].as_array().unwrap();
         if let Some(answer)=diff_reply(messages) { return Json(answer); }
+        if body["tools"].as_array().unwrap().len()==2{
+            let question=messages.iter().find(|m|m["role"]=="user"&&m["content"].as_str().is_some_and(|s|s.starts_with("Scoped reviewer fixture"))).expect("scoped question");
+            let question=question["content"].as_str().unwrap();
+            let calls=messages.iter().filter(|m|m["role"]=="tool").collect::<Vec<_>>();
+            let emit=|id:&str,name:&str,args:Value|Json(json!({"model":"fixture-model","choices":[{"index":0,"finish_reason":"tool_calls","message":{"role":"assistant","content":null,"tool_calls":[{"id":id,"type":"function","function":{"name":name,"arguments":args.to_string()}}]}}]}));
+            assert!(!body.to_string().contains("UNSELECTED_PROFILE_FIXTURE"));
+            assert!(!body.to_string().contains("UNSELECTED_PROJECT_FIXTURE"));
+            if question.ends_with("with history"){assert_eq!(messages[1]["content"],"Earlier objective.");assert_eq!(messages[2]["content"],"Carry prior note.");}
+            match calls.len(){
+                0=>{
+                    assert!(!body.to_string().contains("SCOPED_SKILL_BODY"));
+                    if question.ends_with("traversal"){return emit("scoped-file","read_file",json!({"path":"../other.rs"}));}
+                    if question.ends_with("unselected"){return emit("scoped-skill","skill_view",json!({"name":"review/other"}));}
+                    if question.ends_with("extra"){return emit("scoped-file","read_file",json!({"path":"fixture.rs","offset":1}));}
+                    return emit("scoped-skill","skill_view",json!({"name":"review/advisory"}));
+                },
+                1=>{
+                    assert_eq!(calls[0]["tool_call_id"],"scoped-skill");
+                    let result:Value=serde_json::from_str(calls[0]["content"].as_str().unwrap()).unwrap();
+                    assert_eq!(result["content"],"# SCOPED_SKILL_BODY: review observed access.");
+                    assert!(!body.to_string().contains("SCOPED_SOURCE_BODY"));
+                    return emit("scoped-file","read_file",json!({"path":"fixture.rs"}));
+                },
+                2=>{
+                    assert_eq!(calls[1]["tool_call_id"],"scoped-file");
+                    let result:Value=serde_json::from_str(calls[1]["content"].as_str().unwrap()).unwrap();
+                    assert_eq!(result["content"],"// SCOPED_SOURCE_BODY: synthetic owner guard");
+                    return Json(json!({"model":"fixture-model","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"Advisory: verify owner guard; tests not run."}}]}));
+                },
+                _=>panic!("unexpected scoped call count")
+            }
+        }
         assert_eq!(body["tools"].as_array().unwrap().len(), 1);
         if messages.get(1).and_then(|m|m["content"].as_str()).is_some_and(|s|s.contains("Owner-reviewed persistent profile memory:")) {
             let context=messages[1]["content"].as_str().unwrap();
@@ -1292,6 +1430,25 @@ Review the supplied diff. Distinguish observed findings from unrun tests.";
         assert_eq!(after.messages[..4].iter().map(|m|m.id).collect::<Vec<_>>(),prior.messages.iter().map(|m|m.id).collect::<Vec<_>>());
     }
 
+    #[tokio::test]
+    async fn original_ready_intent_cannot_match_changed_or_recreated_conversation(){
+        let f=Fixture::new().await;let host=f.open();let intent=host.issue("owned").unwrap_or_else(|_|panic!("intent"));
+        let original=snapshot_http_session(&f.home,"owned").unwrap();
+        assert!(host.ready_intent_current("owned",&intent.id,&original));
+        assert!(!host.ready_intent_current("other",&intent.id,&original));
+        nero_agent::session_scope::append_http_turn(&f.home,"owned",&original.identity,&original.revision,"Changed question","Changed answer",None).unwrap();
+        let changed=snapshot_http_session(&f.home,"owned").unwrap();
+        assert!(!host.ready_intent_current("owned",&intent.id,&original));
+        assert!(!host.ready_intent_current("owned",&intent.id,&changed));
+        let current=host.issue("owned").unwrap_or_else(|_|panic!("current intent"));
+        assert!(host.ready_intent_current("owned",&current.id,&changed));
+        nero_agent::session_scope::delete_http_session(&f.home,"owned").unwrap();
+        nero_agent::session_scope::create_http_session(&f.home,"owned","Replacement",None).unwrap();
+        let replaced=snapshot_http_session(&f.home,"owned").unwrap();
+        assert!(!host.ready_intent_current("owned",&current.id,&replaced));
+        assert!(!host.ready_intent_current("owned",&current.id,&changed));assert_eq!(f.calls(),0);
+    }
+
     #[tokio::test(flavor="multi_thread",worker_threads=2)]
     async fn actual_loopback_history_repeated_question_does_not_duplicate_previous_turn(){
         let f=Fixture::new().await;
@@ -1508,6 +1665,106 @@ Review the supplied diff. Distinguish observed findings from unrun tests.";
         assert_eq!(omitted,vec![true,false,false],"historyless opt-out must not silently replay");
     }
 
+    fn prepare_scoped_fixture(f:&Fixture){
+        f.write_skill("# SCOPED_SKILL_BODY: review observed access.");
+        let fixture_skill=nero_skills::FileSkillStore::new(f.home.join("skills"))
+            .reviewed_prompt_at("review/advisory",&f.config.skills)
+            .unwrap_or_else(|_|panic!("fixture must satisfy portable skill guard"));
+        assert_eq!(fixture_skill.body(),"# SCOPED_SKILL_BODY: review observed access.");
+        std::fs::write(f.project_root().join("fixture.rs"),"// SCOPED_SOURCE_BODY: synthetic owner guard").unwrap();
+        let sibling=f.home.parent().unwrap().join("unselected");
+        std::fs::create_dir(&sibling).unwrap();
+        std::fs::write(sibling.join("fixture.rs"),"UNSELECTED_PROJECT_FIXTURE").unwrap();
+        let store=ProjectStore::open(&f.home).unwrap();
+        store.register_reviewed(store.review("unselected","Unselected",&sibling).unwrap()).unwrap();
+    }
+    async fn scoped_review(host:&NativeReviewedAgentHost,id:&str)->ScopedReadReview{
+        let until=Instant::now()+Duration::from_secs(7);
+        loop{
+            if let Some(review)=host.scoped_tool_review("owned",id){return review;}
+            assert!(Instant::now()<until,"scoped review timed out");
+            assert!(!matches!(host.poll("owned",id).unwrap_or_else(|_|panic!("poll")),ReviewedAgentStatus::Failed(_)),"scoped turn failed before review");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+    fn scoped_begin(host:&NativeReviewedAgentHost,q:&str,history:bool)->ReviewedScopedIntent{
+        host.issue_scoped("owned","project-k",vec!["review/advisory".into()],q.into(),history).unwrap_or_else(|_|panic!("scoped intent"))
+    }
+    #[tokio::test(flavor="multi_thread",worker_threads=2)]
+    async fn actual_scoped_agent_skill_then_file_requires_two_reviews_no_raw_body_saved(){
+        let f=Fixture::new().await;
+        prepare_scoped_fixture(&f);
+        let snap=snapshot_http_session(&f.home,"owned").unwrap();
+        nero_agent::session_scope::append_http_agent_result(&f.home,"owned",&snap,"Earlier objective.",&[Message::user("Earlier objective."),Message::assistant("Carry prior note.")],"fixture").unwrap();
+        let other=f.prepare_memory();
+        let snap=snapshot_http_session(&other,"owned").unwrap();
+        nero_agent::session_scope::append_http_agent_result(&other,"owned",&snap,"Other objective.",&[Message::user("Other objective."),Message::assistant("UNSELECTED_PROFILE_FIXTURE")],"fixture").unwrap();
+        let host=f.open();
+        let intent=scoped_begin(&host,"Scoped reviewer fixture with history",true);
+        assert_eq!(intent.history.as_ref().unwrap().len(),2);
+        assert_eq!(f.calls(),0);
+        assert!(host.decide_scoped("owned",&intent.id,ReviewDecision::Approve).is_ok());
+        let skill=scoped_review(&host,&intent.id).await;
+        assert_eq!((skill.tool,skill.name.as_str(),skill.body.as_str()),("skill_view","review/advisory","# SCOPED_SKILL_BODY: review observed access."));
+        assert_eq!(f.calls(),1);
+        assert!(!host.decide("owned",&intent.id,&skill.id,ReviewDecision::Approve));
+        assert!(!host.decide_scoped_tool("other",&intent.id,&skill.id,ReviewDecision::Approve));
+        assert!(host.decide_scoped_tool("owned",&intent.id,&skill.id,ReviewDecision::Approve));
+        let file=scoped_review(&host,&intent.id).await;
+        assert_eq!((file.tool,file.name.as_str(),file.body.as_str()),("read_file","fixture.rs","// SCOPED_SOURCE_BODY: synthetic owner guard"));
+        assert_eq!(f.calls(),2);
+        assert!(!host.decide_scoped_tool("owned",&intent.id,&skill.id,ReviewDecision::Approve));
+        assert!(host.decide_scoped_tool("owned",&intent.id,&file.id,ReviewDecision::Approve));
+        assert!(matches!(finish(&host,&intent.id).await,ReviewedAgentStatus::Saved{message_count:8}));
+        assert_eq!(f.calls(),3);
+        let snap=snapshot_http_session(&f.home,"owned").unwrap();
+        assert_eq!(snap.messages.len(),8);
+        assert_eq!(snap.messages[7].content.as_deref(),Some("Advisory: verify owner guard; tests not run."));
+        for row in &snap.messages[2..]{
+            assert!(!row.content.as_deref().unwrap_or("").contains("SCOPED_SKILL_BODY"));
+            assert!(!row.content.as_deref().unwrap_or("").contains("SCOPED_SOURCE_BODY"));
+            assert!(!row.tool_calls.as_deref().unwrap_or("").contains("fixture.rs"));
+        }
+        // A new host can claim the same session and review visible prior pairs.
+        let next=f.open();
+        let replay=next.issue_history("owned","Next question?".into()).unwrap_or_else(|_|panic!("resumed visible history"));
+        assert_eq!(replay.history.len(),4);
+        assert!(next.cancel("owned",&replay.id));
+    }
+    #[tokio::test(flavor="multi_thread",worker_threads=2)]
+    async fn scoped_agent_wrong_selection_and_fields_never_relay(){
+        for suffix in ["traversal","unselected","extra"]{
+            let f=Fixture::new().await;prepare_scoped_fixture(&f);
+            let host=f.open();let intent=scoped_begin(&host,&format!("Scoped reviewer fixture {suffix}"),false);
+            assert!(host.decide_scoped("owned",&intent.id,ReviewDecision::Approve).is_ok());
+            assert!(matches!(finish(&host,&intent.id).await,ReviewedAgentStatus::Failed(_)));
+            assert_eq!(f.calls(),1);
+            assert!(snapshot_http_session(&f.home,"owned").unwrap().messages.is_empty());
+        }
+    }
+    #[tokio::test(flavor="multi_thread",worker_threads=2)]
+    async fn scoped_agent_denied_stale_or_cancelled_content_never_continues(){
+        for mode in 0..4{
+            let f=Fixture::new().await;prepare_scoped_fixture(&f);
+            let host=f.open();let intent=scoped_begin(&host,"Scoped reviewer fixture",false);
+            assert!(host.decide_scoped("owned",&intent.id,ReviewDecision::Approve).is_ok());
+            let first=scoped_review(&host,&intent.id).await;
+            match mode{
+                0=>{assert!(host.decide_scoped_tool("owned",&intent.id,&first.id,ReviewDecision::Deny));},
+                1=>{assert!(host.cancel("owned",&intent.id));},
+                2=>{f.write_skill("# Changed skill body");assert!(!host.decide_scoped_tool("owned",&intent.id,&first.id,ReviewDecision::Approve));},
+                _=>{
+                    assert!(host.decide_scoped_tool("owned",&intent.id,&first.id,ReviewDecision::Approve));
+                    let second=scoped_review(&host,&intent.id).await;
+                    std::fs::write(f.project_root().join("fixture.rs"),"changed source").unwrap();
+                    assert!(!host.decide_scoped_tool("owned",&intent.id,&second.id,ReviewDecision::Approve));
+                }
+            }
+            assert!(matches!(finish(&host,&intent.id).await,ReviewedAgentStatus::Failed(_)));
+            assert_eq!(f.calls(),if mode==3{2}else{1});
+            assert!(snapshot_http_session(&f.home,"owned").unwrap().messages.is_empty());
+        }
+    }
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn actual_loopback_approved_core_persists_exact_claimed_turn_once() {
         let f = Fixture::new().await;

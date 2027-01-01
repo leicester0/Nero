@@ -81,6 +81,11 @@ impl ProjectStore {
             reviewed_at: std::time::Instant::now(),
         })
     }
+    /// Read-only projection check for a pending registered root proposal.
+    pub fn inventory_review_current(&self,review:&ProjectInventoryReview)->bool{
+        review.profile==self.profile&&review.profile_path==self.home
+            &&review.reviewed_at.elapsed()<=REVIEW_TTL&&self.inventory_directory(&review.project).is_ok()
+    }
     /// One-use host-only review consumption. No recursive traversal or file opens.
     pub fn inventory_reviewed(
         &self,
@@ -249,6 +254,29 @@ impl ProjectStore {
             return Err(ProjectError::Invalid);
         }
         Ok(ReviewedProjectText{review,text})
+    }
+    /// Recheck the exact retained artifact under its existing reviewed
+    /// capability. Never select another file or return fresh contents.
+    pub fn artifact_exact_current(&self,artifact:&ReviewedProjectText)->bool{
+        if !self.artifact_current(artifact){return false;}
+        let r=&artifact.review;
+        let check=||->Result<bool,ProjectError>{
+            let root=self.inventory_directory(&r.inventory.project)?;
+            let mut file=File::from(io(fs::openat(&root,r.name.as_str(),
+                OFlags::RDONLY|OFlags::NOFOLLOW|OFlags::NONBLOCK|OFlags::CLOEXEC,Mode::empty()))?);
+            let expected=r.inventory.entries.iter().position(|e|e.name==r.name&&e.kind==ProjectEntryKind::File)
+                .and_then(|i|r.inventory.identities.get(i)).ok_or(ProjectError::Conflict)?;
+            let before=file.metadata().map_err(|_|ProjectError::Conflict)?;
+            let matches=|m:&std::fs::Metadata|m.is_file()&&m.dev()==expected.device&&m.ino()==expected.inode
+                &&m.uid()==expected.owner&&m.mode()==expected.mode&&m.nlink()==1&&m.len()==r.length
+                &&(m.mtime(),m.mtime_nsec())==r.modified&&(m.ctime(),m.ctime_nsec())==r.changed;
+            if !matches(&before){return Ok(false);}
+            let mut bytes=Vec::new();
+            (&mut file).take(r.length+1).read_to_end(&mut bytes).map_err(|_|ProjectError::Conflict)?;
+            let after=file.metadata().map_err(|_|ProjectError::Conflict)?;
+            Ok(matches(&after)&&bytes.as_slice()==artifact.text.as_bytes())
+        };
+        check().is_ok_and(|v|v)&&self.artifact_current(artifact)
     }
     /// Validate only existing reviewed metadata; never reread file contents
     /// or enumerate new entries. The receipt expires with its inventory.

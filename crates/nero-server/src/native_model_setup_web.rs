@@ -76,6 +76,7 @@ pub(crate) fn router()->Router<HttpServerState>{
         .route("/native/settings/model",get(page))
         .route("/native/settings/model/review",post(review))
         .route("/native/settings/model/agent-review",post(review_agent))
+        .route("/native/settings/model/history-review",post(review_history))
         .route("/native/settings/model/save",post(save))
 }
 fn absent()->Response{(StatusCode::NOT_FOUND,"Local model setup requires the selected local server.").into_response()}
@@ -112,8 +113,12 @@ async fn page(State(state):State<HttpServerState>)->Response{
     );
     if let Some(enabled)=local_model_setup::agent_mode_status(&state.nero_home){
         let (action,label)=if enabled{("disable","Disable Agent mode")}else{("enable","Enable Agent mode")};
-        content.push_str(&format!(r#"<section class="card model-setup-card"><h2>Agent mode</h2><p>Saved setting: {}. Optional, limited reviewed project summary. A request sends the question without prior conversation history; only aggregate project counts may be sent after exact owner approval. Successful turns are saved. The configured local endpoint may relay requests elsewhere. No general tool, file, or worker access is enabled.</p><form method="post" action="/native/settings/model/agent-review"><input type="hidden" name="agent_intent" value="{}"><button name="agent_action" value="{}" type="submit">Review: {}</button></form></section>"#,if enabled{"Enabled"}else{"Disabled"},escape(&id),action,label));
+        content.push_str(&format!(r#"<section class="card model-setup-card"><h2>Agent mode</h2><p>Saved setting: {}. Optional, limited reviewed project summary. A question-only request omits prior conversation history; an enabled conversation history preference allows exact per-turn review. Only aggregate project counts may be sent after exact owner approval. Successful turns are saved. The configured local endpoint may relay requests elsewhere. No general tool, file, or worker access is enabled.</p><form method="post" action="/native/settings/model/agent-review"><input type="hidden" name="agent_intent" value="{}"><button name="agent_action" value="{}" type="submit">Review: {}</button></form></section>"#,if enabled{"Enabled"}else{"Disabled"},escape(&id),action,label));
     }else{content.push_str(r#"<section class="card model-setup-card"><h2>Agent mode</h2><p>Unavailable for this saved configuration. Agent mode requires a supported keyless local model, single-response transport, and no proxy or smart routing. Configure a compatible local model first.</p></section>"#);}
+    if let Some(enabled)=local_model_setup::history_mode_status(&state.nero_home){
+        let (action,label)=if enabled{("disable","Disable reviewed conversation history")}else{("enable","Enable reviewed conversation history")};
+        content.push_str(&format!(r#"<section class="card model-setup-card"><h2>Conversation history</h2><p>Saved preference: {}. Agent chat can continue prior visible conversation using an exact review before every send. This applies only to the configured local model and endpoint; it does not authorize sending history or tools. Choose no prior conversation for a question-only turn.</p><form method="post" action="/native/settings/model/history-review"><input type="hidden" name="history_intent" value="{}"><button name="history_action" value="{}" type="submit">Review: {}</button></form></section>"#,if enabled{"Enabled"}else{"Disabled"},escape(&id),action,label));
+    }
     let Ok(mut flow)=state.native_model_setup.lock()else{return conflict();};
     if flow.selected_db.as_ref()!=Some(&scope.db)||Scope::current(&state).is_none_or(|s|s!=scope){return conflict();}
     flow.pending=Some(Pending{id,expires:Instant::now()+TTL,scope,phase:Phase::Intent});
@@ -138,7 +143,7 @@ async fn review(State(state):State<HttpServerState>,Form(form):Form<ReviewForm>)
     if pending.expires<=Instant::now()||Scope::current(&state).is_none_or(|s|s!=pending.scope){return conflict();}
     let id=uuid::Uuid::new_v4().to_string();
     let content=format!(
-        r#"<section class="card model-setup-card"><h2>Review exact change</h2><dl><dt>Model</dt><dd>{}</dd><dt>Default route</dt><dd>{}</dd><dt>Endpoint</dt><dd>{}</dd></dl><p>Changes the selected profile's default model. Other config values are preserved; YAML comments and formatting may change. No key is used by this route. A local server restart is required before the new model can be used. Other running clients may also need a restart.</p><p class="muted">One-use review. No model request has been made.</p><form method="post" action="/native/settings/model/save"><input type="hidden" name="model_save_token" value="{}"><button type="submit">Save reviewed model</button></form><p><a href="/native/settings/model">Cancel and choose again</a></p></section>"#,
+        r#"<section class="card model-setup-card"><h2>Review exact change</h2><dl><dt>Model</dt><dd>{}</dd><dt>Default route</dt><dd>{}</dd><dt>Endpoint</dt><dd>{}</dd></dl><p>Changes the selected profile's default model and clears the reviewed history preference. Other config values are preserved; YAML comments and formatting may change. No key is used by this route. A local server restart is required before the new model can be used. Other running clients may also need a restart.</p><p class="muted">One-use review. No model request has been made.</p><form method="post" action="/native/settings/model/save"><input type="hidden" name="model_save_token" value="{}"><button type="submit">Save reviewed model</button></form><p><a href="/native/settings/model">Cancel and choose again</a></p></section>"#,
         escape(reviewed.model()),escape(&reviewed.route()),escape(&reviewed.endpoint()),escape(&id)
     );
     let expires=pending.expires.min(reviewed.expires());
@@ -162,11 +167,29 @@ async fn review_agent(State(state):State<HttpServerState>,Form(form):Form<AgentR
     if pending.expires<=Instant::now()||Scope::current(&state).is_none_or(|s|s!=pending.scope){return conflict();}
     let id=uuid::Uuid::new_v4().to_string();
     let action=if enabled{"Enable Agent mode"}else{"Disable Agent mode"};
-    let content=format!(r#"<section class="card model-setup-card"><h2>Review exact change</h2><p><strong>{}</strong></p><dl><dt>Model</dt><dd>{}</dd><dt>Default route</dt><dd>{}</dd><dt>Endpoint</dt><dd>{}</dd></dl><p>Only the saved Agent mode setting changes. Other values are preserved; YAML comments and formatting may change. No model request or tool is run by setup. Restart the local Nero server before using the saved setting. After restart, Agent mode still requires explicit selection, a question without prior history, and approval before aggregate project counts may be sent to this local endpoint, which may relay requests. Successful reviewed turns are saved. Ordinary chat remains separate.</p><form method="post" action="/native/settings/model/save"><input type="hidden" name="model_save_token" value="{}"><button type="submit">Save reviewed Agent setting</button></form><p><a href="/native/settings/model">Cancel</a></p></section>"#,action,escape(reviewed.model()),escape(&reviewed.route()),escape(&reviewed.endpoint()),escape(&id));
+    let content=format!(r#"<section class="card model-setup-card"><h2>Review exact change</h2><p><strong>{}</strong></p><dl><dt>Model</dt><dd>{}</dd><dt>Default route</dt><dd>{}</dd><dt>Endpoint</dt><dd>{}</dd></dl><p>Changes the saved Agent mode setting; disabling also clears its history preference. Other values are preserved; YAML comments and formatting may change. No model request or tool is run by setup. Restart the local Nero server before using the saved setting. After restart, Agent mode still requires explicit selection. Choose a question-only send without prior history or a separate reviewed context. When the history preference is enabled, each transfer of prior conversation history requires its own exact review. Aggregate project counts require separate approval before being sent to this local endpoint, which may relay requests. Successful reviewed turns are saved. Ordinary chat remains separate.</p><form method="post" action="/native/settings/model/save"><input type="hidden" name="model_save_token" value="{}"><button type="submit">Save reviewed Agent setting</button></form><p><a href="/native/settings/model">Cancel</a></p></section>"#,action,escape(reviewed.model()),escape(&reviewed.route()),escape(&reviewed.endpoint()),escape(&id));
     let expires=pending.expires.min(reviewed.expires());
     flow.pending=Some(Pending{id,expires,scope:pending.scope,phase:Phase::Save(reviewed)});
     drop(flow);
     frame(&state,&content)
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HistoryReviewForm{history_intent:String,history_action:String}
+async fn review_history(State(state):State<HttpServerState>,Form(form):Form<HistoryReviewForm>)->Response{
+    if !available(&state){return absent();}
+    if !token_ok(&form.history_intent){return conflict();}
+    let enabled=match form.history_action.as_str(){"enable"=>true,"disable"=>false,_=>return conflict()};
+    let Ok(mut flow)=state.native_model_setup.lock()else{return conflict();};
+    if !flow.accepts(&form.history_intent,&state,false){return conflict();}
+    let Some(pending)=flow.pending.take()else{return conflict();};
+    let reviewed=match local_model_setup::review_history_mode(&state.nero_home,enabled){Ok(r)=>r,Err(err)=>return error(err)};
+    if pending.expires<=Instant::now()||Scope::current(&state).is_none_or(|s|s!=pending.scope){return conflict();}
+    let id=uuid::Uuid::new_v4().to_string();
+    let content=format!(r#"<section class="card model-setup-card"><h2>Review exact change</h2><p><strong>{}</strong></p><dl><dt>Model</dt><dd>{}</dd><dt>Default route</dt><dd>{}</dd><dt>Endpoint</dt><dd>{}</dd></dl><p>This changes only the history review preference for the exact local destination. The service may relay requests. It does not allow transfer: each question and prior visible history still require a separate owner review. No model request or tool has run. Restart the local Nero server before using this change.</p><form method="post" action="/native/settings/model/save"><input type="hidden" name="model_save_token" value="{}"><button type="submit">Save reviewed history setting</button></form><p><a href="/native/settings/model">Cancel</a></p></section>"#,if enabled{"Enable reviewed conversation history"}else{"Disable reviewed conversation history"},escape(reviewed.model()),escape(&reviewed.route()),escape(&reviewed.endpoint()),escape(&id));
+    let expires=pending.expires.min(reviewed.expires());
+    flow.pending=Some(Pending{id,expires,scope:pending.scope,phase:Phase::Save(reviewed)});
+    drop(flow);frame(&state,&content)
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -204,6 +227,7 @@ async fn save(State(state):State<HttpServerState>,Form(form):Form<SaveForm>)->Re
     // atomic publication). Never advertise the old immutable model as live.
     state.model_restart_latch.store(true,std::sync::atomic::Ordering::Release);
     let agent_setting=reviewed.agent_enabled().is_some();
+    let history_setting=reviewed.history_enabled().is_some();
     let result=local_model_setup::save(&state.nero_home,reviewed);
     drop(tx); // no DB mutations were made
     drop(conn);
@@ -212,6 +236,7 @@ async fn save(State(state):State<HttpServerState>,Form(form):Form<SaveForm>)->Re
     state.native_approvals.cancel_all();
     native_web::clear_panels(&state);
     match result{
+        Ok(saved) if history_setting&&saved.still_current(&state.nero_home)=>frame(&state,r#"<section class="card model-setup-card"><h2>History preference saved</h2><p>No message has been sent. Restart the local Nero server using its existing launcher. Refreshing alone does not reload settings. Model sending remains disabled until restart. Each history transfer requires a separate owner review.</p><p><a href="/native/settings">Return to Settings</a></p></section>"#),
         Ok(saved) if agent_setting&&saved.still_current(&state.nero_home)=>frame(&state,r#"<section class="card model-setup-card"><h2>Agent setting saved</h2><p>No message has been sent. Restart the local Nero server using its existing launcher, then reopen the browser. Refreshing alone does not reload settings. Native and legacy model sending remains disabled until restart. Other running clients may also need a restart.</p><p><a href="/native/settings">Return to Settings</a></p></section>"#),
         Ok(saved) if saved.still_current(&state.nero_home)=>frame(&state,
             r#"<section class="card model-setup-card"><h2>Local model saved</h2><p>No message has been sent. Restart the local Nero server using its existing launcher, then reopen the browser page. Refreshing the browser alone will not reload settings. Until the server is restarted, native and legacy model sending stays disabled.</p><p>Other running clients may also need a restart.</p><p><a href="/native/settings">Return to Settings</a></p></section>"#),

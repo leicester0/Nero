@@ -37,6 +37,8 @@ mod selected_skill;
 mod project_context;
 mod memory_context;
 mod history;
+mod scoped_tools;
+pub use scoped_tools::{ScopedTurnReview,ApprovedScopedTurn,ScopedToolController};
 pub use history::{HistoryReview, ApprovedHistory};
 pub use memory_context::{ApprovedMemoryContext, MemoryContextReview};
 pub use project_context::{ApprovedProjectContext, ProjectContextReview};
@@ -388,33 +390,7 @@ impl ReviewedProjectAgent {
             *seen=Some(text.clone());
             Ok(text)
         }));
-        let mut approval = self.approval;
-        approval.require_approval = true;
-        let cfg = AgentConfig {
-            model: self.model,
-            session_id: Some(self.scope.session.clone()),
-            nero_home: self.scope.home.to_str().map(str::to_owned),
-            platform: Some("http".into()),
-            approval: Some(approval),
-            max_turns: 2,
-            max_tokens: Some(1024),
-            max_concurrent_delegates: 0,
-            skip_memory: true,
-            pass_session_id: false,
-            memory_nudge_interval: 0,
-            skill_creation_nudge_interval: 0,
-            background_review_enabled: false,
-            background_review_metrics_enabled: false,
-            rollback_on_tool_error_threshold: 0,
-            checkpoint_interval_turns: 0,
-            empty_content_max_retries: 0,
-            thinking_prefill_max_retries: 0,
-            invalid_tool_call_max_retries: 0,
-            invalid_tool_json_max_retries: 0,
-            preflight_context_compress: false,
-            budget_pressure_enabled: false,
-            ..Default::default()
-        };
+        let cfg = reviewed_agent_config(&self.scope,self.model,self.approval,2);
         let agent =
             AgentLoop::with_interrupt(cfg, Arc::new(registry), provider, self.interrupt.clone())
                 .with_host_reviewed_read()
@@ -437,6 +413,37 @@ impl ReviewedProjectAgent {
         }
         Ok(result)
     }
+}
+
+fn reviewed_agent_config(scope:&Scope,model:String,approval:ApprovalConfig,max_turns:u32)->AgentConfig{
+    let mut approval = approval;
+    approval.require_approval = true;
+    AgentConfig {
+            model,
+            session_id: Some(scope.session.clone()),
+            nero_home: scope.home.to_str().map(str::to_owned),
+            platform: Some("http".into()),
+            approval: Some(approval),
+            max_turns,
+            max_tokens: Some(1024),
+            max_concurrent_delegates: 0,
+            skip_memory: true,
+            pass_session_id: false,
+            memory_nudge_interval: 0,
+            skill_creation_nudge_interval: 0,
+            background_review_enabled: false,
+            background_review_metrics_enabled: false,
+            rollback_on_tool_error_threshold: 0,
+            checkpoint_interval_turns: 0,
+            empty_content_max_retries: 0,
+            thinking_prefill_max_retries: 0,
+            invalid_tool_call_max_retries: 0,
+            invalid_tool_json_max_retries: 0,
+            preflight_context_compress: false,
+            budget_pressure_enabled: false,
+            ..Default::default()
+    }
+
 }
 
 #[cfg(all(test, unix))]

@@ -49,6 +49,7 @@ pub struct LocalModelReview {
     endpoint: String,
     port: u16,
     agent_enabled: Option<bool>,
+    history_enabled:Option<bool>,
     expires: Instant,
     #[cfg(unix)]
     revision: crate::private_file::ProfileConfigRevision,
@@ -58,6 +59,7 @@ impl LocalModelReview {
     pub fn route(&self)->String{self.route.clone()}
     pub fn endpoint(&self)->String{self.endpoint.clone()}
     pub fn agent_enabled(&self)->Option<bool>{self.agent_enabled}
+    pub fn history_enabled(&self)->Option<bool>{self.history_enabled}
     pub fn expires(&self)->Instant{self.expires}
 }
 
@@ -89,6 +91,9 @@ fn build(raw:Option<&[u8]>,model:&str,port:u16)->Result<Vec<u8>,SetupError>{
     let mut entry=Mapping::new();entry.insert(key("base_url"),key(&endpoint));
     providers.insert(key(ROUTE),Value::Mapping(entry));
     root.insert(key("model"),key(&format!("{ROUTE}:{model}")));
+    // A separately reviewed history preference must never silently follow
+    // a model setup edit; the owner can review it again for the new route.
+    root.remove(&key("native_reviewed_history"));
     let yaml=serde_yaml::to_string(&Value::Mapping(root.clone())).map_err(|_|SetupError::Incompatible)?;
     let config:crate::GatewayConfig=serde_yaml::from_str(&yaml).map_err(|_|SetupError::Incompatible)?;
     crate::validate_config(&config).map_err(|_|SetupError::Incompatible)?;
@@ -119,7 +124,7 @@ pub fn review(home:&Path,model:&str,port:u16)->Result<LocalModelReview,SetupErro
         let (raw,revision)=crate::private_file::read_reviewed_profile_config(home).map_err(|_|SetupError::Unavailable)?;
         // Do not retain raw proposal (which may contain unrelated private data).
         let _=build(raw.as_deref(),model,port)?;
-        Ok(LocalModelReview{home:home.to_path_buf(),model:model.into(),route:format!("{ROUTE}:{model}"),endpoint:format!("http://127.0.0.1:{port}/v1"),port,agent_enabled:None,expires:Instant::now()+REVIEW_TTL,revision})
+        Ok(LocalModelReview{home:home.to_path_buf(),model:model.into(),route:format!("{ROUTE}:{model}"),endpoint:format!("http://127.0.0.1:{port}/v1"),port,agent_enabled:None,history_enabled:None,expires:Instant::now()+REVIEW_TTL,revision})
     }
     #[cfg(not(unix))] {let _=home;Err(SetupError::Unavailable)}
 }
@@ -136,8 +141,9 @@ fn build_agent(raw:Option<&[u8]>,enabled:bool)->Result<(Vec<u8>,crate::reviewed_
     config.native_reviewed_agent=true;
     let destination=crate::reviewed_local::reviewed_local_destination(&config).ok_or(SetupError::Incompatible)?;
     if !valid_model(&destination.model){return Err(SetupError::Incompatible);}
-    root.as_mapping_mut().ok_or(SetupError::Incompatible)?.insert(
-        serde_yaml::Value::String("native_reviewed_agent".into()),serde_yaml::Value::Bool(enabled));
+    let map=root.as_mapping_mut().ok_or(SetupError::Incompatible)?;
+    map.insert(serde_yaml::Value::String("native_reviewed_agent".into()),serde_yaml::Value::Bool(enabled));
+    if !enabled{map.remove(&serde_yaml::Value::String("native_reviewed_history".into()));}
     let output=serde_yaml::to_string(&root).map_err(|_|SetupError::Incompatible)?.into_bytes();
     let after:crate::GatewayConfig=serde_yaml::from_slice(&output).map_err(|_|SetupError::Incompatible)?;
     crate::validate_config(&after).map_err(|_|SetupError::Incompatible)?;
@@ -159,7 +165,55 @@ pub fn review_agent_mode(home:&Path,enabled:bool)->Result<LocalModelReview,Setup
         let (_,destination,previous)=build_agent(raw.as_deref(),enabled)?;
         if previous==enabled{return Err(SetupError::Changed);}
         Ok(LocalModelReview{home:home.to_path_buf(),model:destination.model,route:destination.route,endpoint:destination.base,
-            port:0,agent_enabled:Some(enabled),expires:Instant::now()+REVIEW_TTL,revision})
+            port:0,agent_enabled:Some(enabled),history_enabled:None,expires:Instant::now()+REVIEW_TTL,revision})
+    }
+    #[cfg(not(unix))]{let _=(home,enabled);Err(SetupError::Unavailable)}
+}
+
+/// A preference is effective only for the exact still-supported route,
+/// model and base URL. It never authorizes a particular history transfer.
+fn history_preference(config:&crate::GatewayConfig)->Option<bool>{
+    let destination=crate::reviewed_local::reviewed_local_destination(config)?;
+    Some(config.native_reviewed_history.as_ref().is_some_and(|value|
+        value.route==destination.route&&value.model==destination.model&&value.endpoint==destination.base))
+}
+/// Exact private configuration only, no provider call.
+pub fn history_mode_status(home:&Path)->Option<bool>{
+    #[cfg(unix)]{
+        let (raw,_)=crate::private_file::read_reviewed_profile_config(home).ok()?;
+        let config:crate::GatewayConfig=serde_yaml::from_slice(raw.as_deref()?).ok()?;
+        crate::validate_config(&config).ok()?;
+        history_preference(&config)
+    }
+    #[cfg(not(unix))]{let _=home;None}
+}
+#[cfg(unix)]
+fn build_history(raw:Option<&[u8]>,enabled:bool)->Result<(Vec<u8>,crate::reviewed_local::ReviewedLocalDestination,bool),SetupError>{
+    let raw=raw.ok_or(SetupError::Incompatible)?;
+    let mut root:serde_yaml::Value=serde_yaml::from_slice(raw).map_err(|_|SetupError::Incompatible)?;
+    let config:crate::GatewayConfig=serde_yaml::from_slice(raw).map_err(|_|SetupError::Incompatible)?;
+    crate::validate_config(&config).map_err(|_|SetupError::Incompatible)?;
+    let destination=crate::reviewed_local::reviewed_local_destination(&config).ok_or(SetupError::Incompatible)?;
+    if !valid_model(&destination.model){return Err(SetupError::Incompatible);}
+    let previous=history_preference(&config).ok_or(SetupError::Incompatible)?;
+    let map=root.as_mapping_mut().ok_or(SetupError::Incompatible)?;
+    let key=serde_yaml::Value::String("native_reviewed_history".into());
+    if enabled{
+        let preference=crate::config::ReviewedHistoryPreference{route:destination.route.clone(),model:destination.model.clone(),endpoint:destination.base.clone()};
+        map.insert(key,serde_yaml::to_value(preference).map_err(|_|SetupError::Incompatible)?);
+    }else{map.remove(&key);}
+    let output=serde_yaml::to_string(&root).map_err(|_|SetupError::Incompatible)?.into_bytes();
+    let after:crate::GatewayConfig=serde_yaml::from_slice(&output).map_err(|_|SetupError::Incompatible)?;
+    if history_preference(&after)!=Some(enabled)||output.len()>2*1024*1024{return Err(SetupError::Incompatible);}
+    Ok((output,destination,previous))
+}
+pub fn review_history_mode(home:&Path,enabled:bool)->Result<LocalModelReview,SetupError>{
+    #[cfg(unix)]{
+        let(raw,revision)=crate::private_file::read_reviewed_profile_config(home).map_err(|_|SetupError::Unavailable)?;
+        let(_,destination,previous)=build_history(raw.as_deref(),enabled)?;
+        if previous==enabled{return Err(SetupError::Changed);}
+        Ok(LocalModelReview{home:home.to_path_buf(),model:destination.model,route:destination.route,endpoint:destination.base,
+            port:0,agent_enabled:None,history_enabled:Some(enabled),expires:Instant::now()+REVIEW_TTL,revision})
     }
     #[cfg(not(unix))]{let _=(home,enabled);Err(SetupError::Unavailable)}
 }
@@ -192,7 +246,12 @@ pub fn save(home:&Path,review:LocalModelReview)->Result<LocalModelSaved,SetupErr
         use sha2::{Digest,Sha256};
         let expected=crate::private_file::update_reviewed_profile_config(home,&review.revision,|raw|{
             if Instant::now()>=review.expires{return Err(std::io::Error::other("Model review expired"));}
-            let output=match review.agent_enabled{Some(enabled)=>build_agent(raw.as_deref(),enabled).map(|(bytes,_,_)|bytes),None=>build(raw.as_deref(),&review.model,review.port)}
+            let output=match (review.agent_enabled,review.history_enabled){
+                (Some(enabled),None)=>build_agent(raw.as_deref(),enabled).map(|(bytes,_,_)|bytes),
+                (None,Some(enabled))=>build_history(raw.as_deref(),enabled).map(|(bytes,_,_)|bytes),
+                (None,None)=>build(raw.as_deref(),&review.model,review.port),
+                _=>Err(SetupError::Incompatible),
+            }
                 .map_err(|_|std::io::Error::other("Reviewed model settings not accepted"))?;
             let digest:[u8;32]=Sha256::digest(&output).into();
             Ok((Some(output),digest))
@@ -219,6 +278,32 @@ mod tests{
     fn write(home:&Path,bytes:&[u8]){
         crate::private_file::write_private_file(&home.join("config.yaml"),bytes).unwrap();
     }
+    #[test]
+    fn history_preference_default_off_exact_destination_revoke_and_stale_cas(){
+        let temp=private();let home=temp.path().canonicalize().unwrap();
+        let path=home.join("config.yaml");
+        let before=b"model: 'nero-local:qwen3.5:0.8b'\nnative_reviewed_agent: true\nllm_providers: {nero-local: {base_url: 'http://127.0.0.1:11434/v1'}}\nunknown_future_value: {hello: [1, 2]}\n";
+        write(&home,before);assert_eq!(history_mode_status(&home),Some(false));
+        let change=review_history_mode(&home,true).unwrap();assert_eq!(std::fs::read(&path).unwrap(),before);
+        assert_eq!(change.history_enabled(),Some(true));let stale=review_history_mode(&home,true).unwrap();
+        let saved=save(&home,change).unwrap();assert!(saved.still_current(&home));
+        assert_eq!(history_mode_status(&home),Some(true));assert!(save(&home,stale).is_err());
+        let value:serde_yaml::Value=serde_yaml::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(value["native_reviewed_history"]["route"].as_str(),Some("nero-local:qwen3.5:0.8b"));
+        assert_eq!(value["native_reviewed_history"]["endpoint"].as_str(),Some("http://127.0.0.1:11434/v1"));
+        assert_eq!(value["unknown_future_value"]["hello"][0].as_i64(),Some(1));
+        let mut changed=value.clone();changed["model"]=serde_yaml::Value::String("nero-local:other".into());
+        write(&home,serde_yaml::to_string(&changed).unwrap().as_bytes());assert_eq!(history_mode_status(&home),Some(false));
+        write(&home,serde_yaml::to_string(&value).unwrap().as_bytes());
+        save(&home,review_history_mode(&home,false).unwrap()).unwrap();assert_eq!(history_mode_status(&home),Some(false));
+        save(&home,review_history_mode(&home,true).unwrap()).unwrap();
+        save(&home,review_agent_mode(&home,false).unwrap()).unwrap();
+        assert_eq!(history_mode_status(&home),None);
+        save(&home,review_agent_mode(&home,true).unwrap()).unwrap();assert_eq!(history_mode_status(&home),Some(false));
+        save(&home,review_history_mode(&home,true).unwrap()).unwrap();
+        save(&home,review(&home,"other",11434).unwrap()).unwrap();assert_eq!(history_mode_status(&home),Some(false));
+    }
+
     #[test]
     fn agent_mode_exact_review_changes_only_flag_and_rejects_stale_or_incompatible(){
         let temp=private();let home=temp.path().canonicalize().unwrap();let path=home.join("config.yaml");

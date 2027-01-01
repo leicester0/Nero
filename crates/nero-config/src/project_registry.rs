@@ -585,6 +585,8 @@ impl ProjectStore {
     pub fn review_inventory(&self, _: &str) -> Result<ProjectInventoryReview, ProjectError> {
         Err(ProjectError::Unavailable)
     }
+    pub fn inventory_review_current(&self,_:&ProjectInventoryReview)->bool{false}
+    pub fn artifact_exact_current(&self,_:&ReviewedProjectText)->bool{false}
     pub fn inventory_reviewed(
         &self,
         _: ProjectInventoryReview,

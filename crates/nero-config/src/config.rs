@@ -68,6 +68,10 @@ pub struct GatewayConfig {
     /// other tools are unaffected.
     #[serde(default)]
     pub native_reviewed_agent: bool,
+    /// UI preference only: review selected conversation history for this
+    /// exact local route. Never grants a model request or tools by itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_reviewed_history: Option<ReviewedHistoryPreference>,
 
     /// Terminal / command-execution backend settings.
     #[serde(default)]
@@ -130,6 +134,14 @@ pub struct GatewayConfig {
     pub home_dir: Option<String>,
 }
 
+#[derive(Debug,Clone,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReviewedHistoryPreference{
+    pub route:String,
+    pub model:String,
+    pub endpoint:String,
+}
+
 impl Default for GatewayConfig {
     fn default() -> Self {
         Self {
@@ -145,6 +157,7 @@ impl Default for GatewayConfig {
             native_utc_pilot: false,
             native_utc_reply_pilot: false,
             native_reviewed_agent: false,
+            native_reviewed_history: None,
             terminal: TerminalConfig::default(),
             web: ToolCapabilityConfig::default(),
             image_gen: ToolCapabilityConfig::default(),

@@ -101,6 +101,17 @@ fn projection(request: &ApprovalRequest) -> ApprovalReview {
     }
 }
 
+/// Separate trusted local content review. Never serialized or included in
+/// the generic approval UI; raw model args cannot synthesize this receipt.
+#[derive(Clone)]
+pub struct ScopedReadReview {
+    pub id: String,
+    pub tool: &'static str,
+    pub name: String,
+    pub revision: String,
+    pub body: String,
+    pub destination: String,
+}
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ReviewDecision {
     Approve,
@@ -110,6 +121,7 @@ struct Pending {
     scope: Scope,
     request: ApprovalRequest,
     review: ApprovalReview,
+    scoped: Option<ScopedReadReview>,
     deadline: Instant,
     decision: Option<ReviewDecision>,
 }
@@ -165,20 +177,37 @@ impl ApprovalBroker {
             if used.swap(true, Ordering::AcqRel) {
                 return None;
             }
-            broker.await_decision(scope.clone(), generation, request)
+            broker.await_decision(scope.clone(), generation, request, None)
         }))
     }
 
+    /// Only the trusted scoped runtime may construct this callback. It
+    /// consumes one exact receipt, matching the retained request. Generic
+    /// review/decide never exposes or grants a scoped content review.
+    pub(crate) fn scoped_callback(
+        self: &Arc<Self>, home: PathBuf, session: String,
+        request: &ApprovalRequest, mut projection: ScopedReadReview,
+    ) -> Result<impl FnOnce()->Option<ApprovalGrant>, ScopeError> {
+        let scope=Scope::capture(home,session)?;
+        let generation=self.state.lock().map_err(|_|ScopeError::Unavailable)?.generation;
+        let broker=self.clone();
+        let request=request.clone();
+        projection.id=uuid::Uuid::new_v4().to_string();
+        Ok(move||broker.await_decision(scope,generation,&request,Some(projection)))
+    }
     fn await_decision(
         &self,
         scope: Scope,
         generation: u64,
         request: &ApprovalRequest,
+        scoped: Option<ScopedReadReview>,
     ) -> Option<ApprovalGrant> {
         if request.session_id != scope.session || !scope.current() {
             return None;
         }
-        let review = projection(request);
+        let review = if let Some(ref scoped)=scoped {
+            ApprovalReview{id:scoped.id.clone(),tool:"Scoped content",scope:"Separate exact content review required.",may_approve:true}
+        }else{projection(request)};
         let id = review.id.clone();
         let deadline = Instant::now().checked_add(self.ttl)?;
         let mut state = self.state.lock().ok()?;
@@ -193,6 +222,7 @@ impl ApprovalBroker {
             scope,
             request: request.clone(),
             review,
+            scoped,
             deadline,
             decision: None,
         });
@@ -223,16 +253,28 @@ impl ApprovalBroker {
     pub fn review(&self, home: &Path, session: &str) -> Option<ApprovalReview> {
         let state = self.state.lock().ok()?;
         let p = state.pending.as_ref()?;
-        (p.scope.belongs(home, session)
+        (p.scoped.is_none() && p.scope.belongs(home, session)
             && p.decision.is_none()
             && Instant::now() < p.deadline
             && p.scope.current())
         .then(|| p.review.clone())
     }
 
+    pub(crate) fn scoped_review(&self,home:&Path,session:&str)->Option<ScopedReadReview>{
+        let state=self.state.lock().ok()?;
+        let p=state.pending.as_ref()?;
+        if !p.scope.belongs(home,session)||p.decision.is_some()||Instant::now()>=p.deadline||!p.scope.current(){return None;}
+        p.scoped.clone()
+    }
+    pub(crate) fn decide_scoped(&self,home:&Path,session:&str,id:&str,decision:ReviewDecision)->bool{
+        self.decide_inner(home,session,id,decision,true)
+    }
     /// Existing trusted local UI only. Opaque ID is bound to the exact pending
     /// request and scope, one decision, TTL. A false result grants nothing.
     pub fn decide(&self, home: &Path, session: &str, id: &str, decision: ReviewDecision) -> bool {
+        self.decide_inner(home,session,id,decision,false)
+    }
+    fn decide_inner(&self,home:&Path,session:&str,id:&str,decision:ReviewDecision,scoped:bool)->bool{
         if id.len() != 36 || uuid::Uuid::parse_str(id).is_err() {
             return false;
         }
@@ -242,7 +284,7 @@ impl ApprovalBroker {
         let Some(p) = state.pending.as_mut() else {
             return false;
         };
-        if p.review.id != id
+        if p.scoped.is_some()!=scoped || p.review.id != id
             || !p.scope.belongs(home, session)
             || p.decision.is_some()
             || Instant::now() >= p.deadline

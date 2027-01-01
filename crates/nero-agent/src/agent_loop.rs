@@ -786,6 +786,7 @@ pub struct AgentLoop {
     // Trusted host-only scoped adapter. Never set from serialized config,
     // request arguments, plugins, or model messages.
     host_reviewed_read: bool,
+    host_reviewed_prompt: Option<String>,
     legacy_http_claim: Option<Arc<crate::session_scope::LegacyHttpTurnClaim>>,
 }
 
@@ -962,6 +963,7 @@ impl AgentLoop {
             sub_agent_orchestrator: None,
             pending_steer: Arc::new(Mutex::new(None)),
             host_reviewed_read: false,
+            host_reviewed_prompt: None,
             legacy_http_claim: None,
         }
     }
@@ -995,6 +997,7 @@ impl AgentLoop {
             sub_agent_orchestrator: None,
             pending_steer: Arc::new(Mutex::new(None)),
             host_reviewed_read: false,
+            host_reviewed_prompt: None,
             legacy_http_claim: None,
         }
     }
@@ -1012,6 +1015,14 @@ impl AgentLoop {
     fn ensure_legacy_http_claim(&self)->Result<(),AgentError>{
         if let Some(claim)=self.legacy_http_claim.as_ref(){claim.still_owned()?;}
         Ok(())
+    }
+
+    /// Only the internal scoped native factory supplies its fixed, bounded
+    /// prompt. It retains all host-reviewed transport/dispatch restrictions.
+    pub(crate) fn with_host_reviewed_prompt(mut self,prompt:String)->Self{
+        self.host_reviewed_read=true;
+        self.host_reviewed_prompt=Some(prompt);
+        self
     }
 
     /// Install a trusted host review callback. No model/tool result can
@@ -2211,7 +2222,7 @@ impl AgentLoop {
         tool_schemas: &[ToolSchema],
     ) -> (String, bool) {
         if self.host_reviewed_read {
-            return (crate::host_reviewed_agent::APPROVED_SYSTEM_PROMPT.to_owned(), true);
+            return (self.host_reviewed_prompt.clone().unwrap_or_else(||crate::host_reviewed_agent::APPROVED_SYSTEM_PROMPT.to_owned()), true);
         }
         if let Some(ref s) = self.config.stored_system_prompt {
             let t = s.trim();
