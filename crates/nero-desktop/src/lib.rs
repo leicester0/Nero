@@ -174,6 +174,9 @@ pub struct LayoutProof {
     pub agent_scoped_create_option:Option<Rect>,
     pub agent_scoped_create_name:Option<Rect>,
     pub agent_scoped_create_scope_visible:bool,
+    pub agent_scoped_create_review_body:Option<Rect>,
+    pub agent_scoped_create_review_extent:f32,
+    pub agent_scoped_create_review_offset:f32,
     pub agent_scoped_create_review_visible:bool,
     pub agent_scoped_create_approve:Option<Rect>,
     pub agent_scoped_create_deny:Option<Rect>,
@@ -2181,7 +2184,7 @@ impl Desktop {
                 ui.ctx().request_repaint_after(expires.saturating_duration_since(std::time::Instant::now()));
                 Frame::new().fill(p.panel).stroke(egui::Stroke::new(1_f32,p.line)).corner_radius(egui::CornerRadius::same(14)).inner_margin(egui::Margin::same(10)).show(ui,|ui|{
                     ui.label(RichText::new(if creation{"Review scope to propose a new skill"}else if review.write_target.is_some(){"Review exact project scope and memory addition proposal permission"}else{"Review exact read-only project scope"}).strong());
-                    ScrollArea::vertical().id_salt(("agent-scoped-initial-review",&review.id)).max_height((ui.available_height()-80.).clamp(60.,250.)).auto_shrink([false,true]).show(ui,|ui|{
+                    let review_body=ScrollArea::vertical().id_salt(("agent-scoped-initial-review",&review.id)).max_height((ui.available_height()-80.).clamp(60.,250.)).auto_shrink([false,true]).show(ui,|ui|{
                         ui.add(egui::Label::new(if creation{SCOPED_SKILL_CREATE_SCOPE_DISCLOSURE}else if review.write_target.is_some(){SCOPED_MEMORY_WRITE_SCOPE_DISCLOSURE}else{SCOPED_SCOPE_DISCLOSURE}).wrap());
                         for line in [format!("Conversation: {session}"),format!("Project: {}",review.project_id),format!("Registered folder: {}",review.folder.display()),format!("Permitted skill IDs: {}",review.skills.join(", ")),format!("Model route: {}",review.route),format!("Destination: {}",review.destination)]{ui.add(egui::Label::new(line).wrap().selectable(true));}
                         if let Some(history)=&review.history{
@@ -2209,6 +2212,11 @@ impl Desktop {
                         }
                         ui.label(RichText::new("Exact question").strong());ui.add(egui::Label::new(&review.question).wrap().selectable(true));
                     });
+                    if creation{
+                        self.last_layout.agent_scoped_create_review_body=Some(review_body.inner_rect);
+                        self.last_layout.agent_scoped_create_review_extent=review_body.content_size.y;
+                        self.last_layout.agent_scoped_create_review_offset=review_body.state.offset.y;
+                    }
                     ui.label(RichText::new("One-use scope review; nothing has been sent yet.").small().color(p.muted));
                     let mut decision=None;
                     ui.horizontal_wrapped(|ui|{
@@ -2283,13 +2291,16 @@ impl Desktop {
                 self.last_layout.agent_scoped_create_review_visible=true;
                 Frame::new().fill(p.panel).stroke(egui::Stroke::new(1_f32,p.line)).corner_radius(egui::CornerRadius::same(14)).inner_margin(egui::Margin::same(10)).show(ui,|ui|{
                     ui.label(RichText::new("Review new reusable skill").strong());
-                    ScrollArea::vertical().id_salt(("agent-skill-creation-review",&review.id)).max_height((ui.available_height()-80.).clamp(60.,250.)).auto_shrink([false,true]).show(ui,|ui|{
+                    let review_body=ScrollArea::vertical().id_salt(("agent-skill-creation-review",&review.id)).max_height((ui.available_height()-80.).clamp(60.,250.)).auto_shrink([false,true]).show(ui,|ui|{
                         ui.add(egui::Label::new(SCOPED_SKILL_CREATE_DISCLOSURE).wrap());
                         for line in [format!("Name: {}",review.name),format!("Revision: {}",review.revision),format!("Model: {destination}"),format!("Destination: {}",review.destination)]{ui.add(egui::Label::new(line).wrap().selectable(true));}
                         ui.label(RichText::new("Full proposed SKILL.md (literal)").strong());
                         ui.add(egui::Label::new(RichText::new(&review.document).monospace()).wrap().selectable(true));
                         ui.label(RichText::new("Original question").strong());ui.add(egui::Label::new(&review.question).wrap().selectable(true));
                     });
+                    self.last_layout.agent_scoped_create_review_body=Some(review_body.inner_rect);
+                    self.last_layout.agent_scoped_create_review_extent=review_body.content_size.y;
+                    self.last_layout.agent_scoped_create_review_offset=review_body.state.offset.y;
                     let mut decision=None;
                     ui.horizontal_wrapped(|ui|{
                         let approve=ui.button("Approve creating this skill");self.last_layout.agent_scoped_create_approve=Some(approve.rect);
@@ -5268,10 +5279,13 @@ mod native_desktop_text_tests {
             .collect()
     }
     fn paint(app: &mut Desktop, ctx: &Context, events: Vec<egui::Event>) {
+        paint_at(app,ctx,egui::vec2(1440.,900.),events);
+    }
+    fn paint_at(app:&mut Desktop,ctx:&Context,size:egui::Vec2,events:Vec<egui::Event>){
         let input = egui::RawInput {
             screen_rect: Some(Rect::from_min_size(
                 egui::Pos2::ZERO,
-                egui::vec2(1440., 900.),
+                size,
             )),
             events,
             ..Default::default()
@@ -6073,6 +6087,69 @@ mod native_desktop_text_tests {
             let ack=app.last_layout.skill_receipt_ack.unwrap();click(&mut app,&ctx,ack);paint(&mut app,&ctx,vec![]);
             assert!(!app.skill_receipts.blocked()&&!app.last_layout.skill_receipt_visible);
         }
+    }
+    fn click_at(app:&mut Desktop,ctx:&Context,size:egui::Vec2,rect:Rect){
+        let pos=rect.center();
+        paint_at(app,ctx,size,vec![egui::Event::PointerMoved(pos)]);
+        paint_at(app,ctx,size,vec![egui::Event::PointerButton{pos,button:egui::PointerButton::Primary,pressed:true,modifiers:egui::Modifiers::NONE}]);
+        paint_at(app,ctx,size,vec![egui::Event::PointerButton{pos,button:egui::PointerButton::Primary,pressed:false,modifiers:egui::Modifiers::NONE}]);
+    }
+    fn assert_creation_review_geometry(app:&Desktop,size:egui::Vec2,proposal:bool)->(Rect,Rect,Rect){
+        let layout=&app.last_layout;
+        assert!(if proposal{layout.agent_scoped_create_review_visible}else{layout.agent_scoped_create_scope_visible});
+        let body=layout.agent_scoped_create_review_body.expect("actual clipped review body");
+        let (approve,deny)=if proposal{(layout.agent_scoped_create_approve.unwrap(),layout.agent_scoped_create_deny.unwrap())}
+            else{(layout.agent_scoped_scope_approve.unwrap(),layout.agent_scoped_scope_deny.unwrap())};
+        let cancel=layout.agent_exit_button.unwrap();
+        let chat=layout.chat.unwrap().intersect(Rect::from_min_size(egui::Pos2::ZERO,size));
+        for (name,rect) in [("review body",body),("Approve",approve),("Deny",deny),("Cancel",cancel)]{
+            assert!(chat.expand(1.).contains_rect(rect)&&rect.height()>=16.&&rect.width()>=24.,
+                "review widget must be reachable: size={size:?} proposal={proposal} {name}={rect:?} chat={chat:?}");
+        }
+        assert!(body.max.y<=approve.min.y+1.&&body.max.y<=deny.min.y+1.,"scrolling review must not cover decision controls");
+        assert!(!approve.intersects(deny)&&cancel.min.y>=approve.max.y-1.&&cancel.min.y>=deny.max.y-1.);
+        assert!(layout.agent_scoped_create_review_extent>body.height()+1.,"fixture must exercise genuine overflow");
+        assert!(!app.can_send()&&!app.can_rename());
+        (body,approve,deny)
+    }
+    #[test]
+    fn scoped_skill_create_actual_desktop_narrow_short_review_scroll_and_buttons(){
+        let ep=Endpoint::new(Mode::SkillCreate);let(home,_project,_other)=scoped_agent_fixture(&ep,false);
+        local_model_setup::save(home.path(),local_model_setup::review_conversation_default(home.path(),ConversationChoice::AgentDefault).unwrap()).unwrap();
+        let mut app=Desktop::from_store(Store::new(home.path().to_path_buf()));app.select("native-one");let ctx=Context::default();
+        // Open actual Details and typed scope on the wide window, then
+        // resize the same pending review. Neither restoration nor resizing
+        // can approve, reissue or dispatch it.
+        open_scoped_agent_review_kind(&mut app,&ctx,false,None,None,Some(CREATE_SKILL_NAME),"Skill create fixture");
+        let id=app.agent_view.as_ref().unwrap().active_id().unwrap().to_owned();
+        for size in [egui::vec2(1024.,700.),egui::vec2(850.,600.)]{
+            paint_at(&mut app,&ctx,size,vec![]);paint_at(&mut app,&ctx,size,vec![]);
+            let (body,_,_)=assert_creation_review_geometry(&app,size,false);
+            let offset=app.last_layout.agent_scoped_create_review_offset;
+            paint_at(&mut app,&ctx,size,vec![egui::Event::PointerMoved(body.center()),egui::Event::MouseWheel{unit:egui::MouseWheelUnit::Point,delta:egui::vec2(0.,if offset>3.{1000.}else{-1000.}),modifiers:egui::Modifiers::NONE}]);
+            for _ in 0..4{paint_at(&mut app,&ctx,size,vec![]);}
+            assert!((app.last_layout.agent_scoped_create_review_offset-offset).abs()>1.,"scope body must actually scroll at {size:?}");
+            assert_creation_review_geometry(&app,size,false);assert_eq!(ep.count(),0);
+        }
+        let size=egui::vec2(850.,600.);
+        let (_,approve,_)=assert_creation_review_geometry(&app,size,false);click_at(&mut app,&ctx,size,approve);
+        // Existing wide helper still checks separately typed own reads;
+        // it cannot approve creation and the new document remains absent.
+        approve_skill_reads(&mut app,&ctx,&ep,&id);wait_skill_create_review(&mut app,&ctx);
+        let path=home.path().join("skills").join(CREATE_SKILL_NAME).join("SKILL.md");
+        for size in [egui::vec2(1024.,700.),egui::vec2(850.,600.)]{
+            paint_at(&mut app,&ctx,size,vec![]);paint_at(&mut app,&ctx,size,vec![]);
+            let (body,_,_)=assert_creation_review_geometry(&app,size,true);
+            let offset=app.last_layout.agent_scoped_create_review_offset;
+            paint_at(&mut app,&ctx,size,vec![egui::Event::PointerMoved(body.center()),egui::Event::MouseWheel{unit:egui::MouseWheelUnit::Point,delta:egui::vec2(0.,if offset>3.{1000.}else{-1000.}),modifiers:egui::Modifiers::NONE}]);
+            for _ in 0..4{paint_at(&mut app,&ctx,size,vec![]);}
+            assert!((app.last_layout.agent_scoped_create_review_offset-offset).abs()>1.,"literal body must actually scroll at {size:?}");
+            assert_creation_review_geometry(&app,size,true);assert_eq!(ep.count(),3);assert!(!path.exists());
+        }
+        let (_,_,deny)=assert_creation_review_geometry(&app,size,true);click_at(&mut app,&ctx,size,deny);
+        wait_skill_create_receipt(&mut app,&ctx);
+        assert_eq!(ep.count(),3);assert!(!path.exists());
+        assert!(app.skill_receipts.projection(home.path()).unwrap().publication==SkillTerminalPublication::NotPublished);
     }
     #[test]
     fn scoped_skill_create_default_send_has_no_create_grant(){
