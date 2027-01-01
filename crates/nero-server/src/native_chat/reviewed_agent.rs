@@ -311,9 +311,14 @@ pub struct ReviewedHistoryIntent {
     pub destination:String,
 }
 /// Exact selected local scope; content reads require separate owner decisions.
+pub struct ReviewedScopedMemory{
+    pub target:nero_config::curated_memory::Target,
+    pub revision:String,
+    pub body:String,
+}
 pub struct ReviewedScopedIntent{
     pub id:String,pub project_id:String,pub folder:PathBuf,pub skills:Vec<String>,
-    pub history:Option<Vec<Message>>,pub revision:[u8;32],pub question:String,
+    pub history:Option<Vec<Message>>,pub memory:Option<ReviewedScopedMemory>,pub revision:[u8;32],pub question:String,
     pub route:String,pub destination:String,
 }
 enum IntentAttachment {
@@ -631,12 +636,12 @@ impl NativeReviewedAgentHost {
     /// Held scoped runtime entry point: no UI route currently issues this.
     /// Owner must see exact registered root, selected skill IDs, optional
     /// prior visible pairs and model destination before separate decision.
-    pub fn issue_scoped(&self,session:&str,project:&str,skills:Vec<String>,question:String,include_history:bool)->Result<ReviewedScopedIntent,ChatFailure>{
+    pub fn issue_scoped(&self,session:&str,project:&str,skills:Vec<String>,question:String,include_history:bool,memory_target:Option<nero_config::curated_memory::Target>)->Result<ReviewedScopedIntent,ChatFailure>{
         if !valid_text(&question,MAX_PROMPT_BYTES){return Err(ChatFailure::bad("Enter a bounded non-empty question."));}
         self.context.stamp()?;
-        let review=ScopedTurnReview::prepare(self.context.home.clone(),session.into(),project,skills,question,include_history).map_err(|_|ChatFailure::unavailable())?;
+        let review=ScopedTurnReview::prepare(self.context.home.clone(),session.into(),project,skills,question,include_history,memory_target).map_err(|_|ChatFailure::unavailable())?;
         let mut projection=ReviewedScopedIntent{id:String::new(),project_id:review.project_id().into(),folder:review.folder().to_owned(),
-            skills:review.skills().to_vec(),history:review.history().map(|h|h.to_vec()),revision:review.revision(),question:review.question().into(),route:review.route().into(),destination:review.destination().into()};
+            skills:review.skills().to_vec(),history:review.history().map(|h|h.to_vec()),memory:review.memory().map(|m|ReviewedScopedMemory{target:m.target(),revision:m.revision().into(),body:m.body().into()}),revision:review.revision(),question:review.question().into(),route:review.route().into(),destination:review.destination().into()};
         projection.id=self.issue_inner(session,Some(IntentAttachment::Scoped(review)))?.id;
         if !self.scoped_intent_current(session,&projection.id,None){self.cancel(session,&projection.id);return Err(ChatFailure::conflict());}
         Ok(projection)
@@ -1699,7 +1704,7 @@ Review the supplied diff. Distinguish observed findings from unrun tests.";
         }
     }
     fn scoped_begin(host:&NativeReviewedAgentHost,q:&str,history:bool)->ReviewedScopedIntent{
-        host.issue_scoped("owned","project-k",vec!["review/advisory".into()],q.into(),history).unwrap_or_else(|_|panic!("scoped intent"))
+        host.issue_scoped("owned","project-k",vec!["review/advisory".into()],q.into(),history,None).unwrap_or_else(|_|panic!("scoped intent"))
     }
     #[tokio::test(flavor="multi_thread",worker_threads=2)]
     async fn actual_scoped_agent_skill_then_file_requires_two_reviews_no_raw_body_saved(){

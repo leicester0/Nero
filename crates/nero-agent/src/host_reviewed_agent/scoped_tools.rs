@@ -3,6 +3,7 @@
 //! Initial owner scope review is NOT permission to relay their content.
 use super::{
     history::{ApprovedHistory, HistoryReview},
+    memory_context::{ApprovedMemoryContext, MemoryContextReview},
     refused, reviewed_agent_config,
     selected_skill::selected_profile,
     ReviewedProjectAgent, Scope, MAX_QUESTION, MAX_REPLY,
@@ -15,6 +16,7 @@ use crate::{
 };
 use futures::stream::BoxStream;
 use nero_config::{
+    curated_memory::Target,
     project_registry::{
         safe_reviewed_conversation_text, ProjectInventory, ProjectInventoryReview, ProjectStore,
         ReviewedProjectText,
@@ -152,6 +154,7 @@ pub struct ScopedTurnReview {
     binding: Binding,
     project: ProjectInventoryReview,
     history: Option<HistoryReview>,
+    memory: Option<MemoryContextReview>,
 }
 impl ScopedTurnReview {
     pub fn prepare(
@@ -161,6 +164,7 @@ impl ScopedTurnReview {
         skills: Vec<String>,
         question: String,
         include_history: bool,
+        memory_target: Option<Target>,
     ) -> Result<Self, AgentError> {
         if question.trim().is_empty()
             || question.len() > MAX_QUESTION
@@ -189,6 +193,19 @@ impl ScopedTurnReview {
         } else {
             None
         };
+        let memory = memory_target
+            .map(|target| {
+                MemoryContextReview::prepare(
+                    scope.home.clone(),
+                    scope.session.clone(),
+                    target,
+                    question.clone(),
+                )
+            })
+            .transpose()?;
+        if memory.as_ref().is_some_and(|m| !m.matches_scope(&scope)) {
+            return Err(refused());
+        }
         let binding = Binding {
             scope,
             hash: profile.hash,
@@ -204,6 +221,7 @@ impl ScopedTurnReview {
             binding,
             project,
             history,
+            memory,
         };
         if !result.still_current() {
             return Err(refused());
@@ -225,6 +243,9 @@ impl ScopedTurnReview {
     pub fn history(&self) -> Option<&[Message]> {
         self.history.as_ref().map(HistoryReview::history)
     }
+    pub fn memory(&self) -> Option<&MemoryContextReview> {
+        self.memory.as_ref()
+    }
     pub fn route(&self) -> &str {
         &self.binding.route
     }
@@ -240,6 +261,10 @@ impl ScopedTurnReview {
                 .history
                 .as_ref()
                 .is_none_or(|h| h.revision() == self.revision() && h.still_current())
+            && self
+                .memory
+                .as_ref()
+                .is_none_or(|m| m.matches_scope(&self.binding.scope) && m.still_current())
             && ProjectStore::open(&self.binding.scope.home)
                 .is_ok_and(|s| s.inventory_review_current(&self.project))
             && self.binding.current()
@@ -254,6 +279,7 @@ impl ScopedTurnReview {
             .and_then(|s| s.inventory_reviewed(self.project))
             .map_err(|_| refused())?;
         let history = self.history.map(HistoryReview::approve).transpose()?;
+        let memory = self.memory.map(MemoryContextReview::approve).transpose()?;
         if !self.binding.current() {
             return Err(refused());
         }
@@ -261,6 +287,7 @@ impl ScopedTurnReview {
             binding: self.binding,
             inventory,
             history,
+            memory,
         })
     }
 }
@@ -268,6 +295,7 @@ pub struct ApprovedScopedTurn {
     binding: Binding,
     inventory: ProjectInventory,
     history: Option<ApprovedHistory>,
+    memory: Option<ApprovedMemoryContext>,
 }
 enum Artifact {
     Skill(ReviewedPromptSkill),
@@ -314,6 +342,7 @@ struct TurnState {
 struct Runtime {
     binding: Binding,
     history: Option<ApprovedHistory>,
+    memory: Option<ApprovedMemoryContext>,
     state: Mutex<TurnState>,
     broker: Arc<ApprovalBroker>,
     external_current: Arc<dyn Fn() -> bool + Send + Sync>,
@@ -326,6 +355,10 @@ impl Runtime {
             && (self.external_current)()
             && self.binding.current()
             && self.history.as_ref().is_none_or(ApprovedHistory::current)
+            && self
+                .memory
+                .as_ref()
+                .is_none_or(ApprovedMemoryContext::current)
     }
     fn state_current(&self, s: &TurnState) -> bool {
         !s.failed
@@ -458,6 +491,7 @@ impl ScopedToolController {
         let runtime = Arc::new(Runtime {
             binding: approved.binding,
             history: approved.history,
+            memory: approved.memory,
             state: Mutex::new(TurnState {
                 inventory: Some(approved.inventory),
                 pending: None,
@@ -490,10 +524,16 @@ impl ScopedToolController {
     }
     /// Bind a literal pending projection to the exact conversation snapshot
     /// the owner UI will display. No new data read or grant is issued here.
-    pub fn review_matches(&self,id:&str,snapshot:Option<&crate::session_scope::HttpSessionSnapshot>)->bool{
-        let scope=&self.0.binding.scope;
-        if snapshot.is_some_and(|s|s.identity!=scope.identity||s.revision!=scope.revision){return false;}
-        self.review().is_some_and(|r|r.id==id)
+    pub fn review_matches(
+        &self,
+        id: &str,
+        snapshot: Option<&crate::session_scope::HttpSessionSnapshot>,
+    ) -> bool {
+        let scope = &self.0.binding.scope;
+        if snapshot.is_some_and(|s| s.identity != scope.identity || s.revision != scope.revision) {
+            return false;
+        }
+        self.review().is_some_and(|r| r.id == id)
     }
     pub fn decide(&self, id: &str, decision: ReviewDecision) -> bool {
         if !self.0.current() {
@@ -685,6 +725,10 @@ impl ReviewedProjectAgent {
                 .history
                 .as_ref()
                 .is_some_and(|h| !h.matches(&self.scope, &self.model, self.provider.as_ref()))
+            || runtime
+                .memory
+                .as_ref()
+                .is_some_and(|m| !m.matches(&self.scope, &self.model, self.provider.as_ref()))
         {
             return Err(refused());
         }
@@ -699,11 +743,14 @@ impl ReviewedProjectAgent {
         }
         let schemas = registry.schemas();
         let prompt=format!("You are Nero. Answer the owner's request from observed evidence. Selected portable skill IDs: {}. Use skill_view for an applicable selected skill, and read_file for one immediate file in the selected registered project. Each content read requires separate owner approval. No commands, writes, tests or other tools; never claim executed work.",b.skills.join(", "));
-        let prior = runtime
+        let mut prior = runtime
             .history
             .as_ref()
             .map(|h| h.messages().to_vec())
             .unwrap_or_default();
+        if let Some(memory) = runtime.memory.as_ref() {
+            prior.push(Message::user(memory.context_message()));
+        }
         let provider = Arc::new(ScopedProvider {
             runtime: runtime.clone(),
             inner: self.provider,

@@ -275,6 +275,17 @@ mod native_send {
             assert!(!headers.contains_key(header::AUTHORIZATION));
             let messages=body["messages"].as_array().unwrap();
             let calls=messages.iter().filter(|m|m["role"]=="tool").collect::<Vec<_>>();
+            if messages.iter().any(|m|m["role"]=="user"&&m["content"].as_str().is_some_and(|s|s.starts_with("Composite memory selection ")) ){
+                let q=messages[4]["content"].as_str().expect("exact composite question");
+                let (target,selected,other)=if q.ends_with("memory"){("memory",MEMORY_NOTES,USER_NOTES)}else{assert!(q.ends_with("user"));("user",USER_NOTES,MEMORY_NOTES)};
+                assert_eq!(messages[1]["content"],"visible question");
+                assert_eq!(messages[2]["content"],"visible previous answer");
+                let notes=messages[3]["content"].as_str().unwrap();
+                assert_eq!(messages[3]["role"],"user");
+                assert!(notes.starts_with(&format!("Owner-reviewed persistent profile memory: {target}"))&&notes.contains(selected));
+                assert!(!body.to_string().contains(other)&&!body.to_string().contains("PRIVATE_OTHER_PROFILE_MEMORY"));
+            }
+
             assert!(!body.to_string().contains("UNSELECTED_SCOPED_PRIVATE"));
             assert!(!body.to_string().contains("SYNTHETIC_SYSTEM_PRIVATE"));
             assert!(!body.to_string().contains("SYNTHETIC_TOOL_PRIVATE"));
@@ -1189,6 +1200,93 @@ mod native_send {
         assert_eq!(f.model.count(),3);
     }
 
+    #[tokio::test]
+    async fn scoped_agent_actual_http_composes_selected_memory_history_skill_and_file(){
+        for target in ["memory","user"]{
+            let(f,project)=history_preference_listener().await;
+            let _other=prepare_scoped_web_fixture(&f,&project);
+            let _private=memory_context_fixture(&f);
+            let before=rows(&f,"native-one");
+            let query="/native/chat/native-one";
+            assert_eq!(body(&f.app,post_model("/native/chat/native-one/agent/prepare",ORIGIN,&[])).await.0,StatusCode::SEE_OTHER);
+            let(_,ready_page)=body(&f.app,get(query)).await;
+            assert!(ready_page.contains("name=\"memory_context\"")&&ready_page.contains("scope-history:agent-project"));
+            assert!(!ready_page.contains(MEMORY_NOTES)&&!ready_page.contains(USER_NOTES));
+            let ready=agent_token(&ready_page,"/native/chat/native-one/agent/compose","agent_id");
+            let question=format!("Composite memory selection {target}");
+            let fields=[("agent_id",ready.as_str()),("context","scope-history:agent-project"),("action","review"),("skill_id","review/advisory"),("question",question.as_str()),("memory_context",target)];
+            assert_eq!(body(&f.app,post_model("/native/chat/native-one/agent/compose",ORIGIN,&fields)).await.0,StatusCode::SEE_OTHER);
+            let(status,page)=body(&f.app,get(query)).await;assert_eq!(status,StatusCode::OK);
+            let (selected,other)=if target=="memory"{(MEMORY_NOTES,USER_NOTES)}else{(USER_NOTES,MEMORY_NOTES)};
+            assert!(page.contains("Full reviewed scoped persistent notes")&&page.contains(selected)&&page.contains("visible previous answer")&&page.contains(&question));
+            assert!(!page.contains(other)&&!page.contains("PRIVATE_OTHER_PROFILE_MEMORY")&&!page.contains("SCOPED_WEB_SKILL_BODY")&&!page.contains("SCOPED_WEB_SOURCE_BODY"));
+            assert_eq!(f.model.count(),0);
+            let token=agent_token(&page,"/native/chat/native-one/agent/scoped-decision","agent_id");
+            start_scoped_web(&f,&token).await;
+            let path="/native/chat/native-one/agent/scoped-tool-decision";
+            for (i,marker) in ["SCOPED_WEB_SKILL_BODY","SCOPED_WEB_SOURCE_BODY"].iter().enumerate(){
+                let tool=scoped_tool_page(&f,marker).await;
+                assert!(!tool.contains(selected)&&!tool.contains(other));
+                assert_eq!(f.model.count(),i+1);
+                assert_eq!(rows(&f,"native-one"),before);
+                let review_id=agent_token(&tool,path,"review_id");
+                assert_eq!(body(&f.app,post_model(path,ORIGIN,&[("agent_id",&token),("review_id",&review_id),("decision","approve_scoped_content")])).await.0,StatusCode::SEE_OTHER);
+            }
+            let saved=wait_native_agent(&f,query,"Agent reply saved to this conversation.").await;
+            assert!(!saved.contains(selected)&&!saved.contains(other));
+            assert_eq!(f.model.count(),3);
+            let after=rows(&f,"native-one");assert_eq!(after.len(),before.len()+6);
+            assert_eq!(&after[..before.len()],before.as_slice());
+            assert!(after.iter().all(|r|r.2.as_deref().is_none_or(|s|!s.contains(selected)&&!s.contains(other))));
+            use nero_config::curated_memory::{CuratedMemory,Target};
+            let memory=CuratedMemory::new(f.state.nero_home.clone());
+            assert_eq!(memory.reviewed_snapshot(Target::Memory).unwrap().body(),MEMORY_NOTES);
+            assert_eq!(memory.reviewed_snapshot(Target::User).unwrap().body(),USER_NOTES);
+        }
+    }
+    #[tokio::test]
+    async fn scoped_agent_actual_http_selected_memory_replacement_or_change_refuses_relay(){
+        use nero_config::curated_memory::{CuratedMemory,Target,Edit};
+        use std::os::unix::fs::PermissionsExt;
+        for mode in 0..3{
+            let(f,project)=reviewed_agent_listener().await;
+            let _other=prepare_scoped_web_fixture(&f,&project);
+            let _private=memory_context_fixture(&f);
+            let before=rows(&f,"native-one");
+            let ready=prepare_native_agent(&f,"/native/chat/native-one",&[]).await;
+            let path="/native/chat/native-one/agent/compose";
+            // A selected memory target is never accepted outside scoped review.
+            assert_eq!(body(&f.app,post_model(path,ORIGIN,&[("agent_id",&ready),("context","none"),("action","send"),("question","Wrong mode"),("memory_context","memory")])).await.0,StatusCode::CONFLICT);
+            assert_eq!(body(&f.app,post_model(path,ORIGIN,&[("agent_id",&ready),("context","scope:agent-project"),("action","review"),("question","Review owner guard"),("skill_id","review/advisory"),("memory_context","memory")])).await.0,StatusCode::SEE_OTHER);
+            let(_,page)=body(&f.app,get("/native/chat/native-one")).await;
+            let token=agent_token(&page,"/native/chat/native-one/agent/scoped-decision","agent_id");
+            if mode==2{
+                start_scoped_web(&f,&token).await;
+                let first=scoped_tool_page(&f,"SCOPED_WEB_SKILL_BODY").await;
+                let path="/native/chat/native-one/agent/scoped-tool-decision";
+                let review_id=agent_token(&first,path,"review_id");
+                CuratedMemory::new(f.state.nero_home.clone()).edit(Target::Memory,Edit::Add("Changed during tool review")).unwrap();
+                let(_,page)=body(&f.app,get("/native/chat/native-one")).await;
+                assert!(!page.contains("SCOPED_WEB_SKILL_BODY"));
+                assert_eq!(body(&f.app,post_model(path,ORIGIN,&[("agent_id",&token),("review_id",&review_id),("decision","approve_scoped_content")])).await.0,StatusCode::CONFLICT);
+                let _=wait_native_agent(&f,"/native/chat/native-one","Agent turn did not report a completed save").await;
+                assert_eq!(f.model.count(),1);
+            }else{
+                if mode==0{
+                    let memory=f.state.nero_home.join("memories/MEMORY.md");
+                    let replacement=f.state.nero_home.join("memories/replacement.tmp");
+                    std::fs::write(&replacement,std::fs::read(&memory).unwrap()).unwrap();
+                    std::fs::set_permissions(&replacement,std::fs::Permissions::from_mode(0o600)).unwrap();
+                    std::fs::rename(&replacement,&memory).unwrap();
+                }else{CuratedMemory::new(f.state.nero_home.clone()).edit(Target::Memory,Edit::Add("Changed before start")).unwrap();}
+                let(_,page)=body(&f.app,get("/native/chat/native-one")).await;
+                assert!(!page.contains("Full reviewed scoped persistent notes")&&!page.contains(MEMORY_NOTES));
+                assert_eq!(body(&f.app,post_model("/native/chat/native-one/agent/scoped-decision",ORIGIN,&[("agent_id",&token),("decision","approve_scoped")])).await.0,StatusCode::CONFLICT);
+                assert_eq!(f.model.count(),0);
+            }
+            assert_eq!(rows(&f,"native-one"),before);
+        }
+    }
     #[tokio::test]
     async fn scoped_agent_actual_http_stale_ready_history_off_initial_deny(){
         let(f,project)=reviewed_agent_listener().await;let _other=prepare_scoped_web_fixture(&f,&project);

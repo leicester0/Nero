@@ -92,10 +92,17 @@ struct ExitForm{agent_id:String,tabs:Option<String>,active:Option<i64>}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ComposeForm{
-    agent_id:String,question:String,context:String,action:String,skill_id:Option<String>,tabs:Option<String>,active:Option<i64>,
+    agent_id:String,question:String,context:String,action:String,skill_id:Option<String>,memory_context:Option<String>,tabs:Option<String>,active:Option<i64>,
 }
 async fn compose(State(state):State<HttpServerState>,Path(session):Path<String>,Form(form):Form<ComposeForm>)->Response{
-    let ComposeForm{agent_id,question,context,action,skill_id,tabs,active}=form;
+    let ComposeForm{agent_id,question,context,action,skill_id,memory_context,tabs,active}=form;
+    let memory_target=match memory_context.as_deref(){
+        None|Some("none")=>None,
+        Some("memory")=>Some(nero_config::curated_memory::Target::Memory),
+        Some("user")=>Some(nero_config::curated_memory::Target::User),
+        _=>return conflict(),
+    };
+    if memory_target.is_some()&&!(context.starts_with("scope:")||context.starts_with("scope-history:")){return conflict();}
     let skill_id=skill_id.unwrap_or_default();
     if question.trim().is_empty()||question.len()>crate::native_chat::MAX_PROMPT_BYTES||context.len()>80{return conflict();}
     match (action.as_str(),context.as_str()){
@@ -115,7 +122,7 @@ async fn compose(State(state):State<HttpServerState>,Path(session):Path<String>,
             let (include_history,project_id)=if let Some(p)=context.strip_prefix("scope-history:"){(true,p)}else if let Some(p)=context.strip_prefix("scope:"){(false,p)}else{return conflict();};
             if project_id.is_empty()||project_id.len()>64||!project_id.as_bytes()[0].is_ascii_lowercase()
                 ||!project_id.bytes().all(|b|b.is_ascii_lowercase()||b.is_ascii_digit()||b==b'-'){return conflict();}
-            scoped_review(state,session,agent_id,project_id.into(),skill_id,question,include_history,tabs,active).await
+            scoped_review(state,session,agent_id,project_id.into(),skill_id,question,include_history,memory_target,tabs,active).await
         }
         ("review",context) if skill_id.is_empty()&&context.starts_with("project:")=>{
             let project_id=&context["project:".len()..];
@@ -270,14 +277,14 @@ async fn history_decision(State(state):State<HttpServerState>,Path(session):Path
         Redirect::to(&href).into_response()
     }else{conflict()}
 }
-async fn scoped_review(state:HttpServerState,session:String,agent_id:String,project_id:String,skill_id:String,question:String,include_history:bool,tabs:Option<String>,active:Option<i64>)->Response{
+async fn scoped_review(state:HttpServerState,session:String,agent_id:String,project_id:String,skill_id:String,question:String,include_history:bool,memory_target:Option<nero_config::curated_memory::Target>,tabs:Option<String>,active:Option<i64>)->Response{
     if !available(&state){return absent();}
     if !uuid_ok(&agent_id)||state.native_approvals.review(&state.nero_home,&session).is_some(){return conflict();}
     let Ok(href)=native_web::reviewed_agent_href(&state,&session,tabs,active)else{return conflict();};
     let _admission=match crate::native_mode_admission::lock(&state){Ok(guard)=>guard,Err(response)=>return response};
     if !crate::native_mode_admission::agent_start_allowed(&state){return crate::native_mode_admission::conflict();}
     let Ok(mut slot)=state.native_reviewed_agent.lock()else{return conflict();};
-    if slot.as_mut().is_some_and(|agent|agent.review_scoped(&session,&agent_id,&project_id,vec![skill_id],question,include_history)){
+    if slot.as_mut().is_some_and(|agent|agent.review_scoped(&session,&agent_id,&project_id,vec![skill_id],question,include_history,memory_target)){
         Redirect::to(&href).into_response()
     }else{conflict()}
 }

@@ -99,6 +99,12 @@ impl MemoryContextReview {
     pub fn destination(&self) -> &str {
         &self.0.destination
     }
+    /// Composition cannot rebind reviewed notes to a different physical
+    /// conversation generation during the selected-scope preparation.
+    pub(super) fn matches_scope(&self, scope:&Scope)->bool{
+        self.0.scope.home==scope.home&&self.0.scope.session==scope.session
+            &&self.0.scope.identity==scope.identity&&self.0.scope.revision==scope.revision
+    }
     pub fn still_current(&self) -> bool {
         self.0.current()
     }

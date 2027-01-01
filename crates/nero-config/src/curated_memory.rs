@@ -630,6 +630,8 @@ pub struct ReviewedMemorySnapshot {
     target:Target,
     revision:String,
     body:String,
+    #[cfg(unix)]
+    physical:crate::private_file::ProfileConfigRevision,
 }
 impl ReviewedMemorySnapshot {
     pub fn target(&self)->Target{self.target}
@@ -697,9 +699,10 @@ impl CuratedMemory {
     pub fn reviewed_snapshot(&self,target:Target)->Result<ReviewedMemorySnapshot,MemoryError>{
         use sha2::{Digest,Sha256};
         self.check_home(false)?;
-        let read=||crate::private_file::read_private_state_file(&self.path(target),MAX_RAW_BYTES)
-            .map_err(|_|MemoryError::Unavailable)?.ok_or(MemoryError::Missing);
-        let raw=read()?;
+        let read=||crate::private_file::read_reviewed_memory_target(&self.home,target,MAX_RAW_BYTES)
+            .map_err(|_|MemoryError::Unavailable);
+        let (raw,physical)=read()?;
+        let raw=raw.ok_or(MemoryError::Missing)?;
         self.check_home(false)?;
         let entries=decode(Some(raw.clone()),target)?;
         crate::project_registry::screen_reviewed_text(&raw).map_err(|_|MemoryError::UnsafeContent)?;
@@ -711,7 +714,8 @@ impl CuratedMemory {
         }
         // The existing writer uses owner-private atomic publication. Verify
         // exact bytes again, not just parsed entries; no lock creation or write.
-        if raw!=read()?{return Err(MemoryError::Stale);}
+        let (again,actual)=read()?;
+        if again.as_deref()!=Some(raw.as_slice())||actual!=physical{return Err(MemoryError::Stale);}
         self.check_home(false)?;
         let identity=self.identity.get().ok_or(MemoryError::Unavailable)?;
         let mut hash=Sha256::new();
@@ -719,7 +723,7 @@ impl CuratedMemory {
             hash.update((part.len() as u64).to_be_bytes());hash.update(part);
         }
         for n in [identity.device,identity.inode,identity.owner as u64]{hash.update(n.to_be_bytes());}
-        Ok(ReviewedMemorySnapshot{target,revision:format!("sha256:{:x}",hash.finalize()),body:body.into()})
+        Ok(ReviewedMemorySnapshot{target,revision:format!("sha256:{:x}",hash.finalize()),body:body.into(),physical})
     }
     #[cfg(not(unix))]
     pub fn reviewed_snapshot(&self,_:Target)->Result<ReviewedMemorySnapshot,MemoryError>{
@@ -835,6 +839,26 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         symlink(&sibling,&path).unwrap();
         assert!(store.reviewed_snapshot(Target::Memory).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reviewed_memory_snapshot_refuses_byte_identical_physical_replacement(){
+        use std::os::unix::fs::PermissionsExt;
+        let tmp=tempfile::tempdir().unwrap();
+        let home=tmp.path().canonicalize().unwrap();
+        std::fs::set_permissions(&home,std::fs::Permissions::from_mode(0o700)).unwrap();
+        let store=CuratedMemory::new(home.clone());
+        store.edit(Target::Memory,Edit::Add("Safe fixture note")).unwrap();
+        let before=store.reviewed_snapshot(Target::Memory).unwrap();
+        let path=home.join("memories/MEMORY.md");
+        let replacement=home.join("memories/replacement.tmp");
+        std::fs::write(&replacement,std::fs::read(&path).unwrap()).unwrap();
+        std::fs::set_permissions(&replacement,std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::rename(&replacement,&path).unwrap();
+        let after=store.reviewed_snapshot(Target::Memory).unwrap();
+        assert_eq!(before.body(),after.body());
+        assert!(before!=after);
     }
 
     #[test]

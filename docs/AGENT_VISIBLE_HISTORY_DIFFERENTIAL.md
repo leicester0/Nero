@@ -41,16 +41,25 @@ AgentLoop, and persists the resulting sequence; `send_message_stream` also
 loads existing history. Its `crates/hermes-cli/src/commands.rs::handle_cli_chat`
 one-shot path instead starts with only one query and does not persist it in
 that handler. Therefore a CLI one-shot benchmark is not a multiturn-session
-comparison. When authorized resources are available, build the unchanged
-donor offline in a separate target and use its real LocalAgentService,
-fresh service instances, explicit synthetic SessionPersistence, configured
-literal loopback provider and the same fixed conditional responder and
-logical identity projection. Disable all unneeded providers/plugins/hooks/
-background jobs, no real tools or external network, and check actual provider
-wire and durable rows; no mock provider substitution. Do not classify it as
-equivalent to the newer pinned Python reference. A donor build was **not
-attempted in this slice**: no prebuilt donor-name artifacts were found and
-the current cloud disk budget is limited.
+comparison. The unchanged pinned donor was subsequently built offline using
+its real native agent library and linked to a separate synthetic driver.
+Three fresh donor service processes used the same fixed conditional
+loopback responder and explicit disposable session storage. No real
+credentials, remote providers, original user profile or tools were used.
+
+Observed reference result: all three donor turns matched the expected
+logical visible history and conditional answer, and preserved the logical
+persisted prefix. The donor accumulated 1, 2, then 3 system messages and
+reinserted the earlier stored rows on subsequent turns: prior row identity
+and timestamp preservation were false on turns two and three. The
+reviewed Nero route preserved the visible row identities and timestamps
+and sent a single fixed system message on each corresponding turn.
+Both runtimes therefore pass the narrow logical conversation test, with
+different persistence and approval behavior. The raw synthetic donor
+ledger SHA-256 is
+`2de2f2fe6772e54e4490260799048d201a1e399cbbcdf22eb54774719146b1b3`.
+This is an executed Rust-donor comparison, not equivalence to the newer
+pinned Python reference or a live-model performance result.
 
 ## Actual observed baseline at Nero 6cdd4ffe588a12d7d6dbc7f0dde935dc7ac12916
 
@@ -118,13 +127,16 @@ passed 15 with the red gate ignored. On the integrated native Rust source, the t
 passed: ordinary chat [true,true,true], explicit owner-reviewed Agent
 [true,true,true], and historyless opt-out [true,false,false]. The actual
 loopback request ledger and durable-row checks established this narrow
-behavioral correction. The original Python and Lumio reference execution
-gaps remain explicit; the new host path is not yet wired to the GUI.
+behavioral correction. The original Python reference execution gap remains explicit. The unchanged
+Rust donor has now been executed as documented above. The later native
+desktop and web composer tests also verified exact owner-reviewed history
+and a bounded project/portable-skill read workflow, not comprehensive
+original runtime parity.
 
-Further differentiated acceptance: actual fresh process restart and same
-selected conversation, desktop and web entrypoint parity, explicit safe
-prior tool-message replay (if approved), original read_file/terminal
-behavior vs currently limited aggregate tool, project instruction canary,
-reviewed memory and skill context, exact tool id/args/result and final
-answer, retry/interruption/deny and compaction. Report each scenario's
+Further differentiated acceptance: actual fresh Nero process restart of the
+same selected conversation, original provider/tool/gateway/plugin behavior,
+explicit safe prior tool-message replay (if approved), broader original
+read_file/terminal behavior versus the bounded scoped read workflow,
+project instruction canaries, memory write consent, exact tool
+id/args/result and final answer, retry/interruption/deny and compaction. Report each scenario's
 real artifact and mismatch, not a total pass count or parity percentage.

@@ -123,29 +123,44 @@ mod unix {
         Ok(ExactFile{dev:meta.dev(),ino:meta.ino(),len:meta.len(),mtime:meta.mtime(),mtime_nsec:meta.mtime_nsec(),
             ctime:meta.ctime(),ctime_nsec:meta.ctime_nsec(),digest:Sha256::digest(bytes).into()})
     }
-    fn config_bytes(file:&File)->io::Result<Vec<u8>> {
+    fn config_bytes_limit(file:&File,limit:usize)->io::Result<Vec<u8>> {
         let before=checked(file)?;
-        if before.mode()&0o777!=0o600||before.len()>CONFIG_MAX as u64{return Err(unsafe_path());}
+        if before.mode()&0o777!=0o600||before.len()>limit as u64{return Err(unsafe_path());}
         let mut bytes=Vec::new();
-        file.take(CONFIG_MAX as u64+1).read_to_end(&mut bytes)?;
+        file.take(limit as u64+1).read_to_end(&mut bytes)?;
         let after=checked(file)?;
         if before.dev()!=after.dev()||before.ino()!=after.ino()||before.len()!=after.len()
             ||before.mtime()!=after.mtime()||before.mtime_nsec()!=after.mtime_nsec()
-            ||before.ctime()!=after.ctime()||before.ctime_nsec()!=after.ctime_nsec()||bytes.len()>CONFIG_MAX{
+            ||before.ctime()!=after.ctime()||before.ctime_nsec()!=after.ctime_nsec()||bytes.len()>limit{
             return Err(unsafe_path());
         }
         Ok(bytes)
     }
-    fn config_snapshot(dir:&File,name:&std::ffi::OsStr)->io::Result<(Option<Vec<u8>>,ProfileConfigRevision)> {
+    fn config_snapshot_limit(dir:&File,name:&std::ffi::OsStr,limit:usize)->io::Result<(Option<Vec<u8>>,ProfileConfigRevision)> {
         let root=config_root(dir)?;
         let file=open_owned(dir,name)?;
-        let bytes=file.as_ref().map(config_bytes).transpose()?;
+        let bytes=file.as_ref().map(|file|config_bytes_limit(file,limit)).transpose()?;
         let stamp=file.as_ref().zip(bytes.as_ref()).map(|(f,b)|config_stamp(f,b)).transpose()?;
         let again=open_owned(dir,name)?;
-        let check=again.as_ref().map(config_bytes).transpose()?;
+        let check=again.as_ref().map(|file|config_bytes_limit(file,limit)).transpose()?;
         let after=again.as_ref().zip(check.as_ref()).map(|(f,b)|config_stamp(f,b)).transpose()?;
         if stamp!=after||config_root(dir)?!=root{return Err(unsafe_path());}
         Ok((bytes,ProfileConfigRevision{root,file:stamp}))
+    }
+    fn config_snapshot(dir:&File,name:&std::ffi::OsStr)->io::Result<(Option<Vec<u8>>,ProfileConfigRevision)> {
+        config_snapshot_limit(dir,name,CONFIG_MAX)
+    }
+    /// Read only the fixed selected persistent memory target. Never create
+    /// storage or disclose another target, and bind its physical revision.
+    pub(crate) fn read_reviewed_memory_target(home:&Path,target:crate::curated_memory::Target,limit:usize)
+        ->io::Result<(Option<Vec<u8>>,ProfileConfigRevision)>{
+        if limit>CONFIG_MAX{return Err(unsafe_path());}
+        let path=home.join("memories");
+        let dir=strict_state_dir(&path)?;
+        let name=match target{crate::curated_memory::Target::Memory=>"MEMORY.md",crate::curated_memory::Target::User=>"USER.md"};
+        let result=config_snapshot_limit(&dir,std::ffi::OsStr::new(name),limit)?;
+        if config_root(&strict_state_dir(&path)?)?!=result.1.root{return Err(unsafe_path());}
+        Ok(result)
     }
     pub(crate) fn read_reviewed_profile_config(home:&Path)->io::Result<(Option<Vec<u8>>,ProfileConfigRevision)> {
         let dir=directory(home,false)?;
@@ -372,7 +387,7 @@ mod unix {
     }
 }
 #[cfg(unix)]
-pub(crate) use unix::{ProfileConfigRevision,read_reviewed_profile_config,update_reviewed_profile_config};
+pub(crate) use unix::{ProfileConfigRevision,read_reviewed_profile_config,update_reviewed_profile_config,read_reviewed_memory_target};
 #[cfg(unix)]
 pub use unix::{ensure_private_directory, read_private_file, update_private_file, ensure_private_state_directory, list_private_state_names, read_private_state_file, write_private_state_file, delete_private_state_file};
 #[cfg(not(unix))]

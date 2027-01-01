@@ -10,7 +10,7 @@ pub const SKILL_DISCLOSURE:&str="Approval sends this exact question and reviewed
 pub const MEMORY_CONTEXT_DISCLOSURE:&str="Approval sends this exact question and reviewed persistent notes as advisory context, without saved chat history, to the shown local model. The endpoint may relay requests; the model may echo memory text into its saved answer. Project counts still require separate owner approval. No automatic retrieval, memory writes, skill, project file or extra tool access.";
 pub const PROJECT_CONTEXT_DISCLOSURE:&str="Approval sends this exact question and the reviewed project instruction body as advisory context, without saved chat history, to the shown local model. The endpoint may relay requests; the model may echo context into its saved answer. Project counts still require a separate owner approval. It does not grant file, command, skill, or additional tool access.";
 pub const HISTORY_DISCLOSURE:&str="Approval sends only the exact prior visible user/assistant pairs shown here, the new question, and fixed instructions to this local model. Up to 25 whole pairs or 48 KiB; older omitted pairs and hidden system/tool rows are not sent. Previously approved private content may be echoed into saved answers. The local service may relay requests. Project counts still require separate owner approval.";
-pub const SCOPED_SCOPE_DISCLOSURE:&str="Approval sends the exact question, selected portable skill IDs and the reviewed prior visible conversation only if shown below, to the selected local model. It permits Nero to prepare local reads of one selected portable skill and one bounded immediate text file in the registered project. Each exact body requires a separate approval before it is sent to the local model. No command execution, file changes, tests, plugins, or arbitrary paths. Local service may relay requests. Final replies are saved and can echo approved content; raw read bodies are omitted from saved tool records.";
+pub const SCOPED_SCOPE_DISCLOSURE:&str="Approval sends the exact question, selected portable skill IDs, the exact reviewed prior visible conversation if shown, and only the selected reviewed persistent notes if shown, to the selected local model. It permits Nero to prepare local reads of one selected portable skill and one bounded immediate text file in the registered project. Each exact body requires a separate approval before it is sent to the local model. No command execution, file changes, memory writes, tests, plugins, or arbitrary paths. Local service may relay requests. Final replies are saved and can echo approved content; selected notes are not directly saved to conversation and raw read bodies are omitted from saved tool records.";
 pub const SCOPED_TOOL_DISCLOSURE:&str="This exact local read has been prepared for your review; its body has not yet been sent for this tool call. Approve only if you want this literal content sent to the shown local model. Local service may relay requests; the model may echo this content in its saved answer. Raw read body is omitted from saved tool records. Deny stops this turn.";
 pub const DISCLOSURE:&str="Sends only this question and fixed instructions to the shown local model, not saved chat history. The model may request aggregate project counts once; only your separate approval allows reading and sending the counts. No project names, paths, file contents, other tools or work execution. A successful reviewed turn is saved in this conversation. The loopback service may relay requests elsewhere.";
 #[derive(Clone)]
@@ -253,13 +253,13 @@ impl ReviewedAgentUi{
     }
     /// Convert only the exact ordinary Ready scope, using the same snapshot
     /// across replacement. No model call or local file body is read here.
-    pub fn review_scoped(&mut self,session:&str,id:&str,project_id:&str,skills:Vec<String>,question:String,include_history:bool)->bool{
+    pub fn review_scoped(&mut self,session:&str,id:&str,project_id:&str,skills:Vec<String>,question:String,include_history:bool,memory_target:Option<nero_config::curated_memory::Target>)->bool{
         if (include_history&&!self.history_enabled())||!self.project_ids().iter().any(|p|p==project_id){return false;}
         let Some((resolved,snapshot))=self.ready_id(session,id)else{return false;};let id=resolved.as_str();
         if self.destination().is_none()||self.active.is_some()||!self.ready.as_ref().is_some_and(|r|
             r.attachment.is_none()&&r.chosen.session==session&&r.chosen.id==id&&r.expires>Instant::now()){return false;}
         self.ready=None;self.host.cancel(session,id);
-        match self.host.issue_scoped(session,project_id,skills,question,include_history){
+        match self.host.issue_scoped(session,project_id,skills,question,include_history,memory_target){
             Ok(review)=>{
                 if !self.host.scoped_intent_current(session,&review.id,Some(&snapshot))
                     ||(include_history&&!self.history_enabled()){
