@@ -345,6 +345,22 @@ impl McpClient {
         Ok(())
     }
 
+    /// Discovery-only transport selected by the reviewed local boundary.
+    /// Not public: never returns a connected client or registers tools.
+    pub(crate) async fn discover_reviewed_transport(
+        mut transport: Box<dyn McpTransport>,
+    ) -> Result<Vec<ToolSchema>, McpError> {
+        transport.start().await?;
+        let mut client = Self::new(McpServerConfig::http(""));
+        client.transport = Some(transport);
+        client
+            .initialize_with_capabilities(serde_json::json!({}))
+            .await?;
+        let tools = client.list_tools().await?;
+        client.disconnect().await?;
+        Ok(tools)
+    }
+
     /// Disconnect from the MCP server and release resources.
     pub async fn disconnect(&mut self) -> Result<(), McpError> {
         if let Some(mut transport) = self.transport.take() {
@@ -738,12 +754,20 @@ impl McpClient {
 
     /// Run the MCP initialize handshake.
     async fn initialize(&mut self) -> Result<InitializeResult, McpError> {
+        self.initialize_with_capabilities(serde_json::json!({
+            "tools": { "listChanged": true },
+            "resources": {},
+        }))
+        .await
+    }
+
+    async fn initialize_with_capabilities(
+        &mut self,
+        capabilities: Value,
+    ) -> Result<InitializeResult, McpError> {
         let params = serde_json::json!({
             "protocolVersion": "2024-11-05",
-            "capabilities": {
-                "tools": { "listChanged": true },
-                "resources": {},
-            },
+            "capabilities": capabilities,
             "clientInfo": {
                 "name": "nero-agent",
                 "version": env!("CARGO_PKG_VERSION"),

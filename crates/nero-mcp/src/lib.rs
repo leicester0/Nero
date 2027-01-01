@@ -11,6 +11,7 @@
 
 pub mod auth;
 pub mod client;
+pub mod reviewed_discovery;
 pub mod serve;
 pub mod server;
 pub mod transport;
