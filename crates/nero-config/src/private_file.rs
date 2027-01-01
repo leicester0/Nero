@@ -226,6 +226,39 @@ mod unix {
         if config_root(&directory(home,false)?)?!=result.1.root{return Err(unsafe_path());}
         Ok(result)
     }
+    // Fixed selected .env only. Stat-only proof before an owner reviews the
+    // generated HTTPS credential reference. Never read bytes at this stage.
+    const HTTPS_ENV_MAX:usize=64*1024;
+    #[derive(PartialEq,Eq)]
+    pub(crate) struct HttpsEnvIdentity{
+        root:(u64,u64),
+        file:(u64,u64,u64,i64,i64,i64,i64),
+    }
+    impl HttpsEnvIdentity { pub(crate) fn root_identity(&self)->(u64,u64){self.root} }
+    fn env_stat(dir:&File)->io::Result<HttpsEnvIdentity>{
+        let root=config_root(dir)?;
+        let file=open_owned(dir,std::ffi::OsStr::new(".env"))?.ok_or_else(unsafe_path)?;
+        let meta=checked(&file)?;
+        if meta.mode()&0o777!=0o600||meta.len()>HTTPS_ENV_MAX as u64{return Err(unsafe_path());}
+        Ok(HttpsEnvIdentity{root,file:(meta.dev(),meta.ino(),meta.len(),meta.mtime(),meta.mtime_nsec(),meta.ctime(),meta.ctime_nsec())})
+    }
+    pub(crate) fn held_https_env_identity(home:&Path)->io::Result<HttpsEnvIdentity>{
+        let before=env_stat(&directory(home,false)?)?;
+        let after=env_stat(&directory(home,false)?)?;
+        if before!=after{return Err(unsafe_path());}
+        Ok(before)
+    }
+    /// Only after exact explicit owner approval. Existing descriptor-relative
+    /// reader pins raw bytes and physical revision; no creation or mutation.
+    pub(crate) fn read_held_https_env(home:&Path,expected:&HttpsEnvIdentity)->io::Result<(Vec<u8>,ProfileConfigRevision)>{
+        let dir=directory(home,false)?;
+        if &env_stat(&dir)?!=expected{return Err(unsafe_path());}
+        let (bytes,revision)=config_snapshot_limit(&dir,std::ffi::OsStr::new(".env"),HTTPS_ENV_MAX)?;
+        let file=revision.file.as_ref().ok_or_else(unsafe_path)?;
+        let observed=HttpsEnvIdentity{root:revision.root,file:(file.dev,file.ino,file.len,file.mtime,file.mtime_nsec,file.ctime,file.ctime_nsec)};
+        if &observed!=expected||held_https_env_identity(home)?!=observed{return Err(unsafe_path());}
+        Ok((bytes.ok_or_else(unsafe_path)?,revision))
+    }
     pub(crate) fn update_reviewed_profile_config<T>(
         home:&Path,revision:&ProfileConfigRevision,
         edit:impl FnOnce(Option<Vec<u8>>)->io::Result<(Option<Vec<u8>>,T)>
@@ -476,6 +509,8 @@ mod unix {
         Ok(result)
     }
 }
+#[cfg(unix)]
+pub(crate) use unix::{HttpsEnvIdentity,held_https_env_identity,read_held_https_env};
 #[cfg(unix)]
 pub(crate) use unix::{ProfileConfigRevision,read_reviewed_profile_config,update_reviewed_profile_config,update_reviewed_profile_config_guarded,read_reviewed_memory_target,update_reviewed_memory_target};
 #[cfg(unix)]

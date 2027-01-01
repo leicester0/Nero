@@ -586,7 +586,15 @@ struct Claim {
     claim_id: String,
 }
 impl Claim {
-    fn acquire(ticket: &Ticket) -> Result<Self, ChatFailure> {
+    fn acquire(ticket: &Ticket) -> Result<Self, ChatFailure> {Self::acquire_inner(ticket,None)}
+    #[cfg(unix)]
+    fn acquire_profile(ticket:&Ticket,absence:&nero_agent::session_scope::context_preference::AbsentContextPreference)->Result<Self,ChatFailure>{
+        let verify=|conn:&rusqlite::Connection,identity:&SessionDbIdentity|absence.verify_pending_claim(conn,&ticket.home,identity,&ticket.session);
+        let claim=Self::acquire_inner(ticket,Some(&verify))?;
+        if !absence.release_pending_after_claim(){return Err(ChatFailure::conflict());}
+        Ok(claim)
+    }
+    fn acquire_inner(ticket:&Ticket,scope:Option<&dyn Fn(&rusqlite::Connection,&SessionDbIdentity)->bool>) -> Result<Self, ChatFailure> {
         let (mut conn, identity) =
             open_existing_http_db(&ticket.home, true).map_err(scope_error)?;
         if identity != ticket.identity {
@@ -596,6 +604,7 @@ impl Claim {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|_| ChatFailure::unavailable())?;
         require_http_session(&tx, &ticket.session).map_err(scope_error)?;
+        if scope.is_some_and(|check|!check(&tx,&identity)){return Err(ChatFailure::conflict());}
         tx.execute_batch(
             "CREATE TABLE IF NOT EXISTS nero_native_turn_claims (
              session_id TEXT PRIMARY KEY, claim_id TEXT NOT NULL, expires_at INTEGER NOT NULL
@@ -614,6 +623,7 @@ impl Claim {
         if inserted != 1 {
             return Err(ChatFailure::conflict());
         }
+        if scope.is_some_and(|check|!check(&tx,&identity)){return Err(ChatFailure::conflict());}
         tx.commit().map_err(|_| ChatFailure::unavailable())?;
         Ok(Self {
             home: ticket.home.clone(),

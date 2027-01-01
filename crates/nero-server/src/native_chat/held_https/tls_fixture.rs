@@ -17,10 +17,11 @@ const HOST: &str = "api.nero-fixture.example.com";
 const BASE: &str = "https://api.nero-fixture.example.com/v1";
 const BODY: &[u8] = br#"{"model":"vendor/model","messages":[{"role":"user","content":"fixture"}]}"#;
 const REPLY: &[u8] =
-    br#"{"model":"vendor/model","choices":[{"message":{"role":"assistant","content":"fixture"}}]}"#;
+    br#"{"model":"vendor/model","choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"fixture"}}]}"#;
 #[derive(Clone, Copy)]
 enum Mode {
     Ok,
+    TextPayload(&'static [u8]),
     Redirect,
     DropBeforeHeaders,
     PausedHeaders,
@@ -163,10 +164,14 @@ impl Fixture {
                         let _=stream.write_all(b"HTTP/1.1 307 Temporary Redirect\r\nLocation: /forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
                         let _ = stream.shutdown().await;
                     }
-                    Mode::Ok => {
-                        let header=format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",REPLY.len());
+                    Mode::Ok | Mode::TextPayload(_) => {
+                        let reply = match mode {
+                            Mode::TextPayload(bytes) => bytes,
+                            _ => REPLY,
+                        };
+                        let header=format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",reply.len());
                         let _ = stream.write_all(header.as_bytes()).await;
-                        let _ = stream.write_all(REPLY).await;
+                        let _ = stream.write_all(reply).await;
                         let _ = stream.shutdown().await;
                     }
                     Mode::Oversize => {
@@ -282,6 +287,41 @@ async fn held_https_tls_actual_cancel_preheaders_and_partial_response() {
         tokio::time::timeout(Duration::from_secs(3), fixture.count.closed.notified())
             .await
             .unwrap();
+        fixture.assert_counts(1, 1);
+    }
+}
+
+#[tokio::test]
+async fn held_https_tls_actual_strict_text_response_no_model_tool_duplicate_or_credential_echo() {
+    const BAD:&[&[u8]]=&[
+        br#"{"model":"vendor/other","choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"fixture"}}]}"#,
+        br#"{"model":"vendor/model","model":"vendor/model","choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"fixture"}}]}"#,
+        br#"{"model":"vendor/model","choices":[{"finish_reason":"length","message":{"role":"assistant","content":"partial"}}]}"#,
+        br#"{"model":"vendor/model","choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"fixture","tool_calls":[{"id":"fixture"}]}}]}"#,
+        br#"{"model":"vendor/model","choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"fixture","tool_calls":[{"id":"fixture"}],"tool_\u0063alls":null}}]}"#,
+        br#"{"model":"vendor/model","choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"SYNTHETIC_ONLY_fixture_token"}}]}"#,
+        br#"{"model":"vendor/model","choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"fixture","refusal":"no"}}]}"#,
+        br#"{"model":"vendor/model","choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"fixture"}}]} trailing"#,
+    ];
+    let excludes = |text: &str| !text.contains("SYNTHETIC_ONLY_fixture_token");
+    let fixture = Fixture::start(Mode::Ok, false).await;
+    let bytes = exchange(fixture.pinned(true, None, Duration::from_secs(4)))
+        .await
+        .unwrap();
+    assert_eq!(
+        parse_text_response(&bytes, "vendor/model", excludes).unwrap(),
+        "fixture"
+    );
+    fixture.assert_counts(1, 1);
+    for payload in BAD {
+        let fixture = Fixture::start(Mode::TextPayload(payload), false).await;
+        let bytes = exchange(fixture.pinned(true, None, Duration::from_secs(4)))
+            .await
+            .unwrap();
+        assert_eq!(
+            parse_text_response(&bytes, "vendor/model", excludes),
+            Err(PinError::Unavailable)
+        );
         fixture.assert_counts(1, 1);
     }
 }

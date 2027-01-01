@@ -17,6 +17,12 @@ use nero_agent::{
     InterruptController,
 };
 use nero_config::local_model_setup::{AgentTimingMode,AgentTimingScope,capture_agent_timing_scope};
+#[cfg(unix)]
+use nero_agent::{
+    host_reviewed_agent::{ProfileContextReview,ApprovedProfileContext,ReviewedProfileContextCompletion,ProfilePolicyCurrentProof},
+    session_scope::{context_preference::AbsentContextPreference,append_claimed_profile_agent_result_with_guarded_receipt},
+};
+
 use nero_core::{
     AgentError, FunctionCall, LlmProvider, LlmResponse, Message, MessageRole, StreamChunk,
     ToolCall, ToolSchema,
@@ -50,18 +56,31 @@ struct Guard {
     claim: Claim,
     interrupt: InterruptController,
     timing:Arc<AgentTimingScope>,
+    #[cfg(unix)]
+    profile_absence:Option<Arc<AbsentContextPreference>>,
+    #[cfg(unix)]
+    profile_proof:Option<ProfilePolicyCurrentProof>,
 }
 impl Guard {
-    fn verify(&self) -> Result<HttpSessionSnapshot, ChatFailure> {
-        if self.interrupt.is_interrupted() || Instant::now() >= self.ticket.expires {
-            return Err(ChatFailure::conflict());
-        }
+    fn verify_non_db(&self)->Result<ProfileStamp,ChatFailure>{
+        if self.interrupt.is_interrupted()||Instant::now()>=self.ticket.expires{return Err(ChatFailure::conflict());}
         let stamp=self.context.stamp()?;
         if !self.timing.still_current(&self.context.home)||self.context.stamp()?!=stamp{return Err(ChatFailure::reload_required());}
         local_provider_config(&self.context.config)?;
+        #[cfg(unix)]
+        if self.profile_proof.as_ref().is_some_and(|p|!p.sources_current()){return Err(ChatFailure::conflict());}
+        if self.interrupt.is_interrupted()||Instant::now()>=self.ticket.expires{return Err(ChatFailure::conflict());}
+        Ok(stamp)
+    }
+    fn verify(&self) -> Result<HttpSessionSnapshot, ChatFailure> {
+        let stamp=self.verify_non_db()?;
+        #[cfg(unix)]
+        if self.profile_absence.as_ref().is_some_and(|p|!p.still_current())||self.profile_proof.as_ref().is_some_and(|p|!p.current()){return Err(ChatFailure::conflict());}
         self.claim.still_owned()?;
         let snapshot=verify_snapshot(&self.ticket)?;
-        if !self.timing.still_current(&self.context.home)||self.context.stamp()?!=stamp{return Err(ChatFailure::conflict());}
+        #[cfg(unix)]
+        if self.profile_absence.as_ref().is_some_and(|p|!p.still_current())||self.profile_proof.as_ref().is_some_and(|p|!p.current()){return Err(ChatFailure::conflict());}
+        if self.verify_non_db()?!=stamp{return Err(ChatFailure::conflict());}
         Ok(snapshot)
     }
 }
@@ -358,6 +377,18 @@ pub struct ReviewedHistoryIntent {
     pub route:String,
     pub destination:String,
 }
+/// Held default profile context with separately reviewed exact visible
+/// history. Render literally only in the current selected owner view.
+#[cfg(unix)]
+pub struct ReviewedProfileHistoryIntent{
+    pub id:String,pub revision:[u8;32],pub prompt:String,pub history:Vec<Message>,
+    pub question:String,pub route:String,pub destination:String,
+}
+#[cfg(unix)]
+pub enum HeldProfileDefaultSubmission{
+    Started(ReviewedIntent),
+    HistoryReview(ReviewedProfileHistoryIntent),
+}
 /// Exact selected local scope; content reads require separate owner decisions.
 pub struct ReviewedScopedMemory{
     pub target:nero_config::curated_memory::Target,
@@ -378,6 +409,8 @@ enum IntentAttachment {
     Project(ProjectContextReview),
     Memory(MemoryContextReview),
     History(HistoryReview),
+    #[cfg(unix)]
+    Profile{review:ProfileContextReview,absence:Arc<AbsentContextPreference>},
     Scoped(ScopedTurnReview),
 }
 enum ApprovedAttachment {
@@ -385,6 +418,8 @@ enum ApprovedAttachment {
     Project(ApprovedProjectContext),
     Memory(ApprovedMemoryContext),
     History(ApprovedHistory),
+    #[cfg(unix)]
+    Profile{context:ApprovedProfileContext,absence:Arc<AbsentContextPreference>},
     Scoped(ApprovedScopedTurn),
 }
 enum TurnCompletion {
@@ -392,11 +427,13 @@ enum TurnCompletion {
     Project(ReviewedProjectContextCompletion),
     Memory(ReviewedMemoryContextCompletion),
     History(ReviewedHistoryCompletion),
+    #[cfg(unix)]
+    Profile(ReviewedProfileContextCompletion),
     Scoped(ScopedToolController),
 }
 impl TurnCompletion {
     fn still_current(&self) -> bool {
-        match self {Self::Skill(c)=>c.still_current(),Self::Project(c)=>c.still_current(),Self::Memory(c)=>c.still_current(),Self::History(c)=>c.still_current(),Self::Scoped(c)=>c.still_current()}
+        match self {Self::Skill(c)=>c.still_current(),Self::Project(c)=>c.still_current(),Self::Memory(c)=>c.still_current(),Self::History(c)=>c.still_current(),#[cfg(unix)] Self::Profile(c)=>c.still_current(),Self::Scoped(c)=>c.still_current()}
     }
 }
 struct Intent {
@@ -507,6 +544,8 @@ struct Active {
     patch_skill:Option<String>,
     origin_profile:ProfileStamp,
     receipt_taken:bool,
+    #[cfg(unix)]
+    profile_pending:Option<(ProfilePolicyCurrentProof,Arc<AbsentContextPreference>)>,
     worker: Option<std::thread::JoinHandle<Result<CommittedHttpAgentResult, ChatFailure>>>,
     result: Option<Result<CommittedHttpAgentResult, ChatFailure>>,
 }
@@ -575,6 +614,7 @@ impl Active {
             // Drop the scoped controller's retained claim and private body
             // receipts as soon as the worker has finished.
             self.scoped=None;
+            #[cfg(unix)] {self.profile_pending=None;}
         }
     }
 }
@@ -587,6 +627,8 @@ struct DefaultComposerTicket{
     identity:SessionDbIdentity,
     revision:[u8;32],
     review_history:bool,
+    #[cfg(unix)]
+    profile_absence:Option<Arc<AbsentContextPreference>>,
     expires:Instant,
 }
 #[derive(Clone,PartialEq,Eq)]
@@ -758,7 +800,7 @@ impl NativeReviewedAgentHost {
         let current=snapshot_http_session(&self.context.home,session).ok()?;
         if current.identity!=snapshot.identity||current.revision!=snapshot.revision||self.selected_default_profile(review_history).ok()!=Some(profile.clone()){return None;}
         if !state.default_composer.as_ref().is_some_and(|t|t.review_history==review_history&&t.profile==profile&&Self::snapshot_default_matches(t,session,snapshot)){
-            state.default_composer=Some(DefaultComposerTicket{id:uuid::Uuid::new_v4().to_string(),session:session.into(),profile,identity:snapshot.identity.clone(),revision:snapshot.revision,review_history,expires:Instant::now()+INTENT_TTL});
+            state.default_composer=Some(DefaultComposerTicket{id:uuid::Uuid::new_v4().to_string(),session:session.into(),profile,identity:snapshot.identity.clone(),revision:snapshot.revision,review_history,#[cfg(unix)] profile_absence:None,expires:Instant::now()+INTENT_TTL});
         }
         let ticket=state.default_composer.as_ref()?;
         Some(DefaultAgentComposer{ticket:ticket.id.clone(),model:selected.model.clone(),destination:format!("{} · {}",selected.url.origin().ascii_serialization(),selected.route),review_history})
@@ -806,6 +848,122 @@ impl NativeReviewedAgentHost {
         if intent.identity!=snapshot.identity||intent.revision!=snapshot.revision||self.question_default_profile()?!=profile||intent.expires<=Instant::now(){return Err(ChatFailure::conflict());}
         self.start_intent(&mut state,intent,question,None)?;
         Ok(issued)
+    }
+    /// HELD actual main AgentDefault profile-aware path. Existing public
+    /// controller does not use this until independent integration. Read only
+    /// persisted policy metadata and selected session preference absence.
+    #[cfg(unix)]
+    fn held_profile_default_stamp(&self,review_history:bool)->Result<ProfileStamp,ChatFailure>{
+        use nero_config::{local_model_setup::{conversation_mode_status,history_mode_status,ConversationMode},
+            profile_context_policy::{profile_context_policy_status,ProfileContextPolicyStatus}};
+        let stamp=self.checked_timing_stamp()?;
+        if self.context.config.native_reviewed_profile_context.is_none()
+            ||profile_context_policy_status(&self.context.home)!=Some(ProfileContextPolicyStatus::EnabledCheckSources)
+            ||conversation_mode_status(&self.context.home)!=Some(ConversationMode::AgentDefault)
+            ||self.context.config.native_conversation_default.as_ref().is_none_or(|p|p.choice!=nero_config::config::ConversationChoice::AgentDefault)
+            ||self.context.config.native_reviewed_history.is_some()!=review_history
+            ||history_mode_status(&self.context.home)!=Some(review_history)
+            ||self.checked_timing_stamp()?!=stamp{return Err(ChatFailure::conflict());}
+        local_provider_config(&self.context.config)?;
+        Ok(stamp)
+    }
+    #[cfg(unix)]
+    pub fn held_profile_default_composer(&self,session:&str,snapshot:&HttpSessionSnapshot)->Option<DefaultAgentComposer>{
+        let review_history=self.context.config.native_reviewed_history.is_some();
+        let profile=self.held_profile_default_stamp(review_history).ok()?;
+        let selected=local_provider_config(&self.context.config).ok()?;
+        let mut state=self.state.lock().ok()?;
+        if !Self::default_idle(&state){return None;}
+        if !snapshot_http_session(&self.context.home,session).is_ok_and(|s|s.identity==snapshot.identity&&s.revision==snapshot.revision){return None;}
+        if !state.default_composer.as_ref().is_some_and(|t|t.review_history==review_history&&t.profile==profile
+            &&Self::snapshot_default_matches(t,session,snapshot)&&t.profile_absence.as_ref().is_some_and(|a|a.pending_current())){
+            let absence=Arc::new(AbsentContextPreference::capture(&self.context.home,session).ok()?);
+            if !snapshot_http_session(&self.context.home,session).is_ok_and(|s|s.identity==snapshot.identity&&s.revision==snapshot.revision)
+                ||!absence.pending_current()||self.held_profile_default_stamp(review_history).ok()!=Some(profile.clone()){return None;}
+            state.default_composer=Some(DefaultComposerTicket{id:uuid::Uuid::new_v4().to_string(),session:session.into(),
+                profile,identity:snapshot.identity.clone(),revision:snapshot.revision,review_history,profile_absence:Some(absence),expires:Instant::now()+INTENT_TTL});
+        }
+        let t=state.default_composer.as_ref()?;
+        if !t.profile_absence.as_ref().is_some_and(|a|a.pending_current())
+            ||self.held_profile_default_stamp(review_history).ok()!=Some(t.profile.clone()){return None;}
+        Some(DefaultAgentComposer{ticket:t.id.clone(),model:selected.model.clone(),destination:format!("{} · {}",selected.url.origin().ascii_serialization(),selected.route),review_history})
+    }
+    #[cfg(unix)]
+    pub fn held_profile_default_composer_current(&self,session:&str,id:&str,snapshot:&HttpSessionSnapshot)->bool{
+        let review_history=self.context.config.native_reviewed_history.is_some();
+        let Ok(profile)=self.held_profile_default_stamp(review_history)else{return false;};
+        let Ok(state)=self.state.lock()else{return false;};
+        Self::default_idle(&state)&&state.default_composer.as_ref().is_some_and(|t|t.id==id&&t.profile==profile
+            &&t.review_history==review_history&&Self::snapshot_default_matches(t,session,snapshot)
+            &&t.profile_absence.as_ref().is_some_and(|a|a.pending_current())
+            &&snapshot_http_session(&self.context.home,session).is_ok_and(|s|Self::snapshot_default_matches(t,session,&s))
+            &&self.held_profile_default_stamp(review_history).is_ok_and(|p|p==profile))
+    }
+    /// Actual explicit owner Send on held native profile policy. No automatic
+    /// source preview from GET, no policy digest supplied by outside caller.
+    #[cfg(unix)]
+    pub fn submit_held_profile_default(&self,session:&str,id:&str,question:String)->Result<HeldProfileDefaultSubmission,ChatFailure>{
+        if !valid_text(&question,MAX_PROMPT_BYTES){return Err(ChatFailure::bad("Enter a bounded non-empty question."));}
+        let history=self.context.config.native_reviewed_history.is_some();
+        let profile=self.held_profile_default_stamp(history)?;
+        let mut state=self.state.lock().map_err(|_|ChatFailure::unavailable())?;
+        if !state.default_composer.as_ref().is_some_and(|t|t.id==id&&t.session==session&&t.review_history==history&&t.profile_absence.is_some()){
+            return Err(ChatFailure::conflict());
+        }
+        let ticket=state.default_composer.take().ok_or_else(ChatFailure::conflict)?;
+        if !Self::default_idle(&state)||ticket.profile!=profile{return Err(ChatFailure::conflict());}
+        let absence=ticket.profile_absence.as_ref().ok_or_else(ChatFailure::conflict)?.clone();
+        let snapshot=snapshot_http_session(&self.context.home,session).map_err(scope_error)?;
+        if !Self::snapshot_default_matches(&ticket,session,&snapshot)||!absence.pending_current(){return Err(ChatFailure::conflict());}
+        let review=ProfileContextReview::prepare(self.context.home.clone(),session.into(),question,history)
+            .map_err(|_|ChatFailure::conflict())?;
+        if !review.matches_snapshot(&snapshot)||!review.matches_persisted_policy()
+            ||!absence.pending_current()||!snapshot_http_session(&self.context.home,session).is_ok_and(|s|Self::snapshot_default_matches(&ticket,session,&s))
+            ||self.held_profile_default_stamp(history)?!=profile||ticket.expires<=Instant::now(){return Err(ChatFailure::conflict());}
+        let id=uuid::Uuid::new_v4().to_string();
+        let issued=ReviewedIntent{id:id.clone(),destination:format!("{} · {}",review.destination(),review.route())};
+        let mut intent=Intent{id:id.clone(),session:session.into(),identity:ticket.identity,revision:ticket.revision,
+            expires:Instant::now()+INTENT_TTL,attachment:None};
+        state.active=None;
+        if history{
+            let projection=ReviewedProfileHistoryIntent{id,revision:intent.revision,prompt:review.prompt().into(),
+                history:review.history().to_vec(),question:review.question().into(),route:review.route().into(),destination:review.destination().into()};
+            intent.attachment=Some(IntentAttachment::Profile{review,absence});state.intent=Some(intent);
+            return Ok(HeldProfileDefaultSubmission::HistoryReview(projection));
+        }
+        let question=review.question().to_owned();
+        let context=review.approve_for_persisted_policy().map_err(|_|ChatFailure::conflict())?;
+        self.start_intent(&mut state,intent,question,Some(ApprovedAttachment::Profile{context,absence}))?;
+        Ok(HeldProfileDefaultSubmission::Started(issued))
+    }
+    #[cfg(unix)]
+    pub fn held_profile_history_current(&self,session:&str,id:&str,snapshot:Option<&HttpSessionSnapshot>)->bool{
+        if self.held_profile_default_stamp(true).is_err(){return false;}
+        let Ok(state)=self.state.lock()else{return false;};
+        if state.closed||state.active.is_some(){return false;}
+        let Some(i)=state.intent.as_ref().filter(|i|i.session==session&&i.id==id&&i.expires>Instant::now())else{return false;};
+        let Some(IntentAttachment::Profile{review,absence})=i.attachment.as_ref()else{return false;};
+        let matched=|s:&HttpSessionSnapshot|s.identity==i.identity&&s.revision==i.revision&&review.matches_snapshot(s);
+        snapshot.is_none_or(matched)&&absence.pending_current()&&review.matches_persisted_policy()
+            &&snapshot_http_session(&self.context.home,session).is_ok_and(|s|matched(&s))
+            &&self.held_profile_default_stamp(true).is_ok()&&i.expires>Instant::now()
+    }
+    #[cfg(unix)]
+    pub fn decide_held_profile_history(&self,session:&str,id:&str,decision:ReviewDecision)->Result<(),ChatFailure>{
+        self.held_profile_default_stamp(true)?;
+        let mut state=self.state.lock().map_err(|_|ChatFailure::unavailable())?;
+        if state.closed||state.active.is_some()||!state.intent.as_ref().is_some_and(|i|
+            i.session==session&&i.id==id&&i.expires>Instant::now()&&matches!(i.attachment.as_ref(),Some(IntentAttachment::Profile{..}))){
+            return Err(ChatFailure::conflict());
+        }
+        let mut intent=state.intent.take().ok_or_else(ChatFailure::conflict)?;
+        let Some(IntentAttachment::Profile{review,absence})=intent.attachment.take()else{return Err(ChatFailure::conflict());};
+        if decision==ReviewDecision::Deny{return Ok(());}
+        if !snapshot_http_session(&self.context.home,session).is_ok_and(|s|s.identity==intent.identity&&s.revision==intent.revision&&review.matches_snapshot(&s))
+            ||!absence.pending_current()||!review.matches_persisted_policy(){return Err(ChatFailure::conflict());}
+        let question=review.question().to_owned();
+        let context=review.approve_for_persisted_policy().map_err(|_|ChatFailure::conflict())?;
+        self.start_intent(&mut state,intent,question,Some(ApprovedAttachment::Profile{context,absence}))
     }
     /// Explicit default Send with valid history preference creates the
     /// existing typed, literal history review only. The original visible
@@ -1339,6 +1497,10 @@ impl NativeReviewedAgentHost {
 
     fn take_intent(state: &mut HostState, session: &str, id: &str) -> Result<Intent, ChatFailure> {
         if state.closed || state.active.is_some() { return Err(ChatFailure::conflict()); }
+        #[cfg(unix)]
+        if state.intent.as_ref().is_some_and(|i|matches!(i.attachment.as_ref(),Some(IntentAttachment::Profile{..}))){
+            return Err(ChatFailure::conflict());
+        }
         let intent = state.intent.take().ok_or_else(ChatFailure::conflict)?;
         if intent.id != id || intent.session != session || intent.expires <= Instant::now() {
             return Err(ChatFailure::conflict());
@@ -1377,8 +1539,24 @@ impl NativeReviewedAgentHost {
         let request_budget=if slow{ReviewedRequestBudget::held_read_only(turn_deadline).ok_or_else(ChatFailure::conflict)?}
             else if selected_paths.is_some(){ReviewedRequestBudget::held_standard(turn_deadline).ok_or_else(ChatFailure::conflict)?}
             else{ReviewedRequestBudget::default()};
-        let claim = Claim::acquire(&ticket)?;
+        #[cfg(unix)]
+        let claim=match attachment.as_ref(){
+            Some(ApprovedAttachment::Profile{absence,..})=>Claim::acquire_profile(&ticket,absence)?,
+            _=>Claim::acquire(&ticket)?,
+        };
+        #[cfg(not(unix))]
+        let claim=Claim::acquire(&ticket)?;
         let snapshot = verify_snapshot(&ticket)?;
+        #[cfg(unix)]
+        let profile_pending=match attachment.as_ref(){
+            Some(ApprovedAttachment::Profile{context,absence})=>{
+                if intent.expires<=Instant::now()||!absence.still_current(){return Err(ChatFailure::conflict());}
+                let proof=context.retained_policy_proof().ok_or_else(ChatFailure::conflict)?;
+                if intent.expires<=Instant::now()||!absence.still_current(){return Err(ChatFailure::conflict());}
+                Some((proof,absence.clone()))
+            },
+            _=>None,
+        };
         let interrupt = InterruptController::new();
         let guard = Arc::new(Guard {
             context: self.context.clone(),
@@ -1386,6 +1564,10 @@ impl NativeReviewedAgentHost {
             claim,
             interrupt: interrupt.clone(),
             timing:self.timing.clone(),
+            #[cfg(unix)]
+            profile_absence:profile_pending.as_ref().map(|(_,absence)|absence.clone()),
+            #[cfg(unix)]
+            profile_proof:profile_pending.as_ref().map(|(proof,_)|proof.clone()),
         });
         let broker = Arc::new(if slow||selected_paths.is_some(){ApprovalBroker::bounded_by_turn(turn_deadline)}else{ApprovalBroker::default()});
         let commit=Arc::new(Mutex::new(CommitState{cancelled:false,committed:false,memory:None,memory_attempt:WriteAttempt::NotAttempted,skill:None,skill_attempt:WriteAttempt::NotAttempted}));
@@ -1505,6 +1687,9 @@ impl NativeReviewedAgentHost {
                             .await.map(|(result, completion)| (result, Some(TurnCompletion::Memory(completion)))),
                         Some(ApprovedAttachment::History(history)) => agent.run_with_history_for_commit(history)
                             .await.map(|(result, completion)| (result, Some(TurnCompletion::History(completion)))),
+                        #[cfg(unix)]
+                        Some(ApprovedAttachment::Profile{context,..})=>agent.run_with_profile_context_for_commit(context)
+                            .await.map(|(result,completion)|(result,Some(TurnCompletion::Profile(completion)))),
                         Some(ApprovedAttachment::Scoped(_))=>Err(rejected()),
                         None => agent.run(question.clone()).await.map(|result| (result, None)),
                     }
@@ -1516,6 +1701,16 @@ impl NativeReviewedAgentHost {
                 guard.verify()?;
                 if completion.as_ref().is_some_and(|c| !c.still_current()) {
                     return Err(ChatFailure::conflict());
+                }
+                #[cfg(unix)]
+                if let Some(TurnCompletion::Profile(profile))=completion.as_ref(){
+                    let absence=guard.profile_absence.as_ref().ok_or_else(ChatFailure::conflict)?;
+                    let receipt=append_claimed_profile_agent_result_with_guarded_receipt(
+                        &guard.ticket.home,&guard.ticket.session,&snapshot,&question,&result.messages,&route,&guard.claim.claim_id,absence,
+                        &||guard.verify_non_db().is_ok()&&profile.sources_current()&&guard.verify_non_db().is_ok()
+                    ).map_err(scope_error)?;
+                    commit.committed=true;
+                    return Ok(receipt);
                 }
                 let receipt = append_claimed_http_agent_result_with_receipt(
                     &guard.ticket.home,
@@ -1541,6 +1736,8 @@ impl NativeReviewedAgentHost {
             write_target,create_skill,patch_skill,
             origin_profile,
             receipt_taken:false,
+            #[cfg(unix)]
+            profile_pending,
             worker: Some(worker),
             result: None,
         });
@@ -1567,6 +1764,10 @@ impl NativeReviewedAgentHost {
             });
         }
         if self.checked_timing_stamp().is_err() {
+            active.cancel();
+        }
+        #[cfg(unix)]
+        if active.profile_pending.as_ref().is_some_and(|(proof,absence)|!proof.current()||!absence.still_current()){
             active.cancel();
         }
         if active
@@ -1615,6 +1816,10 @@ impl NativeReviewedAgentHost {
         if self.checked_timing_stamp().is_err() {
             active.cancel();
             return false;
+        }
+        #[cfg(unix)]
+        if active.profile_pending.as_ref().is_some_and(|(proof,absence)|!proof.current()||!absence.still_current()){
+            active.cancel();return false;
         }
         if active
             .commit
@@ -1788,6 +1993,22 @@ Review the supplied diff. Distinguish observed findings from unrun tests.";
         mock.requests.lock().unwrap().push(body.clone());
         let messages = body["messages"].as_array().unwrap();
         if let Some(answer)=diff_reply(messages) { return Json(answer); }
+        if let Some(question)=messages.iter().rev().find_map(|m|m["content"].as_str().filter(|s|m["role"]=="user"&&s.starts_with("Normal profile fixture"))){
+            assert_eq!(body["tools"].as_array().unwrap().len(),1);
+            assert_eq!(body["tools"][0]["function"]["name"],"project_summary");
+            let prompt=messages[1]["content"].as_str().unwrap();
+            for marker in ["PROFILE IDENTITY FIXTURE","PROFILE MEMORY FIXTURE","PROFILE USER FIXTURE","profile-guide"]{assert!(prompt.contains(marker));}
+            assert!(!body.to_string().contains("PROFILE SKILL BODY PRIVATE"));
+            let calls=messages.iter().filter(|m|m["role"]=="tool").collect::<Vec<_>>();
+            if question.ends_with("tool")&&calls.is_empty(){
+                return Json(json!({"model":"fixture-model","choices":[{"index":0,"finish_reason":"tool_calls","message":{"role":"assistant","content":null,"tool_calls":[{"id":"profile-count","type":"function","function":{"name":"project_summary","arguments":"{}"}}]}}]}));
+            }
+            if question.ends_with("tool"){
+                assert_eq!(calls.len(),1);assert_eq!(calls[0]["tool_call_id"],"profile-count");
+                assert_eq!(serde_json::from_str::<Value>(calls[0]["content"].as_str().unwrap()).unwrap()["ready"],1);
+            }else{assert!(calls.is_empty());}
+            return Json(json!({"model":"fixture-model","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":format!("Reviewed answer for {question}.")}}]}));
+        }
         if let Some(question)=messages.iter().find_map(|m|m["content"].as_str().filter(|s|m["role"]=="user"&&s.starts_with("Selected files fixture"))){
             let calls=messages.iter().filter(|m|m["role"]=="tool").collect::<Vec<_>>();
             let schema=body["tools"].as_array().unwrap().iter().find(|t|t["function"]["name"]=="read_file").unwrap();
@@ -2486,6 +2707,129 @@ Review the supplied diff. Distinguish observed findings from unrun tests.";
     fn enable_default(home:&Path){
         use nero_config::local_model_setup::{review_conversation_default,save,ConversationChoice};
         save(home,review_conversation_default(home,ConversationChoice::AgentDefault).unwrap()).unwrap();
+    }
+    fn prepare_normal_profile_policy(f:&Fixture){
+        use nero_agent::host_reviewed_agent::{ProfileContextPolicyReview,ProfilePolicySaveOutcome};
+        use nero_config::curated_memory::{CuratedMemory,Edit,Target};
+        enable_default(&f.home);
+        let private=|path:&Path,body:&str|nero_config::private_file::write_private_file(path,body.as_bytes()).unwrap();
+        private(&f.home.join("SOUL.md"),"PROFILE IDENTITY FIXTURE");
+        for dir in [f.home.join("skills"),f.home.join("skills/profile-guide")]{
+            std::fs::create_dir(&dir).unwrap();std::fs::set_permissions(&dir,std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        private(&f.home.join("skills/profile-guide/SKILL.md"),"PROFILE SKILL BODY PRIVATE");
+        CuratedMemory::new(f.home.clone()).edit(Target::Memory,Edit::Add("PROFILE MEMORY FIXTURE")).unwrap();
+        CuratedMemory::new(f.home.clone()).edit(Target::User,Edit::Add("PROFILE USER FIXTURE")).unwrap();
+        let policy=ProfileContextPolicyReview::prepare_enable(f.home.clone()).unwrap();
+        assert!(policy.prompt().unwrap().contains("PROFILE IDENTITY FIXTURE"));
+        assert_eq!(policy.save(||true),ProfilePolicySaveOutcome::SavedCurrent);
+        assert_eq!(f.calls(),0);
+    }
+    #[tokio::test(flavor="multi_thread",worker_threads=2)]
+    async fn held_native_profile_default_real_loopback_repeated_policy_history_and_exact_tool(){
+        let f=Fixture::new().await;prepare_normal_profile_policy(&f);
+        for turn in 0..3{
+            if turn==1{
+                // History remains an explicit, separate preference plus
+                // per-turn review. Source policy survives unrelated config
+                // history metadata write, with a freshly loaded host.
+                use nero_config::local_model_setup::{review_history_mode,save};
+                save(&f.home,review_history_mode(&f.home,true).unwrap()).unwrap();
+            }
+            let host=f.open();let before=snapshot_http_session(&f.home,"owned").unwrap();let calls=f.calls();
+            assert!(host.conversation_default_composer("owned",&before).is_none()); // old path must refuse
+            let display=host.held_profile_default_composer("owned",&before).unwrap();
+            assert_eq!(display.review_history,turn>0);
+            assert!(host.held_profile_default_composer_current("owned",&display.ticket,&before));
+            assert_eq!(f.calls(),calls);
+            let question=if turn==0{"Normal profile fixture first tool".to_owned()}else{format!("Normal profile fixture turn {turn}")};
+            assert!(host.submit_held_profile_default("other",&display.ticket,question.clone()).is_err());
+            let submitted=host.submit_held_profile_default("owned",&display.ticket,question.clone()).unwrap_or_else(|_|panic!("held profile submission refused"));
+            let id=match submitted{
+                HeldProfileDefaultSubmission::Started(i)=>{assert_eq!(turn,0);i.id},
+                HeldProfileDefaultSubmission::HistoryReview(r)=>{
+                    assert!(turn>0);assert_eq!(r.history.len(),turn*2);
+                    assert!(r.prompt.contains("PROFILE USER FIXTURE"));assert_eq!(r.question,question);
+                    assert_eq!(f.calls(),calls);
+                    assert!(host.held_profile_history_current("owned",&r.id,Some(&before)));
+                    assert!(host.decide_history("owned",&r.id,ReviewDecision::Approve).is_err());
+                    assert!(host.held_profile_history_current("owned",&r.id,Some(&before)));
+                    assert!(host.decide_held_profile_history("other",&r.id,ReviewDecision::Approve).is_err());
+                    assert!(host.decide_held_profile_history("owned",&r.id,ReviewDecision::Approve).is_ok());
+                    r.id
+                }
+            };
+            assert!(host.submit_held_profile_default("owned",&display.ticket,question.clone()).is_err());
+            if turn==0{
+                let r=review(&host,&id).await;assert_eq!(f.calls(),1);
+                assert!(!host.decide("other",&id,&r.id,ReviewDecision::Approve));
+                assert!(host.decide("owned",&id,&r.id,ReviewDecision::Approve));
+            }
+            assert!(matches!(finish(&host,&id).await,ReviewedAgentStatus::Saved{..}));
+            let after=snapshot_http_session(&f.home,"owned").unwrap();
+            assert!(host.saved_matches("owned",&id,&after));assert_eq!(f.calls(),calls+if turn==0{2}else{1});
+            assert_eq!(after.messages.len(),4+turn*2);
+            assert_eq!(after.messages[before.messages.len()].content.as_deref(),Some(question.as_str()));
+            assert_eq!(after.messages.last().unwrap().content.as_deref(),Some(format!("Reviewed answer for {question}.").as_str()));
+            assert!(after.messages.iter().all(|r|!r.content.as_deref().unwrap_or_default().contains("PROFILE IDENTITY FIXTURE")));
+            assert!(before.messages.iter().zip(&after.messages).all(|(a,b)|a.id==b.id&&a.content==b.content&&a.created_at==b.created_at));
+            let req=f.mock.requests.lock().unwrap();let wire=req[calls]["messages"].as_array().unwrap();
+            assert_eq!(wire.len(),3+2*turn);
+            if turn>0{assert_eq!(wire[2]["content"],"Normal profile fixture first tool");}
+            assert_eq!(wire.last().unwrap()["content"],question);
+        }
+    }
+    #[tokio::test(flavor="multi_thread",worker_threads=2)]
+    async fn held_native_profile_default_stale_denied_cancelled_and_wrong_kind_no_partial(){
+        for mode in 0..7{
+            let f=Fixture::new().await;prepare_normal_profile_policy(&f);
+            if mode==1||mode==2{
+                use nero_config::local_model_setup::{review_history_mode,save};
+                // Seed a complete pair so the exact history consent is real.
+                let before=snapshot_http_session(&f.home,"owned").unwrap();
+                nero_agent::session_scope::append_http_turn(&f.home,"owned",&before.identity,&before.revision,"Prior fixture question","Prior fixture answer",None).unwrap();
+                save(&f.home,review_history_mode(&f.home,true).unwrap()).unwrap();
+            }
+            let host=f.open();let before=snapshot_http_session(&f.home,"owned").unwrap();
+            let display=host.held_profile_default_composer("owned",&before).unwrap();
+            let path=f.home.join("SOUL.md");
+            let change=||nero_config::private_file::write_private_file(&path,b"PROFILE IDENTITY FIXTURE").unwrap(); // same-byte inode replacement
+            if mode==6{
+                // A new explicit Clear tombstone changes the exact
+                // remembered-context generation even while logically absent.
+                nero_agent::session_scope::context_preference::PreferenceReview::prepare_clear(&f.home,"owned",&before).unwrap().approve().unwrap();
+                assert!(!host.held_profile_default_composer_current("owned",&display.ticket,&before));
+                assert!(host.submit_held_profile_default("owned",&display.ticket,"Normal profile fixture tool".into()).is_err());
+            }else if mode==0{change();assert!(host.submit_held_profile_default("owned",&display.ticket,"Normal profile fixture tool".into()).is_err());}
+            else{
+                let submission=host.submit_held_profile_default("owned",&display.ticket,"Normal profile fixture tool".into()).unwrap_or_else(|_|panic!("held profile submission refused"));
+                match submission{
+                    HeldProfileDefaultSubmission::HistoryReview(r)=>{
+                        assert!(mode==1||mode==2);assert!(host.start("owned",&r.id,"Wrong generic start".into()).is_err());
+                        assert!(host.held_profile_history_current("owned",&r.id,None));assert_eq!(f.calls(),0);
+                        if mode==2{change();assert!(!host.held_profile_history_current("owned",&r.id,None));
+                            assert!(host.decide_held_profile_history("owned",&r.id,ReviewDecision::Approve).is_err());}
+                        else{assert!(host.decide_held_profile_history("owned",&r.id,ReviewDecision::Deny).is_ok());}
+                    },
+                    HeldProfileDefaultSubmission::Started(i)=>{
+                        let r=review(&host,&i.id).await;assert_eq!(f.calls(),1);
+                        match mode{
+                            3=>{change();assert!(!host.decide("owned",&i.id,&r.id,ReviewDecision::Approve));},
+                            4=>assert!(host.decide("owned",&i.id,&r.id,ReviewDecision::Deny)),
+                            5=>assert!(host.cancel("owned",&i.id)),
+                            _=>panic!("wrong profile fixture mode")
+                        }
+                        assert!(matches!(finish(&host,&i.id).await,ReviewedAgentStatus::Failed(_)));
+                    }
+                }
+            }
+            assert_eq!(snapshot_http_session(&f.home,"owned").unwrap().revision,before.revision);
+            assert_eq!(f.calls(),if mode<=2||mode==6{0}else{1});
+            // No retained active claim after rejection/terminal join.
+            let (conn,_)=open_existing_http_db(&f.home,false).ok().unwrap();
+            let count:i64=conn.query_row("SELECT COUNT(*) FROM sqlite_master WHERE name='nero_native_turn_claims'",[],|r|r.get(0)).unwrap();
+            if count>0{assert_eq!(conn.query_row("SELECT COUNT(*) FROM nero_native_turn_claims",[],|r|r.get::<_,i64>(0)).unwrap(),0);}
+        }
     }
     #[tokio::test]
     async fn held_profile_policy_present_null_and_malformed_never_legacy_text_or_default_fallback(){
@@ -3269,7 +3613,7 @@ Review the supplied diff. Distinguish observed findings from unrun tests.";
         });
         let mut active=Active{id:"synthetic".into(),session:"owned".into(),interrupt:InterruptController::new(),broker:Arc::new(ApprovalBroker::default()),
             scoped:None,commit,write_target:None,create_skill:Some(CREATE_NAME.into()),patch_skill:None,
-            origin_profile:profile_stamp(&f.home).unwrap_or_else(|_|panic!("private profile")),receipt_taken:false,worker:Some(worker),result:None};
+            origin_profile:profile_stamp(&f.home).unwrap_or_else(|_|panic!("private profile")),profile_pending:None,receipt_taken:false,worker:Some(worker),result:None};
         let until=Instant::now()+Duration::from_secs(2);
         while active.worker.as_ref().is_some_and(|w|!w.is_finished()){assert!(Instant::now()<until);tokio::time::sleep(Duration::from_millis(5)).await;}
         let receipt=active.terminal_skill_receipt(&f.home).unwrap();
@@ -4166,7 +4510,7 @@ Review the supplied diff. Distinguish observed findings from unrun tests.";
         });
         let mut active=Active{id:"synthetic".into(),session:"owned".into(),interrupt:InterruptController::new(),broker:Arc::new(ApprovalBroker::default()),
             scoped:None,commit,write_target:Some(Target::Memory),create_skill:None,patch_skill:None,origin_profile:profile_stamp(&f.home).unwrap_or_else(|_|panic!("private profile")),
-            receipt_taken:false,worker:Some(worker),result:None};
+            profile_pending:None,receipt_taken:false,worker:Some(worker),result:None};
         let until=Instant::now()+Duration::from_secs(2);
         while active.worker.as_ref().is_some_and(|w|!w.is_finished()){assert!(Instant::now()<until);tokio::time::sleep(Duration::from_millis(5)).await;}
         let receipt=active.terminal_memory_receipt(&f.home).unwrap();

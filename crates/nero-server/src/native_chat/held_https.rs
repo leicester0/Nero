@@ -152,6 +152,86 @@ async fn receive_complete(
     .map_err(|_| PinError::Unavailable)?
 }
 
+/// Strict held Chat Completions text-only response parser. Reject duplicate
+/// keys anywhere, alternate model, incomplete/tool/refusal variants and
+/// recognizable secrets. Required private selected-bearer echo predicate
+/// permits the future host to reject the exact credential without exposing
+/// it here. No partial result and no ignored ambiguous choice.
+fn parse_text_response(
+    bytes: &[u8],
+    expected_model: &str,
+    excludes_bearer: impl Fn(&str) -> bool,
+) -> Result<String, PinError> {
+    use serde_json::Value;
+    const LIMIT: usize = 64 * 1024;
+    if bytes.is_empty() || bytes.len() > LIMIT {
+        return Err(PinError::Unavailable);
+    }
+    let super::UniqueJson(value) =
+        serde_json::from_slice(bytes).map_err(|_| PinError::Unavailable)?;
+    fn only_keys(value: &Value, allowed: &[&str]) -> bool {
+        value
+            .as_object()
+            .is_some_and(|m| m.keys().all(|k| allowed.contains(&k.as_str())))
+    }
+    if !only_keys(
+        &value,
+        &[
+            "id",
+            "object",
+            "created",
+            "model",
+            "choices",
+            "usage",
+            "system_fingerprint",
+            "service_tier",
+        ],
+    ) || value.get("model").and_then(Value::as_str) != Some(expected_model)
+        || value
+            .get("object")
+            .is_some_and(|v| v.as_str() != Some("chat.completion"))
+    {
+        return Err(PinError::Unavailable);
+    }
+    let choices = value
+        .get("choices")
+        .and_then(Value::as_array)
+        .filter(|v| v.len() == 1)
+        .ok_or(PinError::Unavailable)?;
+    let choice = &choices[0];
+    if !only_keys(choice, &["index", "message", "finish_reason", "logprobs"])
+        || choice.get("index").is_some_and(|v| v.as_u64() != Some(0))
+        || choice.get("finish_reason").and_then(Value::as_str) != Some("stop")
+        || choice.get("logprobs").is_some_and(|v| !v.is_null())
+    {
+        return Err(PinError::Unavailable);
+    }
+    let msg = choice.get("message").ok_or(PinError::Unavailable)?;
+    if !only_keys(
+        msg,
+        &["role", "content", "tool_calls", "function_call", "refusal"],
+    ) || msg.get("role").and_then(Value::as_str) != Some("assistant")
+        || msg
+            .get("tool_calls")
+            .is_some_and(|v| !v.is_null() && !v.as_array().is_some_and(Vec::is_empty))
+        || msg.get("function_call").is_some_and(|v| !v.is_null())
+        || msg.get("refusal").is_some_and(|v| !v.is_null())
+    {
+        return Err(PinError::Unavailable);
+    }
+    let text = msg
+        .get("content")
+        .and_then(Value::as_str)
+        .ok_or(PinError::Unavailable)?;
+    if !super::valid_text(text, 32 * 1024)
+        || !excludes_bearer(text)
+        || nero_tools::credential_guard::detect_secrets(text).is_some()
+    {
+        return Err(PinError::Unavailable);
+    }
+    Ok(text.into())
+}
+
 #[cfg(test)]
 mod fixture_der;
 #[cfg(test)]

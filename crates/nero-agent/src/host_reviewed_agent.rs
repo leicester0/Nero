@@ -44,7 +44,7 @@ mod scoped_tools;
 #[cfg(unix)]
 mod profile_context;
 #[cfg(unix)]
-pub use profile_context::{ProfileContextReview,ApprovedProfileContext,ProfileContextPolicyReview,ProfilePolicySaveOutcome};
+pub use profile_context::{ProfileContextReview,ApprovedProfileContext,ProfileContextPolicyReview,ProfilePolicySaveOutcome,ProfilePolicyCurrentProof};
 #[cfg(unix)]
 mod worker_proposal;
 #[cfg(unix)]

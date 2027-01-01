@@ -847,7 +847,7 @@ pub fn append_http_agent_result(
     result: &[Message],
     model: &str,
 ) -> Result<usize, ScopeError> {
-    append_http_agent_result_inner(home,id,expected,requested_text,result,model,None,false,None).map(|(count,_)|count)
+    append_http_agent_result_inner(home,id,expected,requested_text,result,model,None,false,None,None).map(|(count,_)|count)
 }
 
 /// Exact native reviewed worker append. The claim identity and expiry are
@@ -859,7 +859,7 @@ pub fn append_claimed_http_agent_result(
     if claim_id.len()!=36 || uuid::Uuid::parse_str(claim_id).is_err() {
         return Err(ScopeError::Conflict);
     }
-    append_http_agent_result_inner(home,id,expected,requested_text,result,model,Some(claim_id),false,None).map(|(count,_)|count)
+    append_http_agent_result_inner(home,id,expected,requested_text,result,model,Some(claim_id),false,None,None).map(|(count,_)|count)
 }
 
 /// Opaque proof of an exact committed native HTTP transcript. No raw
@@ -886,7 +886,7 @@ pub fn append_claimed_http_agent_result_with_receipt(
     home:&Path,id:&str,expected:&HttpSessionSnapshot,requested_text:&str,result:&[Message],model:&str,claim_id:&str,
 )->Result<CommittedHttpAgentResult,ScopeError>{
     if claim_id.len()!=36||uuid::Uuid::parse_str(claim_id).is_err(){return Err(ScopeError::Conflict);}
-    append_http_agent_result_inner(home,id,expected,requested_text,result,model,Some(claim_id),true,None)?
+    append_http_agent_result_inner(home,id,expected,requested_text,result,model,Some(claim_id),true,None,None)?
         .1.ok_or(ScopeError::Conflict)
 }
 /// Held native final-commit guard for trusted non-database source proofs.
@@ -898,13 +898,27 @@ pub fn append_claimed_http_agent_result_with_guarded_receipt(
     source_current:&dyn Fn()->bool,
 )->Result<CommittedHttpAgentResult,ScopeError>{
     if claim_id.len()!=36||uuid::Uuid::parse_str(claim_id).is_err(){return Err(ScopeError::Conflict);}
-    append_http_agent_result_inner(home,id,expected,requested_text,result,model,Some(claim_id),true,Some(source_current))?
+    append_http_agent_result_inner(home,id,expected,requested_text,result,model,Some(claim_id),true,Some(source_current),None)?
+        .1.ok_or(ScopeError::Conflict)
+}
+/// Held profile-specific append: exact absence of any separate remembered
+/// session scope is checked against the SAME writer transaction. Never
+/// treats missing/deleted/changed selected evidence as permission to send.
+#[cfg(unix)]
+pub fn append_claimed_profile_agent_result_with_guarded_receipt(
+    home:&Path,id:&str,expected:&HttpSessionSnapshot,requested_text:&str,result:&[Message],model:&str,claim_id:&str,
+    absence:&context_preference::AbsentContextPreference,source_current:&dyn Fn()->bool,
+)->Result<CommittedHttpAgentResult,ScopeError>{
+    if claim_id.len()!=36||uuid::Uuid::parse_str(claim_id).is_err(){return Err(ScopeError::Conflict);}
+    let verify=|conn:&Connection,identity:&SessionDbIdentity|absence.matches_in_transaction(conn,home,identity,id);
+    append_http_agent_result_inner(home,id,expected,requested_text,result,model,Some(claim_id),true,Some(source_current),Some(&verify))?
         .1.ok_or(ScopeError::Conflict)
 }
 fn append_http_agent_result_inner(
     home: &Path, id: &str, expected: &HttpSessionSnapshot, requested_text: &str,
     result: &[Message], model: &str, claim_id: Option<&str>, capture_receipt:bool,
     source_current:Option<&dyn Fn()->bool>,
+    preference_current:Option<&dyn Fn(&Connection,&SessionDbIdentity)->Result<bool,ScopeError>>,
 ) -> Result<(usize,Option<CommittedHttpAgentResult>), ScopeError> {
     let check_sources=||->Result<(),ScopeError>{
         if source_current.is_some_and(|guard|!std::panic::catch_unwind(std::panic::AssertUnwindSafe(guard)).unwrap_or(false)){
@@ -941,6 +955,7 @@ fn append_http_agent_result_inner(
     if current.revision != expected.revision {
         return Err(ScopeError::Conflict);
     }
+    if let Some(check)=preference_current{if !check(&tx,&identity)?{return Err(ScopeError::Conflict);}}
     check_sources()?;
     let now = Utc::now().to_rfc3339();
     let count = current.messages.len() + turn.len();
@@ -982,6 +997,7 @@ fn append_http_agent_result_inner(
         check_sources()?;
         if identify(home)?!=identity{return Err(ScopeError::Conflict);}
         if let Some(claim_id)=claim_id{require_live_turn_claim(&tx,id,claim_id)?;}
+        if let Some(check)=preference_current{if !check(&tx,&identity)?{return Err(ScopeError::Conflict);}}
     }
     tx.commit()?;
     Ok((count,receipt))

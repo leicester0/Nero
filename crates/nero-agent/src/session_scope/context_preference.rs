@@ -245,6 +245,61 @@ fn decode(stored: &Stored) -> Result<Option<Selection>, ScopeError> {
         })
         .transpose()
 }
+/// Exact held absence of a remembered session project/skill selection.
+/// Retains actual row binding and absent/tombstone generation; never
+/// enumerates or opens project/skill content. No execution or grant.
+pub struct AbsentContextPreference{
+    home:PathBuf,session:String,identity:SessionDbIdentity,expected:Current,
+    observer:std::sync::Mutex<Option<(Connection,i64)>>,
+}
+impl AbsentContextPreference{
+    pub fn capture(home:&Path,session:&str)->Result<Self,ScopeError>{
+        let (mut conn,identity)=open(home,false)?;
+        let observed=data_version(&conn)?;
+        let tx=conn.transaction()?;
+        let expected=current(&tx,&identity,session)?;
+        if expected.stored.as_ref().map(decode).transpose()?.flatten().is_some()
+            ||private_identity(home)?!=identity{return Err(ScopeError::Conflict);}
+        tx.commit()?;
+        if data_version(&conn)?!=observed{return Err(ScopeError::Conflict);}
+        Ok(Self{home:home.to_owned(),session:session.to_owned(),identity,expected,observer:std::sync::Mutex::new(Some((conn,observed)))})
+    }
+    pub fn still_current(&self)->bool{
+        (||->Result<bool,ScopeError>{
+            let (mut conn,identity)=open(&self.home,false)?;
+            let tx=conn.transaction()?;
+            let same=self.matches_in_transaction(&tx,&self.home,&identity,&self.session)?;
+            tx.commit()?;
+            Ok(same)
+        })().unwrap_or(false)
+    }
+    /// Pending ticket/review protects against exact same-row ABA using a
+    /// single idle observer. No transaction held while waiting for owner.
+    pub fn pending_current(&self)->bool{
+        let Ok(slot)=self.observer.lock()else{return false;};
+        let Some((conn,version))=slot.as_ref()else{return false;};
+        data_version(conn).ok()==Some(*version)&&self.still_current()&&data_version(conn).ok()==Some(*version)
+    }
+    /// Trusted native claim writer only, under its existing IMMEDIATE
+    /// transaction before any claim mutation. Check SAME observer generation
+    /// and exact selected absence using that writer, not a new DB transaction.
+    pub fn verify_pending_claim(&self,conn:&Connection,home:&Path,identity:&SessionDbIdentity,session:&str)->bool{
+        let Ok(slot)=self.observer.lock()else{return false;};
+        let Some((observer,version))=slot.as_ref()else{return false;};
+        data_version(observer).ok()==Some(*version)
+            &&self.matches_in_transaction(conn,home,identity,session).unwrap_or(false)
+            &&data_version(observer).ok()==Some(*version)
+    }
+    /// Called only after actual exact native claim publication. Own writer
+    /// changes data_version, so drop the pending observer, retain immutable
+    /// generation/row identity for active verification. No renewal/rebase.
+    pub fn release_pending_after_claim(&self)->bool{self.observer.lock().is_ok_and(|mut p|p.take().is_some())}
+    pub(super) fn matches_in_transaction(&self,conn:&Connection,home:&Path,identity:&SessionDbIdentity,session:&str)
+        ->Result<bool,ScopeError>{
+        if home!=self.home||session!=self.session||identity!=&self.identity||private_identity(home)?!=*identity{return Ok(false);}
+        Ok(current(conn,identity,session)?==self.expected)
+    }
+}
 /// Read only selected owner metadata; no schema creation, content read of
 /// project/skill, provider connection, or auto-renewal. Unknown/stale/broken
 /// state is distinct from absence.
@@ -663,6 +718,31 @@ mod tests {
             .unwrap()
             .project_context("project-k")
             .is_err());
+    }
+
+    #[test]
+    fn held_profile_absence_witness_rejects_generation_aba_and_exact_clone(){
+        let f=Fixture::new();
+        let absent=AbsentContextPreference::capture(&f.home,"owned").unwrap();
+        assert!(absent.pending_current());
+        f.set().approve().unwrap();
+        assert!(AbsentContextPreference::capture(&f.home,"owned").is_err());
+        f.clear().approve().unwrap();
+        assert!(!absent.pending_current()&&!absent.still_current());
+        let cleared=AbsentContextPreference::capture(&f.home,"owned").unwrap();
+        assert!(cleared.pending_current());
+        // An identical DB row rewrite can leave the exact transcript and
+        // tombstone semantically the same. The held pending observer must
+        // reject another connection's real write anyway.
+        f.conn().execute("UPDATE nero_context_preference_v1 SET generation=generation WHERE session_id='owned'",[]).unwrap();
+        // SQLite may optimize a no-op update, so exercise a real two-step
+        // transaction rewriting a tombstone generation back to exact bytes.
+        let old:String=f.conn().query_row("SELECT generation FROM nero_context_preference_v1 WHERE session_id='owned'",[],|r|r.get(0)).unwrap();
+        let mut conn=f.conn();let tx=conn.transaction().unwrap();
+        tx.execute("UPDATE nero_context_preference_v1 SET generation=?1 WHERE session_id='owned'",[uuid::Uuid::new_v4().to_string()]).unwrap();
+        tx.execute("UPDATE nero_context_preference_v1 SET generation=?1 WHERE session_id='owned'",[old]).unwrap();
+        tx.commit().unwrap();
+        assert!(cleared.still_current());assert!(!cleared.pending_current());
     }
 
     #[test]

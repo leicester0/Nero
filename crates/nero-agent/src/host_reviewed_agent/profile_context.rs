@@ -7,7 +7,7 @@ use crate::session_scope::{snapshot_http_session,HttpSessionSnapshot};
 use nero_config::profile_prompt::ProfilePromptFiles;
 use nero_core::{AgentError,LlmProvider,Message};
 use nero_skills::ProfileSkillIndex;
-use std::{path::PathBuf,time::{Duration,Instant}};
+use std::{path::PathBuf,sync::Arc,time::{Duration,Instant}};
 
 struct Selected{
     scope:Scope,files:ProfilePromptFiles,index:ProfileSkillIndex,
@@ -177,15 +177,36 @@ impl ProfileContextReview{
     pub fn matches_persisted_policy(&self)->bool{self.0.current()&&self.0.policy_current()&&self.0.current()}
     pub fn approve(self)->Result<ApprovedProfileContext,AgentError>{
         if !self.0.current(){return Err(refused());}
-        Ok(ApprovedProfileContext(self.0))
+        Ok(ApprovedProfileContext(Arc::new(self.0),false))
+    }
+    /// Trusted native host only after explicit Send and any separate exact
+    /// history decision. The persisted owner policy must match the actual
+    /// selected frozen profile bytes and route, not a client-supplied digest.
+    pub fn approve_for_persisted_policy(self)->Result<ApprovedProfileContext,AgentError>{
+        if !self.matches_persisted_policy(){return Err(refused());}
+        Ok(ApprovedProfileContext(Arc::new(self.0),true))
     }
 }
-pub struct ApprovedProfileContext(Selected);
+pub struct ApprovedProfileContext(Arc<Selected>,bool);
+/// Read-only active admission proof, never reusable grant or provider
+/// authority. Keep only until exact worker joins.
+#[derive(Clone)]
+pub struct ProfilePolicyCurrentProof(Arc<Selected>);
+impl ProfilePolicyCurrentProof{
+    pub fn current(&self)->bool{self.0.current()&&self.0.policy_current()&&self.0.scope.current()}
+    pub fn sources_current(&self)->bool{self.0.policy_current()}
+}
 impl ApprovedProfileContext{
+    /// Held trusted native host admission recheck. No dispatch capability
+    /// beyond this consuming grant and independent exact tool approvals.
+    pub fn persisted_policy_still_current(&self)->bool{self.1&&self.current()}
+    pub fn retained_policy_proof(&self)->Option<ProfilePolicyCurrentProof>{
+        self.persisted_policy_still_current().then(||ProfilePolicyCurrentProof(self.0.clone()))
+    }
     pub(super) fn question(&self)->&str{&self.0.question}
     pub(super) fn matches_approval(&self,approval:&nero_config::ApprovalConfig)->bool{approval==&self.0.approval}
-    pub(super) fn current(&self)->bool{self.0.current()}
-    pub(super) fn sources_current(&self)->bool{self.0.sources_current()}
+    pub(super) fn current(&self)->bool{self.0.current()&&(!self.1||self.0.policy_current())&&self.0.scope.current()}
+    pub(super) fn sources_current(&self)->bool{self.0.sources_current()&&(!self.1||self.0.policy_current())}
     pub(super) fn matches(&self,scope:&Scope,model:&str,provider:&dyn LlmProvider)->bool{
         scope.home==self.0.scope.home&&scope.session==self.0.scope.session
             &&scope.identity==self.0.scope.identity&&scope.revision==self.0.scope.revision

@@ -1,0 +1,349 @@
+//! Held credential-reference review, NOT a live dispatch/selector. The
+//! reserved HTTPS namespace is still rejected by global config admission.
+//! No credential bytes before explicit trusted owner review; no raw-key
+//! getter, serialization, ambient environment lookup, write, or network.
+use super::HeldHttpsRoute;
+use crate::private_file::{
+    held_https_env_identity, read_held_https_env, read_reviewed_profile_config, HttpsEnvIdentity,
+    ProfileConfigRevision,
+};
+use std::{
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
+const TTL: Duration = Duration::from_secs(120);
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum HeldCredentialError {
+    Refused,
+}
+fn refuse<T>() -> Result<T, HeldCredentialError> {
+    Err(HeldCredentialError::Refused)
+}
+
+fn selected_config(
+    home: &Path,
+    route: &HeldHttpsRoute,
+) -> Result<ProfileConfigRevision, HeldCredentialError> {
+    use serde_yaml::Value;
+    let (raw, revision) =
+        read_reviewed_profile_config(home).map_err(|_| HeldCredentialError::Refused)?;
+    let raw = raw.ok_or(HeldCredentialError::Refused)?;
+    let value: Value = serde_yaml::from_slice(&raw).map_err(|_| HeldCredentialError::Refused)?;
+    let config: crate::GatewayConfig =
+        serde_yaml::from_slice(&raw).map_err(|_| HeldCredentialError::Refused)?;
+    let selected = format!("{}:{}", route.provider(), route.model());
+    let reference = format!("${{{}}}", route.credential_ref());
+    // Held text-only exact selected route, no generic model overrides.
+    // Global validate_config intentionally refuses this reserved namespace
+    // until actual modern remote mode/transport integration.
+    if config.model.as_deref() != Some(selected.as_str())
+        || config.native_reviewed_agent
+        || config.native_conversation_default.is_some()
+        || config.native_reviewed_timing.is_some()
+        || config.native_reviewed_history.is_some()
+        || config.native_reviewed_profile_context.is_some()
+        || config.native_utc_pilot
+        || config.native_utc_reply_pilot
+        || [
+            "native_conversation_default",
+            "native_reviewed_timing",
+            "native_reviewed_history",
+            "native_reviewed_profile_context",
+        ]
+        .iter()
+        .any(|name| value.get(*name).is_some())
+        || config.streaming.enabled
+        || config.smart_model_routing.enabled
+        || config.proxy.is_some()
+    {
+        return refuse();
+    }
+    let raw_provider = value
+        .get("llm_providers")
+        .and_then(|v| v.get(route.provider()))
+        .and_then(Value::as_mapping)
+        .ok_or(HeldCredentialError::Refused)?;
+    if raw_provider.len() != 2
+        || raw_provider
+            .get(Value::String("base_url".into()))
+            .and_then(Value::as_str)
+            != Some(route.base())
+        || raw_provider
+            .get(Value::String("api_key".into()))
+            .and_then(Value::as_str)
+            != Some(reference.as_str())
+    {
+        return refuse();
+    }
+    let expected = crate::LlmProviderConfig {
+        base_url: Some(route.base().into()),
+        api_key: Some(reference),
+        ..Default::default()
+    };
+    if config.llm_providers.get(route.provider()) != Some(&expected) {
+        return refuse();
+    }
+    if read_reviewed_profile_config(home)
+        .map_err(|_| HeldCredentialError::Refused)?
+        .1
+        != revision
+    {
+        return refuse();
+    }
+    Ok(revision)
+}
+
+fn exact_bearer(bytes: &[u8], name: &str) -> Result<String, HeldCredentialError> {
+    let text = std::str::from_utf8(bytes).map_err(|_| HeldCredentialError::Refused)?;
+    let mut selected = None;
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        // Refuse alternate spellings of the selected generated key rather
+        // than adopting dotenv shell/export/expansion semantics.
+        let unexported = line
+            .strip_prefix("export")
+            .filter(|s| s.starts_with(char::is_whitespace))
+            .map(str::trim_start)
+            .unwrap_or(line);
+        let (key, value) = match unexported.split_once('=') {
+            Some(pair) => pair,
+            None if unexported.split_whitespace().next() == Some(name) => return refuse(),
+            None => continue,
+        };
+        if key.trim() != name {
+            continue;
+        }
+        let Some(exact) = raw.strip_prefix(name).and_then(|s| s.strip_prefix('=')) else {
+            return refuse();
+        };
+        if selected.is_some()
+            || exact != value
+            || value.len() < 8
+            || value.len() > 8192
+            || !valid_bearer_token(value)
+        {
+            return refuse();
+        }
+        selected = Some(value.to_owned());
+    }
+    selected.ok_or(HeldCredentialError::Refused)
+}
+fn valid_bearer_token(value: &str) -> bool {
+    // Initial bearer token syntax only, not a general dotenv parser.
+    let unpadded = value.trim_end_matches('=');
+    !unpadded.is_empty()
+        && unpadded.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b'+' | b'/')
+        })
+}
+fn allowed(guard: &dyn Fn() -> bool) -> bool {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(guard)).unwrap_or(false)
+}
+
+/// Opaque single-use metadata review, selected physical private profile,
+/// complete raw config revision and stat-only existing .env proof.
+pub struct HeldCredentialReview {
+    home: PathBuf,
+    route: HeldHttpsRoute,
+    config: ProfileConfigRevision,
+    env: HttpsEnvIdentity,
+    expires: Instant,
+}
+impl HeldCredentialReview {
+    pub fn prepare(home: &Path, route: HeldHttpsRoute) -> Result<Self, HeldCredentialError> {
+        let config = selected_config(home, &route)?;
+        let env = held_https_env_identity(home).map_err(|_| HeldCredentialError::Refused)?;
+        if config.root_identity() != env.root_identity()
+            || selected_config(home, &route)? != config
+            || held_https_env_identity(home).map_err(|_| HeldCredentialError::Refused)? != env
+        {
+            return refuse();
+        }
+        Ok(Self {
+            home: home.into(),
+            route,
+            config,
+            env,
+            expires: Instant::now() + TTL,
+        })
+    }
+    fn current(&self, home: &Path) -> bool {
+        home == self.home
+            && Instant::now() < self.expires
+            && selected_config(home, &self.route).is_ok_and(|r| r == self.config)
+            && held_https_env_identity(home).is_ok_and(|r| r == self.env)
+            && Instant::now() < self.expires
+    }
+    /// Consumes the exact owner-reviewed metadata token. Caller must supply
+    /// its own trusted current session/admission guard; this held scope has
+    /// no active host caller and is not a standalone owner approval.
+    pub fn approve_if(
+        self,
+        home: &Path,
+        guard: &dyn Fn() -> bool,
+    ) -> Result<HeldCredentialScope, HeldCredentialError> {
+        if !self.current(home) || !allowed(guard) || !self.current(home) {
+            return refuse();
+        }
+        let (bytes, revision) =
+            read_held_https_env(home, &self.env).map_err(|_| HeldCredentialError::Refused)?;
+        let bearer = exact_bearer(&bytes, self.route.credential_ref())?;
+        if !self.current(home) || !allowed(guard) || !self.current(home) {
+            return refuse();
+        }
+        Ok(HeldCredentialScope {
+            review: self,
+            revision,
+            bearer,
+        })
+    }
+}
+
+/// Held approved exact credential proof, no Debug/Serialize/raw bearer
+/// accessor. Next transport integration must introduce a private one-use
+/// header construction with actual selected session/claim/admission guards.
+pub struct HeldCredentialScope {
+    review: HeldCredentialReview,
+    revision: ProfileConfigRevision,
+    bearer: String,
+}
+impl HeldCredentialScope {
+    /// Exact selected bearer must not appear in returned text. No key getter.
+    /// Trusted transport use only; never expose this as a query/route.
+    pub fn text_excludes_bearer(&self, text: &str) -> bool {
+        !text.contains(&self.bearer)
+    }
+    pub fn still_current(&self, home: &Path) -> bool {
+        if !self.review.current(home) {
+            return false;
+        }
+        let Ok((bytes, revision)) = read_held_https_env(home, &self.review.env) else {
+            return false;
+        };
+        revision == self.revision
+            && exact_bearer(&bytes, self.review.route.credential_ref())
+                .is_ok_and(|s| s == self.bearer)
+            && self.review.current(home)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    const SECRET: &str = "SYNTHETIC_ONLY_fixture_token";
+    fn route() -> HeldHttpsRoute {
+        HeldHttpsRoute::from_supplied_metadata(
+            "fixture",
+            "https://api.nero-fixture.example.com/v1",
+            "vendor/model",
+        )
+        .unwrap()
+    }
+    struct Fixture {
+        _temp: tempfile::TempDir,
+        home: PathBuf,
+    }
+    impl Fixture {
+        fn new() -> Self {
+            let temp = tempfile::tempdir().unwrap();
+            let home = temp.path().canonicalize().unwrap();
+            std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let r = route();
+            let raw=format!("model: '{}:{}'\nllm_providers:\n  {}:\n    base_url: '{}'\n    api_key: '${{{}}}'\n",r.provider(),r.model(),r.provider(),r.base(),r.credential_ref());
+            crate::private_file::write_private_file(&home.join("config.yaml"), raw.as_bytes())
+                .unwrap();
+            crate::private_file::write_private_file(
+                &home.join(".env"),
+                format!("UNRELATED=synthetic\n{}={SECRET}\n", r.credential_ref()).as_bytes(),
+            )
+            .unwrap();
+            Self { _temp: temp, home }
+        }
+        fn review(&self) -> HeldCredentialReview {
+            HeldCredentialReview::prepare(&self.home, route()).unwrap()
+        }
+    }
+    #[test]
+    fn held_https_credential_exact_private_reference_review_and_stale_replacements() {
+        let f = Fixture::new();
+        let other = Fixture::new();
+        assert!(f.review().approve_if(&other.home, &|| true).is_err());
+        assert!(f.review().approve_if(&f.home, &|| false).is_err());
+        let mut expired = f.review();
+        expired.expires = Instant::now();
+        assert!(expired.approve_if(&f.home, &|| true).is_err());
+        let scope = f.review().approve_if(&f.home, &|| true).unwrap();
+        assert!(scope.bearer == SECRET);
+        assert!(!scope.text_excludes_bearer(SECRET));
+        assert!(scope.text_excludes_bearer("ordinary text"));
+        assert!(scope.still_current(&f.home));
+        assert!(!scope.still_current(&other.home));
+        let path = f.home.join(".env");
+        let raw = std::fs::read(&path).unwrap();
+        let review = f.review();
+        crate::private_file::write_private_file(&path, &raw).unwrap();
+        assert!(!scope.still_current(&f.home));
+        assert!(review.approve_if(&f.home, &|| true).is_err());
+        let review = f.review();
+        let path = f.home.join("config.yaml");
+        let raw = std::fs::read(&path).unwrap();
+        crate::private_file::write_private_file(&path, &raw).unwrap();
+        assert!(review.approve_if(&f.home, &|| true).is_err());
+        let review = f.review();
+        let calls = std::cell::Cell::new(0);
+        assert!(review
+            .approve_if(&f.home, &|| {
+                let n = calls.get() + 1;
+                calls.set(n);
+                n == 1
+            })
+            .is_err());
+    }
+    #[test]
+    fn held_https_credential_stat_only_pre_review_and_invalid_owner_files() {
+        let f = Fixture::new();
+        let p = f.home.join(".env");
+        // Invalid credential bytes don't prevent stat-only metadata review;
+        // exact actual approval rejects them, never shows/sends value.
+        let name = route().credential_ref().to_owned();
+        for raw in [
+            format!("{name}={SECRET}\n{name}=dup\n"),
+            format!("export {name}={SECRET}\n"),
+            format!("{name}=\"{SECRET}\"\n"),
+            format!("{name}=bad value\n"),
+            "OTHER_KEY=ignored\n".into(),
+        ] {
+            crate::private_file::write_private_file(&p, raw.as_bytes()).unwrap();
+            let review = f.review();
+            assert!(review.approve_if(&f.home, &|| true).is_err());
+        }
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(HeldCredentialReview::prepare(&f.home, route()).is_err());
+        std::fs::remove_file(&p).unwrap();
+        let other = Fixture::new();
+        symlink(other.home.join(".env"), &p).unwrap();
+        assert!(HeldCredentialReview::prepare(&f.home, route()).is_err());
+    }
+    #[test]
+    fn held_https_credential_wrong_reference_literal_or_extra_provider_fields_refuse_before_env_read(
+    ) {
+        let f = Fixture::new();
+        let path = f.home.join("config.yaml");
+        let raw = std::fs::read_to_string(&path).unwrap();
+        for bad in [
+            raw.replace(route().credential_ref(), "OTHER_KEY"),
+            raw.replace(&format!("${{{}}}", route().credential_ref()), SECRET),
+            format!("{raw}    command: arbitrary\n"),
+            format!("{raw}native_reviewed_history: null\n"),
+            raw.replace("vendor/model", "vendor/other"),
+        ] {
+            crate::private_file::write_private_file(&path, bad.as_bytes()).unwrap();
+            assert!(HeldCredentialReview::prepare(&f.home, route()).is_err());
+        }
+    }
+}

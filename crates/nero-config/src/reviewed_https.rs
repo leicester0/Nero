@@ -231,3 +231,8 @@ mod tests {
         assert!(crate::validate_config(&c).is_err());
     }
 }
+
+#[cfg(unix)]
+mod credentials;
+#[cfg(unix)]
+pub use credentials::{HeldCredentialError, HeldCredentialReview, HeldCredentialScope};
