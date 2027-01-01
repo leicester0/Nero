@@ -63,9 +63,7 @@ impl PortableSkillRoster {
         }
         #[cfg(unix)]
         {
-            if unix::scan(home, policy)? != self.snapshot
-                || unix::scan(home, policy)? != self.snapshot
-            {
+            if !unix::current(home, &self.snapshot)? {
                 return Err(refusal());
             }
             Ok(self
@@ -120,6 +118,8 @@ mod unix {
     pub(super) struct Snapshot {
         profile: Stamp,
         dirs: Vec<(String, Stamp)>,
+        // Known safe entries only, including rejected types/permissions.
+        entries: Vec<(String, String, Stamp)>,
         pub(super) candidates: Vec<(String, Stamp)>,
     }
     const FLAGS: OFlags = OFlags::RDONLY
@@ -251,6 +251,9 @@ mod unix {
                     // Metadata only, no open or read of this file.
                     let s =
                         rfs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW).map_err(|_| refusal())?;
+                    self.snapshot
+                        .entries
+                        .push((id.to_owned(), name.to_owned(), stamp(&s)));
                     if file_candidate(&s, self.device) {
                         skill = Some(stamp(&s));
                     }
@@ -260,6 +263,9 @@ mod unix {
                     continue;
                 }
                 let s = rfs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW).map_err(|_| refusal())?;
+                self.snapshot
+                    .entries
+                    .push((id.to_owned(), name.to_owned(), stamp(&s)));
                 if private_dir(&s, self.device) {
                     children.push((name.to_owned(), stamp(&s)));
                 }
@@ -317,6 +323,7 @@ mod unix {
             snapshot: Snapshot {
                 profile: profile_stamp,
                 dirs: Vec::new(),
+                entries: Vec::new(),
                 candidates: Vec::new(),
             },
         };
@@ -331,8 +338,57 @@ mod unix {
         if stamp(&root_again) != walk.snapshot.dirs[0].1 {
             return Err(refusal());
         }
+        walk.snapshot
+            .entries
+            .sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
         walk.snapshot.candidates.sort_by(|a, b| a.0.cmp(&b.0));
         Ok(walk.snapshot)
+    }
+    /// Revalidate only captured directory and stat identities. No readdir,
+    /// no discovery or candidate expansion during a GET/paint/selection.
+    /// Parent directory mtimes/ctimes detect additions, removals, renames;
+    /// known rejected safe entries detect permission/type/size changes.
+    pub(super) fn current(home: &Path, snapshot: &Snapshot) -> Result<bool, SkillError> {
+        use std::collections::BTreeMap;
+        let profile = open_profile(home)?;
+        if fd_stamp(&profile)? != snapshot.profile {
+            return Ok(false);
+        }
+        let root_stamp = &snapshot.dirs.first().ok_or_else(refusal)?.1;
+        let root = child(&profile, "skills", root_stamp, snapshot.profile.dev)?;
+        let mut dirs = BTreeMap::new();
+        dirs.insert("", root);
+        for (id, expected) in snapshot.dirs.iter().skip(1) {
+            let (parent, name) = id.rsplit_once('/').unwrap_or(("", id.as_str()));
+            let f = child(
+                dirs.get(parent).ok_or_else(refusal)?,
+                name,
+                expected,
+                snapshot.profile.dev,
+            )?;
+            dirs.insert(id.as_str(), f);
+        }
+        for (parent, name, expected) in &snapshot.entries {
+            let dir = dirs.get(parent.as_str()).ok_or_else(refusal)?;
+            let s = rfs::statat(dir, name.as_str(), AtFlags::SYMLINK_NOFOLLOW)
+                .map_err(|_| refusal())?;
+            if stamp(&s) != *expected {
+                return Ok(false);
+            }
+        }
+        // Recheck directories after entry stat; a renamed/modified namespace
+        // cannot be silently rebased to a new set. No same-UID adversary claim.
+        for (id, expected) in &snapshot.dirs {
+            let dir = dirs.get(id.as_str()).ok_or_else(refusal)?;
+            if fd_stamp(dir)? != *expected {
+                return Ok(false);
+            }
+        }
+        Ok(fd_stamp(&open_profile(home)?)? == snapshot.profile
+            && stamp(
+                &rfs::statat(&profile, "skills", AtFlags::SYMLINK_NOFOLLOW)
+                    .map_err(|_| refusal())?,
+            ) == *root_stamp)
     }
 }
 
@@ -509,6 +565,24 @@ mod tests {
         }
     }
     #[test]
+    fn projection_never_discovers_new_candidate_after_known_unsafe_metadata_changes() {
+        let f = Fixture::new();
+        let policy = SkillsSettings::default();
+        f.skill("existing", b"fixture");
+        let rejected = f.skill("unsafe", b"fixture");
+        fs::set_permissions(&rejected, fs::Permissions::from_mode(0o644)).unwrap();
+        let roster = f.roster(&policy);
+        assert_eq!(
+            roster.candidate_ids_if_current(&f.home, &policy).unwrap(),
+            vec!["existing"]
+        );
+        // Change only child file mode, not parent namespace. Recheck must
+        // refuse, not silently expand a previously reviewed roster.
+        fs::set_permissions(&rejected, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(roster.candidate_ids_if_current(&f.home, &policy).is_err());
+        assert_eq!(f.ids(&policy), vec!["existing", "unsafe"]);
+    }
+    #[test]
     fn bounds_fail_whole_roster_and_absent_or_symlink_root_never_created() {
         let policy = SkillsSettings::default();
         let f = Fixture::new();
@@ -532,7 +606,10 @@ mod tests {
         assert!(!f.path("").exists());
         let other = Fixture::new();
         symlink(other.home.join("skills"), f.home.join("skills")).unwrap();
-        assert!(fs::symlink_metadata(f.home.join("skills")).unwrap().file_type().is_symlink());
+        assert!(fs::symlink_metadata(f.home.join("skills"))
+            .unwrap()
+            .file_type()
+            .is_symlink());
         assert!(PortableSkillRoster::prepare(&f.home, &policy).is_err());
         let f = Fixture::new();
         fs::set_permissions(f.path(""), fs::Permissions::from_mode(0o755)).unwrap();

@@ -11,6 +11,9 @@ pub(crate) fn router()->Router<HttpServerState>{
         .route("/native/chat/{session}/agent/prepare",post(prepare))
         .route("/native/chat/{session}/agent/start",post(start))
         .route("/native/chat/{session}/agent/compose",post(compose))
+        .route("/native/chat/{session}/agent/find-local-skills",post(find_local_skills))
+        .route("/native/chat/{session}/agent/select-local-skill",post(select_local_skill))
+        .route("/native/chat/{session}/agent/clear-local-skills",post(clear_local_skills))
         .route("/native/chat/{session}/agent/skill-review",post(skill_review))
         .route("/native/chat/{session}/agent/skill-decision",post(skill_decision))
         .route("/native/chat/{session}/agent/project-context-review",post(project_context_review))
@@ -41,6 +44,10 @@ pub(crate) fn chat_view(state:&HttpServerState,session:&str)->Option<AgentView>{
     let agent=slot.as_mut()?;
     if restart{agent.shutdown();}
     agent.view(session)
+}
+pub(crate) fn local_skill_projection(state:&HttpServerState,session:&str,id:&str,snapshot:&nero_agent::session_scope::HttpSessionSnapshot)->Option<crate::reviewed_agent_ui::LocalSkillCandidates>{
+    if crate::native_model_setup_web::restart_required(state){return None;}
+    state.native_reviewed_agent.lock().ok()?.as_mut()?.local_skill_projection(session,id,Some(snapshot))
 }
 pub(crate) fn skill_review_matches(state:&HttpServerState,session:&str,id:&str,snapshot:&nero_agent::session_scope::HttpSessionSnapshot)->bool{
     !crate::native_model_setup_web::restart_required(state)&&state.native_reviewed_agent.lock().is_ok_and(|mut slot|
@@ -92,10 +99,10 @@ struct ExitForm{agent_id:String,tabs:Option<String>,active:Option<i64>}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ComposeForm{
-    agent_id:String,question:String,context:String,action:String,skill_id:Option<String>,memory_context:Option<String>,tabs:Option<String>,active:Option<i64>,
+    agent_id:String,question:String,context:String,action:String,skill_id:Option<String>,roster_selection:Option<String>,memory_context:Option<String>,tabs:Option<String>,active:Option<i64>,
 }
 async fn compose(State(state):State<HttpServerState>,Path(session):Path<String>,Form(form):Form<ComposeForm>)->Response{
-    let ComposeForm{agent_id,question,context,action,skill_id,memory_context,tabs,active}=form;
+    let ComposeForm{agent_id,question,context,action,skill_id,roster_selection,memory_context,tabs,active}=form;
     let memory_target=match memory_context.as_deref(){
         None|Some("none")=>None,
         Some("memory")=>Some(nero_config::curated_memory::Target::Memory),
@@ -104,13 +111,14 @@ async fn compose(State(state):State<HttpServerState>,Path(session):Path<String>,
     };
     if memory_target.is_some()&&!(context.starts_with("scope:")||context.starts_with("scope-history:")){return conflict();}
     let skill_id=skill_id.unwrap_or_default();
+    if roster_selection.as_ref().is_some_and(|id|id.is_empty()||id!=&skill_id){return conflict();}
     if question.trim().is_empty()||question.len()>crate::native_chat::MAX_PROMPT_BYTES||context.len()>80{return conflict();}
     match (action.as_str(),context.as_str()){
         ("send","none") if skill_id.is_empty()=>{
             start(State(state),Path(session),Form(StartForm{agent_id,question,tabs,active})).await
         }
         ("review","skill") if !skill_id.is_empty()&&skill_id.len()<=256=>{
-            skill_review(State(state),Path(session),Form(SkillReviewForm{agent_id,skill_id,question,tabs,active})).await
+            skill_review(State(state),Path(session),Form(SkillReviewForm{agent_id,skill_id,question,roster_selection,tabs,active})).await
         }
         ("review","history") if skill_id.is_empty()=>{
             history_review(State(state),Path(session),Form(StartForm{agent_id,question,tabs,active})).await
@@ -122,7 +130,7 @@ async fn compose(State(state):State<HttpServerState>,Path(session):Path<String>,
             let (include_history,project_id)=if let Some(p)=context.strip_prefix("scope-history:"){(true,p)}else if let Some(p)=context.strip_prefix("scope:"){(false,p)}else{return conflict();};
             if project_id.is_empty()||project_id.len()>64||!project_id.as_bytes()[0].is_ascii_lowercase()
                 ||!project_id.bytes().all(|b|b.is_ascii_lowercase()||b.is_ascii_digit()||b==b'-'){return conflict();}
-            scoped_review(state,session,agent_id,project_id.into(),skill_id,question,include_history,memory_target,tabs,active).await
+            scoped_review(state,session,agent_id,project_id.into(),skill_id,question,include_history,memory_target,roster_selection,tabs,active).await
         }
         ("review",context) if skill_id.is_empty()&&context.starts_with("project:")=>{
             let project_id=&context["project:".len()..];
@@ -144,6 +152,38 @@ async fn prepare(State(state):State<HttpServerState>,Path(session):Path<String>,
     let Ok(mut slot)=state.native_reviewed_agent.lock()else{return conflict();};
     if slot.as_mut().is_some_and(|agent|agent.prepare(&session)){Redirect::to(&href).into_response()}else{conflict()}
 }
+/// Separate typed owner form actions. No question/body/model or arbitrary
+/// profile path is accepted. The exact existing Ready/Saved token is retained.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FindSkillsForm{agent_id:String,tabs:Option<String>,active:Option<i64>}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SelectSkillForm{agent_id:String,skill_id:String,tabs:Option<String>,active:Option<i64>}
+async fn find_local_skills(State(state):State<HttpServerState>,Path(session):Path<String>,Form(form):Form<FindSkillsForm>)->Response{
+    if !available(&state){return absent();}
+    if !uuid_ok(&form.agent_id)||state.native_approvals.review(&state.nero_home,&session).is_some(){return conflict();}
+    let Ok(href)=native_web::reviewed_agent_href(&state,&session,form.tabs,form.active)else{return conflict();};
+    let _admission=match crate::native_mode_admission::lock(&state){Ok(guard)=>guard,Err(response)=>return response};
+    if !crate::native_mode_admission::agent_start_allowed(&state){return crate::native_mode_admission::conflict();}
+    let Ok(mut slot)=state.native_reviewed_agent.lock()else{return conflict();};
+    if slot.as_mut().is_some_and(|a|a.find_local_skills(&session,&form.agent_id)){Redirect::to(&href).into_response()}else{conflict()}
+}
+async fn select_local_skill(State(state):State<HttpServerState>,Path(session):Path<String>,Form(form):Form<SelectSkillForm>)->Response{
+    if !available(&state){return absent();}
+    if !uuid_ok(&form.agent_id)||form.skill_id.is_empty()||form.skill_id.len()>256||state.native_approvals.review(&state.nero_home,&session).is_some(){return conflict();}
+    let Ok(href)=native_web::reviewed_agent_href(&state,&session,form.tabs,form.active)else{return conflict();};
+    let _admission=match crate::native_mode_admission::lock(&state){Ok(guard)=>guard,Err(response)=>return response};
+    if !crate::native_mode_admission::agent_start_allowed(&state){return crate::native_mode_admission::conflict();}
+    let Ok(mut slot)=state.native_reviewed_agent.lock()else{return conflict();};
+    if slot.as_mut().is_some_and(|a|a.select_local_skill(&session,&form.agent_id,&form.skill_id)){Redirect::to(&href).into_response()}else{conflict()}
+}
+async fn clear_local_skills(State(state):State<HttpServerState>,Path(session):Path<String>,Form(form):Form<FindSkillsForm>)->Response{
+    if !uuid_ok(&form.agent_id){return conflict();}
+    let Ok(href)=native_web::reviewed_agent_href(&state,&session,form.tabs,form.active)else{return conflict();};
+    let Ok(mut slot)=state.native_reviewed_agent.lock()else{return conflict();};
+    if slot.as_mut().is_some_and(|a|a.clear_local_skills_for(&session,&form.agent_id)){Redirect::to(&href).into_response()}else{conflict()}
+}
 async fn start(State(state):State<HttpServerState>,Path(session):Path<String>,Form(form):Form<StartForm>)->Response{
     if !available(&state){return absent();}
     if !uuid_ok(&form.agent_id)||state.native_approvals.review(&state.nero_home,&session).is_some(){return conflict();}
@@ -157,7 +197,7 @@ async fn start(State(state):State<HttpServerState>,Path(session):Path<String>,Fo
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct SkillReviewForm{agent_id:String,skill_id:String,question:String,tabs:Option<String>,active:Option<i64>}
+struct SkillReviewForm{agent_id:String,skill_id:String,question:String,roster_selection:Option<String>,tabs:Option<String>,active:Option<i64>}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SkillDecisionForm{agent_id:String,decision:String,tabs:Option<String>,active:Option<i64>}
@@ -168,7 +208,8 @@ async fn skill_review(State(state):State<HttpServerState>,Path(session):Path<Str
     let _admission=match crate::native_mode_admission::lock(&state){Ok(guard)=>guard,Err(response)=>return response};
     if !crate::native_mode_admission::agent_start_allowed(&state){return crate::native_mode_admission::conflict();}
     let Ok(mut slot)=state.native_reviewed_agent.lock()else{return conflict();};
-    if slot.as_mut().is_some_and(|agent|agent.review_skill(&session,&form.agent_id,&form.skill_id,form.question)){
+    if slot.as_mut().is_some_and(|agent|form.roster_selection.as_ref().is_none_or(|id|id==&form.skill_id&&agent.selected_local_skill_current(&session,&form.agent_id,id))
+        &&agent.review_skill(&session,&form.agent_id,&form.skill_id,form.question)){
         Redirect::to(&href).into_response()
     }else{conflict()}
 }
@@ -277,14 +318,15 @@ async fn history_decision(State(state):State<HttpServerState>,Path(session):Path
         Redirect::to(&href).into_response()
     }else{conflict()}
 }
-async fn scoped_review(state:HttpServerState,session:String,agent_id:String,project_id:String,skill_id:String,question:String,include_history:bool,memory_target:Option<nero_config::curated_memory::Target>,tabs:Option<String>,active:Option<i64>)->Response{
+async fn scoped_review(state:HttpServerState,session:String,agent_id:String,project_id:String,skill_id:String,question:String,include_history:bool,memory_target:Option<nero_config::curated_memory::Target>,roster_selection:Option<String>,tabs:Option<String>,active:Option<i64>)->Response{
     if !available(&state){return absent();}
     if !uuid_ok(&agent_id)||state.native_approvals.review(&state.nero_home,&session).is_some(){return conflict();}
     let Ok(href)=native_web::reviewed_agent_href(&state,&session,tabs,active)else{return conflict();};
     let _admission=match crate::native_mode_admission::lock(&state){Ok(guard)=>guard,Err(response)=>return response};
     if !crate::native_mode_admission::agent_start_allowed(&state){return crate::native_mode_admission::conflict();}
     let Ok(mut slot)=state.native_reviewed_agent.lock()else{return conflict();};
-    if slot.as_mut().is_some_and(|agent|agent.review_scoped(&session,&agent_id,&project_id,vec![skill_id],question,include_history,memory_target)){
+    if slot.as_mut().is_some_and(|agent|roster_selection.as_ref().is_none_or(|id|id==&skill_id&&agent.selected_local_skill_current(&session,&agent_id,id))
+        &&agent.review_scoped(&session,&agent_id,&project_id,vec![skill_id],question,include_history,memory_target)){
         Redirect::to(&href).into_response()
     }else{conflict()}
 }

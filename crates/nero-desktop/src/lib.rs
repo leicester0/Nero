@@ -113,6 +113,11 @@ pub struct LayoutProof {
     pub agent_history_deny_button:Option<Rect>,
     pub agent_history_review_visible:bool,
     pub agent_scoped_skill_input:Option<Rect>,
+    pub agent_scoped_roster_find:Option<Rect>,
+    pub agent_scoped_roster_picker:Option<Rect>,
+    pub agent_scoped_roster_close:Option<Rect>,
+    pub agent_scoped_roster_options:Vec<(String,Rect)>,
+    pub agent_scoped_roster_visible:bool,
     pub agent_scoped_memory_picker:Option<Rect>,
     pub agent_scoped_memory_options:Vec<(Option<nero_config::curated_memory::Target>,Rect)>,
     pub agent_scoped_memory_review_visible:bool,
@@ -317,6 +322,9 @@ pub struct Desktop {
     agent_view:Option<AgentView>,
     agent_sent_draft:Option<String>,
     agent_context:AgentContextChoice,
+    scoped_roster_open:bool,
+    scoped_roster_generation:u64,
+    scoped_roster_selected:Option<String>,
     model_name:String,
     model_port:String,
     model_review:Option<(u64,u64,LocalModelReview)>,
@@ -403,6 +411,9 @@ impl Desktop {
             agent_view:None,
             agent_sent_draft:None,
             agent_context:AgentContextChoice::None,
+            scoped_roster_open:false,
+            scoped_roster_generation:0,
+            scoped_roster_selected:None,
             model_name:String::new(),
             model_port:local_model_setup::DEFAULT_OLLAMA_PORT.to_string(),
             model_review:None,
@@ -846,7 +857,99 @@ impl Desktop {
     fn agent_ordinary_allowed(&self)->bool{
         self.retired_agents.is_empty()&&self.reviewed_agent.as_ref().is_none_or(|a|!a.has_mode())
     }
+    fn clear_scoped_skill_roster(&mut self){
+        self.scoped_roster_open=false;
+        // A removed egui popup can retain its old open ID internally. Never
+        // reuse that widget ID for a new explicit metadata snapshot, or the
+        // fresh picker may already be open and the first click closes it.
+        self.scoped_roster_generation=self.scoped_roster_generation.wrapping_add(1);
+        // A roster-selected candidate retains its provenance until the
+        // exact scope is submitted. Invalidating it never silently changes
+        // the same ID into an unrestricted manually entered skill.
+        if let Some(selected)=self.scoped_roster_selected.take(){
+            if let AgentContextChoice::ScopedProject{skill,..}=&mut self.agent_context{
+                if *skill==selected{skill.clear();}
+            }
+        }
+        if let Some(agent)=self.reviewed_agent.as_mut(){agent.clear_local_skills();}
+        self.last_layout.agent_scoped_roster_visible=false;
+        self.last_layout.agent_scoped_roster_options.clear();
+        self.last_layout.agent_scoped_roster_picker=None;
+        self.last_layout.agent_scoped_roster_close=None;
+    }
+    /// Explicit metadata lookup; never reads skill bodies, grants a turn or
+    /// requests a model response.
+    fn find_scoped_local_skills(&mut self,id:&str){
+        if self.pending.is_some()||self.utc_turn.is_some()||self.model_reload_required||self.show_settings||self.search_open
+            ||!self.retired_agents.is_empty()||!matches!(self.agent_context,AgentContextChoice::ScopedProject{..})
+            ||!matches!(self.agent_view.as_ref(),Some(AgentView::Ready{id:current,..}|AgentView::Saved{id:current,..}) if current==id){return;}
+        let Some(session)=self.selected.as_ref().map(|s|s.id.clone())else{return;};
+        self.clear_scoped_skill_roster();
+        self.scoped_roster_open=self.reviewed_agent.as_mut().is_some_and(|agent|agent.find_local_skills(&session,id));
+        if !self.scoped_roster_open{self.notice=Some("Local skill candidates unavailable or changed. Enter an exact skill ID or find again.".into());}
+    }
+    fn scoped_roster_ui(&mut self,ui:&mut Ui,id:&str,p:Palette){
+        let Some(session)=self.selected.as_ref().map(|s|s.id.clone())else{self.clear_scoped_skill_roster();return;};
+        let mut find=false;
+        if let Some(selected)=self.scoped_roster_selected.as_ref(){
+            let valid=self.reviewed_agent.as_mut().and_then(|a|a.local_skill_candidates(&session,id))
+                .is_some_and(|ids|ids.contains(selected));
+            if !valid{self.clear_scoped_skill_roster();self.notice=Some("Selected local skill changed. Find again or enter an exact ID.".into());ui.ctx().request_repaint();}
+        }
+        let candidates=if self.scoped_roster_open{
+            match self.reviewed_agent.as_mut().and_then(|a|a.local_skill_candidates(&session,id)){
+                Some(candidates)=>Some(candidates),
+                None=>{self.clear_scoped_skill_roster();self.notice=Some("Local skill candidates changed. Find again or enter an exact ID.".into());None}
+            }
+        }else{None};
+        let mut chosen=None;let mut close=false;
+        ui.horizontal_wrapped(|ui|{
+            let button=ui.button(if candidates.is_some(){"Find again"}else{"Find local skills"})
+                .on_hover_text("Inspect private local skill metadata only. Candidates are not verified or authorized.");
+            self.last_layout.agent_scoped_roster_find=Some(button.rect);
+            if button.clicked(){find=true;}
+            if let Some(candidates)=candidates.as_ref(){
+                self.last_layout.agent_scoped_roster_visible=true;
+                if candidates.is_empty(){ui.label(RichText::new("No local candidates").small().color(p.muted));}
+                else{
+                    let picker=egui::ComboBox::from_id_salt(("scoped-local-skill-roster",id,self.scoped_roster_generation))
+                        .selected_text(format!("Choose skill ({})",candidates.len())).width(ui.available_width().min(200.).max(48.))
+                        .height((ui.ctx().screen_rect().height()*0.48).clamp(100.,320.))
+                        .show_ui(ui,|ui|{
+                            for candidate in candidates{
+                                let option=ui.selectable_label(false,candidate);
+                                self.last_layout.agent_scoped_roster_options.push((candidate.clone(),option.rect));
+                                if option.clicked(){chosen=Some(candidate.clone());}
+                            }
+                        });
+                    self.last_layout.agent_scoped_roster_picker=Some(picker.response.rect);
+                }
+                let button=ui.button("Close");self.last_layout.agent_scoped_roster_close=Some(button.rect);
+                if button.clicked(){close=true;}
+            }
+        });
+        if close{self.clear_scoped_skill_roster();return;}
+        if find{self.find_scoped_local_skills(id);ui.ctx().request_repaint();return;}
+        if let Some(candidates)=candidates{
+            // Check again after rendering. No stale ID can enter the composer.
+            if self.reviewed_agent.as_mut().and_then(|a|a.local_skill_candidates(&session,id)).as_ref()!=Some(&candidates){
+                self.clear_scoped_skill_roster();self.notice=Some("Local skill candidates changed. Find again or enter an exact ID.".into());ui.ctx().request_repaint();return;
+            }
+            if let Some(candidate)=chosen{
+                if self.reviewed_agent.as_mut().is_some_and(|a|a.select_local_skill(&session,id,&candidate)){
+                    if let AgentContextChoice::ScopedProject{skill,..}=&mut self.agent_context{*skill=candidate.clone();}
+                    self.scoped_roster_selected=Some(candidate);self.scoped_roster_open=false;
+                    self.last_layout.agent_scoped_roster_visible=false;self.last_layout.agent_scoped_roster_options.clear();
+                    self.last_layout.agent_scoped_roster_picker=None;self.last_layout.agent_scoped_roster_close=None;
+                }else{
+                    self.clear_scoped_skill_roster();self.notice=Some("Local skill choice changed. Find again before selecting.".into());
+                }
+                ui.ctx().request_repaint();
+            }
+        }
+    }
     fn leave_reviewed_agent_view(&mut self){
+        self.clear_scoped_skill_roster();
         if let Some(agent)=self.reviewed_agent.as_mut(){agent.leave_view();}
         self.agent_view=None;self.agent_sent_draft=None;self.agent_context=AgentContextChoice::None;
     }
@@ -866,6 +969,7 @@ impl Desktop {
     }
     fn prepare_agent(&mut self){
         if !self.agent_eligible(){return;}
+        self.clear_scoped_skill_roster();
         let Some(session)=self.selected.as_ref().map(|s|s.id.clone())else{return;};
         self.leave_utc_view();
         if self.reviewed_agent.as_mut().is_some_and(|a|a.prepare(&session)){
@@ -1023,9 +1127,16 @@ impl Desktop {
         let AgentContextChoice::ScopedProject{project,skill,history,memory}=&self.agent_context else{return;};
         if project.is_empty()||skill.is_empty()||skill.len()>256{return;}
         let Some(session)=self.selected.as_ref().map(|s|s.id.clone())else{return;};
-        if !self.reviewed_agent.as_mut().is_some_and(|a|a.review_scoped(&session,id,project,vec![skill.clone()],self.draft.clone(),*history,*memory)){
+        let project=project.clone();let skill=skill.clone();let history=*history;let memory=*memory;
+        if let Some(selected)=self.scoped_roster_selected.as_ref(){
+            if selected!=&skill||!self.reviewed_agent.as_mut().is_some_and(|a|a.select_local_skill(&session,id,&skill)){
+                self.clear_scoped_skill_roster();self.notice=Some("Selected local skill changed. Find again or enter an exact ID. No model request was made.".into());return;
+            }
+        }
+        if !self.reviewed_agent.as_mut().is_some_and(|a|a.review_scoped(&session,id,&project,vec![skill],self.draft.clone(),history,memory)){
             self.notice=Some("Selected project or skill scope unavailable or changed. No model request was made.".into());
         }
+        self.clear_scoped_skill_roster();
         self.agent_view=self.reviewed_agent.as_mut().and_then(|a|a.view(&session));
         if self.agent_view.is_none(){self.agent_context=AgentContextChoice::None;self.composer=None;}
     }
@@ -1082,6 +1193,7 @@ impl Desktop {
         }
     }
     fn exit_agent(&mut self,id:&str){
+        self.clear_scoped_skill_roster();
         let Some(session)=self.selected.as_ref().map(|s|s.id.clone())else{return;};
         if self.reviewed_agent.as_mut().is_some_and(|a|a.cancel(&session,id)){
             if self.agent_sent_draft.take().is_some(){
@@ -1164,6 +1276,8 @@ impl Desktop {
                 if let Some(sent)=self.agent_sent_draft.take(){self.draft=sent;}
             }
         }
+        if (self.scoped_roster_open||self.scoped_roster_selected.is_some())&&(!matches!(self.agent_view,Some(AgentView::Ready{..}|AgentView::Saved{..}))
+            ||!matches!(self.agent_context,AgentContextChoice::ScopedProject{..})){self.clear_scoped_skill_roster();}
         if !self.retired_agents.is_empty()||self.reviewed_agent.as_mut().is_some_and(|a|a.busy()){
             ctx.request_repaint_after(Duration::from_millis(100));
             if self.agent_view.is_none()&&!self.show_settings&&!self.search_open{self.agent_view=Some(AgentView::ClosingPrior);}
@@ -1237,16 +1351,21 @@ impl Desktop {
                             });
                         self.last_layout.agent_context_picker=Some(picker.response.rect);
                         picker.response.on_hover_text(format!("Add context: {label}. One context only."));
-                        if let Some(choice)=chosen{self.agent_context=choice;}
+                        if let Some(choice)=chosen{
+                            if self.agent_context!=choice{self.clear_scoped_skill_roster();}
+                            self.agent_context=choice;
+                        }
                         if let AgentContextChoice::Skill(skill_id)=&mut self.agent_context{
                             ui.label(RichText::new("Exact reusable skill ID").small().color(p.muted));
                             let input=ui.add(egui::TextEdit::singleline(skill_id).char_limit(256).hint_text("review/advisory").desired_width((ui.available_width()-8.).max(24.)));
                             self.last_layout.agent_context_skill_input=Some(input.rect);
                         }
+                        let mut roster_dirty=false;
                         if let AgentContextChoice::ScopedProject{skill,memory,..}=&mut self.agent_context{
                             ui.label(RichText::new("Permitted portable skill ID (required)").small().color(p.muted));
                             let input=ui.add(egui::TextEdit::singleline(skill).char_limit(256).hint_text("review/advisory").desired_width((ui.available_width()-8.).max(24.)));
                             self.last_layout.agent_scoped_skill_input=Some(input.rect);
+                            roster_dirty=input.changed();
                             // Fixed choices only; changing this preference does
                             // not open a note store or read private contents.
                             ui.horizontal_wrapped(|ui|{
@@ -1257,13 +1376,15 @@ impl Desktop {
                                         for target in [None,Some(Target::Memory),Some(Target::User)]{
                                             let option=ui.selectable_label(*memory==target,label(target));
                                             self.last_layout.agent_scoped_memory_options.push((target,option.rect));
-                                            if option.clicked(){*memory=target;}
+                                            if option.clicked()&&*memory!=target{*memory=target;roster_dirty=true;}
                                         }
                                     });
                                 self.last_layout.agent_scoped_memory_picker=Some(picker.response.rect);
                                 picker.response.on_hover_text("Select one persistent note to review with the exact scoped question. No note is read or sent on selection.");
                             });
                         }
+                        if roster_dirty{self.clear_scoped_skill_roster();}
+                        if matches!(self.agent_context,AgentContextChoice::ScopedProject{..}){self.scoped_roster_ui(ui,id,p);}
                         ui.horizontal(|ui|{
                             let margin=egui::Margin::symmetric(4,2);
                             let action_width=if self.agent_context.none(){SEND_DIAMETER}else{64.};
@@ -1271,6 +1392,7 @@ impl Desktop {
                             let edit=ui.add(egui::TextEdit::multiline(&mut self.draft).frame(false).margin(margin).desired_rows(2)
                                 .char_limit(MAX_PROMPT_BYTES).hint_text("Message Nero").desired_width(width));
                             self.last_layout.agent_question_rect=Some(edit.rect);
+                            if edit.changed()&&(self.scoped_roster_open||self.scoped_roster_selected.is_some()){self.clear_scoped_skill_roster();}
                             let valid=!self.draft.trim().is_empty()&&self.draft.len()<=MAX_PROMPT_BYTES;
                             let enabled=valid&&match &self.agent_context{
                                 AgentContextChoice::None|AgentContextChoice::Memory(_)=>true,
@@ -2364,7 +2486,7 @@ impl Desktop {
             .id_salt(("chat-messages",self.profile_generation,self.view_generation))
             .stick_to_bottom(true)
             .max_height((available - if matches!(self.agent_view,Some(AgentView::SkillReview{..}|AgentView::ProjectContextReview{..}|AgentView::MemoryContextReview{..}|AgentView::HistoryReview{..}|AgentView::ScopedScopeReview{..}|AgentView::ScopedToolReview{..})){360.}else if matches!(self.agent_view,Some(AgentView::Ready{..}|AgentView::Saved{..})){
-                let base=if matches!(self.agent_context,AgentContextChoice::ScopedProject{..}){262.}else if matches!(self.agent_context,AgentContextChoice::Skill(_)){232.}else if self.agent_context.none(){182.}else{208.};
+                let base=if matches!(self.agent_context,AgentContextChoice::ScopedProject{..}){if self.scoped_roster_open{312.}else{286.}}else if matches!(self.agent_context,AgentContextChoice::Skill(_)){232.}else if self.agent_context.none(){182.}else{208.};
                 base+if ui.available_width()<420.{42.}else{0.}
             }else if self.agent_view.is_some(){220.}else if self.agent_eligible(){138.}else{108.}).max(if matches!(self.agent_view,Some(AgentView::Ready{..}|AgentView::Saved{..})){8.}else{50.}))
             .auto_shrink([false, false]);
@@ -4812,6 +4934,90 @@ mod native_desktop_text_tests {
         assert!(after[before.len()..].iter().all(|r|!r.2.as_deref().unwrap_or("").contains("SCOPED_SKILL_BODY")&&!r.2.as_deref().unwrap_or("").contains("SCOPED_SOURCE_BODY")));
         let snapshot=snapshot_http_session(home.path(),"native-one").unwrap();
         assert!(snapshot.messages[before.len()..].iter().all(|row|!row.tool_calls.as_deref().unwrap_or("").contains("fixture.rs")&&!row.tool_calls.as_deref().unwrap_or("").contains("review/advisory")));
+    }
+
+    fn select_scoped_composer_for_roster(app:&mut Desktop,ctx:&Context){
+        paint(app,ctx,vec![]);paint(app,ctx,vec![]);let mode=app.last_layout.agent_mode_button.unwrap();click(app,ctx,mode);
+        app.draft="Explicit metadata-only candidate lookup".into();paint(app,ctx,vec![]);paint(app,ctx,vec![]);
+        let picker=app.last_layout.agent_context_picker.unwrap();click(app,ctx,picker);paint(app,ctx,vec![]);
+        let option=app.last_layout.agent_context_options.iter().find(|(id,_)|id=="scoped:agent-project").unwrap().1;
+        click(app,ctx,option);paint(app,ctx,vec![]);paint(app,ctx,vec![]);
+        assert!(matches!(&app.agent_context,AgentContextChoice::ScopedProject{skill,..} if skill.is_empty()));
+        assert!(app.last_layout.agent_scoped_roster_find.is_some());
+        assert!(!app.scoped_roster_open&&!app.last_layout.agent_scoped_roster_visible&&app.last_layout.agent_scoped_roster_options.is_empty());
+    }
+    fn find_roster_and_open_popup(app:&mut Desktop,ctx:&Context){
+        let find=app.last_layout.agent_scoped_roster_find.unwrap();click(app,ctx,find);paint(app,ctx,vec![]);paint(app,ctx,vec![]);
+        assert!(app.scoped_roster_open&&app.last_layout.agent_scoped_roster_visible,"explicit local metadata projection");
+        let picker=app.last_layout.agent_scoped_roster_picker.unwrap();
+        assert!(app.last_layout.agent_scoped_roster_options.is_empty(),"a fresh explicit lookup must not resurrect an old popup");
+        click(app,ctx,picker);paint(app,ctx,vec![]);
+        assert!(!app.last_layout.agent_scoped_roster_options.is_empty(),"fresh candidate picker must open on the first actual click");
+    }
+    #[test]
+    fn scoped_roster_actual_desktop_metadata_only_selection_requires_scope_review(){
+        let ep=Endpoint::new(Mode::Scoped);let(home,_project,_other)=scoped_agent_fixture(&ep,false);
+        // Invalid body still has valid file metadata. The roster does not
+        // read or verify markdown; it may list only the exact ID as candidate.
+        const BODY_SENTINEL:&str="UNVERIFIED_BODY_MUST_NOT_RENDER";
+        nero_config::private_file::write_private_file(&home.path().join("skills/review/raw-fixture/SKILL.md"),BODY_SENTINEL.as_bytes()).unwrap();
+        let before=rows(&home,"native-one");let mut app=Desktop::from_store(Store::new(home.path().to_path_buf()));app.select("native-one");
+        let ctx=Context::default();select_scoped_composer_for_roster(&mut app,&ctx);assert_eq!(ep.count(),0);
+        find_roster_and_open_popup(&mut app,&ctx);
+        assert!(app.last_layout.agent_scoped_roster_options.iter().any(|(name,_)|name=="review/raw-fixture"));
+        assert!(app.last_layout.agent_scoped_roster_options.iter().any(|(name,_)|name=="review/advisory"));
+        fn contains_literal(shape:&egui::Shape,text:&str)->bool{
+            match shape{egui::Shape::Text(value)=>value.galley.text().contains(text),egui::Shape::Vec(children)=>children.iter().any(|child|contains_literal(child,text)),_=>false}
+        }
+        let output=ctx.run(egui::RawInput{screen_rect:Some(Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(1440.,900.))),..Default::default()},|c|app.paint(c));
+        assert!(!output.shapes.iter().any(|shape|contains_literal(&shape.shape,BODY_SENTINEL)));
+        assert!(!output.shapes.iter().any(|shape|contains_literal(&shape.shape,SCOPED_SKILL_BODY)));
+        let option=app.last_layout.agent_scoped_roster_options.iter().find(|(id,_)|id=="review/advisory").unwrap().1;
+        click(&mut app,&ctx,option);paint(&mut app,&ctx,vec![]);paint(&mut app,&ctx,vec![]);
+        assert!(matches!(&app.agent_context,AgentContextChoice::ScopedProject{skill,..} if skill=="review/advisory"));
+        assert!(!app.scoped_roster_open&&!app.last_layout.agent_scoped_roster_visible);
+        assert_eq!(app.scoped_roster_selected.as_deref(),Some("review/advisory"));
+        assert_eq!(app.draft,"Explicit metadata-only candidate lookup");assert_eq!(ep.count(),0);assert_eq!(rows(&home,"native-one"),before);
+        let button=app.last_layout.agent_scoped_review_button.unwrap();click(&mut app,&ctx,button);paint(&mut app,&ctx,vec![]);
+        assert!(matches!(app.agent_view.as_ref(),Some(AgentView::ScopedScopeReview{review,..}) if review.skills==vec!["review/advisory"]));
+        assert!(app.last_layout.agent_scoped_scope_visible&&!app.last_layout.agent_scoped_tool_visible);
+        assert!(!app.scoped_roster_open);assert_eq!(ep.count(),0);assert_eq!(rows(&home,"native-one"),before);
+        let deny=app.last_layout.agent_scoped_scope_deny.unwrap();click(&mut app,&ctx,deny);paint(&mut app,&ctx,vec![]);
+        assert!(!app.scoped_roster_open&&!app.can_send());assert_eq!(ep.count(),0);
+    }
+    #[test]
+    fn scoped_roster_actual_desktop_stale_candidate_and_profile_clear(){
+        let ep=Endpoint::new(Mode::Scoped);let(home,_project,_other)=scoped_agent_fixture(&ep,false);
+        let before=rows(&home,"native-one");let mut app=Desktop::from_store(Store::new(home.path().to_path_buf()));app.select("native-one");
+        let ctx=Context::default();select_scoped_composer_for_roster(&mut app,&ctx);find_roster_and_open_popup(&mut app,&ctx);
+        let id=app.agent_view.as_ref().unwrap().active_id().unwrap().to_owned();
+        let path=home.path().join("skills/review/advisory/SKILL.md");
+        let raw=std::fs::read(&path).unwrap();nero_config::private_file::write_private_file(&path,&raw).unwrap();
+        // Exact stale candidate cannot be accepted even before paint detects
+        // the replacement. The visible popup is removed on the next frame.
+        assert!(!app.reviewed_agent.as_mut().unwrap().select_local_skill("native-one",&id,"review/advisory"));
+        paint(&mut app,&ctx,vec![]);paint(&mut app,&ctx,vec![]);
+        assert!(!app.scoped_roster_open&&!app.last_layout.agent_scoped_roster_visible&&app.last_layout.agent_scoped_roster_options.is_empty());
+        assert!(matches!(&app.agent_context,AgentContextChoice::ScopedProject{skill,..} if skill.is_empty()));
+        assert_eq!(ep.count(),0);assert_eq!(rows(&home,"native-one"),before);
+        find_roster_and_open_popup(&mut app,&ctx);
+        let option=app.last_layout.agent_scoped_roster_options.iter().find(|(id,_)|id=="review/advisory").unwrap().1;
+        click(&mut app,&ctx,option);paint(&mut app,&ctx,vec![]);paint(&mut app,&ctx,vec![]);
+        assert_eq!(app.scoped_roster_selected.as_deref(),Some("review/advisory"));
+        // Replace after a legitimate candidate selection but before scope
+        // review. It must not become an implicit manually typed ID.
+        nero_config::private_file::write_private_file(&path,&raw).unwrap();
+        app.review_agent_scoped(&id);paint(&mut app,&ctx,vec![]);
+        assert!(app.scoped_roster_selected.is_none()&&matches!(&app.agent_context,AgentContextChoice::ScopedProject{skill,..} if skill.is_empty()));
+        assert!(!app.last_layout.agent_scoped_scope_visible);assert_eq!(ep.count(),0);
+        find_roster_and_open_popup(&mut app,&ctx);
+        let (other,_other_project,_third)=scoped_agent_fixture(&ep,false);
+        let other_before=rows(&other,"native-one");
+        app.set_store(Store::new(other.path().to_path_buf()));app.select("native-one");
+        paint(&mut app,&ctx,vec![]);paint(&mut app,&ctx,vec![]);
+        assert!(!app.scoped_roster_open&&!app.last_layout.agent_scoped_roster_visible&&app.last_layout.agent_scoped_roster_options.is_empty());
+        assert!(!app.reviewed_agent.as_mut().unwrap().select_local_skill("native-one",&id,"review/advisory"));
+        assert_eq!(ep.count(),0);assert_eq!(rows(&home,"native-one"),before);assert_eq!(rows(&other,"native-one"),other_before);
     }
 
     #[test]

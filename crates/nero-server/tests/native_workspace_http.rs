@@ -1154,6 +1154,66 @@ mod native_send {
         wait_native_agent(f,"/native/chat/native-one",marker).await
     }
     #[tokio::test]
+    async fn local_skill_roster_explicit_http_metadata_selection_no_dispatch(){
+        let(f,project)=reviewed_agent_listener().await;let _other=prepare_scoped_web_fixture(&f,&project);
+        let home=&f.state.nero_home;
+        for (id,body) in [("candidate-second","PRIVATE_ROSTER_BODY"),(".hidden-skill","PRIVATE_HIDDEN_BODY"),("credential-skill","PRIVATE_CREDENTIAL_BODY"),("managed-skill","PRIVATE_MANAGED_BODY")]{
+            nero_config::private_file::write_private_file(&home.join("skills").join(id).join("SKILL.md"),body.as_bytes()).unwrap();
+        }
+        nero_config::private_file::write_private_file(&home.join("skills/managed-skill/.catalog"),b"PRIVATE_MARKER").unwrap();
+        let before=rows(&f,"native-one");let query="/native/chat/native-one";
+        let ready=prepare_native_agent(&f,query,&[]).await;
+        let(_,initial)=body(&f.app,get(query)).await;
+        assert!(initial.contains("Find local skills")&&!initial.contains("candidate-second"));
+        let find="/native/chat/native-one/agent/find-local-skills";
+        let select="/native/chat/native-one/agent/select-local-skill";
+        let fields=[("agent_id",ready.as_str())];
+        assert!(body(&f.app,get(find)).await.0.is_client_error());
+        assert_eq!(body(&f.app,post_model(find,Some("http://wrong.local"),&fields)).await.0,StatusCode::FORBIDDEN);
+        assert_eq!(body(&f.app,post_model(select,ORIGIN,&[("agent_id",&ready),("skill_id","review/advisory")])).await.0,StatusCode::CONFLICT);
+        assert_eq!(body(&f.app,post_model(find,ORIGIN,&fields)).await.0,StatusCode::SEE_OTHER);
+        let(status,found)=body(&f.app,get(query)).await;assert_eq!(status,StatusCode::OK);
+        assert!(found.contains("Local skill candidates (metadata only)")&&found.contains("review/advisory")&&found.contains("candidate-second"));
+        for excluded in [".hidden-skill","credential-skill","managed-skill","PRIVATE_ROSTER_BODY","PRIVATE_HIDDEN_BODY","PRIVATE_CREDENTIAL_BODY","PRIVATE_MANAGED_BODY","PRIVATE_MARKER","SCOPED_WEB_SKILL_BODY"]{assert!(!found.contains(excluded),"projected excluded metadata/body");}
+        assert_eq!(agent_token(&found,"/native/chat/native-one/agent/compose","agent_id"),ready);
+        assert_eq!(body(&f.app,post_model(select,ORIGIN,&[("agent_id",&ready),("skill_id","../foreign")])).await.0,StatusCode::CONFLICT);
+        assert_eq!(body(&f.app,post_model(select,Some("http://wrong.local"),&[("agent_id",&ready),("skill_id","review/advisory")])).await.0,StatusCode::FORBIDDEN);
+        assert_eq!(body(&f.app,post_model(select,ORIGIN,&[("agent_id",&ready),("skill_id","review/advisory")])).await.0,StatusCode::SEE_OTHER);
+        let(_,selected)=body(&f.app,get(query)).await;
+        assert!(selected.contains("name=\"roster_selection\" value=\"review/advisory\"")&&!selected.contains("SCOPED_WEB_SKILL_BODY"));
+        assert_eq!(f.model.count(),0);assert_eq!(rows(&f,"native-one"),before);
+        let path="/native/chat/native-one/agent/compose";
+        let fields=[("agent_id",ready.as_str()),("context","scope:agent-project"),("action","review"),("skill_id","review/advisory"),("roster_selection","review/advisory"),("question","Review the synthetic owner guard.")];
+        assert_eq!(body(&f.app,post_model(path,ORIGIN,&fields)).await.0,StatusCode::SEE_OTHER);
+        let(_,review)=body(&f.app,get(query)).await;
+        assert!(review.contains("Review selected project scope and question")&&review.contains("review/advisory"));
+        assert!(!review.contains("Local skill candidates (metadata only)")&&!review.contains("candidate-second")&&!review.contains("SCOPED_WEB_SKILL_BODY"));
+        let token=agent_token(&review,"/native/chat/native-one/agent/scoped-decision","agent_id");
+        assert_eq!(body(&f.app,post_model("/native/chat/native-one/agent/scoped-decision",ORIGIN,&[("agent_id",&token),("decision","deny_scoped")])).await.0,StatusCode::SEE_OTHER);
+        assert_eq!(f.model.count(),0);assert_eq!(rows(&f,"native-one"),before);
+    }
+    #[tokio::test]
+    async fn local_skill_roster_stale_metadata_and_session_never_relabels_selection(){
+        for change in 0..4{
+            let(f,project)=reviewed_agent_listener().await;let _other=prepare_scoped_web_fixture(&f,&project);
+            let ready=prepare_native_agent(&f,"/native/chat/native-one",&[]).await;
+            let find="/native/chat/native-one/agent/find-local-skills";let select="/native/chat/native-one/agent/select-local-skill";
+            assert_eq!(body(&f.app,post_model(find,ORIGIN,&[("agent_id",&ready)])).await.0,StatusCode::SEE_OTHER);
+            assert_eq!(body(&f.app,post_model(select,ORIGIN,&[("agent_id",&ready),("skill_id","review/advisory")])).await.0,StatusCode::SEE_OTHER);
+            match change{
+                0=>{let path=f.state.nero_home.join("skills/review/advisory/SKILL.md");let raw=std::fs::read(&path).unwrap();nero_config::private_file::write_private_file(&path,&raw).unwrap();},
+                1=>{rename_http_session(&f.state.nero_home,"native-one","Changed scope").unwrap();},
+                2=>{delete_http_session(&f.state.nero_home,"native-one").unwrap();nero_agent::session_scope::create_http_session(&f.state.nero_home,"native-one","Replacement",None).unwrap();},
+                _=>{let _=body(&f.app,get("/native/chat/native-two")).await;},
+            }
+            let(status,page)=body(&f.app,get("/native/chat/native-one")).await;
+            assert_eq!(status,StatusCode::OK);assert!(!page.contains("Local skill candidates (metadata only)")&&!page.contains("name=\"roster_selection\""));
+            assert_eq!(body(&f.app,post_model(select,ORIGIN,&[("agent_id",&ready),("skill_id","review/advisory")])).await.0,StatusCode::CONFLICT);
+            assert_eq!(body(&f.app,post_model("/native/chat/native-one/agent/compose",ORIGIN,&[("agent_id",&ready),("context","scope:agent-project"),("action","review"),("skill_id","review/advisory"),("roster_selection","review/advisory"),("question","stale selection")])).await.0,StatusCode::CONFLICT);
+            assert_eq!(f.model.count(),0);
+        }
+    }
+    #[tokio::test]
     async fn scoped_agent_actual_native_http_two_tool_reviews_and_visible_history(){
         let(f,project)=history_preference_listener().await;let _other=prepare_scoped_web_fixture(&f,&project);
         let before=rows(&f,"native-one");let query="/native/chat/native-one";

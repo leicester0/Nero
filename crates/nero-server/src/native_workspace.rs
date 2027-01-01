@@ -308,6 +308,7 @@ pub struct ProfileSummary {
     pub(crate) model_restart_required:bool,
     pub(crate) reviewed_agent_available:bool,
     pub(crate) reviewed_agent_view:Option<crate::reviewed_agent_ui::AgentView>,
+    pub(crate) local_skill_candidates:Option<crate::reviewed_agent_ui::LocalSkillCandidates>,
     pub effective: Option<NativeSettings>,
     pub(crate) rename:Option<RenameFormView>,
     pub(crate) skill_compat:Option<SkillView>,
@@ -720,7 +721,7 @@ pub(crate) fn render_chat_with_panels_artifact(
     content.push_str(&review_card(&selected.id, &tabs, review));
     content.push_str(r#"</div><div class="composer-wrap">"#);
     if let Some(agent)=&data.reviewed_agent_view{
-        content.push_str(&reviewed_agent_composer(&selected.id,&tabs,agent));
+        content.push_str(&reviewed_agent_composer(&selected.id,&tabs,agent,data.local_skill_candidates.as_ref()));
     } else if let Some(composer) = composer.filter(|_| review.is_none()) {
         let _ = write!(
             content,
@@ -790,7 +791,7 @@ fn agent_preview_fields(tabs:&PreviewTabs)->String{
     }
     out
 }
-fn reviewed_agent_composer(session:&str,tabs:&PreviewTabs,view:&crate::reviewed_agent_ui::AgentView)->String{
+fn reviewed_agent_composer(session:&str,tabs:&PreviewTabs,view:&crate::reviewed_agent_ui::AgentView,local_skills:Option<&crate::reviewed_agent_ui::LocalSkillCandidates>)->String{
     use crate::reviewed_agent_ui::{AgentView,DISCLOSURE,SKILL_DISCLOSURE,PROJECT_CONTEXT_DISCLOSURE,MEMORY_CONTEXT_DISCLOSURE,HISTORY_DISCLOSURE,SCOPED_SCOPE_DISCLOSURE,SCOPED_TOOL_DISCLOSURE};
     let session=escape(session);let fields=agent_preview_fields(tabs);
     let mut out=String::from(r#"<section class="reviewed-agent-composer"><header><strong>Agent mode</strong><span>Reviewed local agent</span></header>"#);
@@ -818,7 +819,21 @@ fn reviewed_agent_composer(session:&str,tabs:&PreviewTabs,view:&crate::reviewed_
             // default context's correct action first. Wrong combinations
             // (including implicit Enter) still fail closed on the server.
             let actions=if *history_enabled{format!("{review}{send}")}else{format!("{send}{review}")};
-            let _=write!(out,r#"<p class="composer-status">Local model: <strong>{}</strong></p><p class="agent-disclosure">{}</p><form class="chat-composer compact-agent-composer" action="/native/chat/{}/agent/compose" method="post"><input type="hidden" name="agent_id" value="{}">{}<div class="agent-context-bar"><label for="agent-context">Add context (one only)</label><select id="agent-context" name="context">{}</select></div><div class="agent-skill-field"><label for="agent-skill-id">Exact reusable skill ID</label><input id="agent-skill-id" name="skill_id" maxlength="256" placeholder="review/advisory" autocomplete="off"><small>Required for reusable skill or scoped project review. Clear it before choosing another context.</small></div><div class="agent-scope-memory"><label for="agent-scope-memory">Optional scoped persistent notes (read only)</label><select id="agent-scope-memory" name="memory_context"><option value="none" selected>No persistent notes</option><option value="memory">Memory notes (MEMORY.md)</option><option value="user">User notes (USER.md)</option></select><small>Select only for scoped project review. Clear before choosing another context.</small></div><label for="agent-question">Message Nero in Agent mode</label><textarea id="agent-question" name="question" maxlength="8192" placeholder="Message Nero" required></textarea><div class="agent-composer-actions">{}</div><small class="agent-context-note">Review selected context before sending; its text may appear in the saved reply.</small></form><details class="agent-mode-details"><summary>About Agent mode</summary><p>{}</p></details>"#,escape(destination),if *history_enabled{"Review conversation history before sending. Scoped project review can include explicitly reviewed history. Local service may relay requests. Replies are saved; tool reads require separate approval."}else{"No saved chat history. Local service may relay requests. Replies are saved; tool reads require separate approval."},session,escape(id),fields,options,actions,escape(DISCLOSURE));
+            let selected=local_skills.and_then(|r|r.selected.as_deref());
+            let skill_field=selected.map(|id|format!(r#"<input id="agent-skill-id" name="skill_id" value="{}" readonly><input type="hidden" name="roster_selection" value="{}"><small>Selected local metadata only; choose reusable skill or scoped project review. Clear the local selection to type an exact ID.</small>"#,escape(id),escape(id)))
+                .unwrap_or_else(||String::from(r#"<input id="agent-skill-id" name="skill_id" maxlength="256" placeholder="review/advisory" autocomplete="off"><small>Required for reusable skill or scoped project review. Clear it before choosing another context.</small>"#));
+            let _=write!(out,r#"<p class="composer-status">Local model: <strong>{}</strong></p><p class="agent-disclosure">{}</p><form class="chat-composer compact-agent-composer" action="/native/chat/{}/agent/compose" method="post"><input type="hidden" name="agent_id" value="{}">{}<div class="agent-context-bar"><label for="agent-context">Add context (one only)</label><select id="agent-context" name="context">{}</select></div><div class="agent-skill-field"><label for="agent-skill-id">Exact reusable skill ID</label>{}</div><div class="agent-scope-memory"><label for="agent-scope-memory">Optional scoped persistent notes (read only)</label><select id="agent-scope-memory" name="memory_context"><option value="none" selected>No persistent notes</option><option value="memory">Memory notes (MEMORY.md)</option><option value="user">User notes (USER.md)</option></select><small>Select only for scoped project review. Clear before choosing another context.</small></div><label for="agent-question">Message Nero in Agent mode</label><textarea id="agent-question" name="question" maxlength="8192" placeholder="Message Nero" required></textarea><div class="agent-composer-actions">{}</div><small class="agent-context-note">Review selected context before sending; its text may appear in the saved reply.</small></form><details class="agent-mode-details"><summary>About Agent mode</summary><p>{}</p></details>"#,escape(destination),if *history_enabled{"Review conversation history before sending. Scoped project review can include explicitly reviewed history. Local service may relay requests. Replies are saved; tool reads require separate approval."}else{"No saved chat history. Local service may relay requests. Replies are saved; tool reads require separate approval."},session,escape(id),fields,options,skill_field,actions,escape(DISCLOSURE));
+            let _=write!(out,r#"<form class="agent-mode-selector" method="post" action="/native/chat/{}/agent/find-local-skills"><input type="hidden" name="agent_id" value="{}">{}<button type="submit">Find local skills</button><span>Metadata only. Unsent web text is not saved.</span></form>"#,session,escape(id),fields);
+            if let Some(roster)=local_skills{
+                out.push_str(r#"<section class="agent-inline-review" aria-label="Local skill candidates"><strong>Local skill candidates (metadata only)</strong><p>Body, declared identity and readiness unverified. Selecting fills an exact ID but does not read or approve skill content.</p>"#);
+                if roster.ids.is_empty(){out.push_str("<p>No eligible metadata candidates.</p>");}
+                else{
+                    let _=write!(out,r#"<form method="post" action="/native/chat/{}/agent/select-local-skill"><input type="hidden" name="agent_id" value="{}">{}<label for="local-skill-candidate">Candidate ID</label><select id="local-skill-candidate" name="skill_id">"#,session,escape(id),fields);
+                    for candidate in &roster.ids{let _=write!(out,r#"<option value="{}"{}>{}</option>"#,escape(candidate),if selected==Some(candidate.as_str()){" selected"}else{""},escape(candidate));}
+                    out.push_str("</select><button type=\"submit\">Use candidate ID</button></form>");
+                }
+                let _=write!(out,r#"<form method="post" action="/native/chat/{}/agent/clear-local-skills"><input type="hidden" name="agent_id" value="{}">{}<button type="submit">Clear local skills</button></form></section>"#,session,escape(id),fields);
+            }
         }
         AgentView::SkillReview{review,session:chosen,..}=>{
             let _=write!(out,r#"<section class="agent-inline-review agent-skill-review"><h3>Review exact skill and question</h3><p>{}</p><dl><dt>Conversation</dt><dd>{}</dd><dt>Skill ID</dt><dd>{}</dd><dt>Declared version</dt><dd>{}</dd><dt>Revision</dt><dd>{}</dd><dt>Model route</dt><dd>{}</dd><dt>Destination</dt><dd>{}</dd></dl><h4>Exact question</h4><div class="agent-skill-literal" tabindex="0" aria-label="Exact question">{}</div><h4>Full skill body</h4><div class="agent-skill-literal" tabindex="0" aria-label="Full reviewed skill body">{}</div><p>One-use owner review, expires within 60 seconds. Nothing has been sent yet.</p><form method="post" action="/native/chat/{}/agent/skill-decision"><input type="hidden" name="agent_id" value="{}">{}<button type="submit" name="decision" value="approve_skill_context">Approve sending exact skill and question</button><button type="submit" name="decision" value="deny_skill_context">Deny</button></form></section>"#,escape(SKILL_DISCLOSURE),escape(chosen),escape(&review.skill_id),escape(review.declared_version.as_deref().unwrap_or("Not specified")),escape(&review.revision),escape(&review.route),escape(&review.destination),escape(&review.question),escape(&review.body),session,escape(&review.id),fields);

@@ -38,11 +38,20 @@ struct Chosen{session:String,id:String,destination:String}
 enum Attachment{Skill(Arc<ReviewedSkillIntent>),Project(Arc<ReviewedProjectContextIntent>),Memory(Arc<ReviewedMemoryContextIntent>),History(Arc<ReviewedHistoryIntent>),Scoped(Arc<ReviewedScopedIntent>)}
 struct Ready{chosen:Chosen,expires:Instant,attachment:Option<Attachment>}
 struct Running{chosen:Chosen,visible:bool}
+struct LocalSkillRoster{
+    session:String,id:String,identity:nero_agent::session_scope::SessionDbIdentity,revision:[u8;32],
+    expires:Instant,roster:nero_skills::PortableSkillRoster,selected:Option<String>,
+}
+/// Only owner-local metadata IDs, never skill contents or readiness.
+#[derive(Clone,PartialEq,Eq)]
+pub struct LocalSkillCandidates{pub ids:Vec<String>,pub selected:Option<String>}
+
 pub struct ReviewedAgentUi {
     host:NativeReviewedAgentHost,
     home:PathBuf,
     ready:Option<Ready>,
     active:Option<Running>,
+    local_skills:Option<LocalSkillRoster>,
 }
 impl ReviewedAgentUi{
     pub fn open(home:PathBuf)->Option<Self>{
@@ -51,7 +60,7 @@ impl ReviewedAgentUi{
     pub fn for_listener(home:PathBuf,config:&nero_config::GatewayConfig)->Option<Self>{
         NativeReviewedAgentHost::for_listener(home.clone(),config).ok().map(|host|Self::new(host,home))
     }
-    fn new(host:NativeReviewedAgentHost,home:PathBuf)->Self{Self{host,home,ready:None,active:None}}
+    fn new(host:NativeReviewedAgentHost,home:PathBuf)->Self{Self{host,home,ready:None,active:None,local_skills:None}}
     fn project_ids(&self)->Vec<String>{
         use nero_config::project_registry::{ProjectStatus,ProjectStore};
         ProjectStore::open(&self.home).and_then(|store|store.list()).map(|rows|rows.into_iter().filter(|p|p.status==ProjectStatus::Ready).map(|p|p.id).collect()).unwrap_or_default()
@@ -61,10 +70,69 @@ impl ReviewedAgentUi{
         self.destination().is_some()&&nero_config::local_model_setup::history_mode_status(&self.home)==Some(true)
             &&self.destination().is_some()
     }
+    fn roster_scope_current(&mut self,session:&str,id:&str,snapshot:&nero_agent::session_scope::HttpSessionSnapshot)->bool{
+        if self.ready.as_ref().is_some_and(|r|r.chosen.session==session&&r.chosen.id==id&&r.attachment.is_none()&&r.expires>Instant::now()){
+            return self.host.ready_intent_current(session,id,snapshot);
+        }
+        // Do not issue a new Ready merely to find metadata from a Saved receipt.
+        self.saved_matches(session,id,snapshot)
+            &&nero_agent::session_scope::snapshot_http_session(&self.home,session).is_ok_and(|s|s.identity==snapshot.identity&&s.revision==snapshot.revision)
+    }
+    /// Explicit typed owner action; never called by GET/paint. No skill body,
+    /// provider dispatch, Ready conversion, or attachment grant.
+    pub fn find_local_skills(&mut self,session:&str,id:&str)->bool{
+        let Ok(snapshot)=nero_agent::session_scope::snapshot_http_session(&self.home,session)else{return false;};
+        if !self.roster_scope_current(session,id,&snapshot){return false;}
+        self.clear_local_skills();
+        let Some(policy)=self.host.roster_skill_policy()else{return false;};
+        let Ok(roster)=nero_skills::PortableSkillRoster::prepare(&self.home,&policy)else{return false;};
+        if self.host.roster_skill_policy().as_ref()!=Some(&policy)||!self.roster_scope_current(session,id,&snapshot){return false;}
+        self.local_skills=Some(LocalSkillRoster{session:session.into(),id:id.into(),identity:snapshot.identity,revision:snapshot.revision,
+            expires:Instant::now()+Duration::from_secs(60),roster,selected:None});
+        true
+    }
+    /// Projection rechecks only previously captured metadata identities and
+    /// exact owner scope, not directory enumeration or skill content discovery.
+    pub fn local_skill_candidates(&mut self,session:&str,id:&str)->Option<Vec<String>>{
+        self.local_skill_projection(session,id,None).map(|p|p.ids)
+    }
+    pub(crate) fn local_skill_projection(&mut self,session:&str,id:&str,expected:Option<&nero_agent::session_scope::HttpSessionSnapshot>)->Option<LocalSkillCandidates>{
+        self.local_skills.as_ref()?;
+        let result=(||{
+            let snapshot=nero_agent::session_scope::snapshot_http_session(&self.home,session).ok()?;
+            if expected.is_some_and(|e|e.identity!=snapshot.identity||e.revision!=snapshot.revision){return None;}
+            let r=self.local_skills.as_ref()?;
+            if r.session!=session||r.id!=id||r.identity!=snapshot.identity||r.revision!=snapshot.revision||r.expires<=Instant::now(){return None;}
+            if !self.roster_scope_current(session,id,&snapshot){return None;}
+            let policy=self.host.roster_skill_policy()?;
+            let r=self.local_skills.as_ref()?;
+            let ids=r.roster.candidate_ids_if_current(&self.home,&policy).ok()?;
+            let selected=r.selected.clone();
+            if self.host.roster_skill_policy().as_ref()!=Some(&policy)||!self.roster_scope_current(session,id,&snapshot)
+                ||self.local_skills.as_ref().is_none_or(|r|r.expires<=Instant::now()){return None;}
+            Some(LocalSkillCandidates{ids,selected})
+        })();
+        if result.is_none(){self.clear_local_skills();}
+        result
+    }
+    /// Selection is local draft metadata only. The normal exact body and
+    /// question review remains mandatory before any model disclosure.
+    pub fn select_local_skill(&mut self,session:&str,id:&str,skill_id:&str)->bool{
+        if !self.local_skill_candidates(session,id).is_some_and(|ids|ids.iter().any(|s|s==skill_id)){return false;}
+        if let Some(r)=self.local_skills.as_mut(){r.selected=Some(skill_id.into());true}else{false}
+    }
+    pub(crate) fn selected_local_skill_current(&mut self,session:&str,id:&str,skill_id:&str)->bool{
+        self.local_skill_projection(session,id,None).is_some_and(|p|p.selected.as_deref()==Some(skill_id)&&p.ids.iter().any(|s|s==skill_id))
+    }
+    pub fn clear_local_skills(&mut self){self.local_skills=None;}
+    pub(crate) fn clear_local_skills_for(&mut self,session:&str,id:&str)->bool{
+        if self.local_skills.as_ref().is_some_and(|r|r.session==session&&r.id==id){self.clear_local_skills();true}else{false}
+    }
     // Terminal saved token may be used for an explicit next composer submit,
     // but only after exact current receipt and selected conversation check.
     // Neither GET nor paint prepares a new intent.
     fn ready_id(&mut self,session:&str,id:&str)->Option<(String,nero_agent::session_scope::HttpSessionSnapshot)>{
+        self.clear_local_skills();
         if self.ready.as_ref().is_some_and(|r|r.chosen.session==session&&r.chosen.id==id){
             if self.ready.as_ref().is_some_and(|r|r.attachment.is_some()){return None;}
             let snapshot=nero_agent::session_scope::snapshot_http_session(&self.home,session).ok();
@@ -306,6 +374,7 @@ impl ReviewedAgentUi{
         ok&&self.host.decide(session,id,review_id,decision)
     }
     pub fn cancel(&mut self,session:&str,id:&str)->bool{
+        self.clear_local_skills_for(session,id);
         if self.ready.as_ref().is_some_and(|r|r.chosen.session==session&&r.chosen.id==id){
             self.ready=None;self.host.cancel(session,id);return true;
         }
@@ -316,6 +385,7 @@ impl ReviewedAgentUi{
         true
     }
     pub fn leave_view(&mut self){
+        self.clear_local_skills();
         self.ready=None;
         if let Some(active)=self.active.as_mut(){active.visible=false;}
         self.host.leave_view();
@@ -348,7 +418,7 @@ impl ReviewedAgentUi{
             self.leave_view();
         }
         if self.ready.as_ref().is_some_and(|r|r.expires<=Instant::now()){
-            self.ready=None;self.host.leave_view();
+            self.clear_local_skills();self.ready=None;self.host.leave_view();
         }
         if let Some(id)=self.ready.as_ref().filter(|r|matches!(r.attachment,Some(Attachment::Skill(_)))).map(|r|r.chosen.id.clone()){
             if !self.skill_review_current(session,&id,None){return None;}

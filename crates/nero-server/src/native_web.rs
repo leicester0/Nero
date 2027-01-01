@@ -174,6 +174,7 @@ fn summary(state: &HttpServerState) -> ProfileSummary {
         model_restart_required:crate::native_model_setup_web::restart_required(state),
         reviewed_agent_available:false,
         reviewed_agent_view:None,
+        local_skill_candidates:None,
         effective: None,
         rename: None,
         skill_compat: None,
@@ -407,6 +408,9 @@ fn render_chat_page_artifact(
     let mut data=summary(state);
     data.reviewed_agent_available=!show_settings&&review.is_none()&&crate::native_reviewed_agent_web::available(state);
     data.reviewed_agent_view=agent_view;
+    if let Some(crate::reviewed_agent_ui::AgentView::Ready{id,..}|crate::reviewed_agent_ui::AgentView::Saved{id,..})=&data.reviewed_agent_view{
+        data.local_skill_candidates=crate::native_reviewed_agent_web::local_skill_projection(state,&session_id,id,&snapshot);
+    }
     // Only a strict, currently admitted listener context exposes the separate
     // owner pilot link. GET rendering neither issues an intent nor calls a model.
     data.utc_pilot_available=!show_settings && crate::native_utc_web::available(state);
@@ -431,6 +435,9 @@ fn render_chat_page_artifact(
         Some(&tasks),
         artifact,
     );
+    if let (Some(expected),Some(crate::reviewed_agent_ui::AgentView::Ready{id,..}|crate::reviewed_agent_ui::AgentView::Saved{id,..}))=(&data.local_skill_candidates,&data.reviewed_agent_view){
+        if crate::native_reviewed_agent_web::local_skill_projection(state,&session_id,id,&snapshot).as_ref()!=Some(expected){return Err(StatusCode::CONFLICT);}
+    }
     if let Some(crate::reviewed_agent_ui::AgentView::ProjectContextReview{review,..})=&data.reviewed_agent_view {
         if !crate::native_reviewed_agent_web::project_context_review_matches(state,&session_id,&review.id,&snapshot){return Err(StatusCode::CONFLICT);}
     }

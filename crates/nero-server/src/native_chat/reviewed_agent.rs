@@ -376,10 +376,51 @@ pub struct ScopedMemoryOutcome{
     pub publication:MemoryWritePublication,
     pub chat_saved:bool,
 }
+/// A terminal receipt reports only the historical selected-profile operation;
+/// never a current memory entry, session title or raw source. Process-lifetime
+/// evidence, not a crash-recovery ledger or transaction with the chat database.
+#[derive(Clone,Copy,PartialEq,Eq)]
+pub enum MemoryTerminalPublication{NotPublished,Saved,Uncertain}
+pub struct ScopedMemoryReceiptProjection{
+    pub id:String,
+    pub target:nero_config::curated_memory::Target,
+    pub publication:MemoryTerminalPublication,
+    /// True only when the worker reported the exact chat commit. False
+    /// means completion was not confirmed, not a claim of DB rollback.
+    pub chat_saved:bool,
+}
+pub struct ScopedMemoryTerminalReceipt{
+    id:String,
+    target:nero_config::curated_memory::Target,
+    publication:MemoryTerminalPublication,
+    chat_saved:bool,
+    origin_home:PathBuf,
+    origin_profile:ProfileStamp,
+}
+fn matches_historical_profile(home:&Path,origin_home:&Path,origin:&ProfileStamp)->bool{
+    if home!=origin_home{return false;}
+    #[cfg(unix)]
+    {profile_stamp(home).is_ok_and(|current|current.root_dev==origin.root_dev&&current.root_ino==origin.root_ino)}
+    #[cfg(not(unix))]
+    {let _=origin;false}
+}
+impl ScopedMemoryTerminalReceipt{
+    /// Receipt details may only be projected for the original physical
+    /// private profile. A new profile at the same path is not that origin.
+    /// Config-only changes do not erase a historical receipt.
+    pub fn for_profile(&self,home:&Path)->Option<ScopedMemoryReceiptProjection>{
+        matches_historical_profile(home,&self.origin_home,&self.origin_profile).then(||ScopedMemoryReceiptProjection{
+            id:self.id.clone(),target:self.target,publication:self.publication,chat_saved:self.chat_saved,
+        })
+    }
+}
+#[derive(Clone,Copy,PartialEq,Eq)]
+enum MemoryAttempt{NotAttempted,Entered,DefinitiveRefusal}
 struct CommitState {
     cancelled: bool,
     committed: bool,
     memory:Option<(nero_config::curated_memory::Target,MemoryWritePublication)>,
+    memory_attempt:MemoryAttempt,
 }
 struct Active {
     id: String,
@@ -388,6 +429,9 @@ struct Active {
     broker: Arc<ApprovalBroker>,
     scoped: Option<ScopedToolController>,
     commit: Arc<Mutex<CommitState>>,
+    write_target:Option<nero_config::curated_memory::Target>,
+    origin_profile:ProfileStamp,
+    receipt_taken:bool,
     worker: Option<std::thread::JoinHandle<Result<CommittedHttpAgentResult, ChatFailure>>>,
     result: Option<Result<CommittedHttpAgentResult, ChatFailure>>,
 }
@@ -403,6 +447,27 @@ impl Active {
         self.interrupt.interrupt(None);
         self.broker.cancel_all();
         true
+    }
+    fn terminal_memory_receipt(&mut self,home:&Path)->Option<ScopedMemoryTerminalReceipt>{
+        self.reap();
+        // Never infer no publication from a running worker or an unobserved
+        // join. Even explicit cancellation can race the atomic boundary.
+        if self.worker.is_some()||self.result.is_none()||self.receipt_taken{return None;}
+        let target=self.write_target?;
+        let poisoned=self.commit.is_poisoned();
+        // Only terminal read-only recovery. A poisoned mutation state is
+        // never reused for approval; unexpected interruption is uncertain.
+        let state=self.commit.lock().unwrap_or_else(|e|e.into_inner());
+        let publication=match state.memory{
+            Some((actual,MemoryWritePublication::Saved)) if actual==target=>MemoryTerminalPublication::Saved,
+            Some((_,_))=>MemoryTerminalPublication::Uncertain,
+            None if !poisoned&&matches!(state.memory_attempt,MemoryAttempt::NotAttempted|MemoryAttempt::DefinitiveRefusal)=>MemoryTerminalPublication::NotPublished,
+            None=>MemoryTerminalPublication::Uncertain,
+        };
+        let receipt=ScopedMemoryTerminalReceipt{id:self.id.clone(),target,publication,chat_saved:state.committed,
+            origin_home:home.to_path_buf(),origin_profile:self.origin_profile.clone()};
+        self.receipt_taken=true;
+        Some(receipt)
     }
     fn reap(&mut self) {
         if self.worker.as_ref().is_some_and(|w| w.is_finished()) {
@@ -470,6 +535,13 @@ impl NativeReviewedAgentHost {
         let selected=local_provider_config(&self.context.config).ok()?;
         if self.state.lock().ok()?.closed{return None;}
         Some(format!("{} · {}",selected.url.origin().ascii_serialization(),selected.route))
+    }
+    /// Owner-local roster can use only the immutable explicit profile's
+    /// skill policy while the original host stamp is still current.
+    pub(crate) fn roster_skill_policy(&self) -> Option<nero_config::SkillsSettings> {
+        self.destination()?;
+        let policy = self.context.config.skills.clone();
+        (policy.policy_available && self.context.stamp().is_ok()).then_some(policy)
     }
     pub fn issue(&self, session: &str) -> Result<ReviewedIntent, ChatFailure> {
         self.issue_inner(session, None)
@@ -734,12 +806,29 @@ impl NativeReviewedAgentHost {
         self.context.stamp().ok()?;
         Some(review)
     }
+    pub fn scoped_memory_write_review_current(&self,session:&str,id:&str,review_id:&str,snapshot:Option<&HttpSessionSnapshot>)->bool{
+        let Ok(state)=self.state.lock()else{return false;};
+        let Some(active)=state.active.as_ref().filter(|a|a.session==session&&a.id==id&&a.worker.is_some())else{return false;};
+        let Some(scoped)=active.scoped.as_ref()else{return false;};
+        if self.context.stamp().is_err()||!scoped.still_current(){active.cancel();return false;}
+        let current=scoped.memory_write_review_matches(review_id,snapshot)&&self.context.stamp().is_ok();
+        if !current&&(self.context.stamp().is_err()||!scoped.still_current()){active.cancel();}
+        current
+    }
     pub fn decide_scoped_memory_write(&self,session:&str,id:&str,review_id:&str,decision:ReviewDecision)->bool{
         let Ok(state)=self.state.lock()else{return false;};
         let Some(active)=state.active.as_ref().filter(|a|a.session==session&&a.id==id&&a.worker.is_some())else{return false;};
         if self.context.stamp().is_err(){active.cancel();return false;}
-        if active.commit.lock().map_or(true,|c|c.cancelled||c.committed||c.memory.is_some()){return false;}
-        active.scoped.as_ref().is_some_and(|s|s.decide_memory_write(review_id,decision))
+        if active.commit.lock().map_or(true,|c|c.cancelled||c.committed||c.memory.is_some()||c.memory_attempt!=MemoryAttempt::NotAttempted){return false;}
+        let Some(scoped)=active.scoped.as_ref()else{return false;};
+        // A stale artifact must wake the waiting broker. A wrong/old review
+        // ID by itself must not cancel a still-current legitimate request.
+        if !scoped.still_current(){active.cancel();return false;}
+        if !scoped.memory_write_review_matches(review_id,None){
+            if !scoped.still_current(){active.cancel();}
+            return false;
+        }
+        scoped.decide_memory_write(review_id,decision)
     }
     /// Owner-only historical result of this exact active turn, including a
     /// durable write followed by cancellation/failure of chat persistence.
@@ -747,9 +836,18 @@ impl NativeReviewedAgentHost {
     pub fn scoped_memory_outcome(&self,session:&str,id:&str)->Option<ScopedMemoryOutcome>{
         let state=self.state.lock().ok()?;
         let active=state.active.as_ref().filter(|a|a.session==session&&a.id==id)?;
+        if !matches_historical_profile(&self.context.home,&self.context.home,&active.origin_profile){return None;}
         let commit=active.commit.lock().ok()?;
         let (target,publication)=commit.memory?;
         Some(ScopedMemoryOutcome{target,publication,chat_saved:commit.committed})
+    }
+    /// Drain one terminal outcome before replacing a write-capable Active.
+    /// This remains available after cancellation, leave-view, or shutdown;
+    /// the opaque receipt itself enforces physical profile projection.
+    pub fn take_scoped_memory_receipt(&self,session:&str,id:&str)->Option<ScopedMemoryTerminalReceipt>{
+        let mut state=self.state.lock().ok()?;
+        let active=state.active.as_mut().filter(|a|a.session==session&&a.id==id)?;
+        active.terminal_memory_receipt(&self.context.home)
     }
     fn issue_inner(&self, session: &str, attachment: Option<IntentAttachment>) -> Result<ReviewedIntent, ChatFailure> {
         self.context.stamp()?;
@@ -761,7 +859,7 @@ impl NativeReviewedAgentHost {
         }
         if let Some(active) = state.active.as_mut() {
             active.reap();
-            if active.worker.is_some() {
+            if active.worker.is_some() || (active.write_target.is_some()&&!active.receipt_taken) {
                 return Err(ChatFailure::conflict());
             }
         }
@@ -836,6 +934,8 @@ impl NativeReviewedAgentHost {
     fn start_intent(&self, state: &mut HostState, intent: Intent, question: String,
         attachment: Option<ApprovedAttachment>) -> Result<(), ChatFailure> {
         let profile = self.context.stamp()?;
+        let origin_profile=profile.clone();
+        let write_target=match attachment.as_ref(){Some(ApprovedAttachment::Scoped(grant))=>grant.write_target(),_=>None};
         let selected = local_provider_config(&self.context.config)?;
         let session = intent.session.as_str();
         let id = intent.id.as_str();
@@ -859,7 +959,7 @@ impl NativeReviewedAgentHost {
             interrupt: interrupt.clone(),
         });
         let broker = Arc::new(ApprovalBroker::default());
-        let commit=Arc::new(Mutex::new(CommitState{cancelled:false,committed:false,memory:None}));
+        let commit=Arc::new(Mutex::new(CommitState{cancelled:false,committed:false,memory:None,memory_attempt:MemoryAttempt::NotAttempted}));
         let (attachment,scoped)=match attachment{
             Some(ApprovedAttachment::Scoped(grant))=>{
                 let selected_guard=Arc::downgrade(&guard);
@@ -869,12 +969,13 @@ impl NativeReviewedAgentHost {
                     use nero_config::curated_memory::MemoryAdditionOutcome;
                     let target=addition.target();
                     let Ok(mut state)=publication_state.lock()else{return MemoryAdditionOutcome::Refused;};
-                    if state.cancelled||state.committed||state.memory.is_some(){return MemoryAdditionOutcome::Refused;}
+                    if state.cancelled||state.committed||state.memory.is_some()||state.memory_attempt!=MemoryAttempt::NotAttempted{return MemoryAdditionOutcome::Refused;}
+                    state.memory_attempt=MemoryAttempt::Entered;
                     let result=addition.commit(||current()&&publication_guard.upgrade().is_some_and(|g|g.verify().is_ok()));
                     state.memory=match &result{
                         MemoryAdditionOutcome::Saved(_)=>Some((target,MemoryWritePublication::Saved)),
                         MemoryAdditionOutcome::PublishedUncertain=>Some((target,MemoryWritePublication::PublishedUncertain)),
-                        _=>None,
+                        MemoryAdditionOutcome::Refused=>{state.memory_attempt=MemoryAttempt::DefinitiveRefusal;None},
                     };
                     result
                 });
@@ -965,6 +1066,9 @@ impl NativeReviewedAgentHost {
             broker,
             scoped,
             commit,
+            write_target,
+            origin_profile,
+            receipt_taken:false,
             worker: Some(worker),
             result: None,
         });
@@ -1813,6 +1917,14 @@ Review the supplied diff. Distinguish observed findings from unrun tests.";
             assert!(host.decide_scoped_tool("owned",&i.id,&read.id,ReviewDecision::Approve));
         }
         let write=memory_write_review(&host,&i.id).await;
+        let owned=snapshot_http_session(&f.home,"owned").unwrap();
+        let other_scope=snapshot_http_session(&f.home,"other").unwrap();
+        assert!(host.scoped_memory_write_review_current("owned",&i.id,&write.id,Some(&owned)));
+        assert!(!host.scoped_memory_write_review_current("owned",&i.id,&write.id,Some(&other_scope)));
+        assert!(!host.scoped_memory_write_review_current("owned",&i.id,"wrong-review",Some(&owned)));
+        assert!(!host.decide_scoped_memory_write("owned",&i.id,"wrong-review",ReviewDecision::Approve));
+        assert!(host.scoped_memory_write_review_current("owned",&i.id,&write.id,Some(&owned)));
+        assert!(host.take_scoped_memory_receipt("owned",&i.id).is_none());
         assert_eq!(f.calls(),3);
         assert!(baseline==CuratedMemory::new(f.home.clone()).reviewed_snapshot(Target::Memory).unwrap());
         assert_eq!(write.target,Target::Memory);assert_eq!(write.entry,WRITE_ENTRY);
@@ -1825,6 +1937,13 @@ Review the supplied diff. Distinguish observed findings from unrun tests.";
         assert_eq!(f.calls(),4);
         let outcome=host.scoped_memory_outcome("owned",&i.id).unwrap();
         assert!(outcome.target==Target::Memory&&outcome.publication==MemoryWritePublication::Saved&&outcome.chat_saved);
+        assert!(host.issue("owned").is_err(),"undrained terminal receipt cannot be discarded");
+        assert!(host.take_scoped_memory_receipt("other",&i.id).is_none());
+        let receipt=host.take_scoped_memory_receipt("owned",&i.id).expect("joined saved receipt");
+        let projection=receipt.for_profile(&f.home).expect("original physical profile");
+        assert!(projection.target==Target::Memory&&projection.publication==MemoryTerminalPublication::Saved&&projection.chat_saved);
+        assert!(receipt.for_profile(&other).is_none());
+        assert!(host.take_scoped_memory_receipt("owned",&i.id).is_none());
         assert!(!host.decide_scoped_memory_write("owned",&i.id,&write.id,ReviewDecision::Approve));
         let reopened=CuratedMemory::new(f.home.clone());
         assert!(reopened.reviewed_snapshot(Target::Memory).unwrap().body().contains(WRITE_ENTRY));
@@ -1878,10 +1997,63 @@ Review the supplied diff. Distinguish observed findings from unrun tests.";
             assert_eq!(f.calls(),2);
             let outcome=host.scoped_memory_outcome("owned",&i.id).unwrap();
             assert!(outcome.publication==MemoryWritePublication::Saved&&!outcome.chat_saved);
+            let receipt=host.take_scoped_memory_receipt("owned",&i.id).expect("joined partial receipt");
+            let status=receipt.for_profile(&f.home).unwrap();
+            assert!(status.publication==MemoryTerminalPublication::Saved&&!status.chat_saved);
             assert!(CuratedMemory::new(f.home.clone()).reviewed_snapshot(Target::Memory).unwrap().body().contains(WRITE_ENTRY));
             assert!(snapshot_http_session(&f.home,"owned").unwrap().messages.is_empty());
             assert!(!host.decide_scoped_memory_write("owned",&i.id,&write.id,ReviewDecision::Approve));
         }
+    }
+    #[tokio::test(flavor="multi_thread",worker_threads=2)]
+    async fn scoped_memory_terminal_receipt_survives_hidden_cancel_and_shutdown_binds_profile(){
+        use nero_config::curated_memory::{CuratedMemory,Target};
+        let f=Fixture::new().await;prepare_scoped_fixture(&f);let other=f.prepare_memory();
+        let host=f.open();let i=begin_memory_write(&host,"Memory write fixture",None);
+        let pending=memory_write_review(&host,&i.id).await;
+        assert!(host.scoped_memory_write_review_current("owned",&i.id,&pending.id,None));
+        assert!(host.take_scoped_memory_receipt("owned",&i.id).is_none());
+        host.leave_view();host.shutdown();
+        assert!(matches!(finish(&host,&i.id).await,ReviewedAgentStatus::Failed(_)));
+        assert_eq!(f.calls(),1);
+        let receipt=host.take_scoped_memory_receipt("owned",&i.id).expect("hidden joined receipt");
+        assert!(host.take_scoped_memory_receipt("owned",&i.id).is_none());
+        let status=receipt.for_profile(&f.home).unwrap();
+        assert!(status.target==Target::Memory&&status.publication==MemoryTerminalPublication::NotPublished&&!status.chat_saved);
+        assert!(receipt.for_profile(&other).is_none());
+        assert!(!CuratedMemory::new(f.home.clone()).reviewed_snapshot(Target::Memory).unwrap().body().contains(WRITE_ENTRY));
+        // Same physical owner profile with changed config still sees a
+        // historical operation; new root at the same path cannot.
+        f.write_config();
+        assert!(receipt.for_profile(&f.home).is_some());
+        let archived=f.home.parent().unwrap().join("former-profile");
+        std::fs::rename(&f.home,&archived).unwrap();
+        std::fs::create_dir(&f.home).unwrap();
+        std::fs::set_permissions(&f.home,std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(receipt.for_profile(&f.home).is_none());
+        assert!(receipt.for_profile(&archived).is_none());
+    }
+    #[tokio::test(flavor="multi_thread",worker_threads=2)]
+    async fn scoped_memory_terminal_receipt_conservatively_classifies_attempted_worker_panic(){
+        use nero_config::curated_memory::Target;
+        let f=Fixture::new().await;
+        let commit=Arc::new(Mutex::new(CommitState{cancelled:false,committed:false,memory:None,memory_attempt:MemoryAttempt::NotAttempted}));
+        let worker_commit=commit.clone();
+        // Synthetic worker failure after marking attempt, not an actual
+        // publication or fsync failure. No memory data is written by this test.
+        let worker=std::thread::spawn(move||->Result<CommittedHttpAgentResult,ChatFailure>{
+            let mut state=worker_commit.lock().unwrap();state.memory_attempt=MemoryAttempt::Entered;
+            panic!("synthetic post-attempt worker failure");
+        });
+        let mut active=Active{id:"synthetic".into(),session:"owned".into(),interrupt:InterruptController::new(),broker:Arc::new(ApprovalBroker::default()),
+            scoped:None,commit,write_target:Some(Target::Memory),origin_profile:profile_stamp(&f.home).unwrap_or_else(|_|panic!("private profile")),
+            receipt_taken:false,worker:Some(worker),result:None};
+        let until=Instant::now()+Duration::from_secs(2);
+        while active.worker.as_ref().is_some_and(|w|!w.is_finished()){assert!(Instant::now()<until);tokio::time::sleep(Duration::from_millis(5)).await;}
+        let receipt=active.terminal_memory_receipt(&f.home).unwrap();
+        let status=receipt.for_profile(&f.home).unwrap();
+        assert!(status.publication==MemoryTerminalPublication::Uncertain&&!status.chat_saved);
+        assert!(active.terminal_memory_receipt(&f.home).is_none());
     }
     fn prepare_scoped_fixture(f:&Fixture){
         f.write_skill("# SCOPED_SKILL_BODY: review observed access.");
