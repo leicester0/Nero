@@ -214,22 +214,29 @@ async fn overview(State(state): State<HttpServerState>) -> Result<Html<String>, 
     Ok(Html(view::render_overview(&sessions, &summary(&state))))
 }
 
-async fn settings(State(state): State<HttpServerState>) -> Result<Html<String>, StatusCode> {
+#[derive(Deserialize,Default)]
+#[serde(deny_unknown_fields)]
+struct SettingsQuery{section:Option<view::SettingsCategory>}
+async fn settings(State(state):State<HttpServerState>,Query(query):Query<SettingsQuery>)->Result<Html<String>,StatusCode>{
     crate::native_reviewed_agent_web::leave_view(&state);
     crate::native_utc_web::leave_view(&state);
     clear_panels(&state);
-    render_settings_page(&state,None)
+    render_settings_page(&state,None,query.section.unwrap_or_default(),query.section.is_none())
 }
-pub(crate) fn model_setup_frame(state:&HttpServerState,body:&str)->Result<Html<String>,StatusCode>{
+pub(crate) fn model_setup_frame(state:&HttpServerState,body:&str,category:view::SettingsCategory)->Result<Html<String>,StatusCode>{
     let sessions=sessions(&db(state)?,None)?;
-    Ok(Html(view::render_model_setup(&sessions,body)))
+    Ok(Html(view::render_model_setup(&sessions,body,category)))
 }
-fn render_settings_page(state:&HttpServerState,skill:Option<native_skill_compat::SkillView>)->Result<Html<String>,StatusCode>{
+fn render_settings_page(state:&HttpServerState,skill:Option<native_skill_compat::SkillView>,category:view::SettingsCategory,legacy_all:bool)->Result<Html<String>,StatusCode>{
     let sessions=sessions(&db(state)?,None)?;
     let mut data=summary(state);
-    data.effective=Some(NativeSettings::load_web(&state.nero_home,&state.config));
-    data.skill_compat=Some(match skill{Some(view)=>view,None=>state.native_skill_compat.lock().map_err(|_|StatusCode::SERVICE_UNAVAILABLE)?.begin(&state.nero_home,None,vec![],None).map_err(scope_status)?});
-    Ok(Html(view::render_settings(&sessions,&data)))
+    // Do not read private effective skill settings or prepare a skill
+    // intent for unrelated read-only category pages.
+    if legacy_all||category==view::SettingsCategory::Memory{
+        data.effective=Some(NativeSettings::load_web(&state.nero_home,&state.config));
+        data.skill_compat=Some(match skill{Some(view)=>view,None=>state.native_skill_compat.lock().map_err(|_|StatusCode::SERVICE_UNAVAILABLE)?.begin(&state.nero_home,None,vec![],None).map_err(scope_status)?});
+    }
+    Ok(Html(view::render_settings_category(&sessions,&data,category,legacy_all)))
 }
 
 #[derive(Deserialize, Default)]
@@ -611,7 +618,7 @@ fn clear_other_panels(state:&HttpServerState){
     clear_files(state);clear_tasks(state);if let Ok(mut flow)=state.native_rename.lock(){flow.clear();}
 }
 fn render_skill_page(state:&HttpServerState,session:Option<String>,tabs:Vec<i64>,active:Option<i64>,skill:native_skill_compat::SkillView)->Response{
-    let result=if let Some(id)=session{render_chat_page(state,id,tabs,active,None,None,true,Some(skill))}else{render_settings_page(state,Some(skill))};
+    let result=if let Some(id)=session{render_chat_page(state,id,tabs,active,None,None,true,Some(skill))}else{render_settings_page(state,Some(skill),view::SettingsCategory::Memory,false)};
     match result{Ok(html)=>html.into_response(),Err(status)=>(status,"Selected settings view unavailable.").into_response()}
 }
 fn skill_load(state:&HttpServerState,session:Option<String>,form:SkillLoadForm)->Response{

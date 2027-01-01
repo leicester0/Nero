@@ -701,3 +701,79 @@ a.composer-model-pill:hover{background:var(--composer-model-hover);color:var(--c
 @media(prefers-reduced-motion:reduce){
  .nero-avatar.avatar-working .nero-thinking circle{animation:none!important}
 }
+
+/* V5 Settings is a real centered navigation page in the shared renderer,
+   not a painted mock modal or hidden transcript. Actual category GETs
+   retire old review tokens; only existing typed POSTs can change settings. */
+.chat-shell>main.settings-page{
+ display:grid;place-items:center;width:100%;max-width:none;min-width:0;
+ min-height:calc(100vh - var(--workspace-header-height));
+ padding:18px clamp(12px,3vw,28px);margin:0;
+}
+.settings-window{
+ display:grid;grid-template-columns:clamp(168px,24%,199px) minmax(0,1fr);
+ width:min(100%,820px);height:min(654px,calc(100vh - var(--workspace-header-height) - 36px));
+ min-height:0;border:1px solid var(--line);border-radius:16px;background:var(--panel);
+ box-shadow:0 12px 36px #0002;overflow:hidden;
+}
+.settings-category-nav{
+ display:flex;flex-direction:column;gap:4px;min-width:0;min-height:0;overflow-y:auto;
+ background:var(--sidebar);border-inline-end:1px solid var(--line);padding:16px 9px 12px;
+}
+.settings-category-nav h1{font-size:19px;letter-spacing:-.25px;margin:2px 8px 15px}
+.settings-category-nav a{
+ display:flex;align-items:center;gap:8px;padding:9px 8px;font-size:12px;
+ font-weight:450;min-height:34px;border-radius:8px;min-width:0;color:var(--text);
+}
+.settings-category-nav a .workspace-icon{width:16px;height:16px;flex:0 0 16px;color:var(--muted)}
+.settings-category-nav a span{overflow-wrap:anywhere;min-width:0}
+.settings-category-nav a[aria-current=page],.settings-category-nav a:hover{background:var(--selection);text-decoration:none}
+.settings-category-nav a[aria-current=page] .workspace-icon{color:var(--text)}
+.settings-category-nav a:focus-visible{outline:2px solid var(--accent);outline-offset:-2px}
+.settings-local{margin-top:auto;padding:12px 8px 2px;color:var(--muted);font-size:11px}
+.settings-content{display:flex;flex-direction:column;min-width:0;min-height:0}
+.settings-content-header{
+ display:flex;align-items:center;justify-content:space-between;gap:6px;flex:0 0 56px;
+ padding:0 clamp(12px,2vw,24px);border-bottom:1px solid var(--line);min-width:0;
+}
+.settings-content-header h2{margin:0;font-size:18px;line-height:1.25;letter-spacing:-.25px;min-width:0;overflow-wrap:anywhere}
+.settings-content-header>a{display:inline-flex;flex:0 0 auto;align-items:center;gap:5px;color:var(--muted);padding:5px 6px;border-radius:7px;font-size:11px;text-decoration:none}
+.settings-content-header>a:hover{background:var(--selection);color:var(--text)}
+.settings-content-header>a:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
+.settings-content-header>a .workspace-icon{width:16px;height:16px;flex:0 0 16px}
+.settings-content-body{
+ flex:1;min-height:0;min-width:0;overflow:auto;padding:16px clamp(12px,2vw,24px) 22px;
+ display:flex;flex-direction:column;align-items:stretch;gap:12px;
+}
+.settings-content-body>.card,.settings-content-body>.skill-compat{margin:0;max-width:100%;min-width:0;flex-shrink:0}
+.settings-content-body>.settings-card{padding:14px;border-radius:10px}
+.settings-content-body .card h2,.settings-content-body .card h3{font-size:16px;margin:0 0 8px;line-height:1.3}
+.settings-content-body .card p{font-size:13px;line-height:1.5;margin:6px 0 10px}
+.settings-content-body .model-setup-form{gap:6px}
+.settings-content-body .model-setup-form button,.settings-content-body .card button{font-size:13px;max-width:100%;white-space:normal;overflow-wrap:anywhere}
+.settings-content-body .card dl{overflow-wrap:anywhere;min-width:0}
+.settings-content-body .card pre,.settings-content-body .agent-skill-literal{overflow-wrap:anywhere;max-width:100%}
+.settings-content-body .legacy-settings-details>summary{cursor:pointer;font-weight:550}
+.settings-content-body .legacy-settings-details[open]>summary{margin-bottom:12px}
+.settings-content-body .skill-compat{border:1px solid var(--line);border-radius:10px;padding:14px;background:var(--panel)}
+@media(max-width:960px){
+ .settings-window{grid-template-columns:160px minmax(0,1fr)}
+ .settings-category-nav{padding-inline:6px}
+ .settings-category-nav>a{font-size:11px;gap:6px;padding:8px 6px}
+}
+@media(max-width:760px){
+ .chat-shell>main.settings-page{display:block;padding:12px 8px;min-height:0}
+ .settings-window{height:auto;min-height:0;display:flex;flex-direction:column;overflow:visible;border-radius:13px}
+ .settings-category-nav{display:flex;flex-direction:row;align-items:center;overflow-x:auto;overflow-y:hidden;min-height:49px;padding:6px 8px;border-inline-end:0;border-bottom:1px solid var(--line);gap:3px;border-radius:13px 13px 0 0}
+ .settings-category-nav h1,.settings-local{display:none}
+ .settings-category-nav a{flex:0 0 auto;white-space:nowrap;font-size:12px;min-height:32px;padding:6px 8px}
+ .settings-category-nav a .workspace-icon{width:14px;height:14px;flex-basis:14px}
+ .settings-content-header{flex:0 0 50px;padding-inline:12px}
+ .settings-content-body{overflow:visible;padding:12px;gap:10px}
+ .settings-content-header h2{font-size:16px}
+}
+@media(max-height:570px) and (min-width:761px){
+ .settings-window{height:auto;min-height:310px;overflow:visible}
+ .settings-content-body{overflow:visible}
+ .chat-shell>main.settings-page{min-height:0;place-items:start center}
+}

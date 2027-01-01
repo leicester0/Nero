@@ -2118,6 +2118,10 @@ Review the supplied diff. Distinguish observed findings from unrun tests.";
     #[derive(Clone, Default)]
     struct Mock {
         requests: Arc<Mutex<Vec<Value>>>,
+        // Test-only event emitted when the actual loopback fixture receives
+        // a request. Avoid hammering full profile/claim checks while the
+        // worker is still preparing its first model call.
+        received: Arc<tokio::sync::Notify>,
     }
     async fn model(
         AxumState(mock): AxumState<Mock>,
@@ -2128,6 +2132,7 @@ Review the supplied diff. Distinguish observed findings from unrun tests.";
         assert_eq!(body["model"], "fixture-model");
         assert_eq!(body["stream"], false);
         mock.requests.lock().unwrap().push(body.clone());
+        mock.received.notify_one();
         let messages = body["messages"].as_array().unwrap();
         if let Some(answer)=diff_reply(messages) { return Json(answer); }
         if let Some(question)=messages.iter().rev().find_map(|m|m["content"].as_str().filter(|s|m["role"]=="user"&&s.starts_with("Profile skill v2 fixture"))){
@@ -3073,6 +3078,13 @@ Review the supplied diff. Distinguish observed findings from unrun tests.";
             assert!(host.held_profile_skill_default_composer_current("owned",&composer.ticket,&before));
             assert_eq!(f.calls(),0);
             let question=format!("Profile skill v2 fixture {mode}");
+            // A five-second model-request budget is NOT a five-second
+            // end-to-end review budget: source checks, exact claim acquisition
+            // and the approval preparation execute outside model IO. Use the
+            // existing immutable whole-turn bound, conservatively starting
+            // before submit/history approval. Never extend a production TTL.
+            let observation_started=Instant::now();
+            let observation_deadline=observation_started+WORKER_TTL;
             let submission=host.submit_held_profile_skill_default("owned",&composer.ticket,question.clone()).unwrap_or_else(|_|panic!("v2 submission failed: {mode}"));
             let id=match submission{
                 HeldProfileDefaultSubmission::Started(i)=>{assert_ne!(mode,"history");i.id},
@@ -3087,7 +3099,29 @@ Review the supplied diff. Distinguish observed findings from unrun tests.";
             };
             assert!(host.submit_held_profile_skill_default("owned",&composer.ticket,question.clone()).is_err());
             if !["no-tool","foreign","duplicate","other-tool"].contains(&mode){
-                let deadline=Instant::now()+Duration::from_secs(5);
+                // Stage 1: synchronize on the real synthetic HTTP arrival.
+                // No expensive native approval projections before the model
+                // has even received the request. Observe only thread state
+                // to surface a genuine early terminal failure immediately.
+                let worker_finished=||{
+                    let state=host.state.lock().unwrap();
+                    let active=state.active.as_ref().expect("expected active held v2 worker");
+                    assert_eq!(active.id,id);
+                    active.result.is_some()||active.worker.as_ref().is_some_and(|w|w.is_finished())
+                };
+                while f.calls()==0 {
+                    if worker_finished(){
+                        let _=host.poll("owned",&id).unwrap_or_else(|_|panic!("held v2 early terminal poll unavailable"));
+                        panic!("held v2 worker ended before fixture request: {mode}");
+                    }
+                    assert!(Instant::now()<observation_deadline,"held v2 fixture request not observed: {mode}");
+                    let _=tokio::time::timeout(Duration::from_millis(100),f.mock.received.notified()).await;
+                }
+                assert_eq!(f.calls(),1);
+                // Stage 2: still exercise the actual public literal/aggregate
+                // review, with all its source guards. Do not run generic poll
+                // as a second expensive source validation on each literal
+                // attempt; only use terminal poll once the worker has ended.
                 loop{
                     if mode=="aggregate"{
                         if let ReviewedAgentStatus::Review(r)=host.poll("owned",&id).unwrap_or_else(|_|panic!("held v2 aggregate poll unavailable")){
@@ -3125,9 +3159,14 @@ Review the supplied diff. Distinguish observed findings from unrun tests.";
                         }
                         assert!(!host.decide_held_profile_skill("owned",&id,&r.id,&before,ReviewDecision::Approve));break;
                     }
-                    if let ReviewedAgentStatus::Failed(_)=host.poll("owned",&id).unwrap_or_else(|_|panic!("held v2 review poll unavailable")){panic!("held v2 failed before review: {mode}");}
-                    assert!(Instant::now()<deadline,"held v2 review timeout: {mode}");
-                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    if worker_finished(){
+                        let status=host.poll("owned",&id).unwrap_or_else(|_|panic!("held v2 review poll unavailable"));
+                        let terminal=match status{ReviewedAgentStatus::Failed(_)=>"failed",ReviewedAgentStatus::Saved{..}=>"saved-without-review",_=>"unexpected"};
+                        panic!("held v2 terminal before required review: {mode}, {terminal}, fixture requests={}",f.calls());
+                    }
+                    assert!(Instant::now()<observation_deadline,
+                        "held v2 review not observed within whole-turn bound: {mode}, fixture requests={}, elapsed_ms={}",f.calls(),observation_started.elapsed().as_millis());
+                    tokio::time::sleep(Duration::from_millis(100)).await;
                 }
             }
             let status=finish(&host,&id).await;

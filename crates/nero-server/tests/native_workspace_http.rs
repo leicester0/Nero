@@ -966,6 +966,54 @@ mod native_send {
         f.app=nero_server::router(state.clone());f.state=state;
         (f,project)
     }
+    #[tokio::test]
+    async fn actual_v5_settings_categories_navigation_keeps_exact_original_reviews(){
+        let(f,_project)=reviewed_agent_listener().await;
+        let config=f.state.nero_home.join("config.yaml");let raw=std::fs::read(&config).unwrap();
+        let before=rows(&f,"native-one");
+        fn nav(page:&str)->&str{
+            page.split_once(r#"<nav class="settings-category-nav" aria-label="Settings categories">"#).unwrap().1.split_once("</nav>").unwrap().0
+        }
+        let(status,general)=body(&f.app,get("/native/settings?section=general")).await;
+        assert_eq!(status,StatusCode::OK);let n=nav(&general);
+        assert_eq!(n.matches("<a ").count(),8);assert_eq!(n.matches("aria-current=\"page\"").count(),1);
+        assert!(n.contains(r#"href="/native/settings?section=general" aria-label="General" title="General" aria-current="page""#));
+        assert!(!general.contains("/native/settings/skills/load")&&!general.contains("Enabled policy entries"));
+        assert!(general.contains(r#"aria-label="Back to conversations""#)&&general.contains("Schedule store configured (not execution health)"));
+        let(status,models)=body(&f.app,get("/native/settings/model?section=models")).await;
+        assert_eq!(status,StatusCode::OK);assert!(nav(&models).contains(r#"href="/native/settings/providers" aria-label="Models &amp; Providers" title="Models &amp; Providers" aria-current="page""#));
+        assert!(models.contains("name=\"model_intent\"")&&!models.contains("name=\"conversation_intent\"")&&!models.contains("name=\"history_intent\""));
+        let old=model_token(&models,"model_intent");
+        let(status,agents)=body(&f.app,get("/native/settings/model?section=agents")).await;
+        assert_eq!(status,StatusCode::OK);assert!(nav(&agents).contains(r#"href="/native/settings/model?section=agents" aria-label="Agents" title="Agents" aria-current="page""#));
+        assert!(agents.contains("name=\"conversation_intent\"")&&!agents.contains("name=\"model_intent\"")&&!agents.contains("name=\"history_intent\""));
+        assert_eq!(body(&f.app,post_model("/native/settings/model/review",ORIGIN,&[("model_intent",&old),("model_name","fixture-model"),("port","9")])).await.0,StatusCode::CONFLICT);
+        let intent=model_token(&agents,"conversation_intent");
+        let(status,review)=body(&f.app,post_model("/native/settings/model/conversation-review",ORIGIN,&[("conversation_intent",&intent),("conversation_choice","agent_default")])).await;
+        assert_eq!(status,StatusCode::OK);assert!(review.contains("Review exact conversation default")&&review.contains("fixture-model"));
+        assert!(nav(&review).contains(r#"href="/native/settings/model?section=agents" aria-label="Agents" title="Agents" aria-current="page""#));
+        let save=model_token(&review,"model_save_token");
+        // Category navigation is a real GET and retires the prior save token.
+        let(status,memory)=body(&f.app,get("/native/settings?section=memory")).await;
+        assert_eq!(status,StatusCode::OK);assert!(nav(&memory).contains(r#"href="/native/settings?section=memory" aria-label="Memory &amp; Skills" title="Memory &amp; Skills" aria-current="page""#));
+        assert!(memory.contains("/native/settings/skills/load")&&memory.contains("/native/settings/model?section=memory"));
+        assert_eq!(body(&f.app,post_model("/native/settings/model/save",ORIGIN,&[("model_save_token",&save)])).await.0,StatusCode::CONFLICT);
+        let(status,context)=body(&f.app,get("/native/settings/model?section=memory")).await;
+        assert_eq!(status,StatusCode::OK);assert!(context.contains("Conversation history")&&!context.contains("name=\"model_intent\"")&&!context.contains("name=\"conversation_intent\""));
+        assert!(nav(&context).contains(r#"href="/native/settings?section=memory" aria-label="Memory &amp; Skills" title="Memory &amp; Skills" aria-current="page""#));
+        let(status,providers)=body(&f.app,get("/native/settings/providers")).await;
+        assert_eq!(status,StatusCode::OK);assert!(providers.contains("Add provider")&&providers.contains("name=\"provider_intent\""));
+        assert_eq!(nav(&providers).matches("aria-current=\"page\"").count(),1);
+        for section in ["permissions","connections","workspaces","usage"]{
+            let(status,page)=body(&f.app,get(&format!("/native/settings?section={section}"))).await;
+            assert_eq!(status,StatusCode::OK);assert_eq!(nav(&page).matches("aria-current=\"page\"").count(),1);
+            let content=page.split_once(r#"<div class="settings-content-body">"#).unwrap().1;
+            assert!(!content.contains("<form")&&!content.contains("api_key")&&!content.contains("PRIVATE_AGENT_PROJECT"));
+        }
+        assert!(body(&f.app,get("/native/settings?section=unsupported")).await.0.is_client_error());
+        assert!(body(&f.app,get("/native/settings/model?section=permissions")).await.0.is_client_error());
+        assert_eq!(std::fs::read(config).unwrap(),raw);assert_eq!(rows(&f,"native-one"),before);assert_eq!(f.model.count(),0);
+    }
     async fn select_default_web(f:&mut Fixture,choice:&str){
         let(status,settings)=body(&f.app,get("/native/settings/model")).await;assert_eq!(status,StatusCode::OK);
         let intent=model_token(&settings,"conversation_intent");

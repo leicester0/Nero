@@ -123,7 +123,7 @@ pub(super) async fn page(State(state): State<HttpServerState>) -> Response {
     };
     let id = uuid::Uuid::new_v4().to_string();
     let mut out = String::from(
-        r#"<section class="card model-setup-card"><h2>Providers &amp; models</h2><p>Manage named local Ollama and OpenAI-compatible endpoints and their exact model IDs. Configured, not tested. No model discovery, download or connection is performed. The local endpoint may relay requests elsewhere. HTTPS cloud/provider credentials and direct cloud Agent setup are not supported by this manager yet.</p><p>Add and edit do not automatically select a model. Every change needs separate review and a local Nero server restart. Existing manually configured providers are not modified by this manager.</p><a href="/native/settings/model">Current model and conversation settings</a></section>"#,
+        r#"<section class="card model-setup-card"><h2>Providers &amp; models</h2><p>Manage named local Ollama and OpenAI-compatible endpoints and their exact model IDs. Configured, not tested. No model discovery, download or connection is performed. The local endpoint may relay requests elsewhere. HTTPS cloud/provider credentials and direct cloud Agent setup are not supported by this manager yet.</p><p>Add and edit do not automatically select a model. Every change needs separate review and a local Nero server restart. Existing manually configured providers are not modified by this manager.</p><a href="/native/settings/model?section=models">Current local model settings</a></section>"#,
     );
     if restart_required(&state) {
         out.push_str("<p role=\"status\">Model sending remains disabled until server restart.</p>");

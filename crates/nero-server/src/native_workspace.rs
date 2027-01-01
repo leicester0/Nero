@@ -1189,31 +1189,118 @@ pub fn render_new(sessions: &[Session]) -> String {
         None,
     )
 }
-pub fn render_settings(sessions: &[Session], data: &ProfileSummary) -> String {
-    let mut details=String::new();
-    if data.model_setup_available{
-        details.push_str(r#"<section class="card model-setup-card"><h2>Local model</h2><p>Configure the exact name of an installed Ollama model and optional reviewed Agent mode without using a terminal.</p><a class="model-setup-link" href="/native/settings/model">Configure local model and Agent mode</a><p><a class="model-setup-link" href="/native/settings/providers">Providers &amp; models</a></p></section>"#);
+/// Presentation only. This never grants a tool, provider, configuration or
+/// profile permission. Actual routes select the category explicitly rather
+/// than inspecting body HTML or client-supplied route/model fields.
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq,serde::Deserialize)]
+#[serde(rename_all="snake_case")]
+pub(crate) enum SettingsCategory{
+    #[default] General,Models,Agents,Memory,Permissions,Connections,Workspaces,Usage,
+}
+impl SettingsCategory{
+    fn title(self)->&'static str{match self{
+        Self::General=>"General",Self::Models=>"Models & Providers",Self::Agents=>"Agents",
+        Self::Memory=>"Memory & Skills",Self::Permissions=>"Permissions",Self::Connections=>"Connections",
+        Self::Workspaces=>"Workspaces",Self::Usage=>"Usage",
+    }}
+    fn icon(self)->&'static str{match self{
+        Self::General=>"settings",Self::Models=>"monitoring",Self::Agents=>"activity",
+        Self::Memory=>"learning",Self::Permissions=>"review",Self::Connections=>"plugins",
+        Self::Workspaces=>"projects",Self::Usage=>"usage",
+    }}
+    fn href(self,model_available:bool)->&'static str{match self{
+        Self::General=>"/native/settings?section=general",
+        Self::Models if model_available=>"/native/settings/providers",
+        Self::Models=>"/native/settings?section=models",
+        Self::Agents if model_available=>"/native/settings/model?section=agents",
+        Self::Agents=>"/native/settings?section=agents",
+        Self::Memory=>"/native/settings?section=memory",
+        Self::Permissions=>"/native/settings?section=permissions",
+        Self::Connections=>"/native/settings?section=connections",
+        Self::Workspaces=>"/native/settings?section=workspaces",
+        Self::Usage=>"/native/settings?section=usage",
+    }}
+}
+fn settings_frame(sessions:&[Session],category:SettingsCategory,model_available:bool,content:&str)->String{
+    let mut out=String::from(r#"<main id="main-content" class="settings-page"><section class="settings-window" aria-label="Settings"><nav class="settings-category-nav" aria-label="Settings categories"><h1>Settings</h1>"#);
+    for choice in [SettingsCategory::General,SettingsCategory::Models,SettingsCategory::Agents,SettingsCategory::Memory,
+        SettingsCategory::Permissions,SettingsCategory::Connections,SettingsCategory::Workspaces,SettingsCategory::Usage]{
+        link(&mut out,choice.href(model_available),choice.title(),choice.icon(),choice==category);
     }
+    out.push_str(r#"<small class="settings-local">Selected local profile</small></nav><section class="settings-content">"#);
+    let _=write!(out,r#"<header class="settings-content-header"><h2>{}</h2><a href="/native" title="Back to conversations; unsent text is not automatically saved" aria-label="Back to conversations">{}
+<span>Conversations</span></a></header><div class="settings-content-body">"#,escape(category.title()),icon("close"));
+    out.push_str(content);
+    out.push_str("</div></section></section></main>");
+    shell(sessions,NavigationPage::Settings,&out,None)
+}
+/// Compatibility entry for existing direct /native/settings consumers. New
+/// category links intentionally choose the smaller General or Memory view.
+pub fn render_settings(sessions:&[Session],data:&ProfileSummary)->String{
+    render_settings_category(sessions,data,SettingsCategory::General,true)
+}
+pub(crate) fn render_settings_category(sessions:&[Session],data:&ProfileSummary,category:SettingsCategory,legacy_all:bool)->String{
+    let mut details=String::new();
     if data.model_restart_required{
         details.push_str(r#"<p role="status" class="muted">Saved model settings require a local Nero server restart. Native and legacy model sending remains disabled until restart.</p>"#);
     }
-    details.push_str(&summary(data));
-    if let Some(effective)=&data.effective { details.push_str(&effective_settings(effective)); }
-    if let Some(skill)=&data.skill_compat{details.push_str(&skill_compatibility(skill,"/native/settings","/native/settings"));}
-    shell(
-        sessions,
-        NavigationPage::Settings,
-        &format!(
-            r#"<main id="main-content"><div class="topline"><span class="eyebrow">Configuration</span><span class="local-badge">Local profile</span></div><h1>Settings</h1>{}</main>"#,
-            details
-        ),
-        None,
-    )
+    match category{
+        SettingsCategory::General=>{
+            details.push_str(r#"<section class="card settings-card"><h3>Local profile</h3>"#);
+            details.push_str(&summary(data));
+            details.push_str(r#"</section><section class="card settings-card"><h3>Appearance</h3><p>The interface follows the system light or dark appearance.</p><p class="muted">No separate saved appearance preference is available in this view.</p></section>"#);
+            // Preserve the original direct route's selected owner metadata and
+            // exact compatibility controls. Fresh category navigation uses the
+            // Memory & Skills page. Only the unreviewed Start view may be
+            // collapsed; an actual review is always rendered in its own frame.
+            if legacy_all{
+                if data.model_setup_available{
+                    details.push_str(r#"<section class="card settings-card"><h3>Model setup</h3><p>Configure the exact name of an installed Ollama model and optional reviewed Agent mode without using a terminal.</p><a class="model-setup-link" href="/native/settings/model">Configure local model and Agent mode</a><p><a class="model-setup-link" href="/native/settings/providers">Providers &amp; models</a></p></section>"#);
+                }
+                details.push_str(r#"<details class="card legacy-settings-details"><summary>Selected profile details</summary>"#);
+                if let Some(effective)=&data.effective{details.push_str(&effective_settings(effective));}
+                if let Some(skill)=&data.skill_compat{details.push_str(&skill_compatibility(skill,"/native/settings","/native/settings?section=memory"));}
+                details.push_str("</details>");
+            }
+        }
+        SettingsCategory::Models=>{
+            details.push_str(r#"<section class="card settings-card"><h3>Model setup</h3><p>Configure a supported local endpoint and model only through reviewed Settings.</p>"#);
+            if data.model_setup_available{
+                details.push_str(r#"<p><a href="/native/settings/providers">Manage providers &amp; models</a></p><p><a href="/native/settings/model?section=models">Review local model</a></p>"#);
+            }else{details.push_str(r#"<p class="muted">Model setup is unavailable for this selected listener.</p>"#);}
+            details.push_str("</section>");
+        }
+        SettingsCategory::Agents=>{
+            details.push_str(r#"<section class="card settings-card"><h3>Selected Nero assistant</h3><p>Only the current selected local profile is available in this interface. Persistent bot creation, switching and independent worker execution are not available here.</p>"#);
+            if data.model_setup_available{
+                details.push_str(r#"<p><a href="/native/settings/model?section=agents">Review Agent and response preferences</a></p>"#);
+            }else{details.push_str(r#"<p class="muted">Reviewed Agent settings are unavailable for this selected listener.</p>"#);}
+            details.push_str("</section>");
+        }
+        SettingsCategory::Memory=>{
+            details.push_str(r#"<section class="card settings-card"><h3>Conversation context</h3><p>History, notes and skill content require their existing exact scope and review. No automatic skill activation or memory import is available here.</p>"#);
+            if data.model_setup_available{details.push_str(r#"<p><a href="/native/settings/model?section=memory">Review conversation history and profile context</a></p>"#);}
+            details.push_str("</section>");
+            if let Some(effective)=&data.effective{details.push_str(r#"<section class="card settings-card">"#);details.push_str(&effective_settings(effective));details.push_str("</section>");}
+            if let Some(skill)=&data.skill_compat{details.push_str(&skill_compatibility(skill,"/native/settings","/native/settings?section=memory"));}
+        }
+        SettingsCategory::Permissions=>details.push_str(r#"<section class="card settings-card"><h3>Owner reviews</h3><p>Each supported sensitive action is reviewed in its selected conversation. The Settings page does not grant file, command, network, memory-write, skill or worker permissions. No global auto-approval switch is available.</p><p><a href="/native">Choose a conversation</a></p></section>"#),
+        SettingsCategory::Connections=>{
+            details.push_str(r#"<section class="card settings-card"><h3>Configured model endpoints</h3><p>Local model endpoints can be managed without a connection or model request. Other device, messaging and account connections are not available in this interface.</p>"#);
+            if data.model_setup_available{details.push_str(r#"<p><a href="/native/settings/providers">Manage providers &amp; models</a></p>"#);}
+            details.push_str("</section>");
+        }
+        SettingsCategory::Workspaces=>details.push_str(r#"<section class="card settings-card"><h3>Selected project workspace</h3><p>Use a conversation's Activity, Files and reviewed context to inspect explicitly registered project metadata. Global project creation, workflow execution and isolated workers are not available here.</p><p><a href="/native">Choose a conversation</a></p></section>"#),
+        SettingsCategory::Usage=>{
+            details.push_str(r#"<section class="card settings-card"><h3>Loaded profile metadata</h3>"#);
+            details.push_str(&summary(data));
+            details.push_str(r#"<p class="muted">Live per-provider usage, costs and worker execution accounting are not connected to this view.</p></section>"#);
+        }
+    }
+    settings_frame(sessions,category,data.model_setup_available,&details)
 }
-pub(crate) fn render_model_setup(sessions:&[Session],body:&str)->String{
-    shell(sessions,NavigationPage::Settings,&format!(
-        r#"<main id="main-content" class="model-settings-page"><header class="model-settings-header"><h1>Settings</h1><a href="/native/settings">Back to Settings</a></header>{body}</main>"#
-    ),None)
+pub(crate) fn render_model_setup(sessions:&[Session],body:&str,category:SettingsCategory)->String{
+    settings_frame(sessions,category,true,body)
 }
 pub fn render_search(sessions: &[Session], matching: &[Session], query: &str) -> String {
     let mut content = format!(
@@ -1346,6 +1433,30 @@ mod tests {
         let no_preview=render_chat(&[session.clone()],&session,&messages,&[],None,&ProfileSummary::default());
         let no_preview=no_preview.split_once("</style></head>").unwrap().1;
         assert!(!no_preview.contains(r#"name="preview-width""#)&&!no_preview.contains(r#"class="artifact-add""#));
+    }
+    #[test]
+    fn v5_settings_category_frame_keeps_real_links_and_no_fake_controls(){
+        let data=ProfileSummary::default();
+        let limited=render_settings_category(&[],&data,SettingsCategory::Connections,false);
+        let body=limited.split_once("</style></head>").unwrap().1;
+        let category=body.split_once(r#"<nav class="settings-category-nav" aria-label="Settings categories">"#).unwrap().1.split_once("</nav>").unwrap().0;
+        assert_eq!(category.matches("aria-current=\"page\"").count(),1);
+        assert_eq!(category.matches("<a ").count(),8);
+        assert!(category.contains(r#"href="/native/settings?section=models""#)&&category.contains(r#"href="/native/settings?section=agents""#));
+        assert!(!category.contains("/native/settings/providers")&&!body.contains("<form")&&!body.contains("<script"));
+        assert!(body.contains("Other device, messaging and account connections are not available")&&body.contains(r#"aria-label="Back to conversations""#));
+        let mut ready=ProfileSummary::default();ready.model_setup_available=true;
+        let memory=render_settings_category(&[],&ready,SettingsCategory::Memory,false);
+        let body=memory.split_once("</style></head>").unwrap().1;
+        let category=body.split_once(r#"<nav class="settings-category-nav""#).unwrap().1.split_once("</nav>").unwrap().0;
+        assert!(category.contains(r#"href="/native/settings/providers""#)&&category.contains(r#"href="/native/settings/model?section=agents""#));
+        assert!(body.contains(r#"href="/native/settings/model?section=memory""#));
+        // Trusted existing form content passes through unchanged; the frame
+        // must not clone, parse, transform or expose it in another section.
+        let form=r#"<form method="post" action="/native/settings/model/save"><input type="hidden" name="model_save_token" value="synthetic-token"><button type="submit">Review</button></form>"#;
+        let framed=render_model_setup(&[],form,SettingsCategory::Agents);
+        assert_eq!(framed.matches(form).count(),1);
+        assert!(framed.contains(r#"href="/native/settings/model?section=agents" aria-label="Agents" title="Agents" aria-current="page""#));
     }
     #[test]
     fn v5_current_profile_avatar_never_invents_worker_state_or_browser(){

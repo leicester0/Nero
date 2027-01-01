@@ -46,10 +46,10 @@ pub(super) async fn review(State(state):State<HttpServerState>,Form(form):Form<R
     if let Some(prompt)=reviewed.prompt(){
         let _=write!(content,r#"<p>Approval saves a policy for this exact unchanged profile material. Future normal Agent Send may include it with your question; a changed source requires review again. The local model may relay the data and echo it in a saved answer. No skill body, command, file, memory write, automatic history or other tool permission is granted. History and aggregate counts still require separate approval.</p><h3>Complete reviewed profile context</h3><div class="agent-skill-literal" tabindex="0" aria-label="Exact profile context">{}</div>"#,escape(prompt));
     }else{content.push_str("<p>Clear the stored profile context permission. Future normal Send will not automatically include that material. The source notes, identity and skills remain unchanged. This does not change history, model or tool permissions.</p>");}
-    let _=write!(content,r#"<p>Nothing has been sent. A restart is required after save. The reviewed slower timing setting may require another explicit review.</p><form method="post" action="/native/settings/model/profile-context-save"><input type="hidden" name="profile_context_save_token" value="{}"><button type="submit">Save reviewed profile context preference</button></form><p><a href="/native/settings/model">Cancel</a></p></section>"#,escape(&id));
+    let _=write!(content,r#"<p>Nothing has been sent. A restart is required after save. The reviewed slower timing setting may require another explicit review.</p><form method="post" action="/native/settings/model/profile-context-save"><input type="hidden" name="profile_context_save_token" value="{}"><button type="submit">Save reviewed profile context preference</button></form><p><a href="/native/settings/model?section=memory">Cancel</a></p></section>"#,escape(&id));
     flow.pending=Some(Pending{id:id.clone(),expires:pending.expires,scope:pending.scope,phase:Phase::ProfileContextSave(reviewed),selected:None});
     drop(flow);
-    let response=frame(&state,&content);
+    let response=frame_in(&state,&content,SettingsCategory::Memory);
     let Ok(mut flow)=state.native_model_setup.lock()else{return conflict();};
     if !accepts(&flow,&state,&id){
         if flow.pending.as_ref().is_some_and(|p|p.id==id){flow.pending=None;}
@@ -93,7 +93,7 @@ pub(super) async fn save(State(state):State<HttpServerState>,Form(form):Form<Sav
     drop(tx);drop(conn);drop(flow);
     state.shutdown_native_utc();state.native_approvals.cancel_all();native_web::clear_panels(&state);
     match outcome{
-        ProfilePolicySaveOutcome::SavedCurrent=>frame(&state,r#"<section class="card model-setup-card"><h2>Agent context preference saved</h2><p>No model request occurred. Restart the local Nero server before sending; refresh alone does not reload settings. Previously reviewed slower timing may need separate review.</p><p><a href="/native/settings/model">Return to Settings</a></p></section>"#),
+        ProfilePolicySaveOutcome::SavedCurrent=>frame_in(&state,r#"<section class="card model-setup-card"><h2>Agent context preference saved</h2><p>No model request occurred. Restart the local Nero server before sending; refresh alone does not reload settings. Previously reviewed slower timing may need separate review.</p><p><a href="/native/settings/model?section=memory">Return to Settings</a></p></section>"#,SettingsCategory::Memory),
         ProfilePolicySaveOutcome::SavedNeedsReview=> (StatusCode::CONFLICT,"Profile policy saved, but the current sources need another review. Restart and inspect Settings before sending. No model request occurred.").into_response(),
         ProfilePolicySaveOutcome::PublicationUncertain=> (StatusCode::CONFLICT,"Profile policy publication is uncertain. Inspect Settings and restart before sending. Do not retry blindly. No model request occurred.").into_response(),
         ProfilePolicySaveOutcome::Refused=> (StatusCode::CONFLICT,"Profile policy change was refused. Restart and review Settings before sending. No model request occurred.").into_response(),

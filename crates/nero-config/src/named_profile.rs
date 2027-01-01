@@ -41,7 +41,7 @@ struct Identity {
     uid: u32,
 }
 #[cfg(unix)]
-fn private_identity(path: &Path) -> Result<Identity, SelectionError> {
+fn private_directory(path: &Path) -> Result<std::fs::File, SelectionError> {
     use rustix::fs::{self, Mode, OFlags};
     use std::os::unix::fs::MetadataExt;
     use std::path::Component;
@@ -62,12 +62,17 @@ fn private_identity(path: &Path) -> Result<Identity, SelectionError> {
                 .map_err(|_| SelectionError::Unavailable)?;
         }
     }
-    let m = std::fs::File::from(dir)
-        .metadata()
-        .map_err(|_| SelectionError::Unavailable)?;
+    let dir = std::fs::File::from(dir);
+    let m = dir.metadata().map_err(|_| SelectionError::Unavailable)?;
     if !m.is_dir() || m.uid() != rustix::process::geteuid().as_raw() || m.mode() & 0o7777 != 0o700 {
         return Err(SelectionError::Unavailable);
     }
+    Ok(dir)
+}
+#[cfg(unix)]
+fn private_identity(path: &Path) -> Result<Identity, SelectionError> {
+    use std::os::unix::fs::MetadataExt;
+    let m = private_directory(path)?.metadata().map_err(|_| SelectionError::Unavailable)?;
     Ok(Identity {
         dev: m.dev(),
         ino: m.ino(),
@@ -282,3 +287,7 @@ mod tests {
         assert!(NamedProfile::select(&root, "work").is_err());
     }
 }
+
+// Held bot creation/catalog is deliberately not a runtime activation path.
+#[cfg(target_os = "linux")]
+pub mod held_bot;
