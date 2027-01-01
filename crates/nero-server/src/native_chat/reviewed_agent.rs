@@ -437,6 +437,7 @@ pub struct ScopedSkillTerminalReceipt{
     origin_home:PathBuf,origin_profile:ProfileStamp,
 }
 impl ScopedSkillTerminalReceipt{
+    pub(crate) fn operation_id(&self)->&str{&self.id}
     pub fn for_profile(&self,home:&Path)->Option<ScopedSkillReceiptProjection>{
         matches_historical_profile(home,&self.origin_home,&self.origin_profile).then(||ScopedSkillReceiptProjection{
             id:self.id.clone(),name:self.name.clone(),publication:self.publication,chat_saved:self.chat_saved,
@@ -1489,6 +1490,21 @@ impl NativeReviewedAgentHost {
                 a.cancel();
             }
         }
+    }
+    /// Held UI retirement boundary. Cancellation and actual worker join
+    /// precede transfer of the historical skill receipt, even if mutation
+    /// state was poisoned. Never infer outcome from a pending worker.
+    pub(crate) fn close_and_take_skill_receipt(&mut self,session:&str,id:&str)->Option<ScopedSkillTerminalReceipt>{
+        let state=self.state.get_mut().unwrap_or_else(|e|e.into_inner());
+        if !state.active.as_ref().is_some_and(|a|a.session==session&&a.id==id&&a.create_skill.is_some()){return None;}
+        state.closed=true;state.intent=None;state.default_composer=None;
+        let active=state.active.as_mut()?;
+        active.cancel();active.interrupt.interrupt(None);active.broker.cancel_all();
+        if let Some(worker)=active.worker.take(){
+            active.result=Some(worker.join().unwrap_or_else(|_|Err(ChatFailure::conflict())));
+            active.scoped=None;
+        }
+        active.terminal_skill_receipt(&self.context.home)
     }
     pub fn shutdown(&self) {
         if let Ok(mut state) = self.state.lock() {
@@ -2713,6 +2729,189 @@ Review the supplied diff. Distinguish observed findings from unrun tests.";
         let status=receipt.for_profile(&f.home).unwrap();
         assert!(status.publication==SkillTerminalPublication::Uncertain&&!status.chat_saved);
         assert!(active.terminal_skill_receipt(&f.home).is_none());
+    }
+
+    fn held_ui_skill_scope(ui:&mut crate::reviewed_agent_ui::ReviewedAgentUi,f:&Fixture,question:&str,default_mode:bool)->Arc<ReviewedScopedIntent>{
+        use crate::reviewed_agent_ui::AgentView;
+        let snapshot=snapshot_http_session(&f.home,"owned").unwrap();
+        if default_mode{
+            let details=ui.default_context_entry("owned",&snapshot).expect("explicit details entry");
+            assert!(ui.open_default_context_entry("owned",&details,&snapshot));
+        }else{assert!(ui.prepare("owned"));}
+        let Some(AgentView::Ready{id,..})=ui.view("owned")else{panic!("expected current Ready");};
+        let review=ui.review_scoped_with_skill_create("owned",&id,"project-k",vec!["review/advisory".into()],
+            question.into(),false,None,CREATE_NAME.into()).expect("held creation scope");
+        assert_eq!(review.create_skill.as_deref(),Some(CREATE_NAME));assert!(review.create_revision.is_some());assert!(review.write_target.is_none());
+        assert!(ui.skill_create_scope_review("owned",&review.id,Some(&snapshot)).is_some());
+        assert!(!ui.scoped_review_current("owned",&review.id,Some(&snapshot)));
+        assert!(ui.view("owned").is_none(),"old generic view cannot render undisclosed creation");
+        assert!(!ui.decide_scoped("owned",&review.id,ReviewDecision::Approve));
+        assert_eq!(f.calls(),0);
+        review
+    }
+    async fn held_ui_skill_proposal(ui:&mut crate::reviewed_agent_ui::ReviewedAgentUi,id:&str)->ScopedSkillCreateReview{
+        let deadline=Instant::now()+Duration::from_secs(7);
+        loop{
+            if let Some(review)=ui.scoped_skill_create_review("owned",id,None){return review;}
+            assert!(Instant::now()<deadline,"held controller proposal timed out");
+            assert!(!matches!(ui.view("owned"),Some(crate::reviewed_agent_ui::AgentView::Failed{..})));
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+    async fn held_ui_skill_read(ui:&mut crate::reviewed_agent_ui::ReviewedAgentUi,expected:&str)->(String,ScopedReadReview){
+        use crate::reviewed_agent_ui::AgentView;
+        let deadline=Instant::now()+Duration::from_secs(7);
+        loop{
+            match ui.view("owned"){
+                Some(AgentView::ScopedToolReview{id,review,..})=>{assert_eq!(review.tool,expected);return (id,review);},
+                Some(AgentView::Failed{..})=>panic!("scoped read failed"),
+                _=>{},
+            }
+            assert!(Instant::now()<deadline,"held controller read timed out");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+    #[tokio::test(flavor="multi_thread",worker_threads=2)]
+    async fn held_skill_create_controller_exact_reviews_receipt_transfer_ack_and_separate_reuse(){
+        use crate::reviewed_agent_ui::{ReviewedAgentUi,SkillCreateReceiptInbox,AgentView};
+        let f=Fixture::new().await;prepare_scoped_fixture(&f);let other=f.prepare_memory();enable_default(&f.home);
+        let inbox=SkillCreateReceiptInbox::default();
+        let mut ui=ReviewedAgentUi::open_with_skill_receipts(f.home.clone(),inbox.clone()).unwrap();
+        let scope=held_ui_skill_scope(&mut ui,&f,"Skill create fixture full",true);
+        let mut prior_foreign=ReviewedAgentUi::open_with_skill_receipts(other.clone(),inbox.clone()).unwrap();
+        assert!(prior_foreign.prepare("owned"));
+        let Some(AgentView::Ready{id:foreign_id,..})=prior_foreign.view("owned")else{panic!("foreign Ready");};
+        assert!(!inbox.blocked());assert_eq!(inbox.admit_idle(||true),Some(true));
+        assert!(!ui.decide_skill_create_scope("other",&scope.id,ReviewDecision::Approve));
+        assert!(ui.decide_skill_create_scope("owned",&scope.id,ReviewDecision::Approve));
+        assert!(inbox.blocked());assert!(inbox.admit_idle(||true).is_none());
+        assert!(!prior_foreign.start("owned",&foreign_id,"Foreign blocked question".into()));
+        drop(prior_foreign);
+        assert!(!ui.decide_skill_create_scope("owned",&scope.id,ReviewDecision::Approve));
+        let other_scope=snapshot_http_session(&f.home,"other").unwrap();
+        for expected in ["skill_view","read_file"]{
+            let (id,read)=held_ui_skill_read(&mut ui,expected).await;assert_eq!(id,scope.id);
+            assert!(!ui.decide_scoped_skill_create("owned",&id,&read.id,ReviewDecision::Approve));
+            assert!(ui.decide_scoped_tool("owned",&id,&read.id,ReviewDecision::Approve));
+        }
+        let proposal=held_ui_skill_proposal(&mut ui,&scope.id).await;
+        assert_eq!(proposal.document,CREATE_DOCUMENT);assert_eq!(proposal.name,CREATE_NAME);
+        let own=snapshot_http_session(&f.home,"owned").unwrap();
+        assert!(ui.scoped_skill_create_review_current("owned",&scope.id,&proposal.id,Some(&own)));
+        assert!(!ui.scoped_skill_create_review_current("owned",&scope.id,&proposal.id,Some(&other_scope)));
+        assert!(!ui.decide_scoped_tool("owned",&scope.id,&proposal.id,ReviewDecision::Approve));
+        assert!(!ui.decide_scoped_memory_write("owned",&scope.id,&proposal.id,ReviewDecision::Approve));
+        assert!(!ui.decide_scoped_skill_create("owned",&scope.id,"wrong-id",ReviewDecision::Approve));
+        let path=f.home.join("skills").join(CREATE_NAME).join("SKILL.md");
+        assert!(!path.exists());assert_eq!(f.calls(),3);
+        assert!(ui.decide_scoped_skill_create("owned",&scope.id,&proposal.id,ReviewDecision::Approve));
+        let deadline=Instant::now()+Duration::from_secs(7);
+        let receipt=loop{
+            if let Some(receipt)=ui.skill_receipt(){break receipt;}
+            assert!(Instant::now()<deadline);tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        assert!(receipt.publication==SkillTerminalPublication::Saved&&receipt.chat_saved);
+        assert_eq!(std::fs::read(&path).unwrap(),CREATE_DOCUMENT.as_bytes());assert_eq!(f.calls(),4);
+        assert!(ui.has_pending_write_receipt());assert!(ui.has_mode());
+        let snapshot=snapshot_http_session(&f.home,"owned").unwrap();
+        assert!(ui.conversation_default_composer("owned",&snapshot).is_none());
+        assert!(ui.default_context_entry("owned",&snapshot).is_none());
+        assert!(!ui.prepare("owned"));assert!(!ui.acknowledge_skill_receipt("wrong-id"));
+        assert!(!ui.decide_scoped_skill_create("owned",&scope.id,&proposal.id,ReviewDecision::Approve));
+        // Transfer the shared opaque inbox to the next profile/controller;
+        // no destructive take, and old vs new handles share the same block.
+        ui.leave_view();drop(ui);
+        let transferred=inbox.clone();
+        let mut foreign=ReviewedAgentUi::open_with_skill_receipts(other.clone(),transferred.clone()).unwrap();
+        assert!(foreign.has_mode()&&foreign.has_pending_write_receipt());
+        assert!(foreign.skill_receipt().is_none());assert!(!foreign.acknowledge_skill_receipt(&receipt.id));
+        assert!(!foreign.prepare("owned"));assert!(transferred.blocked());drop(foreign);
+        let mut ui=ReviewedAgentUi::open_with_skill_receipts(f.home.clone(),transferred).unwrap();
+        assert_eq!(ui.skill_receipt().unwrap().id,receipt.id);
+        assert!(ui.acknowledge_skill_receipt(&receipt.id));assert!(!ui.acknowledge_skill_receipt(&receipt.id));assert!(!inbox.blocked());assert_eq!(inbox.admit_idle(||true),Some(true));
+        let snapshot=snapshot_http_session(&f.home,"owned").unwrap();
+        let details=ui.default_context_entry("owned",&snapshot).unwrap();assert!(ui.open_default_context_entry("owned",&details,&snapshot));
+        let Some(AgentView::Ready{id,..})=ui.view("owned")else{panic!("reuse Ready");};
+        assert!(ui.review_scoped("owned",&id,"project-k",vec![CREATE_NAME.into()],"Reuse reviewed skill fixture".into(),false,None));
+        let Some(AgentView::ScopedScopeReview{review,..})=ui.view("owned")else{panic!("reuse scope");};
+        assert!(ui.decide_scoped("owned",&review.id,ReviewDecision::Approve));
+        let (id,read)=held_ui_skill_read(&mut ui,"skill_view").await;assert_eq!(read.name,CREATE_NAME);assert_eq!(read.body,CREATE_BODY);
+        assert_eq!(f.calls(),5);assert!(ui.decide_scoped_tool("owned",&id,&read.id,ReviewDecision::Approve));
+        let deadline=Instant::now()+Duration::from_secs(7);
+        loop{
+            if matches!(ui.view("owned"),Some(AgentView::Saved{..})){break;}
+            assert!(Instant::now()<deadline);tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(f.calls(),6);assert!(!inbox.blocked());
+    }
+    #[tokio::test(flavor="multi_thread",worker_threads=2)]
+    async fn held_skill_create_controller_legacy_constructor_and_stale_initial_scope_refuse(){
+        use crate::reviewed_agent_ui::{ReviewedAgentUi,SkillCreateReceiptInbox,AgentView};
+        let f=Fixture::new().await;prepare_scoped_fixture(&f);
+        let mut old=ReviewedAgentUi::open(f.home.clone()).unwrap();assert!(old.prepare("owned"));
+        let Some(AgentView::Ready{id,..})=old.view("owned")else{panic!("ordinary Ready");};
+        assert!(old.review_scoped_with_skill_create("owned",&id,"project-k",vec!["review/advisory".into()],
+            "Skill create fixture".into(),false,None,CREATE_NAME.into()).is_none());
+        drop(old);
+        let inbox=SkillCreateReceiptInbox::default();
+        let mut ui=ReviewedAgentUi::open_with_skill_receipts(f.home.clone(),inbox.clone()).unwrap();
+        let scope=held_ui_skill_scope(&mut ui,&f,"Skill create fixture",false);
+        let _=ui.view("other");
+        assert!(ui.skill_create_scope_review("owned",&scope.id,None).is_none());
+        assert!(!ui.decide_skill_create_scope("owned",&scope.id,ReviewDecision::Approve));
+        assert!(!inbox.blocked());
+        let scope=held_ui_skill_scope(&mut ui,&f,"Skill create fixture",false);
+        nero_config::private_file::ensure_private_directory(&f.home.join("skills/category/NEW-REVIEW-GUIDE")).unwrap();
+        assert!(ui.skill_create_scope_review("owned",&scope.id,None).is_none());
+        assert!(!ui.decide_skill_create_scope("owned",&scope.id,ReviewDecision::Approve));
+        assert!(!inbox.blocked());assert_eq!(f.calls(),0);
+    }
+    #[tokio::test(flavor="multi_thread",worker_threads=2)]
+    async fn held_skill_create_controller_drop_joins_partial_cancel_denial_and_stale_receipts(){
+        use crate::reviewed_agent_ui::{ReviewedAgentUi,SkillCreateReceiptInbox};
+        for mode in 0..4{
+            let f=Fixture::new().await;prepare_scoped_fixture(&f);
+            let inbox=SkillCreateReceiptInbox::default();
+            let mut ui=ReviewedAgentUi::open_with_skill_receipts(f.home.clone(),inbox.clone()).unwrap();
+            let q=if mode==0{"Skill create fixture cancel-after-write"}else{"Skill create fixture"};
+            let scope=held_ui_skill_scope(&mut ui,&f,q,false);
+            assert!(ui.decide_skill_create_scope("owned",&scope.id,ReviewDecision::Approve));
+            let pending=held_ui_skill_proposal(&mut ui,&scope.id).await;
+            match mode{
+                0=>{
+                    assert!(ui.decide_scoped_skill_create("owned",&scope.id,&pending.id,ReviewDecision::Approve));
+                    let deadline=Instant::now()+Duration::from_secs(7);
+                    while f.calls()<2{assert!(Instant::now()<deadline);tokio::time::sleep(Duration::from_millis(10)).await;}
+                },
+                1=>assert!(ui.decide_scoped_skill_create("owned",&scope.id,&pending.id,ReviewDecision::Deny)),
+                2=>{},
+                _=>{
+                    nero_config::private_file::ensure_private_directory(&f.home.join("skills/category/NEW-REVIEW-GUIDE")).unwrap();
+                    assert!(!ui.decide_scoped_skill_create("owned",&scope.id,&pending.id,ReviewDecision::Approve));
+                },
+            }
+            ui.leave_view();
+            assert!(ui.scoped_skill_create_review("owned",&scope.id,None).is_none());
+            assert!(!ui.decide_scoped_skill_create("owned",&scope.id,&pending.id,ReviewDecision::Approve));
+            // No poll/receipt drain before Drop: exact held host worker joins
+            // and transfers its historical outcome to the app-owned inbox.
+            drop(ui);
+            let receipt=inbox.projection(&f.home).expect("joined receipt survives controller retirement");
+            let expected=if mode==0{SkillTerminalPublication::Saved}else{SkillTerminalPublication::NotPublished};
+            assert!(receipt.publication==expected&&!receipt.chat_saved);
+            assert!(inbox.blocked());
+            assert_eq!(f.home.join("skills").join(CREATE_NAME).join("SKILL.md").exists(),mode==0);
+            assert_eq!(f.calls(),if mode==0{2}else{1});
+            let archived=f.home.parent().unwrap().join("former-profile");
+            std::fs::rename(&f.home,&archived).unwrap();std::fs::create_dir(&f.home).unwrap();
+            std::fs::set_permissions(&f.home,std::fs::Permissions::from_mode(0o700)).unwrap();
+            assert!(inbox.projection(&f.home).is_none()&&!inbox.acknowledge(&f.home,&receipt.id));
+            assert!(inbox.projection(&archived).is_none()&&!inbox.acknowledge(&archived,&receipt.id));
+            assert!(inbox.blocked());
+            std::fs::remove_dir(&f.home).unwrap();std::fs::rename(&archived,&f.home).unwrap();
+            assert_eq!(inbox.projection(&f.home).unwrap().id,receipt.id);
+            assert!(inbox.acknowledge(&f.home,&receipt.id));assert!(!inbox.blocked());
+        }
     }
 
     const WRITE_ENTRY:&str="Use verified owner access evidence in future.";

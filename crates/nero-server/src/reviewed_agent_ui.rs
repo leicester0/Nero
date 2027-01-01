@@ -2,9 +2,9 @@
 //! web use the same controller so mode/intent/review/cancel semantics cannot
 //! drift. No provider, registry, credentials, prompt history or raw grant
 //! enters this presentation adapter.
-use crate::native_chat::reviewed_agent::{NativeReviewedAgentHost,DefaultAgentComposer,ReviewedAgentStatus,ReviewedSkillIntent,ReviewedProjectContextIntent,ReviewedMemoryContextIntent,ReviewedHistoryIntent,ReviewedScopedIntent,ScopedMemoryTerminalReceipt,ScopedMemoryReceiptProjection};
-use nero_agent::approval_broker::{ApprovalReview,ReviewDecision,ScopedReadReview,ScopedMemoryWriteReview};
-use std::{path::PathBuf,sync::Arc,time::{Duration,Instant}};
+use crate::native_chat::reviewed_agent::{NativeReviewedAgentHost,DefaultAgentComposer,ReviewedAgentStatus,ReviewedSkillIntent,ReviewedProjectContextIntent,ReviewedMemoryContextIntent,ReviewedHistoryIntent,ReviewedScopedIntent,ScopedMemoryTerminalReceipt,ScopedMemoryReceiptProjection,ScopedSkillTerminalReceipt,ScopedSkillReceiptProjection};
+use nero_agent::approval_broker::{ApprovalReview,ReviewDecision,ScopedReadReview,ScopedMemoryWriteReview,ScopedSkillCreateReview};
+use std::{path::{Path,PathBuf},sync::{Arc,Mutex},time::{Duration,Instant}};
 
 pub const SKILL_DISCLOSURE:&str="Approval sends this exact question and reviewed skill body as advisory context, without saved chat history, to the shown local model. The endpoint may relay requests and the model may echo skill text into its saved answer. Project counts, if requested, still require a separate owner approval. No scripts, plugins, supporting files, additional tools, or work execution.";
 pub const MEMORY_CONTEXT_DISCLOSURE:&str="Approval sends this exact question and reviewed persistent notes as advisory context, without saved chat history, to the shown local model. The endpoint may relay requests; the model may echo memory text into its saved answer. Project counts still require separate owner approval. No automatic retrieval, memory writes, skill, project file or extra tool access.";
@@ -15,6 +15,10 @@ pub const SCOPED_MEMORY_WRITE_SCOPE_DISCLOSURE:&str="Approval sends the exact qu
 pub const SCOPED_MEMORY_WRITE_DISCLOSURE:&str="This exact addition has not been saved. Approval permits one checked persistent note addition to the specified target. The local model receives a save status, not existing note entries. A saved reply may echo the proposed note; cancellation after publication cannot undo it. Deny stops this turn.";
 pub const MEMORY_RECEIPT_LIFETIME:&str="This record is kept for the current app session, not a crash-recovery ledger.";
 pub const MEMORY_RECEIPT_PARTIAL:&str="Check the original notes before any further addition. Do not retry blindly or assume cancellation rolled back publication.";
+pub const SCOPED_SKILL_CREATE_SCOPE_DISCLOSURE:&str="Approval sends the exact question, selected portable skill IDs, exact reviewed prior visible conversation if shown, and only the selected reviewed persistent notes if shown to the selected local model. It permits Nero to prepare local reads of one selected portable skill and one bounded immediate text file in the registered project; each exact body needs separate approval before relay. It also permits proposing one new portable SKILL.md at the selected bare skill name. Scope approval does not write; separately review and approve the full literal document. No overwrite, patch, delete, category creation, scripts, automatic use, memory addition, commands, tests, plugins or arbitrary paths. Local service may relay requests. Final replies are saved and can echo reviewed content; raw read bodies and proposed skill document are omitted from saved tool records. A committed skill may survive cancellation or failed chat completion.";
+pub const SCOPED_SKILL_CREATE_DISCLOSURE:&str="This exact proposed document has not been saved. Approval permits one checked, no-overwrite local SKILL.md creation at the specified name. The local model receives a save status and the name; the proposed document came from the model and its reply may echo it. Nero will not automatically activate or use the new skill. Deny stops this turn. Cancellation after publication cannot undo it.";
+pub const SKILL_RECEIPT_LIFETIME:&str="This record is kept for the current app session, not a crash-recovery ledger.";
+pub const SKILL_RECEIPT_PARTIAL:&str="Inspect the original profile's skill before any further creation. Do not retry blindly or assume cancellation rolled back publication.";
 pub const SCOPED_TOOL_DISCLOSURE:&str="This exact local read has been prepared for your review; its body has not yet been sent for this tool call. Approve only if you want this literal content sent to the shown local model. Local service may relay requests; the model may echo this content in its saved answer. Raw read body is omitted from saved tool records. Deny stops this turn.";
 pub const DISCLOSURE:&str="Sends only this question and fixed instructions to the shown local model, not saved chat history. The model may request aggregate project counts once; only your separate approval allows reading and sending the counts. No project names, paths, file contents, other tools or work execution. A successful reviewed turn is saved in this conversation. The loopback service may relay requests elsewhere.";
 #[derive(Clone)]
@@ -46,7 +50,7 @@ struct DefaultContextEntry{
     revision:[u8;32],expires:Instant,
 }
 struct Ready{chosen:Chosen,expires:Instant,attachment:Option<Attachment>}
-struct Running{chosen:Chosen,visible:bool,write_capable:bool}
+struct Running{chosen:Chosen,visible:bool,write_capable:bool,skill_create:bool}
 struct LocalSkillRoster{
     session:String,id:String,identity:nero_agent::session_scope::SessionDbIdentity,revision:[u8;32],
     expires:Instant,roster:nero_skills::PortableSkillRoster,selected:Option<String>,
@@ -55,6 +59,62 @@ struct LocalSkillRoster{
 #[derive(Clone,PartialEq,Eq)]
 pub struct LocalSkillCandidates{pub ids:Vec<String>,pub selected:Option<String>}
 
+/// Process-lifetime opaque outcome owner for the held skill-create mode.
+/// The trusted app must keep this shared handle across controller/profile
+/// retirement, and serialize ordinary sends/settings/reloads with its
+/// existing admission gate. No raw receipt leaves the inbox on transfer:
+/// each clone references the same pending outcome and exact owner ack.
+/// A poisoned inbox is fail-closed; terminal evidence may still be stored.
+#[derive(Clone,Default)]
+pub struct SkillCreateReceiptInbox(Arc<Mutex<SkillCreateInboxState>>);
+#[derive(Default)]
+struct SkillCreateInboxState{
+    pending:Option<String>,
+    joined:Vec<ScopedSkillTerminalReceipt>,
+}
+impl SkillCreateReceiptInbox{
+    pub fn blocked(&self)->bool{
+        self.0.try_lock().map_or(true,|s|s.pending.is_some()||!s.joined.is_empty())
+    }
+    /// Serialize a brief trusted synchronous admission/dispatch/settings
+    /// transition with skill reservation. No model wait, worker join,
+    /// nested inbox access or I/O that may re-enter this inbox. The surface
+    /// still owns its existing selected-profile/session admission gate.
+    pub fn admit_idle<T>(&self,action:impl FnOnce()->T)->Option<T>{
+        let s=self.0.try_lock().ok()?;
+        if s.pending.is_some()||!s.joined.is_empty(){return None;}
+        let result=action();drop(s);Some(result)
+    }
+    fn reserve(&self,id:&str)->bool{
+        let Ok(mut s)=self.0.try_lock()else{return false;};
+        if s.pending.is_some()||!s.joined.is_empty(){return false;}
+        s.pending=Some(id.into());true
+    }
+    fn release_before_start(&self,id:&str){
+        if let Ok(mut s)=self.0.lock(){
+            if s.pending.as_deref()==Some(id){s.pending=None;}
+        }
+    }
+    fn complete(&self,receipt:ScopedSkillTerminalReceipt){
+        // Only terminal observation, never a mutation grant. Keep the actual
+        // receipt even if an unexpected ownership mismatch is observed;
+        // any unresolved pending marker continues to block.
+        let mut s=self.0.lock().unwrap_or_else(|e|e.into_inner());
+        if s.pending.as_deref()==Some(receipt.operation_id()){s.pending=None;}
+        if !s.joined.iter().any(|r|r.operation_id()==receipt.operation_id()){s.joined.push(receipt);}
+    }
+    pub fn projection(&self,home:&Path)->Option<ScopedSkillReceiptProjection>{
+        self.0.lock().ok()?.joined.iter().find_map(|r|r.for_profile(home))
+    }
+    pub fn acknowledge(&self,home:&Path,id:&str)->bool{
+        let Ok(mut s)=self.0.lock()else{return false;};
+        let Some(index)=s.joined.iter().position(|r|r.for_profile(home).is_some_and(|p|p.id==id))else{return false;};
+        // A different physical profile, including a replacement at the same
+        // path, cannot disclose or consume this historical receipt.
+        if !s.joined[index].for_profile(home).is_some_and(|p|p.id==id){return false;}
+        s.joined.remove(index);true
+    }
+}
 pub struct ReviewedAgentUi {
     host:NativeReviewedAgentHost,
     home:PathBuf,
@@ -62,6 +122,7 @@ pub struct ReviewedAgentUi {
     active:Option<Running>,
     local_skills:Option<LocalSkillRoster>,
     memory_receipt:Option<ScopedMemoryTerminalReceipt>,
+    skill_inbox:Option<SkillCreateReceiptInbox>,
     default_session:Option<String>,
     default_context_entry:Option<DefaultContextEntry>,
     default_context_ready:Option<(String,String)>,
@@ -73,7 +134,15 @@ impl ReviewedAgentUi{
     pub fn for_listener(home:PathBuf,config:&nero_config::GatewayConfig)->Option<Self>{
         NativeReviewedAgentHost::for_listener(home.clone(),config).ok().map(|host|Self::new(host,home))
     }
-    fn new(host:NativeReviewedAgentHost,home:PathBuf)->Self{Self{host,home,ready:None,active:None,local_skills:None,memory_receipt:None,default_session:None,default_context_entry:None,default_context_ready:None}}
+    /// Held constructors require the same application-owned inbox across
+    /// controllers and profiles. Legacy constructors cannot create skills.
+    pub fn open_with_skill_receipts(home:PathBuf,inbox:SkillCreateReceiptInbox)->Option<Self>{
+        let mut ui=Self::open(home)?;ui.skill_inbox=Some(inbox);Some(ui)
+    }
+    pub fn for_listener_with_skill_receipts(home:PathBuf,config:&nero_config::GatewayConfig,inbox:SkillCreateReceiptInbox)->Option<Self>{
+        let mut ui=Self::for_listener(home,config)?;ui.skill_inbox=Some(inbox);Some(ui)
+    }
+    fn new(host:NativeReviewedAgentHost,home:PathBuf)->Self{Self{host,home,ready:None,active:None,local_skills:None,memory_receipt:None,skill_inbox:None,default_session:None,default_context_entry:None,default_context_ready:None}}
     fn project_ids(&self)->Vec<String>{
         use nero_config::project_registry::{ProjectStatus,ProjectStore};
         ProjectStore::open(&self.home).and_then(|store|store.list()).map(|rows|rows.into_iter().filter(|p|p.status==ProjectStatus::Ready).map(|p|p.id).collect()).unwrap_or_default()
@@ -82,18 +151,18 @@ impl ReviewedAgentUi{
     /// Future web/native surfaces keep their existing admission and selected
     /// view guards around explicit default submission.
     pub fn default_composer(&mut self,session:&str,snapshot:&nero_agent::session_scope::HttpSessionSnapshot)->Option<DefaultAgentComposer>{
-        if self.ready.is_some()||self.busy()||self.retained_memory_receipt_pending()||self.active.as_ref().is_some_and(|a|a.visible&&a.chosen.session!=session){return None;}
+        if self.ready.is_some()||self.busy()||self.retained_write_receipt_pending()||self.active.as_ref().is_some_and(|a|a.visible&&a.chosen.session!=session){return None;}
         let display=self.host.default_composer(session,snapshot)?;
         self.default_session=Some(session.into());Some(display)
     }
     pub fn default_composer_current(&self,session:&str,id:&str,snapshot:&nero_agent::session_scope::HttpSessionSnapshot)->bool{
-        self.default_session.as_deref()==Some(session)&&self.ready.is_none()&&!self.retained_memory_receipt_pending()&&self.active.as_ref().is_none_or(|a|!a.visible||a.chosen.session==session)&&self.host.default_composer_current(session,id,snapshot)
+        self.default_session.as_deref()==Some(session)&&self.ready.is_none()&&!self.retained_write_receipt_pending()&&self.active.as_ref().is_none_or(|a|!a.visible||a.chosen.session==session)&&self.host.default_composer_current(session,id,snapshot)
     }
     pub fn submit_default_question(&mut self,session:&str,id:&str,question:String)->bool{
-        if self.default_session.as_deref()!=Some(session)||self.ready.is_some()||self.busy()||self.retained_memory_receipt_pending()||self.active.as_ref().is_some_and(|a|a.visible&&a.chosen.session!=session){return false;}
-        let Ok(intent)=self.host.start_default_question(session,id,question)else{return false;};
+        if self.default_session.as_deref()!=Some(session)||self.ready.is_some()||self.busy()||self.retained_write_receipt_pending()||self.active.as_ref().is_some_and(|a|a.visible&&a.chosen.session!=session){return false;}
+        let Some(Ok(intent))=self.with_skill_idle(|host|host.start_default_question(session,id,question))else{return false;};
         self.default_session=None;self.default_context_entry=None;self.default_context_ready=None;self.clear_local_skills();
-        self.active=Some(Running{chosen:Chosen{session:session.into(),id:intent.id,destination:intent.destination},visible:true,write_capable:false});
+        self.active=Some(Running{chosen:Chosen{session:session.into(),id:intent.id,destination:intent.destination},visible:true,write_capable:false,skill_create:false});
         true
     }
     fn default_context_profile_current(&self)->bool{
@@ -105,7 +174,7 @@ impl ReviewedAgentUi{
     /// prepared. Valid explicit history ON may deliberately enter a review,
     /// never authorize the ordinary question-only default Send.
     pub fn default_context_entry(&mut self,session:&str,snapshot:&nero_agent::session_scope::HttpSessionSnapshot)->Option<String>{
-        if !self.default_context_profile_current()||self.ready.is_some()||self.busy()||self.has_pending_memory_receipt(){return None;}
+        if !self.default_context_profile_current()||self.ready.is_some()||self.busy()||self.has_pending_write_receipt(){return None;}
         if let Some(a)=self.active.as_ref().filter(|a|a.visible){
             if a.chosen.session!=session||!self.host.saved_matches(session,&a.chosen.id,snapshot){return None;}
         }
@@ -118,7 +187,7 @@ impl ReviewedAgentUi{
         self.default_context_entry.as_ref().map(|t|t.ticket.clone())
     }
     pub fn default_context_entry_current(&self,session:&str,id:&str,snapshot:&nero_agent::session_scope::HttpSessionSnapshot)->bool{
-        self.default_session.as_deref()==Some(session)&&self.ready.is_none()&&!self.retained_memory_receipt_pending()&&self.default_context_profile_current()&&self.default_context_entry.as_ref().is_some_and(|t|
+        self.default_session.as_deref()==Some(session)&&self.ready.is_none()&&!self.retained_write_receipt_pending()&&self.default_context_profile_current()&&self.default_context_entry.as_ref().is_some_and(|t|
             t.ticket==id&&t.session==session&&t.identity==snapshot.identity&&t.revision==snapshot.revision&&t.expires>Instant::now()
                 &&nero_agent::session_scope::snapshot_http_session(&self.home,session).is_ok_and(|s|s.identity==t.identity&&s.revision==t.revision)
                 &&self.default_context_profile_current())
@@ -127,7 +196,7 @@ impl ReviewedAgentUi{
     /// bind the resulting Ready against the original snapshot, and mark it
     /// context-only. This is not a grant or a provider dispatch.
     pub fn open_default_context_entry(&mut self,session:&str,id:&str,snapshot:&nero_agent::session_scope::HttpSessionSnapshot)->bool{
-        if !self.default_context_entry_current(session,id,snapshot)||self.has_pending_memory_receipt(){return false;}
+        if !self.default_context_entry_current(session,id,snapshot)||self.has_pending_write_receipt(){return false;}
         self.default_context_entry=None;
         if !self.prepare(session){return false;}
         let Some(ready)=self.ready.as_ref().map(|r|r.chosen.id.clone())else{return false;};
@@ -146,12 +215,12 @@ impl ReviewedAgentUi{
     /// existing exact HistoryReview and separate owner decision when its
     /// returned metadata requires it. No draft or provider action here.
     pub fn conversation_default_composer(&mut self,session:&str,snapshot:&nero_agent::session_scope::HttpSessionSnapshot)->Option<DefaultAgentComposer>{
-        if self.ready.is_some()||self.busy()||self.retained_memory_receipt_pending()||self.active.as_ref().is_some_and(|a|a.visible&&a.chosen.session!=session){return None;}
+        if self.ready.is_some()||self.busy()||self.retained_write_receipt_pending()||self.active.as_ref().is_some_and(|a|a.visible&&a.chosen.session!=session){return None;}
         let display=self.host.conversation_default_composer(session,snapshot)?;
         self.default_session=Some(session.into());Some(display)
     }
     pub fn conversation_default_composer_current(&self,session:&str,id:&str,snapshot:&nero_agent::session_scope::HttpSessionSnapshot)->bool{
-        self.default_session.as_deref()==Some(session)&&self.ready.is_none()&&!self.retained_memory_receipt_pending()&&self.active.as_ref().is_none_or(|a|!a.visible||a.chosen.session==session)&&self.host.conversation_default_composer_current(session,id,snapshot)
+        self.default_session.as_deref()==Some(session)&&self.ready.is_none()&&!self.retained_write_receipt_pending()&&self.active.as_ref().is_none_or(|a|!a.visible||a.chosen.session==session)&&self.host.conversation_default_composer_current(session,id,snapshot)
     }
     /// A valid explicit history preference changes Send into review only.
     /// UI uses view(session) for the exact typed HistoryReview or Running.
@@ -161,8 +230,8 @@ impl ReviewedAgentUi{
         match self.host.default_requires_history_review(){
             Some(false)=>self.submit_default_question(session,id,question),
             Some(true)=>{
-                if self.default_session.as_deref()!=Some(session)||self.ready.is_some()||self.busy()||self.retained_memory_receipt_pending()||self.active.as_ref().is_some_and(|a|a.visible&&a.chosen.session!=session){return false;}
-                let Ok(review)=self.host.review_default_history(session,id,question)else{return false;};
+                if self.default_session.as_deref()!=Some(session)||self.ready.is_some()||self.busy()||self.retained_write_receipt_pending()||self.active.as_ref().is_some_and(|a|a.visible&&a.chosen.session!=session){return false;}
+                let Some(Ok(review))=self.with_skill_idle(|host|host.review_default_history(session,id,question))else{return false;};
                 self.default_session=None;self.default_context_entry=None;self.default_context_ready=None;self.clear_local_skills();self.active=None;
                 let chosen=Chosen{session:session.into(),id:review.id.clone(),destination:format!("{} · {}",review.destination,review.route)};
                 self.ready=Some(Ready{chosen,attachment:Some(Attachment::History(Arc::new(review))),expires:Instant::now()+Duration::from_secs(60)});
@@ -170,6 +239,10 @@ impl ReviewedAgentUi{
             },
             None=>false,
         }
+    }
+    fn with_skill_idle<T>(&self,action:impl FnOnce(&NativeReviewedAgentHost)->T)->Option<T>{
+        if let Some(inbox)=self.skill_inbox.as_ref(){inbox.admit_idle(||action(&self.host))}
+        else{Some(action(&self.host))}
     }
     pub fn destination(&self)->Option<String>{self.host.destination()}
     fn history_enabled(&self)->bool{
@@ -238,6 +311,7 @@ impl ReviewedAgentUi{
     // but only after exact current receipt and selected conversation check.
     // Neither GET nor paint prepares a new intent.
     fn ready_id(&mut self,session:&str,id:&str)->Option<(String,nero_agent::session_scope::HttpSessionSnapshot)>{
+        if self.has_pending_skill_receipt(){return None;}
         self.clear_local_skills();
         if self.ready.as_ref().is_some_and(|r|r.chosen.session==session&&r.chosen.id==id){
             if self.ready.as_ref().is_some_and(|r|r.attachment.is_some()){return None;}
@@ -257,13 +331,13 @@ impl ReviewedAgentUi{
         Some((next,snapshot))
     }
     pub fn has_mode(&self)->bool{
-        self.ready.is_some()||self.active.is_some()
+        self.ready.is_some()||self.active.is_some()||self.retained_skill_receipt_pending()
     }
     /// Only an explicit owner mode selection prepares an intent. GET/paint
     /// projection never issues one. An unfinished old worker keeps exclusive
     /// ownership until the actual host poll has joined it.
     pub fn prepare(&mut self,session:&str)->bool{
-        if self.busy()||self.destination().is_none(){return false;}
+        if self.busy()||self.retained_skill_receipt_pending()||self.destination().is_none(){return false;}
         self.leave_view();
         self.active=None;
         match self.host.issue(session){
@@ -283,11 +357,11 @@ impl ReviewedAgentUi{
             return false;
         }
         let Some(ready)=self.ready.take()else{return false;};
-        if self.host.start(session,id,question).is_err(){
+        if !matches!(self.with_skill_idle(|host|host.start(session,id,question)),Some(Ok(()))){
             self.host.cancel(session,id);
             return false;
         }
-        self.active=Some(Running{chosen:ready.chosen,visible:true,write_capable:false});
+        self.active=Some(Running{chosen:ready.chosen,visible:true,write_capable:false,skill_create:false});
         true
     }
     /// Convert only the exact ordinary Ready intent to a separately reviewed
@@ -312,11 +386,12 @@ impl ReviewedAgentUi{
         }
     }
     pub fn decide_skill(&mut self,session:&str,id:&str,decision:ReviewDecision)->bool{
+        if self.retained_skill_receipt_pending(){return false;}
         if self.destination().is_none()||self.active.is_some()||!self.ready.as_ref().is_some_and(|r|
             matches!(r.attachment,Some(Attachment::Skill(_)))&&r.chosen.session==session&&r.chosen.id==id&&r.expires>Instant::now()){return false;}
         let Some(ready)=self.ready.take()else{return false;};
-        if self.host.decide_skill(session,id,decision).is_err(){self.host.cancel(session,id);return false;}
-        if decision==ReviewDecision::Approve{self.active=Some(Running{chosen:ready.chosen,visible:true,write_capable:false});}
+        if !matches!(self.with_skill_idle(|host|host.decide_skill(session,id,decision)),Some(Ok(()))){self.host.cancel(session,id);return false;}
+        if decision==ReviewDecision::Approve{self.active=Some(Running{chosen:ready.chosen,visible:true,write_capable:false,skill_create:false});}
         true
     }
     pub fn skill_review_current(&mut self,session:&str,id:&str,snapshot:Option<&nero_agent::session_scope::HttpSessionSnapshot>)->bool{
@@ -348,11 +423,12 @@ impl ReviewedAgentUi{
         }
     }
     pub fn decide_project_context(&mut self,session:&str,id:&str,decision:ReviewDecision)->bool{
+        if self.retained_skill_receipt_pending(){return false;}
         if self.destination().is_none()||self.active.is_some()||!self.ready.as_ref().is_some_and(|r|
             matches!(r.attachment,Some(Attachment::Project(_)))&&r.chosen.session==session&&r.chosen.id==id&&r.expires>Instant::now()){return false;}
         let Some(ready)=self.ready.take()else{return false;};
-        if self.host.decide_project_context(session,id,decision).is_err(){self.host.cancel(session,id);return false;}
-        if decision==ReviewDecision::Approve{self.active=Some(Running{chosen:ready.chosen,visible:true,write_capable:false});}
+        if !matches!(self.with_skill_idle(|host|host.decide_project_context(session,id,decision)),Some(Ok(()))){self.host.cancel(session,id);return false;}
+        if decision==ReviewDecision::Approve{self.active=Some(Running{chosen:ready.chosen,visible:true,write_capable:false,skill_create:false});}
         true
     }
     pub fn project_context_review_current(&mut self,session:&str,id:&str,snapshot:Option<&nero_agent::session_scope::HttpSessionSnapshot>)->bool{
@@ -382,11 +458,12 @@ impl ReviewedAgentUi{
         }
     }
     pub fn decide_memory_context(&mut self,session:&str,id:&str,decision:ReviewDecision)->bool{
+        if self.retained_skill_receipt_pending(){return false;}
         if self.destination().is_none()||self.active.is_some()||!self.ready.as_ref().is_some_and(|r|
             matches!(r.attachment,Some(Attachment::Memory(_)))&&r.chosen.session==session&&r.chosen.id==id&&r.expires>Instant::now()){return false;}
         let Some(ready)=self.ready.take()else{return false;};
-        if self.host.decide_memory_context(session,id,decision).is_err(){self.host.cancel(session,id);return false;}
-        if decision==ReviewDecision::Approve{self.active=Some(Running{chosen:ready.chosen,visible:true,write_capable:false});}
+        if !matches!(self.with_skill_idle(|host|host.decide_memory_context(session,id,decision)),Some(Ok(()))){self.host.cancel(session,id);return false;}
+        if decision==ReviewDecision::Approve{self.active=Some(Running{chosen:ready.chosen,visible:true,write_capable:false,skill_create:false});}
         true
     }
     pub fn memory_context_review_current(&mut self,session:&str,id:&str,snapshot:Option<&nero_agent::session_scope::HttpSessionSnapshot>)->bool{
@@ -414,11 +491,12 @@ impl ReviewedAgentUi{
         }
     }
     pub fn decide_history(&mut self,session:&str,id:&str,decision:ReviewDecision)->bool{
+        if self.retained_skill_receipt_pending(){return false;}
         if !self.history_enabled()||self.active.is_some()||!self.ready.as_ref().is_some_and(|r|
             matches!(r.attachment,Some(Attachment::History(_)))&&r.chosen.session==session&&r.chosen.id==id&&r.expires>Instant::now()){return false;}
         let Some(ready)=self.ready.take()else{return false;};
-        if self.host.decide_history(session,id,decision).is_err(){self.host.cancel(session,id);return false;}
-        if decision==ReviewDecision::Approve{self.active=Some(Running{chosen:ready.chosen,visible:true,write_capable:false});}
+        if !matches!(self.with_skill_idle(|host|host.decide_history(session,id,decision)),Some(Ok(()))){self.host.cancel(session,id);return false;}
+        if decision==ReviewDecision::Approve{self.active=Some(Running{chosen:ready.chosen,visible:true,write_capable:false,skill_create:false});}
         true
     }
     pub fn history_review_current(&mut self,session:&str,id:&str,snapshot:Option<&nero_agent::session_scope::HttpSessionSnapshot>)->bool{
@@ -430,21 +508,40 @@ impl ReviewedAgentUi{
     /// Convert only the exact ordinary Ready scope, using the same snapshot
     /// across replacement. No model call or local file body is read here.
     pub fn review_scoped(&mut self,session:&str,id:&str,project_id:&str,skills:Vec<String>,question:String,include_history:bool,memory_target:Option<nero_config::curated_memory::Target>)->bool{
-        self.review_scoped_inner(session,id,project_id,skills,question,include_history,memory_target,None)
+        self.review_scoped_inner(session,id,project_id,skills,question,include_history,memory_target,None,None)
     }
     pub fn review_scoped_with_memory_add(&mut self,session:&str,id:&str,project_id:&str,skills:Vec<String>,question:String,include_history:bool,memory_target:Option<nero_config::curated_memory::Target>,write_target:nero_config::curated_memory::Target)->bool{
-        if memory_target==Some(write_target)||self.has_pending_memory_receipt(){return false;}
-        self.review_scoped_inner(session,id,project_id,skills,question,include_history,memory_target,Some(write_target))
+        if memory_target==Some(write_target)||self.has_pending_write_receipt(){return false;}
+        self.review_scoped_inner(session,id,project_id,skills,question,include_history,memory_target,Some(write_target),None)
     }
-    fn review_scoped_inner(&mut self,session:&str,id:&str,project_id:&str,skills:Vec<String>,question:String,include_history:bool,memory_target:Option<nero_config::curated_memory::Target>,write_target:Option<nero_config::curated_memory::Target>)->bool{
+    /// Held skill creation starts only from an explicitly selected current
+    /// Ready (AgentDefault must be context-only), never a Saved token or
+    /// a default ordinary-send ticket. No provider dispatch or write here.
+    pub fn review_scoped_with_skill_create(&mut self,session:&str,id:&str,project_id:&str,skills:Vec<String>,question:String,
+        include_history:bool,memory_target:Option<nero_config::curated_memory::Target>,name:String)->Option<Arc<ReviewedScopedIntent>>{
+        use nero_config::local_model_setup::{conversation_mode_status,ConversationMode};
+        if self.skill_inbox.is_none()||self.has_pending_write_receipt()
+            ||!self.ready.as_ref().is_some_and(|r|r.chosen.session==session&&r.chosen.id==id&&r.attachment.is_none()){return None;}
+        match conversation_mode_status(&self.home){
+            Some(ConversationMode::OnDemand)=>{},
+            Some(ConversationMode::AgentDefault) if self.default_context_ready_current(session,id)=>{},
+            _=>return None,
+        }
+        if !self.review_scoped_inner(session,id,project_id,skills,question,include_history,memory_target,None,Some(name)){return None;}
+        let new_id=self.ready.as_ref()?.chosen.id.clone();
+        self.skill_create_scope_review(session,&new_id,None)
+    }
+    fn review_scoped_inner(&mut self,session:&str,id:&str,project_id:&str,skills:Vec<String>,question:String,include_history:bool,memory_target:Option<nero_config::curated_memory::Target>,write_target:Option<nero_config::curated_memory::Target>,create_skill:Option<String>)->bool{
         if (include_history&&!self.history_enabled())||!self.project_ids().iter().any(|p|p==project_id){return false;}
         let Some((resolved,snapshot))=self.ready_id(session,id)else{return false;};let id=resolved.as_str();
         if self.destination().is_none()||self.active.is_some()||!self.ready.as_ref().is_some_and(|r|
             r.attachment.is_none()&&r.chosen.session==session&&r.chosen.id==id&&r.expires>Instant::now()){return false;}
         self.ready=None;self.host.cancel(session,id);
-        match match write_target{
-            Some(target)=>self.host.issue_scoped_with_memory_add(session,project_id,skills,question,include_history,memory_target,target),
-            None=>self.host.issue_scoped(session,project_id,skills,question,include_history,memory_target),
+        match match (write_target,create_skill){
+            (Some(target),None)=>self.host.issue_scoped_with_memory_add(session,project_id,skills,question,include_history,memory_target,target),
+            (None,Some(name))=>self.host.issue_scoped_with_skill_create(session,project_id,skills,question,include_history,memory_target,name),
+            (None,None)=>self.host.issue_scoped(session,project_id,skills,question,include_history,memory_target),
+            _=>return false,
         }{
             Ok(review)=>{
                 if !self.host.scoped_intent_current(session,&review.id,Some(&snapshot))
@@ -459,20 +556,50 @@ impl ReviewedAgentUi{
         }
     }
     pub fn scoped_review_current(&mut self,session:&str,id:&str,snapshot:Option<&nero_agent::session_scope::HttpSessionSnapshot>)->bool{
+        self.scoped_review_current_kind(session,id,snapshot,false)
+    }
+    fn scoped_review_current_kind(&mut self,session:&str,id:&str,snapshot:Option<&nero_agent::session_scope::HttpSessionSnapshot>,skill_create:bool)->bool{
         let Some(ready)=self.ready.as_ref().filter(|r|r.chosen.session==session&&r.chosen.id==id)else{return false;};
         let Some(Attachment::Scoped(review))=ready.attachment.as_ref()else{return false;};
-        let current=(review.history.is_none()||self.history_enabled())&&ready.expires>Instant::now()
+        if review.create_skill.is_some()!=skill_create{return false;}
+        let current=!self.retained_skill_receipt_pending()&&(review.history.is_none()||self.history_enabled())&&ready.expires>Instant::now()
             &&self.host.scoped_intent_current(session,id,snapshot);
         if !current{self.ready=None;self.host.cancel(session,id);}
         current
     }
+    /// Dedicated literal scope projection for held creation. Generic scoped
+    /// view/decision cannot display or grant an undisclosed create scope.
+    pub fn skill_create_scope_review(&mut self,session:&str,id:&str,snapshot:Option<&nero_agent::session_scope::HttpSessionSnapshot>)->Option<Arc<ReviewedScopedIntent>>{
+        if self.skill_inbox.is_none()||!self.scoped_review_current_kind(session,id,snapshot,true){return None;}
+        let Some(Attachment::Scoped(review))=self.ready.as_ref()?.attachment.as_ref()else{return None;};
+        Some(review.clone())
+    }
+    pub fn decide_skill_create_scope(&mut self,session:&str,id:&str,decision:ReviewDecision)->bool{
+        if self.active.is_some()||self.has_pending_write_receipt()||self.skill_create_scope_review(session,id,None).is_none(){return false;}
+        let Some(inbox)=self.skill_inbox.clone()else{return false;};
+        if decision==ReviewDecision::Approve&&!inbox.reserve(id){return false;}
+        let Some(ready)=self.ready.take()else{
+            if decision==ReviewDecision::Approve{inbox.release_before_start(id);}
+            return false;
+        };
+        if self.host.decide_scoped_skill_create_scope(session,id,decision).is_err(){
+            // start_intent has no failure path after the worker is spawned
+            // and installed. Only an observed refusal here releases reserve.
+            if decision==ReviewDecision::Approve{inbox.release_before_start(id);}
+            self.host.cancel(session,id);return false;
+        }
+        if decision==ReviewDecision::Approve{
+            self.active=Some(Running{chosen:ready.chosen,visible:true,write_capable:false,skill_create:true});
+        }
+        true
+    }
     pub fn decide_scoped(&mut self,session:&str,id:&str,decision:ReviewDecision)->bool{
-        if self.active.is_some()||!self.scoped_review_current(session,id,None){return false;}
+        if self.active.is_some()||self.retained_skill_receipt_pending()||!self.scoped_review_current(session,id,None){return false;}
         let Some(ready)=self.ready.take()else{return false;};
         let write_capable=matches!(&ready.attachment,Some(Attachment::Scoped(review)) if review.write_target.is_some());
         if write_capable&&self.memory_receipt.is_some(){self.host.cancel(session,id);return false;}
-        if self.host.decide_scoped(session,id,decision).is_err(){self.host.cancel(session,id);return false;}
-        if decision==ReviewDecision::Approve{self.active=Some(Running{chosen:ready.chosen,visible:true,write_capable});}
+        if !matches!(self.with_skill_idle(|host|host.decide_scoped(session,id,decision)),Some(Ok(()))){self.host.cancel(session,id);return false;}
+        if decision==ReviewDecision::Approve{self.active=Some(Running{chosen:ready.chosen,visible:true,write_capable,skill_create:false});}
         true
     }
     pub fn scoped_tool_review_current(&mut self,session:&str,id:&str,review_id:&str,snapshot:Option<&nero_agent::session_scope::HttpSessionSnapshot>)->bool{
@@ -489,6 +616,39 @@ impl ReviewedAgentUi{
     pub fn decide_scoped_memory_write(&mut self,session:&str,id:&str,review_id:&str,decision:ReviewDecision)->bool{
         self.active.as_ref().is_some_and(|a|a.visible&&a.write_capable&&a.chosen.session==session&&a.chosen.id==id)
             &&self.host.decide_scoped_memory_write(session,id,review_id,decision)
+    }
+    /// Exact literal proposal available only for the selected visible active
+    /// skill-create worker; no generic/read/memory approval can use this ID.
+    pub fn scoped_skill_create_review(&mut self,session:&str,id:&str,snapshot:Option<&nero_agent::session_scope::HttpSessionSnapshot>)->Option<ScopedSkillCreateReview>{
+        if !self.active.as_ref().is_some_and(|a|a.visible&&a.skill_create&&a.chosen.session==session&&a.chosen.id==id){return None;}
+        let review=self.host.scoped_skill_create_review(session,id)?;
+        self.host.scoped_skill_create_review_current(session,id,&review.id,snapshot).then_some(review)
+    }
+    pub fn scoped_skill_create_review_current(&mut self,session:&str,id:&str,review_id:&str,snapshot:Option<&nero_agent::session_scope::HttpSessionSnapshot>)->bool{
+        self.active.as_ref().is_some_and(|a|a.visible&&a.skill_create&&a.chosen.session==session&&a.chosen.id==id)
+            &&self.host.scoped_skill_create_review_current(session,id,review_id,snapshot)
+    }
+    pub fn decide_scoped_skill_create(&mut self,session:&str,id:&str,review_id:&str,decision:ReviewDecision)->bool{
+        self.scoped_skill_create_review_current(session,id,review_id,None)&&self.host.decide_scoped_skill_create(session,id,review_id,decision)
+    }
+    pub fn skill_receipt(&mut self)->Option<ScopedSkillReceiptProjection>{
+        self.busy();self.skill_inbox.as_ref()?.projection(&self.home)
+    }
+    pub fn acknowledge_skill_receipt(&mut self,id:&str)->bool{
+        self.busy();self.skill_inbox.as_ref().is_some_and(|inbox|inbox.acknowledge(&self.home,id))
+    }
+    fn retained_skill_receipt_pending(&self)->bool{
+        self.skill_inbox.as_ref().is_some_and(SkillCreateReceiptInbox::blocked)
+            ||self.active.as_ref().is_some_and(|a|a.skill_create)
+    }
+    pub fn has_pending_skill_receipt(&mut self)->bool{
+        self.busy();self.retained_skill_receipt_pending()
+    }
+    fn retained_write_receipt_pending(&self)->bool{
+        self.retained_memory_receipt_pending()||self.retained_skill_receipt_pending()
+    }
+    pub fn has_pending_write_receipt(&mut self)->bool{
+        self.busy();self.retained_write_receipt_pending()
     }
     /// Joined, historical outcome; independent of current chat and provider.
     pub fn memory_receipt(&mut self)->Option<ScopedMemoryReceiptProjection>{
@@ -552,7 +712,12 @@ impl ReviewedAgentUi{
                     let Some(receipt)=self.host.take_scoped_memory_receipt(&active.chosen.session,&active.chosen.id)else{return true;};
                     self.memory_receipt=Some(receipt);
                 }
-                if !active.visible{self.active=None;}else if let Some(a)=self.active.as_mut(){a.write_capable=false;}
+                if active.skill_create{
+                    let Some(inbox)=self.skill_inbox.as_ref()else{return true;};
+                    let Some(receipt)=self.host.take_scoped_skill_receipt(&active.chosen.session,&active.chosen.id)else{return true;};
+                    inbox.complete(receipt);
+                }
+                if !active.visible{self.active=None;}else if let Some(a)=self.active.as_mut(){a.write_capable=false;a.skill_create=false;}
                 false
             }
             Ok(_)=>true,
@@ -584,7 +749,13 @@ impl ReviewedAgentUi{
         if let Some(id)=self.ready.as_ref().filter(|r|matches!(r.attachment,Some(Attachment::History(_)))).map(|r|r.chosen.id.clone()){
             if !self.history_review_current(session,&id,None){return None;}
         }
-        if let Some(id)=self.ready.as_ref().filter(|r|matches!(r.attachment,Some(Attachment::Scoped(_)))).map(|r|r.chosen.id.clone()){
+        if let Some((id,skill_create))=self.ready.as_ref().and_then(|r|match r.attachment.as_ref(){
+            Some(Attachment::Scoped(review))=>Some((r.chosen.id.clone(),review.create_skill.is_some())),_=>None,
+        }){
+            if skill_create{
+                let _=self.skill_create_scope_review(session,&id,None);
+                return None;
+            }
             if !self.scoped_review_current(session,&id,None){return None;}
         }
         if let Some(r)=self.ready.as_ref(){
@@ -618,6 +789,20 @@ impl ReviewedAgentUi{
             Ok(ReviewedAgentStatus::Saved{message_count})=>Some(AgentView::Saved{id,message_count,destination,project_ids:self.project_ids(),history_enabled:self.history_enabled()}),
             Ok(ReviewedAgentStatus::Failed(_))=>Some(AgentView::Failed{id}),
             Err(_)=>Some(AgentView::ClosingPrior),
+        }
+    }
+}
+
+impl Drop for ReviewedAgentUi{
+    fn drop(&mut self){
+        if let Some(active)=self.active.as_ref().filter(|a|a.skill_create){
+            if let Some(inbox)=self.skill_inbox.as_ref(){
+                if let Some(receipt)=self.host.close_and_take_skill_receipt(&active.chosen.session,&active.chosen.id){
+                    inbox.complete(receipt);
+                }
+                // If exact join/transfer cannot be observed, reservation
+                // remains blocked. Never silently discard/auto-ack it.
+            }
         }
     }
 }
