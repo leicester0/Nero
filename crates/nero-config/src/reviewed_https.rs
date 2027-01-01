@@ -255,3 +255,13 @@ pub use credential_management::{
     RemoteCredentialChange, RemoteCredentialError, RemoteCredentialProjection,
     RemoteCredentialReview, RemoteCredentialSaved,
 };
+
+mod chat_choice;
+pub(crate) use chat_choice::held_chat_choice_valid;
+pub use chat_choice::ReviewedHttpsChatChoice;
+#[cfg(unix)]
+pub use chat_choice::{
+    https_chat_choice_status, review_clear_https_chat_choice, review_https_chat_choice,
+    save_https_chat_choice_if, HttpsChatChoiceError, HttpsChatChoiceReview, HttpsChatChoiceSaved,
+    HttpsChatChoiceStatus, HttpsChatChoiceView,
+};

@@ -116,6 +116,9 @@ pub struct GatewayConfig {
     /// Held inactive HTTPS metadata only; never an executable provider.
     #[serde(default,skip_serializing_if="Option::is_none")]
     pub native_https_provider_catalog:Option<crate::reviewed_https::NativeHttpsCatalog>,
+    /// Held explicit HTTPS ChatOnly preference; not the selected local model or authorization.
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub native_https_chat_choice:Option<crate::reviewed_https::ReviewedHttpsChatChoice>,
 
     /// Optional per-turn smart model routing (cheap-vs-strong).
     #[serde(default)]
@@ -222,6 +225,7 @@ impl Default for GatewayConfig {
             llm_providers: HashMap::new(),
             native_provider_catalog:None,
             native_https_provider_catalog:None,
+            native_https_chat_choice:None,
             smart_model_routing: SmartModelRoutingConfig::default(),
             proxy: None,
             approval: ApprovalConfig::default(),

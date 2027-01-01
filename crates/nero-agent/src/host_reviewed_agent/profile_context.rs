@@ -249,6 +249,12 @@ impl ApprovedProfileContext{
     /// Held trusted native host admission recheck. No dispatch capability
     /// beyond this consuming grant and independent exact tool approvals.
     pub fn mode(&self)->ProfileContextMode{self.0.mode}
+    /// Host-only exact v2 metadata list for the independently constrained
+    /// transport schema; no body read or model-facing grant here.
+    pub fn candidate_skill_names(&self)->Option<Vec<String>>{
+        (self.mode()==ProfileContextMode::CandidateSkillView&&self.persisted_policy_still_current()
+            &&!self.0.index.ids().is_empty()).then(||self.0.index.ids().to_vec())
+    }
     pub fn persisted_policy_still_current(&self)->bool{self.1&&self.current()}
     pub fn retained_policy_proof(&self)->Option<ProfilePolicyCurrentProof>{
         self.persisted_policy_still_current().then(||ProfilePolicyCurrentProof(self.0.clone()))
@@ -566,7 +572,8 @@ mod tests{
             let first=attempt==0;
             let interaction=if first{
                 assert_eq!(m.len(),q+1);
-                assert!(!format!("{m:?}").contains(WIRE_SKILL_BODY));
+                assert!(m.iter().all(|message|!message.content.as_deref().unwrap_or_default().contains(WIRE_SKILL_BODY)));
+                assert!(!format!("{m:?}").contains("Review the synthetic diff and report only observed findings."));
                 if self.mode=="no-tool"{
                     Message::assistant("Synthetic final, no skill needed.")
                 }else{

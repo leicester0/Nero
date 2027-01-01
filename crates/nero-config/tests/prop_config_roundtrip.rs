@@ -149,6 +149,7 @@ fn arb_gateway_config() -> impl Strategy<Value = GatewayConfig> {
                 llm_providers: HashMap::new(),
                 native_provider_catalog:None,
                 native_https_provider_catalog:None,
+                native_https_chat_choice:None,
                 smart_model_routing: SmartModelRoutingConfig::default(),
                 proxy: None,
                 approval: ApprovalConfig::default(),

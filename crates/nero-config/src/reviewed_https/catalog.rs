@@ -48,7 +48,7 @@ fn route(id: &str, base: &str, model: &str) -> Option<HeldHttpsRoute> {
 fn valid_id(id: &str) -> bool {
     route(id, "https://api.nero-fixture.example.com/v1", "model").is_some()
 }
-fn valid_generation(s: &str) -> bool {
+pub(super) fn valid_generation(s: &str) -> bool {
     s.len() == 36
         && s.as_bytes()[14] == b'4'
         && matches!(s.as_bytes()[19], b'8' | b'9' | b'a' | b'b')

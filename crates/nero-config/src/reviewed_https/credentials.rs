@@ -52,6 +52,8 @@ fn selected_config(
         || config.native_reviewed_history.is_some()
         || config.native_reviewed_profile_context.is_some()
         || config.native_https_provider_catalog.is_some()
+        || config.native_https_chat_choice.is_some()
+        || value.get("native_https_chat_choice").is_some()
         || value.get("native_https_provider_catalog").is_some()
         || config.native_utc_pilot
         || config.native_utc_reply_pilot
@@ -233,6 +235,26 @@ impl HeldCredentialReview {
             env,
             expires: Instant::now() + TTL,
         })
+    }
+    /// Future actual browser/desktop preparation MUST use this exact held
+    /// reviewed mode entry. A configured catalog/key alone is insufficient.
+    /// No provider dispatch or credential bytes at preparation.
+    pub fn prepare_reviewed_mode_for_loaded(
+        home: &Path,
+        selection: RemoteCatalogSelection,
+        route: HeldHttpsRoute,
+        loaded: &crate::GatewayConfig,
+    ) -> Result<Self, HeldCredentialError> {
+        let review = Self::prepare_registered_for_loaded(home, selection, route, loaded)?;
+        let CredentialSource::Registered(target) = &review.source else {
+            return refuse();
+        };
+        if !super::chat_choice::choice_matches_target(home, target, &review.env)
+            || !review.current(home)
+        {
+            return refuse();
+        }
+        Ok(review)
     }
     fn same_sources(&self, home: &Path) -> bool {
         home == self.home

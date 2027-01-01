@@ -75,6 +75,7 @@ impl HeldChatReview {
     }
     /// Explicit registered model/credential scope only, inactive catalog.
     /// This held preparation is not reachable via any UI or active route.
+    #[cfg(test)]
     fn prepare_registered(
         home: &Path,
         owner: &Arc<GatewayConfig>,
@@ -85,6 +86,35 @@ impl HeldChatReview {
         review_visible_history: bool,
     ) -> Result<Self, PinError> {
         let credentials = HeldCredentialReview::prepare_registered_for_loaded(
+            home,
+            selection,
+            route.clone(),
+            owner.as_ref(),
+        )
+        .map_err(|_| PinError::Refused)?;
+        Self::prepare_inner(
+            home,
+            owner,
+            session,
+            route,
+            credentials,
+            question,
+            review_visible_history,
+        )
+    }
+    /// Future active entry requires persisted exact reviewed HTTPS
+    /// ChatOnly mode in addition to per-turn owner review. No local Agent
+    /// default mutation, provider call or route registration here.
+    fn prepare_reviewed_mode(
+        home: &Path,
+        owner: &Arc<GatewayConfig>,
+        session: &str,
+        selection: RemoteCatalogSelection,
+        route: HeldHttpsRoute,
+        question: &str,
+        review_visible_history: bool,
+    ) -> Result<Self, PinError> {
+        let credentials = HeldCredentialReview::prepare_reviewed_mode_for_loaded(
             home,
             selection,
             route.clone(),
@@ -914,5 +944,45 @@ mod tests {
                 tls.wait_closed().await;
             }
         }
+    }
+    #[test]
+    fn held_https_chat_choice_actual_preparation_requires_reviewed_current_mode_no_dispatch() {
+        use nero_config::reviewed_https::{
+            remote_catalog, review_https_chat_choice, save_https_chat_choice_if,
+        };
+        let mut f = Fixture::registered(true);
+        let before = f.snapshot();
+        let prepare = |f: &Fixture| {
+            HeldChatReview::prepare_reviewed_mode(
+                &f.home,
+                &f.owner,
+                "owned",
+                remote_catalog(&f.home).unwrap(),
+                route(),
+                QUESTION,
+                true,
+            )
+        };
+        // Configured+bound provider alone is not enough for the future mode.
+        assert!(prepare(&f).is_err());
+        let mode =
+            review_https_chat_choice(&f.home, remote_catalog(&f.home).unwrap(), route()).unwrap();
+        save_https_chat_choice_if(&f.home, mode, || true).unwrap();
+        f.reload_registered();
+        let reviewed = prepare(&f).unwrap();
+        assert_eq!(
+            Value::Array(reviewed.reviewed_messages().to_vec()),
+            Fixture::expected(true)["messages"]
+        );
+        drop(reviewed); // no provider/claim, no actual turn dispatched
+        assert_eq!(f.snapshot().revision, before.revision);
+        f.assert_idle();
+        let path = f.home.join(".env");
+        let bytes = std::fs::read(&path).unwrap();
+        nero_config::private_file::write_private_file(&path, &bytes).unwrap();
+        assert!(prepare(&f).is_err());
+        assert_eq!(f.snapshot().revision, before.revision);
+        f.assert_idle();
+        assert_eq!(f.owner.model.as_deref(), Some("local:fixture-model"));
     }
 }

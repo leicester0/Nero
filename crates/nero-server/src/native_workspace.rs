@@ -124,6 +124,8 @@ pub fn title(text: &str) -> String {
 fn icon(name: &str) -> String {
     let points: &[&str] = match name {
         "sidebar" => &["3,5 21,5 21,19 3,19 3,5", "9,5 9,19"],
+        "preview" => &["3,5 21,5 21,19 3,19 3,5", "15,5 15,19"],
+        "plus" => &["12,5 12,19", "5,12 19,12"],
         "new" => &[
             "13,4 4,4 4,20 20,20 20,11",
             "11,13 11,10 18,3 21,6 14,13 11,13",
@@ -199,6 +201,58 @@ fn icon(name: &str) -> String {
     out
 }
 
+#[derive(Clone,Copy)]
+enum AvatarState{Local,Ready,Working,Review,Cancelling,Failed}
+impl AvatarState{
+    fn label(self)->&'static str{match self{
+        Self::Local=>"Selected local profile",Self::Ready=>"Ready for message",
+        Self::Working=>"Reviewed Agent turn running",Self::Review=>"Owner review required",
+        Self::Cancelling=>"Finishing cancellation",Self::Failed=>"Turn did not complete",
+    }}
+    fn class(self)->&'static str{match self{
+        Self::Local=>"local",Self::Ready=>"ready",Self::Working=>"working",
+        Self::Review=>"review",Self::Cancelling=>"cancelling",Self::Failed=>"failed",
+    }}
+    fn from_view(data:&ProfileSummary,composer:Option<&ChatComposer>,review:Option<&ApprovalReview>)->Self{
+        use crate::reviewed_agent_ui::AgentView;
+        if review.is_some()||data.memory_receipt.is_some()||data.skill_receipt.is_some()||data.skill_patch_receipt.is_some(){return Self::Review;}
+        match &data.reviewed_agent_view{
+            Some(AgentView::Running{..})=>Self::Working,
+            Some(AgentView::Cancelling{..}|AgentView::ClosingPrior)=>Self::Cancelling,
+            Some(AgentView::Failed{..})=>Self::Failed,
+            Some(AgentView::Ready{..})=>Self::Ready,
+            Some(AgentView::Saved{..})=>Self::Local,
+            Some(AgentView::HistoryReview{..}|AgentView::SelectedFilesScopeReview{..}|AgentView::SelectedFilesToolReview{..}
+                |AgentView::ScopedScopeReview{..}|AgentView::ScopedSkillPatchScopeReview{..}|AgentView::ScopedSkillPatchReview{..}
+                |AgentView::ScopedSkillCreateScopeReview{..}|AgentView::ScopedSkillCreateReview{..}|AgentView::ScopedMemoryWriteReview{..}
+                |AgentView::ScopedToolReview{..}|AgentView::MemoryContextReview{..}|AgentView::ProjectContextReview{..}
+                |AgentView::SkillReview{..}|AgentView::Review{..})=>Self::Review,
+            #[cfg(unix)]
+            Some(AgentView::ProfileHistoryReview{..})=>Self::Review,
+            None if composer.is_some()||data.default_agent_composer.is_some()=>Self::Ready,
+            None=>Self::Local,
+        }
+    }
+}
+fn avatar(state:AvatarState,class:&str)->String{
+    // Stable original face. Only an actual projected Running turn receives
+    // motion; the icon never claims presence or computer/worker isolation.
+    let eyes=if matches!(state,AvatarState::Review){
+        r#"<circle cx="10" cy="13" r="2.4" class="nero-face-eye"/><circle cx="22" cy="13" r="3.1" class="nero-face-eye"/>"#
+    }else{
+        r#"<rect x="8" y="10" width="5" height="6" rx="2.5" class="nero-face-eye"/><rect x="19" y="10" width="5" height="6" rx="2.5" class="nero-face-eye"/>"#
+    };
+    let mouth=if matches!(state,AvatarState::Working){
+        r#"<g class="nero-thinking"><circle cx="12" cy="21" r="1.4"/><circle cx="16" cy="21" r="1.4"/><circle cx="20" cy="21" r="1.4"/></g>"#
+    }else if matches!(state,AvatarState::Review){
+        r#"<circle cx="16" cy="21" r="1.8" class="nero-face-eye"/>"#
+    }else{r#"<path d="M13 20q3 3 6 0" class="nero-face-mouth"/>"#};
+    format!(r#"<span class="nero-avatar {class} avatar-{}" role="img" aria-label="Nero: {}" title="{}"><svg viewBox="0 0 32 32" aria-hidden="true" focusable="false"><path d="M16 5V2.5" class="nero-face-antenna"/><circle cx="16" cy="2.5" r="1.5" class="nero-face-eye"/><rect x="3.5" y="5.5" width="25" height="23" rx="9" class="nero-face-shell"/>{eyes}{mouth}</svg></span>"#,state.class(),state.label(),state.label())
+}
+fn quick_link(out:&mut String,href:&str,label:&str,name:&str,current:bool){
+    let current=if current{r#" aria-current="page""#}else{""};
+    let _=write!(out,r#"<a class="quick-link" href="{}" aria-label="{}" title="{}"{}>{}</a>"#,escape(href),escape(label),escape(label),current,icon(name));
+}
 fn link(out: &mut String, href: &str, label: &str, name: &str, current: bool) {
     let current = if current {
         r#" aria-current="page""#
@@ -232,52 +286,25 @@ impl<'a> NavigationPage<'a> {
     }
 }
 
-fn sidebar(sessions: &[Session], page: NavigationPage<'_>) -> String {
+fn sidebar(sessions:&[Session],page:NavigationPage<'_>,has_preview:bool,review_pending:bool,state:AvatarState)->String{
     let selected=page.session();
-    let mut out = format!(
-        r#"<aside class="sidebar"><div class="sidebar-nav"><label class="compact-menu"><input type="checkbox" aria-label="Show workspace navigation"><span>{}</span><span>Menu</span></label><nav aria-label="Workspace navigation">"#,
-        icon("sidebar")
+    let mut out=format!(
+        r#"<aside class="sidebar"><div class="sidebar-nav"><label class="compact-menu"><input type="checkbox" aria-label="Show workspace navigation"><span>{}</span><span>Menu</span></label><nav aria-label="Workspace navigation"><a class="profile-card" href="/native" aria-label="Nero workspace overview" title="Nero workspace overview"{}>{}<span class="profile-card-name">Nero</span><span class="profile-card-sub">Selected local profile</span></a><div class="nav-group">Chats</div>"#,
+        icon("sidebar"),if page==NavigationPage::Overview{r#" aria-current="page""#}else{""},avatar(state,"profile-avatar")
     );
-    link(&mut out, "/native/chat/new", "New chat", "new", page==NavigationPage::New);
-    link(
-        &mut out,
-        "/native/search",
-        "Search chats",
-        "search",
-        page==NavigationPage::Search,
-    );
-    link(
-        &mut out,
-        "/native",
-        "Overview",
-        "overview",
-        page==NavigationPage::Overview,
-    );
-    if selected.is_some() {
-        link(&mut out, "#native-review", "Review inbox", "review", false);
+    for s in sessions.iter().filter(|s|valid_session_id(&s.id)){
+        let current=if selected==Some(s.id.as_str()){r#" aria-current="page""#}else{""};
+        let _=write!(out,r#"<a class="session-row" href="/native/chat/{}" aria-label="{}" title="{}"{}>{}<span>{}</span></a>"#,
+            escape(&s.id),escape(&s.title),escape(&s.title),current,icon("document"),escape(&s.title));
     }
-    link(&mut out, "/native/settings", "Settings", "settings", page==NavigationPage::Settings);
-    out.push_str(r#"<div class="nav-group">Chats</div>"#);
-    for s in sessions.iter().filter(|s| valid_session_id(&s.id)) {
-        let current = if selected == Some(s.id.as_str()) {
-            r#" aria-current="page""#
-        } else {
-            ""
-        };
-        let _ = write!(
-            out,
-            r#"<a class="session-row" href="/native/chat/{}" aria-label="{}" title="{}"{}><span>{}</span></a>"#,
-            escape(&s.id),
-            escape(&s.title),
-            escape(&s.title),
-            current,
-            escape(&s.title)
-        );
-    }
-    if sessions.is_empty() {
-        out.push_str(r#"<p class="sidebar-empty">No chats yet</p>"#);
-    }
-    out.push_str(r#"</nav></div></aside>"#);
+    if sessions.is_empty(){out.push_str(r#"<p class="sidebar-empty">No chats yet</p>"#);}
+    if review_pending{link(&mut out,"#native-review","Review inbox","review",false);}
+    out.push_str(r#"<details class="sidebar-workspace"><summary aria-label="Workspace controls">"#);
+    out.push_str(&icon("projects"));out.push_str(r#"<span>Workspace</span>"#);out.push_str(&icon("chevron"));
+    out.push_str("</summary>");out.push_str(&layout_controls(has_preview));out.push_str("</details>");
+    out.push_str(r#"<div class="sidebar-foot">"#);
+    link(&mut out,"/native/settings","Settings","settings",page==NavigationPage::Settings);
+    out.push_str(r#"<small>Local workspace</small></div></nav></div></aside>"#);
     out
 }
 
@@ -302,19 +329,21 @@ fn layout_controls(has_preview:bool)->String{
     out
 }
 fn shell(sessions: &[Session], page: NavigationPage<'_>, body: &str, dock: Option<&str>) -> String {
-    shell_with_header(sessions,page,body,dock,None,None)
+    shell_with_header(sessions,page,body,dock,None,None,None,false,AvatarState::Local)
 }
-fn shell_with_header(sessions:&[Session],page:NavigationPage<'_>,body:&str,dock:Option<&str>,chat_header:Option<&str>,workspace:Option<&str>)->String{
+fn shell_with_header(sessions:&[Session],page:NavigationPage<'_>,body:&str,dock:Option<&str>,chat_header:Option<&str>,workspace:Option<&str>,preview_control:Option<&str>,review_pending:bool,status:AvatarState)->String{
     let mut out=String::from(r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Nero</title><style>"#);
     out.push_str(THEME);
-    out.push_str(r#"</style></head><body><div class="shell chat-shell"><header class="workspace-header" aria-label="Nero workspace header"><div class="workspace-brand"><label class="desktop-nav-toggle" title="Toggle sidebar"><input type="checkbox" aria-label="Toggle sidebar"><span>"#);
-    out.push_str(&icon("sidebar"));
-    out.push_str(r#"</span></label><strong>Nero</strong></div><div class="workspace-header-main">"#);
+    out.push_str(r#"</style></head><body><div class="shell chat-shell"><header class="workspace-header" aria-label="Nero workspace header"><div class="workspace-brand"><strong>Nero</strong><nav class="sidebar-quick-actions" aria-label="Quick conversation actions">"#);
+    quick_link(&mut out,"/native/search","Search chats","search",page==NavigationPage::Search);
+    quick_link(&mut out,"/native/chat/new","New chat","plus",page==NavigationPage::New);
+    out.push_str(r#"</nav><label class="desktop-nav-toggle" title="Toggle sidebar"><input type="checkbox" aria-label="Toggle sidebar"><span>"#);
+    out.push_str(&icon("sidebar"));out.push_str(r#"</span></label></div><div class="workspace-header-main">"#);
     if let Some(title)=chat_header{out.push_str(title);}
-    out.push_str(&layout_controls(dock.is_some()));
+    if let Some(preview)=preview_control{out.push_str(preview);}
     if let Some(workspace)=workspace{out.push_str(workspace);}
     out.push_str("</div></header>");
-    out.push_str(&sidebar(sessions,page));
+    out.push_str(&sidebar(sessions,page,dock.is_some(),review_pending,status));
     out.push_str(body);
     if let Some(dock)=dock{out.push_str(dock);}
     out.push_str("</div></body></html>");
@@ -511,7 +540,7 @@ fn activity_card(session:&str,tabs:&PreviewTabs,view:Option<&TaskView>) -> Strin
     }
     out
 }
-fn overlay(summary_data: &ProfileSummary,selected: &str,tabs:&PreviewTabs,files:Option<&FilesView>,tasks:Option<&TaskView>) -> String {
+fn overlay(summary_data: &ProfileSummary,selected: &str,tabs:&PreviewTabs,files:Option<&FilesView>,tasks:Option<&TaskView>,state:AvatarState) -> String {
     let files_active=files.is_some_and(|f|!matches!(f,FilesView::Start{..}));
     let tasks_active=tasks.is_some_and(|t|!matches!(t,TaskView::Start{..}));
     let settings_active=summary_data.effective.is_some();
@@ -519,8 +548,8 @@ fn overlay(summary_data: &ProfileSummary,selected: &str,tabs:&PreviewTabs,files:
     // close/clear navigation instead of CSS-only hiding of sensitive text.
     let description_active=matches!(summary_data.skill_compat.as_ref(),Some(SkillView::Report{..}));
     let mut out = format!(
-        r#"<details class="workspace-drawer agent-popover{}"{}><summary aria-label="Toggle agent Activity, Files and Customize" title="Agent workspace">{}</summary><aside class="agent-flyout" aria-label="Agent workspace"><div class="workspace-panel-header"><a class="workspace-close" href="{}" aria-label="Close workspace and clear loaded views" aria-describedby="workspace-close-note">{}<span>Close workspace</span></a><small id="workspace-close-note">Reloads chat; unsent text is not saved.</small></div><div class="workspace-body workspace-tabs"><div class="agent-identity"><span class="agent-avatar" aria-hidden="true">N</span><strong>Nero</strong><p class="muted">Selected agent workspace</p></div><div class="workspace-tabbar" role="group" aria-label="Workspace sections">"#,
-        if files_active {" files-active"} else if description_active {" description-active"} else {""}, if files_active || tasks_active || settings_active {" open"} else {""}, icon("activity"), escape(&tabs.href(selected)), icon("close")
+        r#"<details class="workspace-drawer agent-popover{}"{}><summary aria-label="Toggle agent Activity, Files and Customize" title="Agent workspace">{}</summary><aside class="agent-flyout" aria-label="Agent workspace"><div class="workspace-panel-header"><a class="workspace-close" href="{}" aria-label="Close workspace and clear loaded views" aria-describedby="workspace-close-note">{}<span>Close workspace</span></a><small id="workspace-close-note">Reloads chat; unsent text is not saved.</small></div><div class="workspace-body workspace-tabs"><div class="agent-identity">{}<strong>Nero</strong><p class="muted">{}</p></div><div class="workspace-tabbar" role="group" aria-label="Workspace sections">"#,
+        if files_active {" files-active"} else if description_active {" description-active"} else {""}, if files_active || tasks_active || settings_active {" open"} else {""}, icon("activity"), escape(&tabs.href(selected)), icon("close"),avatar(state,"overlay-avatar"),state.label()
     );
     for (value, label, name) in [
         ("activity", "Activity", "activity"),
@@ -540,7 +569,7 @@ fn overlay(summary_data: &ProfileSummary,selected: &str,tabs:&PreviewTabs,files:
     out.push_str(&activity_card(selected,tabs,tasks));
     out.push_str(r#"</section><section class="workspace-tab files-tab">"#);
     out.push_str(&files_card(selected,tabs,files));
-    out.push_str(r#"</section><section class="workspace-tab customize-tab"><div class="workspace-body"><div class="workspace-title"><h2>Agent settings</h2><a href="/native/settings">Open</a></div>"#);
+    out.push_str(r#"</section><section class="workspace-tab customize-tab"><div class="workspace-body"><div class="workspace-title"><h2>Selected profile</h2></div>"#);
     out.push_str(&summary(summary_data));
     if let Some(data)=&summary_data.effective {
         out.push_str(&effective_settings(data));
@@ -752,8 +781,9 @@ pub(crate) fn render_chat_with_panels_artifact(
 )->String{
     assert!(valid_session_id(&selected.id));
     let tabs = PreviewTabs::resolve(messages, requested, active);
+    let state=AvatarState::from_view(data,composer,review);
     let mut chat_header=String::new();
-    let _=write!(chat_header,r#"<div class="chat-header"><h1 title="{}">{}</h1>"#,escape(&selected.title),escape(&selected.title));
+    let _=write!(chat_header,r#"<div class="chat-header"><div class="selected-identity">{}<div class="selected-identity-text"><span class="selected-profile-name">Nero</span><h1 title="{}">{}</h1></div>"#,avatar(state,"header-avatar"),escape(&selected.title),escape(&selected.title));
     if let Some(rename)=&data.rename{
         let _=write!(chat_header,r#"<details class="native-rename"><summary aria-label="Rename conversation" title="Rename conversation">{}<span class="visually-hidden">Rename conversation</span></summary><div class="rename-menu"><form method="post" action="/native/chat/{}/rename"><input type="hidden" name="rename_ticket" value="{}"><label for="rename-title">New title</label><input id="rename-title" name="title" value="{}" maxlength="100" required>"#,icon("new"),escape(&selected.id),escape(&rename.ticket),escape(&rename.initial_title));
         if !tabs.open.is_empty(){
@@ -763,8 +793,16 @@ pub(crate) fn render_chat_with_panels_artifact(
         }
         let _=write!(chat_header,r#"<button type="submit">Save title</button><a href="{}">Cancel</a></form><p class="muted">Title only · messages and timestamps remain unchanged. Review expires in 2 minutes.</p></div></details>"#,escape(&tabs.href(&selected.id)));
     }
-    chat_header.push_str("</div>");
-    let workspace=overlay(data,&selected.id,&tabs,files,tasks);
+    chat_header.push_str("</div></div>");
+    let workspace=overlay(data,&selected.id,&tabs,files,tasks,state);
+    // Toggling this dock is ordinary reviewed-view navigation. Never invent
+    // a browser tab, fetch a URL or retain an unreviewed external artifact.
+    let preview_control=if !tabs.open.is_empty()||artifact.is_some(){
+        Some(format!(r#"<a class="header-preview-control is-open" href="{}" aria-label="Close preview dock" title="Close preview dock; unsent text is not saved">{}</a>"#,escape(&PreviewTabs::default().href(&selected.id)),icon("preview")))
+    }else{
+        messages.iter().rev().find(|m|m.assistant&&!m.text.trim().is_empty()).map(|m|
+            format!(r#"<a class="header-preview-control" href="{}" aria-label="Open latest saved answer preview" title="Open saved answer preview; unsent text is not saved">{}</a>"#,escape(&tabs.add(m.id).href(&selected.id)),icon("preview")))
+    };
     let mut content=String::from(r#"<main id="main-content" class="chat-view">"#);
     if data.utc_pilot_available && composer.is_some() && review.is_none(){
         let _=write!(content,r#"<div class="native-utc-entry"><a href="/native/chat/{}/utc" class="native-utc-link" aria-describedby="native-utc-note">{}<span>Local UTC pilot</span></a><small id="native-utc-note">Separate opt-in page for one fixed UTC question. Leaves this view; unsent text is not saved.</small></div>"#,escape(&selected.id),icon("schedule"));
@@ -929,7 +967,7 @@ pub(crate) fn render_chat_with_panels_artifact(
     } else {
         Some(tab_dock(&selected.id, messages, &tabs,artifact))
     };
-    shell_with_header(sessions,NavigationPage::Conversation(&selected.id),&content,dock.as_deref(),Some(&chat_header),Some(&workspace))
+    shell_with_header(sessions,NavigationPage::Conversation(&selected.id),&content,dock.as_deref(),Some(&chat_header),Some(&workspace),preview_control.as_deref(),review.is_some(),state)
 }
 
 fn agent_preview_fields(tabs:&PreviewTabs)->String{
@@ -1136,7 +1174,7 @@ fn review_card(id: &str, tabs: &PreviewTabs, review: Option<&ApprovalReview>) ->
 
 pub fn render_overview(sessions: &[Session], data: &ProfileSummary) -> String {
     let content = format!(
-        r#"<main id="main-content"><div class="topline"><span class="eyebrow">Overview</span><span class="local-badge">Local profile</span></div><h1>Nero workspace</h1><p class="muted">Native local interface. Only saved HTTP conversations are displayed.</p><div class="row"><article class="card"><span class="muted">Recent conversations</span><div class="value">{}</div></article><article class="card"><span class="muted">Registered tools</span><div class="value">{}</div></article></div><p><a href="/native/chat/new">New chat</a> · <a href="/native/search">Search conversations</a> · <a href="/native/settings">Settings</a></p></main>"#,
+        r#"<main id="main-content"><div class="topline"><span class="eyebrow">Overview</span><span class="local-badge">Local profile</span></div><h1>Nero workspace</h1><p class="muted">Native local interface. Only saved HTTP conversations are displayed.</p><div class="row"><article class="card"><span class="muted">Recent conversations</span><div class="value">{}</div></article><article class="card"><span class="muted">Registered tools</span><div class="value">{}</div></article></div><p class="muted">Use the sidebar to start or find a conversation.</p></main>"#,
         sessions.len(),
         data.available_tools
     );
@@ -1282,10 +1320,16 @@ mod tests {
         assert_eq!(body.matches(r#"class="workspace-header""#).count(),1);
         assert_eq!(body.matches(r#"class="chat-header""#).count(),1);
         assert!(header.contains(r#"<h1 title="A &lt;selected&gt; conversation">A &lt;selected&gt; conversation</h1>"#));
-        assert!(header.contains(r#"aria-label="Toggle sidebar""#)&&header.contains("Sidebar width")&&header.contains("Preview width"));
-        assert_eq!(header.matches(r#"name="sidebar-width""#).count(),3);
-        assert_eq!(header.matches(r#"name="preview-width""#).count(),3);
-        assert!(header.contains(r#"name="sidebar-width" value="default" checked"#)&&header.contains(r#"name="preview-width" value="default" checked"#));
+        assert!(header.contains(r#"aria-label="Toggle sidebar""#)&&header.contains(r#"aria-label="Search chats""#)&&header.contains(r#"aria-label="New chat""#));
+        // Layout remains real page-local controls, but lives in the single
+        // sidebar Workspace disclosure rather than duplicate header chrome.
+        let sidebar=body.split_once(r#"<aside class="sidebar">"#).unwrap().1.split_once("</aside>").unwrap().0;
+        assert!(!header.contains("Sidebar width")&&!header.contains("Preview width"));
+        assert!(sidebar.contains(r#"class="sidebar-workspace""#)&&sidebar.contains("Sidebar width")&&sidebar.contains("Preview width"));
+        assert_eq!(sidebar.matches(r#"name="sidebar-width""#).count(),3);
+        assert_eq!(sidebar.matches(r#"name="preview-width""#).count(),3);
+        assert!(sidebar.contains(r#"name="sidebar-width" value="default" checked"#)&&sidebar.contains(r#"name="preview-width" value="default" checked"#));
+        assert!(header.contains(r#"aria-label="Close preview dock""#));
         assert!(header.contains(r#"aria-label="Toggle agent Activity, Files and Customize""#));
         assert!(body.find(r#"<aside class="sidebar""#).unwrap()>body.find("</header>").unwrap());
         let main=body.split_once(r#"<main id="main-content""#).unwrap().1.split_once("</main>").unwrap().0;
@@ -1302,6 +1346,33 @@ mod tests {
         let no_preview=render_chat(&[session.clone()],&session,&messages,&[],None,&ProfileSummary::default());
         let no_preview=no_preview.split_once("</style></head>").unwrap().1;
         assert!(!no_preview.contains(r#"name="preview-width""#)&&!no_preview.contains(r#"class="artifact-add""#));
+    }
+    #[test]
+    fn v5_current_profile_avatar_never_invents_worker_state_or_browser(){
+        let session=Session{id:"session-1".into(),title:"Selected private chat".into()};
+        let messages=fixture();
+        let mut data=ProfileSummary::default();
+        let render=|data:&ProfileSummary|render_chat(&[session.clone()],&session,&messages,&[],None,data);
+        let idle=render(&data);let body=idle.split_once("</style></head>").unwrap().1;
+        assert!(body.contains(r#"class="nero-avatar profile-avatar avatar-local""#)
+            &&body.contains(r#"aria-label="Nero: Selected local profile""#)
+            &&!body.contains(r#"class="nero-avatar header-avatar avatar-working""#));
+        assert!(body.contains(r#"class="profile-card" href="/native""#)
+            &&body.contains(r#"class="session-row" href="/native/chat/session-1""#));
+        assert_eq!(body.matches(r#"aria-label="Settings""#).count(),1);
+        assert!(body.contains(r#"href="/native/chat/session-1?tabs=3&amp;active=3" aria-label="Open latest saved answer preview""#));
+        assert!(!body.contains("New bot")&&!body.contains("Browser tab")&&!body.contains(r##"href="#native-review" aria-label="Review inbox""##));
+        // Render projection test only: actual HTTP Agent lifecycle assertions
+        // exercise independently sourced Running/Review and terminal views.
+        data.reviewed_agent_view=Some(crate::reviewed_agent_ui::AgentView::Running{id:"fixture-id".into(),destination:"fixture local model".into()});
+        let running=render(&data);let body=running.split_once("</style></head>").unwrap().1;
+        assert!(body.contains(r#"class="nero-avatar header-avatar avatar-working""#)&&body.contains("Reviewed Agent turn running")&&body.contains("nero-thinking"));
+        assert!(running.contains("prefers-reduced-motion:reduce"));
+        data.reviewed_agent_view=Some(crate::reviewed_agent_ui::AgentView::Cancelling{id:"fixture-id".into()});
+        let cancelling=render(&data);let body=cancelling.split_once("</style></head>").unwrap().1;
+        assert!(body.contains(r#"class="nero-avatar header-avatar avatar-cancelling""#)&&!body.contains(r#"class="nero-avatar header-avatar avatar-working""#));
+        let empty=render_chat(&[session.clone()],&session,&[],&[],None,&ProfileSummary::default());
+        assert!(!empty.split_once("</style></head>").unwrap().1.contains("Open latest saved answer preview"));
     }
     #[test]
     fn text_composer_is_explicit_and_escaped() {

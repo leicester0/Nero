@@ -237,6 +237,15 @@ mod unix {
     impl HttpsEnvIdentity {
         pub(crate) fn root_identity(&self)->(u64,u64){self.root}
         pub(crate) fn exists(&self)->bool{self.file.is_some()}
+        /// Nonsecret physical file identity only. Never hash key contents
+        /// into persistent preference metadata or project raw paths.
+        pub(crate) fn mode_scope_fingerprint(&self,home:&Path)->Option<String>{
+            use sha2::{Digest,Sha256};
+            let file=self.file?;
+            let encoded=serde_json::to_vec(&(home,self.root,file)).ok()?;
+            let mut hash=Sha256::new();hash.update(b"nero-https-chat-mode-env-identity-v1\0");hash.update(encoded);
+            Some(format!("sha256:{:x}",hash.finalize()))
+        }
     }
     fn env_stat(dir:&File)->io::Result<HttpsEnvIdentity>{
         let root=config_root(dir)?;

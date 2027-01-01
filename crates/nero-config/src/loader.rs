@@ -682,6 +682,9 @@ pub fn validate_config(config: &GatewayConfig) -> Result<(), ConfigError> {
     if !crate::reviewed_https::held_catalog_valid(config){
         return Err(ConfigError::ValidationError("Managed HTTPS metadata catalog is invalid".into()));
     }
+    if !crate::reviewed_https::held_chat_choice_valid(config){
+        return Err(ConfigError::ValidationError("Managed HTTPS ChatOnly metadata is invalid".into()));
+    }
     // Held HTTPS namespace has no active selector or transport yet.
     if config.llm_providers.keys().any(|id|crate::reviewed_https::managed_https_namespace(id))
         ||config.model.as_deref().is_some_and(|s|crate::reviewed_https::managed_https_namespace(s.split_once(':').map_or(s,|(id,_)|id))){

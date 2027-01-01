@@ -161,7 +161,10 @@ async fn native_http_compact_header_width_controls_and_pinned_preview_add_preser
     let html=String::from_utf8(r.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
     let body_html=html.split_once("</style></head>").unwrap().1;
     let head=body_html.split_once(r#"<header class="workspace-header""#).unwrap().1.split_once("</header>").unwrap().0;
-    assert!(head.contains("Visible &lt;one&gt;")&&head.contains("Toggle sidebar")&&head.contains("Sidebar width")&&head.contains("Preview width"));
+    assert!(head.contains("Visible &lt;one&gt;")&&head.contains("Toggle sidebar")&&head.contains("Search chats")&&head.contains("New chat"));
+    let sidebar=body_html.split_once(r#"<aside class="sidebar">"#).unwrap().1.split_once("</aside>").unwrap().0;
+    assert!(sidebar.contains("Sidebar width")&&sidebar.contains("Preview width")&&!head.contains("Sidebar width"));
+    assert!(head.contains(r#"href="/native/chat/native-one" aria-label="Close preview dock""#));
     assert_eq!(body_html.matches(r#"class="chat-header""#).count(),1);
     let scroll=body_html.split_once(r#"<div class="artifact-tab-scroll""#).unwrap().1.split_once(r#"<details class="artifact-add">"#).unwrap().0;
     assert!(scroll.ends_with("</div></div>")&&scroll.contains("tabindex=\"0\""));
@@ -178,6 +181,10 @@ async fn native_http_compact_header_width_controls_and_pinned_preview_add_preser
     let no_preview=no_preview.split_once("</style></head>").unwrap().1;
     assert!(!no_preview.contains(r#"name="preview-width""#)&&!no_preview.contains(r#"class="artifact-dock""#));
     assert!(no_preview.contains("Toggle agent Activity, Files and Customize"));
+    assert!(no_preview.contains(&format!(r#"href="/native/chat/native-one?tabs={second}&amp;active={second}" aria-label="Open latest saved answer preview""#)));
+    let (status,opened)=body(&app,get(&format!("/native/chat/native-one?tabs={second}&active={second}"))).await;
+    assert_eq!(status,StatusCode::OK);
+    assert!(opened.contains(r#"class="artifact-dock""#)&&opened.contains("Close preview dock")&&!opened.contains("Other session private"));
 }
 
 #[tokio::test]
@@ -501,7 +508,10 @@ mod native_send {
         let (status,html)=body(&f.app,get("/native/chat/native-one")).await;
         assert_eq!(status,StatusCode::OK);
         let nav=html.split_once("<nav aria-label=\"Workspace navigation\">").unwrap().1.split_once("</nav>").unwrap().0;
-        assert!(nav.contains("New chat")&&nav.contains("Search chats")&&nav.contains("Settings")&&nav.contains("Chats"));
+        let quick=html.split_once(r#"<nav class="sidebar-quick-actions" aria-label="Quick conversation actions">"#).unwrap().1.split_once("</nav>").unwrap().0;
+        assert!(quick.contains("New chat")&&quick.contains("Search chats")&&nav.contains("Settings")&&nav.contains("Chats"));
+        assert_eq!(nav.matches(r#"href="/native/settings""#).count(),1);
+        assert!(nav.contains(r#"class="profile-card" href="/native""#)&&!nav.contains("New bot"));
         for unavailable in ["Projects","Plugins","Tickets","Schedules","Monitoring","Configuration","Operations"]{assert!(!nav.contains(unavailable),"{unavailable} should not clutter available navigation");}
         assert_eq!(nav.matches("aria-current=\"page\"").count(),1);
         assert!(html.contains("class=\"chat-header\"")&&!html.contains("<p class=\"muted\">Latest 50 visible messages</p>"));
@@ -2436,6 +2446,8 @@ mod native_send {
         let review=wait_native_agent(&f,&path,"Approve reading and sending project counts").await;
         assert_eq!(f.model.count(),1);assert_eq!(rows(&f,"native-one"),before);
         assert!(review.contains("artifact-dock")&&review.contains("workspace-drawer agent-popover")&&!review.contains("PRIVATE_AGENT_PROJECT"));
+        let markup=review.split_once("</style></head>").unwrap().1;
+        assert!(markup.contains(r#"class="nero-avatar header-avatar avatar-review""#)&&markup.contains("Owner review required")&&!markup.contains(r#"class="nero-avatar header-avatar avatar-working""#));
         let review_id=agent_token(&review,"/native/chat/native-one/agent/decide","review_id");
         let decision=[("agent_id",token.as_str()),("review_id",review_id.as_str()),("decision","approve_project_counts"),("tabs",id.as_str()),("active",id.as_str())];
         assert_eq!(body(&f.app,post_model("/native/chat/native-two/agent/decide",ORIGIN,&decision)).await.0,StatusCode::CONFLICT);
@@ -2444,6 +2456,8 @@ mod native_send {
         assert_eq!(body(&f.app,post_model("/native/chat/native-one/agent/decide",ORIGIN,&decision)).await.0,StatusCode::SEE_OTHER);
         let saved=wait_native_agent(&f,&path,"Agent reply saved to this conversation").await;
         assert!(saved.contains("One ready project.")&&saved.contains("artifact-dock"));
+        let markup=saved.split_once("</style></head>").unwrap().1;
+        assert!(!markup.contains(r#"class="nero-avatar header-avatar avatar-review""#)&&!markup.contains(r#"class="nero-avatar header-avatar avatar-working""#));
         let after=rows(&f,"native-one");assert_eq!(after.len(),before.len()+4);assert_eq!(&after[..before.len()],before.as_slice());
         assert_eq!(f.model.count(),2);
         let requests=f.model.requests.lock().unwrap();
@@ -3338,9 +3352,11 @@ async fn native_sidebar_marks_exact_current_route_and_responsive_focus() {
     ] {
         let (status,html)=body(&app,get(path)).await;assert_eq!(status,StatusCode::OK);
         let nav=html.split_once("<nav aria-label=\"Workspace navigation\">").unwrap().1.split_once("</nav>").unwrap().0;
-        assert_eq!(nav.matches("aria-current=\"page\"").count(),1,"{path}");
-        let current=nav.split("<a ").find(|item|item.split('>').next().unwrap_or("").contains("aria-current=\"page\"")).unwrap();
-        assert!(current.starts_with(&format!("href=\"{expected}\" "))||current.starts_with(&format!("class=\"session-row\" href=\"{expected}\" ")),"{path}");
+        let quick=html.split_once(r#"<nav class="sidebar-quick-actions" aria-label="Quick conversation actions">"#).unwrap().1.split_once("</nav>").unwrap().0;
+        let navigation=format!("{quick}{nav}");
+        assert_eq!(navigation.matches("aria-current=\"page\"").count(),1,"{path}");
+        let current=navigation.split("<a ").find(|item|item.split('>').next().unwrap_or("").contains("aria-current=\"page\"")).unwrap();
+        assert!(current.split('>').next().unwrap_or("").contains(&format!("href=\"{expected}\"")),"{path}");
         assert!(html.contains(".sidebar nav a:focus-visible"));
         assert!(html.contains("flex-direction:column;flex-wrap:nowrap;align-items:stretch"));
         if expected=="/native/chat/native-one" {
@@ -3348,7 +3364,7 @@ async fn native_sidebar_marks_exact_current_route_and_responsive_focus() {
             assert!(html.contains(r#"<aside class="artifact-dock""#));
             assert!(html.contains("workspace-drawer agent-popover"));
         }
-        assert!(!nav.contains("aria-current=\"page\" aria-disabled=\"true\""));
+        assert!(!navigation.contains("aria-current=\"page\" aria-disabled=\"true\""));
     }
 }
 

@@ -235,6 +235,9 @@ impl ProfileSkillTurn {
     pub(in crate::host_reviewed_agent) fn selected(&self)->Arc<ApprovedContext>{self.0.context.clone()}
     pub(in crate::host_reviewed_agent) fn context(&self)->&ApprovedProfileContext{self.0.profile()}
     pub(in crate::host_reviewed_agent) fn current(&self)->bool{self.0.current()}
+    /// Exact live scope check for the outer selected native host. Not a
+    /// body projection or permission to dispatch.
+    pub fn still_current(&self)->bool{self.0.current()}
     pub(in crate::host_reviewed_agent) fn interrupt(&self)->InterruptController{self.0.interrupt.clone()}
     pub(in crate::host_reviewed_agent) fn skill_policy(&self)->Option<nero_config::SkillsSettings>{
         let selected=selected_profile(&self.0.profile().0.scope.home).ok()?;
