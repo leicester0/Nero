@@ -46,6 +46,7 @@ pub fn router() -> Router<HttpServerState> {
         .route("/native/chat/{session_id}/settings/skills/description",post(chat_skill_description))
         .merge(crate::native_utc_web::router())
         .merge(crate::native_utc_reply_web::router())
+        .merge(crate::native_project_text::router())
         .layer(DefaultBodyLimit::max(32 * 1024))
         .layer(middleware::from_fn(local_guard))
 }
@@ -174,13 +175,14 @@ fn summary(state: &HttpServerState) -> ProfileSummary {
 }
 
 fn clear_files(state:&HttpServerState) {
+    crate::native_project_text::leave_view(state);
     if let Ok(mut flow)=state.native_files.lock(){flow.clear();}
 }
 fn clear_tasks(state:&HttpServerState) {
     if let Ok(mut flow)=state.native_tasks.lock(){flow.clear();}
 }
 fn clear_skill(state:&HttpServerState){if let Ok(mut flow)=state.native_skill_compat.lock(){flow.clear();}}
-fn clear_panels(state:&HttpServerState) {
+pub(crate) fn clear_panels(state:&HttpServerState) {
     clear_skill(state);
     clear_files(state);
     clear_tasks(state);
@@ -316,6 +318,7 @@ fn render_chat_page(
         return Err(StatusCode::CONFLICT);
     }
     crate::native_utc_web::leave_view(state);
+    crate::native_project_text::leave_view(state);
     let mut sessions = sessions(&conn, None)?;
     let selected = Session {
         id: session_id.clone(),

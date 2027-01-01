@@ -9,6 +9,7 @@
 
 pub mod config;
 pub mod loader;
+pub mod local_model_setup;
 pub mod managed_gateway;
 pub mod merge;
 pub mod paths;

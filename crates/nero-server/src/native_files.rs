@@ -38,7 +38,7 @@ impl Scope {
             binding,
         })
     }
-    fn validate(&self, state: &HttpServerState) -> Result<(), &'static str> {
+    pub(crate) fn validate(&self, state: &HttpServerState) -> Result<(), &'static str> {
         if session_binding(state, &self.session)? != self.binding {
             return Err("Selected conversation changed.");
         }

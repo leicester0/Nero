@@ -145,7 +145,7 @@ fn private_dir(
     parent.sync_all().map_err(unavailable)?;
     Ok(dir)
 }
-fn valid_text_path(path: &Path) -> bool {
+pub(in crate::project_registry) fn valid_text_path(path: &Path) -> bool {
     if !export_path_allowed(path) {
         return false;
     }
@@ -221,7 +221,7 @@ fn valid_text_path(path: &Path) -> bool {
 }
 // Reuse the same high-confidence secret predicate as curated memory. Source
 // export also refuses embedded URI credentials; values are never returned.
-fn screen_text(bytes: &[u8]) -> Result<(), ProjectError> {
+pub(in crate::project_registry) fn screen_text(bytes: &[u8]) -> Result<(), ProjectError> {
     let text = std::str::from_utf8(bytes).map_err(|_| ProjectError::Invalid)?;
     if text
         .chars()

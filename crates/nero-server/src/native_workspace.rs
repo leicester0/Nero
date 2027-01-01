@@ -391,6 +391,9 @@ fn files_card(session: &str,tabs:&PreviewTabs,view: Option<&FilesView>) -> Strin
     let mut out=String::from("<h3>Project files</h3>");
     let action = |step:&str| format!("/native/chat/{}/files/{}",escape(session),step);
     let clear = escape(&tabs.href(session));
+    if view.is_some() {
+        let _=write!(out,r#"<p><a href="/native/chat/{}/project-text">Open reviewed text file</a></p><p class="muted">Opens a separate read-only review. Unsent text is not saved.</p>"#,escape(session));
+    }
     match view {
         None => out.push_str("<p class=\"muted\">No reviewed project folder loaded.</p>"),
         Some(FilesView::Start {token}) => {

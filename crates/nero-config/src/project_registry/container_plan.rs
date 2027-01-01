@@ -13,6 +13,7 @@ use std::{
 };
 
 mod source_export;
+pub(super) use source_export::{valid_text_path, screen_text};
 mod engine_preflight;
 pub use engine_preflight::{EngineSelection, KnownEnginePlatform, LocalEngineTransport, EnginePreflightEvidence, EnginePreflightError};
 use source_export::SourceBinding;

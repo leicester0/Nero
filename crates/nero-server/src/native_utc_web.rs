@@ -86,6 +86,7 @@ fn outcome_page(session: &str, outcome: UtcPilotOutcome) -> Html<String> {
 }
 
 async fn page(State(state): State<HttpServerState>, Path(session): Path<String>) -> Response {
+    crate::native_project_text::leave_view(&state);
     let (manager, context) = match parts(&state) { Ok(parts) => parts, Err(response) => return response };
     if !valid_session_id(&session) { return invalid(); }
     // Matching stale pending reviews are released before an unavailable

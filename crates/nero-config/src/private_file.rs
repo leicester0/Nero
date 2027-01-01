@@ -98,6 +98,67 @@ mod unix {
         }
         Ok(bytes)
     }
+    // Narrow model-settings CAS. Only the existing selected profile's exact
+    // config.yaml is eligible. Opaque revisions are never displayed or sent.
+    const CONFIG_MAX: usize = 2 * 1024 * 1024;
+    #[derive(PartialEq, Eq)]
+    struct ExactFile {
+        dev: u64, ino: u64, len: u64, mtime: i64, mtime_nsec: i64, ctime: i64, ctime_nsec: i64,
+        digest: [u8;32],
+    }
+    #[derive(PartialEq, Eq)]
+    pub(crate) struct ProfileConfigRevision {
+        root: (u64,u64),
+        file: Option<ExactFile>,
+    }
+    fn config_root(dir:&File)->io::Result<(u64,u64)> {
+        let meta=dir.metadata()?;
+        if meta.mode()&0o777!=0o700{return Err(unsafe_path());}
+        Ok((meta.dev(),meta.ino()))
+    }
+    fn config_stamp(file:&File, bytes:&[u8])->io::Result<ExactFile> {
+        use sha2::{Digest,Sha256};
+        let meta=checked(file)?;
+        if meta.mode()&0o777!=0o600||meta.len()>CONFIG_MAX as u64||meta.len()!=bytes.len() as u64{return Err(unsafe_path());}
+        Ok(ExactFile{dev:meta.dev(),ino:meta.ino(),len:meta.len(),mtime:meta.mtime(),mtime_nsec:meta.mtime_nsec(),
+            ctime:meta.ctime(),ctime_nsec:meta.ctime_nsec(),digest:Sha256::digest(bytes).into()})
+    }
+    fn config_bytes(file:&File)->io::Result<Vec<u8>> {
+        let before=checked(file)?;
+        if before.mode()&0o777!=0o600||before.len()>CONFIG_MAX as u64{return Err(unsafe_path());}
+        let mut bytes=Vec::new();
+        file.take(CONFIG_MAX as u64+1).read_to_end(&mut bytes)?;
+        let after=checked(file)?;
+        if before.dev()!=after.dev()||before.ino()!=after.ino()||before.len()!=after.len()
+            ||before.mtime()!=after.mtime()||before.mtime_nsec()!=after.mtime_nsec()
+            ||before.ctime()!=after.ctime()||before.ctime_nsec()!=after.ctime_nsec()||bytes.len()>CONFIG_MAX{
+            return Err(unsafe_path());
+        }
+        Ok(bytes)
+    }
+    fn config_snapshot(dir:&File,name:&std::ffi::OsStr)->io::Result<(Option<Vec<u8>>,ProfileConfigRevision)> {
+        let root=config_root(dir)?;
+        let file=open_owned(dir,name)?;
+        let bytes=file.as_ref().map(config_bytes).transpose()?;
+        let stamp=file.as_ref().zip(bytes.as_ref()).map(|(f,b)|config_stamp(f,b)).transpose()?;
+        let again=open_owned(dir,name)?;
+        let check=again.as_ref().map(config_bytes).transpose()?;
+        let after=again.as_ref().zip(check.as_ref()).map(|(f,b)|config_stamp(f,b)).transpose()?;
+        if stamp!=after||config_root(dir)?!=root{return Err(unsafe_path());}
+        Ok((bytes,ProfileConfigRevision{root,file:stamp}))
+    }
+    pub(crate) fn read_reviewed_profile_config(home:&Path)->io::Result<(Option<Vec<u8>>,ProfileConfigRevision)> {
+        let dir=directory(home,false)?;
+        let result=config_snapshot(&dir,std::ffi::OsStr::new("config.yaml"))?;
+        if config_root(&directory(home,false)?)?!=result.1.root{return Err(unsafe_path());}
+        Ok(result)
+    }
+    pub(crate) fn update_reviewed_profile_config<T>(
+        home:&Path,revision:&ProfileConfigRevision,
+        edit:impl FnOnce(Option<Vec<u8>>)->io::Result<(Option<Vec<u8>>,T)>
+    )->io::Result<T>{
+        update_private_file_inner(&home.join("config.yaml"),Some(revision),edit)
+    }
     // Strict scheduler data root. The selected profile itself must be
     // private, as well as its cron child. Never chmod an existing path.
     pub fn ensure_private_state_directory(path: &Path) -> io::Result<()> {
@@ -215,7 +276,17 @@ mod unix {
         path: &Path,
         edit: impl FnOnce(Option<Vec<u8>>) -> io::Result<(Option<Vec<u8>>, T)>,
     ) -> io::Result<T> {
-        let (dir, name) = parent(path, true)?;
+        update_private_file_inner(path,None,edit)
+    }
+    fn update_private_file_inner<T>(
+        path: &Path,
+        expected: Option<&ProfileConfigRevision>,
+        edit: impl FnOnce(Option<Vec<u8>>) -> io::Result<(Option<Vec<u8>>, T)>,
+    ) -> io::Result<T> {
+        let (dir, name) = parent(path, expected.is_none())?;
+        if let Some(revision)=expected{
+            if config_root(&dir)?!=revision.root{return Err(unsafe_path());}
+        }
         // Cooperating writers use the same stable lock. No unlink of this
         // inode; all sensitive data stays under a private directory fd.
         let lock = File::from(fs::openat(
@@ -228,12 +299,19 @@ mod unix {
         let _guard = crate::profile_lock::ProfileLock::acquire(lock)?;
         let old = open_owned(&dir, name)?;
         let old_stamp = old.as_ref().map(checked).transpose()?;
-        let input = old.as_ref().map(read).transpose()?;
+        let input = if let Some(revision)=expected {
+            let (bytes,current)=config_snapshot(&dir,name)?;
+            if current.root!=revision.root||current.file!=revision.file{return Err(unsafe_path());}
+            if old_stamp.as_ref().map(|m|(m.dev(),m.ino()))!=revision.file.as_ref().map(|f|(f.dev,f.ino)){
+                return Err(unsafe_path());
+            }
+            bytes
+        }else{old.as_ref().map(read).transpose()?};
         let (output, result) = edit(input)?;
         let Some(output) = output else {
             return Ok(result);
         };
-        if output.len() > MAX {
+        if output.len() > if expected.is_some(){CONFIG_MAX}else{MAX} {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "Credential file exceeds size limit",
@@ -255,6 +333,13 @@ mod unix {
             checked(&file)?;
             file.write_all(&output)?;
             file.sync_all()?;
+            if let Some(revision)=expected{
+                let (_,current)=config_snapshot(&dir,name)?;
+                if current.root!=revision.root||current.file!=revision.file
+                    ||config_root(&directory(path.parent().ok_or_else(unsafe_path)?,false)?)?!=revision.root{
+                    return Err(unsafe_path());
+                }
+            }
             match old {
                 None => {
                     // Atomic no-clobber publication; EEXIST refuses races.
@@ -286,6 +371,8 @@ mod unix {
         Ok(result)
     }
 }
+#[cfg(unix)]
+pub(crate) use unix::{ProfileConfigRevision,read_reviewed_profile_config,update_reviewed_profile_config};
 #[cfg(unix)]
 pub use unix::{ensure_private_directory, read_private_file, update_private_file, ensure_private_state_directory, list_private_state_names, read_private_state_file, write_private_state_file, delete_private_state_file};
 #[cfg(not(unix))]

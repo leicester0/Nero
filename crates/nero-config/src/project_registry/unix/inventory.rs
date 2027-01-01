@@ -131,6 +131,122 @@ impl ProjectStore {
         self.inventory_entries(&result)?;
         Ok(result)
     }
+    /// Prepare an exact read review from a previously approved inventory. No
+    /// content open or read occurs until the review is consumed.
+    pub fn review_text(
+        &self,
+        inventory: ProjectInventory,
+        name: &str,
+    ) -> Result<ProjectTextReview, ProjectError> {
+        self.inventory_entries(&inventory)?;
+        if !safe_inventory_name(name)
+            || !crate::project_registry::container_plan::valid_text_path(Path::new(name))
+        {
+            return Err(ProjectError::Invalid);
+        }
+        let entry = inventory
+            .entries
+            .iter()
+            .find(|entry| entry.name == name)
+            .ok_or(ProjectError::Invalid)?;
+        if entry.kind != ProjectEntryKind::File {
+            return Err(ProjectError::Invalid);
+        }
+        let dir = self.inventory_directory(&inventory.project)?;
+        let meta = fs::statat(&dir, name, fs::AtFlags::SYMLINK_NOFOLLOW)
+            .map_err(|_| ProjectError::Conflict)?;
+        let length = u64::try_from(meta.st_size).map_err(|_| ProjectError::Invalid)?;
+        if length > MAX_PROJECT_TEXT_BYTES {
+            return Err(ProjectError::Invalid);
+        }
+        #[allow(clippy::unnecessary_cast)]
+        let review = ProjectTextReview {
+            inventory,
+            name: name.to_owned(),
+            length,
+            modified: (meta.st_mtime as i64, meta.st_mtime_nsec as i64),
+            changed: (meta.st_ctime as i64, meta.st_ctime_nsec as i64),
+            reviewed_at: std::time::Instant::now(),
+        };
+        self.inventory_entries(&review.inventory)?;
+        Ok(review)
+    }
+
+    /// Read only the exact approved file, with descriptor and path checks
+    /// before/after. Never follow symlinks, traverse subdirectories, open
+    /// nonregular files, return partial/binary text, mutate, or call a provider.
+    pub fn read_reviewed_text(&self, review: ProjectTextReview) -> Result<String, ProjectError> {
+        if review.reviewed_at.elapsed() > RESULT_TTL || review.length > MAX_PROJECT_TEXT_BYTES {
+            return Err(ProjectError::Conflict);
+        }
+        self.inventory_entries(&review.inventory)?;
+        let expected = review
+            .inventory
+            .entries
+            .iter()
+            .position(|entry| entry.name == review.name && entry.kind == ProjectEntryKind::File)
+            .and_then(|i| review.inventory.identities.get(i))
+            .ok_or(ProjectError::Conflict)?;
+        let dir = self.inventory_directory(&review.inventory.project)?;
+        let mut file = File::from(
+            fs::openat(
+                &dir,
+                review.name.as_str(),
+                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(|_| ProjectError::Conflict)?,
+        );
+        let check = |file: &File| -> Result<(), ProjectError> {
+            let m = file.metadata().map_err(|_| ProjectError::Conflict)?;
+            if !m.is_file()
+                || m.dev() != expected.device
+                || m.ino() != expected.inode
+                || m.uid() != expected.owner
+                || m.mode() != expected.mode
+                || m.nlink() != 1
+                || m.len() != review.length
+                || (m.mtime(), m.mtime_nsec()) != review.modified
+                || (m.ctime(), m.ctime_nsec()) != review.changed
+            {
+                return Err(ProjectError::Conflict);
+            }
+            Ok(())
+        };
+        check(&file)?;
+        let mut bytes = Vec::new();
+        (&mut file)
+            .take(review.length + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|_| ProjectError::Unavailable)?;
+        if bytes.len() as u64 != review.length {
+            return Err(ProjectError::Conflict);
+        }
+        check(&file)?;
+        self.inventory_entries(&review.inventory)?;
+        // Reopen exact path via the freshly validated root, so a replacement
+        // between descriptor read and return cannot reuse the original handle.
+        let root = self.inventory_directory(&review.inventory.project)?;
+        let current = File::from(
+            fs::openat(
+                &root,
+                review.name.as_str(),
+                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(|_| ProjectError::Conflict)?,
+        );
+        check(&current)?;
+        if review.reviewed_at.elapsed() > RESULT_TTL {
+            return Err(ProjectError::Conflict);
+        }
+        crate::project_registry::container_plan::screen_text(&bytes)?;
+        let text = String::from_utf8(bytes).map_err(|_| ProjectError::Invalid)?;
+        if text.chars().any(|c| matches!(c, '\u{00ad}' | '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}')) {
+            return Err(ProjectError::Invalid);
+        }
+        Ok(text)
+    }
     /// Explicit view validation only: compare root and listed entry metadata, never
     /// re-enumerate or fetch contents. Caller must discard the snapshot on failure.
     pub fn inventory_entries<'a>(
@@ -256,6 +372,64 @@ mod tests {
         std::fs::rename(&project, &moved).unwrap();
         symlink(moved, &project).unwrap();
         assert!(store.inventory_reviewed(review).is_err());
+    }
+    #[test]
+    fn reviewed_text_reads_only_exact_bounded_immediate_file() {
+        let (t, store, project) = fixture();
+        let path = project.join("README.md");
+        std::fs::write(&path, b"safe literal <script>text</script>").unwrap();
+        std::fs::write(project.join("credentials.json"), b"not displayed").unwrap();
+        std::fs::write(project.join("binary.txt"), [0xff, 0]).unwrap();
+        std::fs::write(
+            project.join("huge.txt"),
+            vec![b'x'; MAX_PROJECT_TEXT_BYTES as usize + 1],
+        )
+        .unwrap();
+        std::fs::write(
+            project.join("secret.txt"),
+            b"PRIVATE KEY-----\n-----BEGIN PRIVATE KEY-----",
+        )
+        .unwrap();
+        std::fs::create_dir(project.join("nested")).unwrap();
+        std::fs::write(project.join("nested/inside.txt"), b"private").unwrap();
+        std::fs::write(t.path().join("outside.txt"), b"outside").unwrap();
+        symlink(t.path().join("outside.txt"), project.join("symlink.txt")).unwrap();
+        std::fs::hard_link(t.path().join("outside.txt"), project.join("hardlink.txt")).unwrap();
+        let inventory = || {
+            store
+                .inventory_reviewed(store.review_inventory("project-k").unwrap())
+                .unwrap()
+        };
+        for name in [
+            "credentials.json",
+            "huge.txt",
+            "../outside.txt",
+            "nested/inside.txt",
+            "symlink.txt",
+            "hardlink.txt",
+        ] {
+            assert!(store.review_text(inventory(), name).is_err(), "{name}");
+        }
+        for name in ["binary.txt", "secret.txt"] {
+            let review = store.review_text(inventory(), name).unwrap();
+            assert!(store.read_reviewed_text(review).is_err(), "{name}");
+        }
+        let review = store.review_text(inventory(), "README.md").unwrap();
+        assert_eq!(
+            review.bytes(),
+            b"safe literal <script>text</script>".len() as u64
+        );
+        assert_eq!(
+            store.read_reviewed_text(review).unwrap(),
+            "safe literal <script>text</script>"
+        );
+        let review = store.review_text(inventory(), "README.md").unwrap();
+        std::fs::write(&path, b"changes").unwrap();
+        assert!(store.read_reviewed_text(review).is_err());
+        let review = store.review_text(inventory(), "README.md").unwrap();
+        std::fs::remove_file(&path).unwrap();
+        symlink(t.path().join("outside.txt"), &path).unwrap();
+        assert!(store.read_reviewed_text(review).is_err());
     }
     #[test]
     fn reviewed_inventory_detects_stale_metadata_and_size_limit() {

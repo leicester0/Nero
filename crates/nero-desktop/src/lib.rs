@@ -10,6 +10,7 @@ use eframe::egui::{
 };
 use nero_agent::approval_broker::{ApprovalBroker, ReviewDecision};
 use nero_agent::project_files::{FilesReview, ProjectFilesPanel};
+use nero_config::local_model_setup::{self,LocalModelReview,LocalModelSaved};
 use nero_config::project_registry::{ProjectEntry, ProjectEntryKind, ProjectStatus, ProjectStore, ProjectSummary};
 use nero_server::native_settings::NativeSettings;
 use nero_server::desktop_utc::{DesktopUtcDecision,DesktopUtcOutcome,DesktopUtcPilot,DesktopUtcReview,DesktopUtcReplyReadDecision,DesktopUtcForwardReview,DesktopUtcForwardDecision,DesktopUtcReplyOutcome};
@@ -58,6 +59,11 @@ pub struct LayoutProof {
     pub conversation_column: Option<Rect>,
     pub composer_rect: Option<Rect>,
     pub composer_details: Option<Rect>,
+    pub configure_model: Option<Rect>,
+    pub model_review_button: Option<Rect>,
+    pub model_save_button: Option<Rect>,
+    pub model_reload_button: Option<Rect>,
+    pub model_review_visible: bool,
     pub empty_prompt: Option<Rect>,
     pub response_mode: Option<ResponseMode>,
     pub utc_visible: bool,
@@ -221,6 +227,12 @@ pub struct Desktop {
     notice: Option<String>,
     background_notice: Option<String>,
     text_context: Option<NativeTextContext>,
+    model_name:String,
+    model_port:String,
+    model_review:Option<(u64,u64,LocalModelReview)>,
+    model_saved:Option<LocalModelSaved>,
+    model_reload_required:bool,
+    model_notice:Option<&'static str>,
     composer: Option<ChatComposer>,
     draft: String,
     drafts: HashMap<String, String>,
@@ -287,6 +299,12 @@ impl Desktop {
             notice: None,
             background_notice: None,
             text_context: None,
+            model_name:String::new(),
+            model_port:local_model_setup::DEFAULT_OLLAMA_PORT.to_string(),
+            model_review:None,
+            model_saved:None,
+            model_reload_required:false,
+            model_notice:None,
             composer: None,
             draft: String::new(),
             drafts: HashMap::new(),
@@ -317,6 +335,8 @@ impl Desktop {
     /// cancelled before its next persistence check; its result cannot replace
     /// this profile's visible conversation or draft.
     pub fn set_store(&mut self, store: Store) {
+        self.clear_model_review();
+        self.model_saved=None;self.model_reload_required=false;
         self.close_utc_profile();
         self.clear_skill_compat();
         self.clear_rename();
@@ -355,6 +375,7 @@ impl Desktop {
         }
     }
     fn leave_view(&mut self) {
+        self.clear_model_review();
         self.leave_utc_view();
         self.clear_skill_compat();
         self.clear_rename();
@@ -382,9 +403,9 @@ impl Desktop {
         };
         let previous = self.selected.as_ref().map(|s| s.id.clone());
         self.leave_view();
-        self.text_context = store.text_context();
+        self.text_context = if self.model_reload_required{None}else{store.text_context()};
         self.close_utc_profile();
-        self.utc_pilot=DesktopUtcPilot::open(store.home().to_path_buf()).ok();
+        self.utc_pilot=if self.model_reload_required{None}else{DesktopUtcPilot::open(store.home().to_path_buf()).ok()};
         self.clear_previews();
         self.overlay_open = false;
         self.show_settings = false;
@@ -600,6 +621,62 @@ impl Desktop {
         self.show_settings = true;
         self.clear_previews();
         self.overlay_open = false;
+    }
+
+    fn clear_model_review(&mut self){
+        self.model_review=None;self.model_name.clear();self.model_port=local_model_setup::DEFAULT_OLLAMA_PORT.to_string();self.model_notice=None;
+    }
+    fn may_edit_model(&self)->bool{
+        self.show_settings&&self.store.is_some()&&self.pending.is_none()&&self.utc_turn.is_none()
+    }
+    fn review_local_model(&mut self){
+        self.model_review=None;self.model_notice=None;
+        if !self.may_edit_model(){return;}
+        let Some(port)=self.model_port.parse::<u16>().ok().filter(|p|*p>0)else{self.model_notice=Some(local_model_setup::SetupError::Invalid.message());return;};
+        let Some(store)=self.store.as_ref()else{return;};
+        match local_model_setup::review(store.home(),&self.model_name,port){
+            Ok(review)=>self.model_review=Some((self.profile_generation,self.view_generation,review)),
+            Err(err)=>self.model_notice=Some(err.message()),
+        }
+    }
+    fn save_local_model(&mut self){
+        let Some((profile,view,review))=self.model_review.take()else{return;};
+        if !self.may_edit_model()||profile!=self.profile_generation||view!=self.view_generation{return;}
+        let Some(store)=self.store.as_ref()else{return;};
+        let result=local_model_setup::save(store.home(),review);
+        // A write or stale/uncertain write attempt invalidates the old loaded
+        // context. No ordinary refresh, new chat or navigation auto-loads it.
+        self.text_context=None;self.composer=None;self.close_utc_profile();
+        self.approvals.cancel_all();self.clear_rename();self.clear_skill_compat();self.clear_tasks();self.clear_files();
+        self.settings_summary=None;self.model_reload_required=true;self.model_saved=None;
+        match result{
+            Ok(saved)=>{self.model_saved=Some(saved);self.model_notice=Some("Local model settings saved. Reload to use them; no message has been sent.");}
+            Err(err)=>self.model_notice=Some(err.message()),
+        }
+    }
+    fn reload_local_model(&mut self){
+        if self.pending.is_some()||self.utc_turn.is_some()||!self.model_reload_required{return;}
+        let Some(store)=self.store.clone()else{return;};
+        let Some(saved)=self.model_saved.as_ref()else{
+            self.model_notice=Some("Review and save the selected local model again before reloading.");return;
+        };
+        if !saved.still_current(store.home()){
+            self.model_saved=None;self.model_notice=Some("Saved config changed. Review it again before reloading.");return;
+        }
+        let context=store.text_context();
+        let pilot=DesktopUtcPilot::open(store.home().to_path_buf()).ok();
+        if !saved.still_current(store.home()){
+            self.model_saved=None;self.model_notice=Some("Saved config changed. Review it again before reloading.");return;
+        }
+        let Some(context)=context else{
+            self.model_notice=Some("Model settings saved, but the selected private conversation store is unavailable. Check settings and try reloading.");return;
+        };
+        let selected=self.selected.as_ref().map(|s|s.id.clone());
+        self.leave_view();self.close_utc_profile();
+        self.text_context=Some(context);self.utc_pilot=pilot;
+        self.model_reload_required=false;self.model_saved=None;self.show_settings=false;self.overlay_open=false;
+        if let Some(id)=selected{self.load_view(&id,false);}
+        self.notice=Some("Local model reloaded. Send a message when ready.".into());
     }
 
     fn leave_utc_view(&mut self) {
@@ -1231,6 +1308,9 @@ impl Desktop {
                 "Recent native conversations: {}",
                 self.sessions.len()
             ));
+            ScrollArea::vertical().id_salt("full-settings").show(ui,|ui| {
+            self.local_model_setup_ui(ui,p);
+            ui.separator();
             self.settings_ui(ui,p);
             ui.horizontal(|ui| {
                 if ui.button("System theme").clicked() {
@@ -1250,6 +1330,7 @@ impl Desktop {
                     self.show_settings = false;
                 }
             }
+            });
             return;
         }
         ui.horizontal(|ui| {
@@ -1459,22 +1540,75 @@ impl Desktop {
                     if let Some(mode)=response_mode{ui.label(mode.label());}
                 });
                 self.last_layout.composer_details=Some(details.response.rect);
+                let configure=ui.add_enabled(self.pending.is_none()&&self.utc_turn.is_none(),egui::Button::new("Change model").small());
+                self.last_layout.configure_model=Some(configure.rect);
+                if configure.clicked(){self.open_settings();}
             });
             if let Some(mode)=response_mode{self.last_layout.response_mode=Some(mode);}
             if self.draft.len() > MAX_PROMPT_BYTES {ui.label("Message exceeds 8 KiB.");}
         } else {
             ui.horizontal_wrapped(|ui|{
-                ui.label(RichText::new("Model not connected · Read-only chat").size(11.).color(p.muted));
+                ui.label(RichText::new(if self.model_reload_required{"Local model needs reload"}else{"Model not connected · Read-only chat"}).size(11.).color(p.muted));
                 let details=ui.menu_button("Details",|ui|{
                     ui.set_max_width(320.);
-                    ui.label("Configure an explicit compatible model in the selected private profile config.yaml (directory 0700, sensitive files 0600) and refresh. Tool execution remains disabled.");
+                    ui.label("Use Settings to review and save a local model. The selected profile must be private (directory 0700, sensitive files 0600). Tool execution remains disabled.");
                 });
                 self.last_layout.composer_details=Some(details.response.rect);
+                if self.model_reload_required&&self.model_saved.is_some(){
+                    let reload=ui.button("Reload model");self.last_layout.model_reload_button=Some(reload.rect);
+                    if reload.clicked(){self.reload_local_model();}
+                }else{
+                    let configure=ui.button("Configure model");self.last_layout.configure_model=Some(configure.rect);
+                    if configure.clicked(){self.open_settings();}
+                }
             });
+            if let Some(notice)=self.model_notice{ui.label(RichText::new(notice).small().color(p.muted));}
         }
         if let Some(message) = &self.background_notice {
             ui.label(RichText::new(message).size(11.).color(p.muted));
         }
+    }
+
+    fn local_model_setup_ui(&mut self,ui:&mut Ui,p:Palette){
+        ui.heading("Local model");
+        ui.label("Configure an installed Ollama model for this profile. No connection or message is sent during setup.");
+        ui.label(RichText::new("Use the exact on-device model tag. Known cloud tags are refused; Nero cannot verify whether a loopback service relays requests elsewhere.").small().color(p.muted));
+        if self.model_review.as_ref().is_some_and(|(_,_,r)|r.expires()<=std::time::Instant::now()){
+            self.model_review=None;self.model_notice=Some(local_model_setup::SetupError::Expired.message());
+        }
+        if let Some((_,_,review))=&self.model_review{
+            self.last_layout.model_review_visible=true;
+            ui.ctx().request_repaint_after(review.expires().saturating_duration_since(std::time::Instant::now()));
+            ui.label(RichText::new("Review exact change").strong());
+            ui.label(format!("Model: {}",review.model()));
+            ui.label(format!("Default route: {}",review.route()));
+            ui.label(format!("Endpoint: {}",review.endpoint()));
+            ui.label("Changes this profile's default model after reload. Other config values are preserved; YAML comments and formatting may change. No key is used by this route. Other running clients may need restart.");
+            ui.horizontal_wrapped(|ui|{
+                let save=ui.add_enabled(self.may_edit_model(),egui::Button::new("Save reviewed model"));
+                self.last_layout.model_save_button=Some(save.rect);
+                if save.clicked(){self.save_local_model();}
+                if ui.button("Cancel").clicked(){self.model_review=None;}
+            });
+        }else{
+            ui.label("Ollama model name");
+            let enabled=self.may_edit_model();
+            ui.add_enabled(enabled,egui::TextEdit::singleline(&mut self.model_name).char_limit(local_model_setup::MAX_MODEL_CHARS).hint_text("e.g. qwen3.5:0.8b").desired_width(ui.available_width().min(320.)));
+            ui.label("Local port");
+            ui.add_enabled(enabled,egui::TextEdit::singleline(&mut self.model_port).char_limit(5).hint_text("11434").desired_width(100.));
+            let valid=enabled&&local_model_setup::valid_model(&self.model_name)&&self.model_port.parse::<u16>().ok().is_some_and(|p|p>0);
+            let review=ui.add_enabled(valid,egui::Button::new("Review local model"));
+            self.last_layout.model_review_button=Some(review.rect);
+            if review.clicked(){self.review_local_model();}
+        }
+        if self.model_reload_required{
+            let reload=ui.add_enabled(self.may_edit_model()&&self.model_saved.is_some(),egui::Button::new("Reload saved model"));
+            self.last_layout.model_reload_button=Some(reload.rect);
+            if reload.clicked(){self.reload_local_model();}
+            if self.model_saved.is_none(){ui.label("Review and save the local model again before reload.");}
+        }
+        if !self.may_edit_model(){ui.label("Finish or close the current request before changing models.");}
+        if let Some(notice)=self.model_notice{ui.label(RichText::new(notice).small().color(p.muted));}
     }
 
     fn load_effective_settings(&mut self) {
@@ -1482,7 +1616,7 @@ impl Desktop {
         self.settings_summary=Some(self.store.as_ref().map(|s|NativeSettings::load(s.home())).unwrap_or_else(NativeSettings::unavailable));
     }
     fn settings_ui(&mut self,ui:&mut Ui,p:Palette) {
-        ui.label(RichText::new("Read-only selected profile").color(p.muted));
+        ui.label(RichText::new("Selected profile summary · read only").color(p.muted));
         if let Some(data)=&self.settings_summary {
             self.last_layout.settings_displayed=true;
             self.last_layout.settings_enabled_count=data.enabled.len();
@@ -3020,6 +3154,62 @@ mod native_desktop_text_tests {
         assert!(app.utc_turn.is_none(),"UTC worker must be completed and joined");
         paint(app,ctx,vec![]);
     }
+    #[test]
+    fn local_model_setup_actual_review_save_reload_and_explicit_chat_send(){
+        let ep=Endpoint::new(Mode::Success);let home=home(&ep,"local model setup fixture");
+        let path=home.path().join("config.yaml");let initial=std::fs::read(&path).unwrap();
+        let before=rows(&home,"native-one");
+        let mut app=Desktop::from_store(Store::new(home.path().to_path_buf()));app.select("native-one");
+        app.draft="Preserved setup draft".into();
+        let ctx=Context::default();paint(&mut app,&ctx,vec![]);paint(&mut app,&ctx,vec![]);
+        let configure=app.last_layout.configure_model.expect("configured chat has real model settings access");
+        click(&mut app,&ctx,configure);assert!(app.show_settings);
+        app.model_name="qwen3.5:0.8b".into();app.model_port=ep.addr.port().to_string();
+        paint(&mut app,&ctx,vec![]);paint(&mut app,&ctx,vec![]);
+        let review=app.last_layout.model_review_button.unwrap();click(&mut app,&ctx,review);
+        paint(&mut app,&ctx,vec![]);assert!(app.last_layout.model_review_visible);
+        assert_eq!(std::fs::read(&path).unwrap(),initial);assert_eq!(ep.count(),0);
+        let save=app.last_layout.model_save_button.unwrap();click(&mut app,&ctx,save);
+        assert!(app.model_reload_required&&app.model_saved.is_some()&&app.text_context.is_none()&&app.composer.is_none());
+        assert_eq!(ep.count(),0);assert_eq!(rows(&home,"native-one"),before);
+        let stored=std::fs::read_to_string(&path).unwrap();
+        assert!(stored.contains("nero-local:qwen3.5:0.8b"));assert!(stored.contains("synthetic-not-a-real-key"));
+        assert!(stored.contains("fixture:"));
+        // Ordinary navigation/refresh is not an implicit reload.
+        app.refresh();paint(&mut app,&ctx,vec![]);paint(&mut app,&ctx,vec![]);
+        assert!(app.model_reload_required&&!app.last_layout.composer_enabled&&app.composer.is_none());
+        let reload=app.last_layout.model_reload_button.unwrap();click(&mut app,&ctx,reload);
+        paint(&mut app,&ctx,vec![]);assert!(!app.model_reload_required&&app.last_layout.composer_enabled);
+        assert!(app.composer.as_ref().unwrap().destination.contains("nero-local:qwen3.5:0.8b"));
+        assert_eq!(app.draft,"Preserved setup draft");assert_eq!(ep.count(),0);
+        let send=app.last_layout.send_button.unwrap();click(&mut app,&ctx,send);await_turn(&mut app,&ctx);
+        assert_eq!(ep.count(),1);
+        assert_eq!(ep.requests.lock().unwrap()[0]["model"],"qwen3.5:0.8b");
+        assert!(!ep.headers.lock().unwrap()[0].to_ascii_lowercase().contains("authorization:"));
+        let after=rows(&home,"native-one");
+        assert_eq!(after.len(),before.len()+2);
+        assert_eq!(&after[..before.len()],before.as_slice());
+    }
+
+    #[test]
+    fn local_model_setup_stale_review_and_profile_switch_cannot_save(){
+        let ep=Endpoint::new(Mode::Success);let original_home=home(&ep,"stale fixture");
+        let path=original_home.path().join("config.yaml");
+        let mut app=Desktop::from_store(Store::new(original_home.path().to_path_buf()));app.select("native-one");
+        app.open_settings();app.model_name="model:latest".into();app.model_port=ep.addr.port().to_string();
+        app.review_local_model();assert!(app.model_review.is_some());
+        let changed=std::fs::read_to_string(&path).unwrap()+"\n# changed after review\n";
+        nero_config::private_file::write_private_file(&path,changed.as_bytes()).unwrap();
+        app.save_local_model();
+        assert!(app.model_reload_required&&app.model_saved.is_none()&&app.composer.is_none());
+        assert_eq!(std::fs::read(&path).unwrap(),changed.as_bytes());assert_eq!(ep.count(),0);
+        app.review_local_model();assert!(app.model_review.is_some());
+        let second=home(&ep,"another fixture");let second_bytes=std::fs::read(second.path().join("config.yaml")).unwrap();
+        app.set_store(Store::new(second.path().to_path_buf()));
+        assert!(app.model_review.is_none());app.save_local_model();
+        assert_eq!(std::fs::read(second.path().join("config.yaml")).unwrap(),second_bytes);assert_eq!(ep.count(),0);
+    }
+
     #[test]
     fn conversation_first_geometry_keeps_empty_composer_centered_and_panels_independent() {
         let ep=Endpoint::new(Mode::Success);

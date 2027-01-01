@@ -1,6 +1,7 @@
 //! Explicit owner-reviewed project folder registry. Registration records a
 //! directory identity, not a filesystem capability or worker authorization.
-//! Only the selected profile is accessible; project contents are never read.
+//! Only the selected profile is accessible. Inventory is metadata-only; an
+//! independent explicit one-use text review may read one bounded regular file.
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -151,6 +152,23 @@ pub struct ProjectInventory {
     entries: Vec<ProjectEntry>,
     identities: Vec<EntryIdentity>,
 }
+
+/// Separate, opaque one-use owner proposal to read one immediate text file.
+pub struct ProjectTextReview {
+    inventory: ProjectInventory,
+    name: String,
+    length: u64,
+    modified: (i64, i64),
+    changed: (i64, i64),
+    reviewed_at: std::time::Instant,
+}
+impl ProjectTextReview {
+    pub fn project_id(&self) -> &str { &self.inventory.project.id }
+    pub fn folder(&self) -> &Path { &self.inventory.project.path }
+    pub fn name(&self) -> &str { &self.name }
+    pub fn bytes(&self) -> u64 { self.length }
+}
+pub const MAX_PROJECT_TEXT_BYTES: u64 = 32 * 1024;
 
 /// Metadata names are intentionally conservative: hidden, control, bidi/format
 /// and separator-containing names cannot enter a UI or model context.
@@ -548,6 +566,12 @@ impl ProjectStore {
         &self,
         _: &'a ProjectInventory,
     ) -> Result<&'a [ProjectEntry], ProjectError> {
+        Err(ProjectError::Unavailable)
+    }
+    pub fn review_text(&self, _: ProjectInventory, _: &str) -> Result<ProjectTextReview, ProjectError> {
+        Err(ProjectError::Unavailable)
+    }
+    pub fn read_reviewed_text(&self, _: ProjectTextReview) -> Result<String, ProjectError> {
         Err(ProjectError::Unavailable)
     }
 }

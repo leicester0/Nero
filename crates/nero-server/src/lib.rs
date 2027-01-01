@@ -15,6 +15,7 @@ mod native_web;
 mod native_utc_web;
 mod native_utc_reply_web;
 mod native_files;
+mod native_project_text;
 pub mod native_tasks;
 pub mod native_settings;
 pub mod native_skill_compat;
@@ -68,6 +69,7 @@ pub struct HttpServerState {
     pub runtime_gateway_running: Option<Arc<AtomicBool>>,
     agent_service: Arc<dyn nero_core::traits::AgentService>,
     pub(crate) native_files: Arc<std::sync::Mutex<native_files::Flow>>,
+    pub(crate) native_project_text: Arc<std::sync::Mutex<native_project_text::Flow>>,
     pub(crate) native_tasks: Arc<std::sync::Mutex<native_tasks::Flow>>,
     pub(crate) native_rename: Arc<std::sync::Mutex<native_rename::Flow>>,
     pub(crate) native_skill_compat: Arc<std::sync::Mutex<native_skill_compat::Flow>>,
@@ -151,6 +153,7 @@ impl HttpServerState {
             runtime_gateway_running: None,
             agent_service,
             native_files: Arc::new(std::sync::Mutex::new(native_files::Flow::default())),
+            native_project_text: Arc::new(std::sync::Mutex::new(native_project_text::Flow::default())),
             native_tasks: Arc::new(std::sync::Mutex::new(native_tasks::Flow::default())),
             native_rename: Arc::new(std::sync::Mutex::new(native_rename::Flow::default())),
             native_skill_compat: Arc::new(std::sync::Mutex::new(native_skill_compat::Flow::default())),
@@ -203,6 +206,7 @@ impl HttpServerState {
             runtime_gateway_running: None,
             agent_service,
             native_files: Arc::new(std::sync::Mutex::new(native_files::Flow::default())),
+            native_project_text: Arc::new(std::sync::Mutex::new(native_project_text::Flow::default())),
             native_tasks: Arc::new(std::sync::Mutex::new(native_tasks::Flow::default())),
             native_rename: Arc::new(std::sync::Mutex::new(native_rename::Flow::default())),
             native_skill_compat: Arc::new(std::sync::Mutex::new(native_skill_compat::Flow::default())),
