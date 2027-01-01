@@ -3,6 +3,8 @@
 //! differs between agents (how a session is opened, what is set up before a turn, what the agent charges for)
 //! stays with the driver of each: [`crate::codezal`] for our own agent, [`crate::agents`] for the others.
 
+pub(crate) mod held_native_text;
+
 use crate::invented_note::InventedNote;
 use crate::{Decision, End, Event, Gate, MCP_SERVER_NAME, PermissionRequest, answer_later};
 use serde_json::{Value, json};
