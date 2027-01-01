@@ -358,6 +358,9 @@ fn render_chat_page_artifact(
     if let Some(crate::reviewed_agent_ui::AgentView::ProjectContextReview{review,..})=&agent_view{
         if !crate::native_reviewed_agent_web::project_context_review_matches(state,&session_id,&review.id,&snapshot){agent_view=None;}
     }
+    if let Some(crate::reviewed_agent_ui::AgentView::MemoryContextReview{review,..})=&agent_view{
+        if !crate::native_reviewed_agent_web::memory_context_review_matches(state,&session_id,&review.id,&snapshot){agent_view=None;}
+    }
     if let Some(crate::reviewed_agent_ui::AgentView::Saved{id,..})=&agent_view{
         if !crate::native_reviewed_agent_web::saved_matches(state,&session_id,id,&snapshot){
             agent_view=Some(crate::reviewed_agent_ui::AgentView::Failed{id:id.clone()});
@@ -421,6 +424,9 @@ fn render_chat_page_artifact(
     );
     if let Some(crate::reviewed_agent_ui::AgentView::ProjectContextReview{review,..})=&data.reviewed_agent_view {
         if !crate::native_reviewed_agent_web::project_context_review_matches(state,&session_id,&review.id,&snapshot){return Err(StatusCode::CONFLICT);}
+    }
+    if let Some(crate::reviewed_agent_ui::AgentView::MemoryContextReview{review,..})=&data.reviewed_agent_view {
+        if !crate::native_reviewed_agent_web::memory_context_review_matches(state,&session_id,&review.id,&snapshot){return Err(StatusCode::CONFLICT);}
     }
     Ok(Html(rendered))
 }

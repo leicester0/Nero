@@ -1,6 +1,6 @@
 # Public development checkpoint — not a production release
 
-Reviewed internal source reference: `f3e063f402c0b8d1c5866bba64631a5665e5250e`.
+Reviewed internal source reference: `91386caf1e1cb7b65b8605398821e77f30a8d7ef`.
 This public export contains the native Rust runtime and selected legacy
 references, without the source repository history, credentials, profiles,
 private project data, or test logs. It is a new source snapshot, not a

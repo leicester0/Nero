@@ -13,7 +13,7 @@ use nero_agent::project_files::{FilesReview, ProjectFilesPanel, FilesTextReview,
 use nero_config::local_model_setup::{self,LocalModelReview,LocalModelSaved};
 use nero_config::project_registry::{ProjectEntry, ProjectEntryKind, ProjectStatus, ProjectStore, ProjectSummary};
 use nero_server::native_settings::NativeSettings;
-use nero_server::reviewed_agent_ui::{ReviewedAgentUi,AgentView,DISCLOSURE,SKILL_DISCLOSURE,PROJECT_CONTEXT_DISCLOSURE};
+use nero_server::reviewed_agent_ui::{ReviewedAgentUi,AgentView,DISCLOSURE,SKILL_DISCLOSURE,PROJECT_CONTEXT_DISCLOSURE,MEMORY_CONTEXT_DISCLOSURE};
 use nero_server::desktop_utc::{DesktopUtcDecision,DesktopUtcOutcome,DesktopUtcPilot,DesktopUtcReview,DesktopUtcReplyReadDecision,DesktopUtcForwardReview,DesktopUtcForwardDecision,DesktopUtcReplyOutcome};
 use nero_server::native_skill_compat::{DescriptionReport,DescriptionSelection,SkillSelection,SkillReport,SkillReview};
 use nero_server::native_rename::{self,RenameReview,MAX_TITLE_CHARS};
@@ -70,6 +70,10 @@ pub struct LayoutProof {
     pub agent_project_approve_button:Option<Rect>,
     pub agent_project_deny_button:Option<Rect>,
     pub agent_project_review_visible:bool,
+    pub agent_memory_review_button:Option<Rect>,
+    pub agent_memory_approve_button:Option<Rect>,
+    pub agent_memory_deny_button:Option<Rect>,
+    pub agent_memory_review_visible:bool,
     pub agent_approve_button:Option<Rect>,
     pub agent_deny_button:Option<Rect>,
     pub agent_exit_button:Option<Rect>,
@@ -257,6 +261,7 @@ pub struct Desktop {
     agent_sent_draft:Option<String>,
     agent_skill_id:String,
     agent_project_id:String,
+    agent_memory_target:Option<nero_config::curated_memory::Target>,
     model_name:String,
     model_port:String,
     model_review:Option<(u64,u64,LocalModelReview)>,
@@ -339,6 +344,7 @@ impl Desktop {
             agent_sent_draft:None,
             agent_skill_id:String::new(),
             agent_project_id:String::new(),
+            agent_memory_target:None,
             model_name:String::new(),
             model_port:local_model_setup::DEFAULT_OLLAMA_PORT.to_string(),
             model_review:None,
@@ -766,7 +772,7 @@ impl Desktop {
     }
     fn leave_reviewed_agent_view(&mut self){
         if let Some(agent)=self.reviewed_agent.as_mut(){agent.leave_view();}
-        self.agent_view=None;self.agent_sent_draft=None;self.agent_skill_id.clear();self.agent_project_id.clear();
+        self.agent_view=None;self.agent_sent_draft=None;self.agent_skill_id.clear();self.agent_project_id.clear();self.agent_memory_target=None;
     }
     fn close_reviewed_agent_profile(&mut self){
         self.leave_reviewed_agent_view();
@@ -787,13 +793,13 @@ impl Desktop {
         let Some(session)=self.selected.as_ref().map(|s|s.id.clone())else{return;};
         self.leave_utc_view();
         if self.reviewed_agent.as_mut().is_some_and(|a|a.prepare(&session)){
-            self.agent_skill_id.clear();self.agent_project_id.clear();
+            self.agent_skill_id.clear();self.agent_project_id.clear();self.agent_memory_target=None;
             self.agent_view=self.reviewed_agent.as_mut().and_then(|a|a.view(&session));
         }else{self.notice=Some("Reviewed Agent mode unavailable. Reload the selected profile before retrying.".into());}
     }
     fn start_agent(&mut self,id:&str){
         if self.pending.is_some()||self.utc_turn.is_some()||!self.retired_agents.is_empty()||self.model_reload_required
-            ||self.show_settings||self.search_open||!self.agent_skill_id.is_empty()||!self.agent_project_id.is_empty()||self.draft.trim().is_empty()||self.draft.len()>MAX_PROMPT_BYTES{return;}
+            ||self.show_settings||self.search_open||!self.agent_skill_id.is_empty()||!self.agent_project_id.is_empty()||self.agent_memory_target.is_some()||self.draft.trim().is_empty()||self.draft.len()>MAX_PROMPT_BYTES{return;}
         let Some(session)=self.selected.as_ref().map(|s|s.id.clone())else{return;};
         if self.reviewed_agent.as_mut().is_some_and(|a|a.start(&session,id,self.draft.clone())){
             self.agent_sent_draft=Some(std::mem::take(&mut self.draft));
@@ -806,7 +812,7 @@ impl Desktop {
     fn review_agent_skill(&mut self,id:&str){
         if self.pending.is_some()||self.utc_turn.is_some()||!self.retired_agents.is_empty()||self.model_reload_required
             ||self.show_settings||self.search_open||self.draft.trim().is_empty()||self.draft.len()>MAX_PROMPT_BYTES
-            ||!self.agent_project_id.is_empty()||self.agent_skill_id.is_empty()||self.agent_skill_id.len()>256{return;}
+            ||!self.agent_project_id.is_empty()||self.agent_memory_target.is_some()||self.agent_skill_id.is_empty()||self.agent_skill_id.len()>256{return;}
         let Some(session)=self.selected.as_ref().map(|s|s.id.clone())else{return;};
         if !self.reviewed_agent.as_mut().is_some_and(|a|a.review_skill(&session,id,&self.agent_skill_id,self.draft.clone())){
             self.notice=Some("Selected portable skill unavailable or review changed. No model request was made.".into());
@@ -825,13 +831,13 @@ impl Desktop {
                 self.agent_sent_draft=Some(question);self.draft.clear();
             }
         }else{self.draft.clear();self.composer=None;self.notice=Some("Skill review expired or changed. No skill approval was accepted. Reopen the conversation.".into());}
-        self.agent_skill_id.clear();self.agent_project_id.clear();
+        self.agent_skill_id.clear();self.agent_project_id.clear();self.agent_memory_target=None;
         self.agent_view=self.reviewed_agent.as_mut().and_then(|a|a.view(&session));
     }
     fn review_agent_project_context(&mut self,id:&str){
         if self.pending.is_some()||self.utc_turn.is_some()||!self.retired_agents.is_empty()||self.model_reload_required
             ||self.show_settings||self.search_open||self.draft.trim().is_empty()||self.draft.len()>MAX_PROMPT_BYTES
-            ||!self.agent_skill_id.is_empty()||self.agent_project_id.is_empty(){return;}
+            ||!self.agent_skill_id.is_empty()||self.agent_memory_target.is_some()||self.agent_project_id.is_empty(){return;}
         let Some(session)=self.selected.as_ref().map(|s|s.id.clone())else{return;};
         if !self.reviewed_agent.as_mut().is_some_and(|a|a.review_project_context(&session,id,&self.agent_project_id,self.draft.clone())){
             self.notice=Some("Selected project context unavailable or review changed. No model request was made.".into());
@@ -848,7 +854,31 @@ impl Desktop {
         if self.reviewed_agent.as_mut().is_some_and(|a|a.decide_project_context(&session,id,decision)){
             if decision==ReviewDecision::Approve{self.agent_sent_draft=Some(question);self.draft.clear();}
         }else{self.draft.clear();self.composer=None;self.notice=Some("Project context review expired or changed. No approval was accepted.".into());}
-        self.agent_project_id.clear();self.agent_skill_id.clear();
+        self.agent_project_id.clear();self.agent_memory_target=None;self.agent_skill_id.clear();
+        self.agent_view=self.reviewed_agent.as_mut().and_then(|a|a.view(&session));
+    }
+    fn review_agent_memory_context(&mut self,id:&str){
+        if self.pending.is_some()||self.utc_turn.is_some()||!self.retired_agents.is_empty()||self.model_reload_required
+            ||self.show_settings||self.search_open||self.draft.trim().is_empty()||self.draft.len()>MAX_PROMPT_BYTES
+            ||!self.agent_skill_id.is_empty()||!self.agent_project_id.is_empty(){return;}
+        let Some(target)=self.agent_memory_target else{return;};
+        let Some(session)=self.selected.as_ref().map(|s|s.id.clone())else{return;};
+        if !self.reviewed_agent.as_mut().is_some_and(|a|a.review_memory_context(&session,id,target,self.draft.clone())){
+            self.notice=Some("Selected memory unavailable or review changed. No model request was made.".into());
+        }
+        self.agent_view=self.reviewed_agent.as_mut().and_then(|a|a.view(&session));
+    }
+    fn decide_agent_memory_context(&mut self,id:&str,decision:ReviewDecision){
+        if self.pending.is_some()||self.utc_turn.is_some()||!self.retired_agents.is_empty()||self.model_reload_required||self.show_settings||self.search_open{return;}
+        let Some(session)=self.selected.as_ref().map(|s|s.id.clone())else{return;};
+        let question=match self.agent_view.as_ref(){
+            Some(AgentView::MemoryContextReview{review,session:chosen,..}) if review.id==id&&chosen==&session=>review.question.clone(),
+            _=>return,
+        };
+        if self.reviewed_agent.as_mut().is_some_and(|a|a.decide_memory_context(&session,id,decision)){
+            if decision==ReviewDecision::Approve{self.agent_sent_draft=Some(question);self.draft.clear();}
+        }else{self.draft.clear();self.composer=None;self.notice=Some("Memory review expired or changed. No approval was accepted.".into());}
+        self.agent_memory_target=None;self.agent_project_id.clear();self.agent_skill_id.clear();
         self.agent_view=self.reviewed_agent.as_mut().and_then(|a|a.view(&session));
     }
     fn decide_agent(&mut self,id:&str,review_id:&str,decision:ReviewDecision){
@@ -864,7 +894,7 @@ impl Desktop {
             if self.agent_sent_draft.take().is_some(){
                 self.notice=Some("Agent closed. The local model may have received your question or approved counts; inspect the conversation before retrying.".into());
             }
-            self.agent_skill_id.clear();self.agent_project_id.clear();
+            self.agent_skill_id.clear();self.agent_project_id.clear();self.agent_memory_target=None;
             self.agent_view=self.reviewed_agent.as_mut().and_then(|a|a.view(&session));
         }
     }
@@ -882,10 +912,15 @@ impl Desktop {
                     self.reviewed_agent.as_mut().is_some_and(|a|a.project_context_review_current(&session,&review.id,Some(&snapshot))));
                 if !valid{if let Some(a)=self.reviewed_agent.as_mut(){a.cancel(&session,&review.id);}self.agent_view=None;}
             }
-            if matches!(previous,Some(AgentView::SkillReview{..}|AgentView::ProjectContextReview{..}))&&self.agent_view.is_none(){
+            if let Some(AgentView::MemoryContextReview{review,..})=self.agent_view.as_ref() {
+                let valid=self.store.as_ref().and_then(|s|s.load_snapshot(&session).ok()).is_some_and(|(_,_,snapshot)|
+                    self.reviewed_agent.as_mut().is_some_and(|a|a.memory_context_review_current(&session,&review.id,Some(&snapshot))));
+                if !valid{if let Some(a)=self.reviewed_agent.as_mut(){a.cancel(&session,&review.id);}self.agent_view=None;}
+            }
+            if matches!(previous,Some(AgentView::SkillReview{..}|AgentView::ProjectContextReview{..}|AgentView::MemoryContextReview{..}))&&self.agent_view.is_none(){
                 // Never move an old reviewed question into a replacement or
                 // changed session's ordinary composer. No private projection.
-                self.draft.clear();self.agent_skill_id.clear();self.agent_project_id.clear();self.composer=None;
+                self.draft.clear();self.agent_skill_id.clear();self.agent_project_id.clear();self.agent_memory_target=None;self.composer=None;
                 self.notice=Some("Context review expired or changed. Reopen the selected conversation to review again.".into());
             }
             if let Some(AgentView::Saved{id,..})=self.agent_view.clone(){
@@ -929,7 +964,7 @@ impl Desktop {
                         let width=(ui.available_width()-SEND_DIAMETER-ui.spacing().item_spacing.x-margin.sum().x).max(24.);
                         ui.add(egui::TextEdit::multiline(&mut self.draft).frame(false).margin(margin).desired_rows(2)
                             .char_limit(MAX_PROMPT_BYTES).hint_text("Message Nero").desired_width(width));
-                        let enabled=self.agent_skill_id.is_empty()&&self.agent_project_id.is_empty()&&!self.draft.trim().is_empty()&&self.draft.len()<=MAX_PROMPT_BYTES;
+                        let enabled=self.agent_skill_id.is_empty()&&self.agent_project_id.is_empty()&&self.agent_memory_target.is_none()&&!self.draft.trim().is_empty()&&self.draft.len()<=MAX_PROMPT_BYTES;
                         let button=send_button(ui,enabled,p).on_hover_text("Start reviewed agent question");
                         button.widget_info(||egui::WidgetInfo::labeled(egui::WidgetType::Button,enabled,"Start reviewed agent question"));
                         self.last_layout.agent_start_button=Some(button.rect);clicked=button.clicked();
@@ -940,7 +975,7 @@ impl Desktop {
                 ui.label(RichText::new("Reusable skill (optional)").small().color(p.muted));
                 ui.horizontal_wrapped(|ui|{
                     ui.add(egui::TextEdit::singleline(&mut self.agent_skill_id).char_limit(256).hint_text("review/advisory").desired_width((ui.available_width()*0.45).clamp(72.,220.)));
-                    let enabled=self.agent_project_id.is_empty()&&!self.agent_skill_id.is_empty()&&self.agent_skill_id.len()<=256&&!self.draft.trim().is_empty()&&self.draft.len()<=MAX_PROMPT_BYTES;
+                    let enabled=self.agent_project_id.is_empty()&&self.agent_memory_target.is_none()&&!self.agent_skill_id.is_empty()&&self.agent_skill_id.len()<=256&&!self.draft.trim().is_empty()&&self.draft.len()<=MAX_PROMPT_BYTES;
                     let review=ui.add_enabled(enabled,egui::Button::new("Review skill and question"));
                     self.last_layout.agent_skill_review_button=Some(review.rect);
                     if review.clicked(){self.review_agent_skill(id);}
@@ -951,14 +986,28 @@ impl Desktop {
                     ui.horizontal_wrapped(|ui|{
                         egui::ComboBox::from_id_salt(("agent-project-context",id)).selected_text(if self.agent_project_id.is_empty(){"Select registered project"}else{self.agent_project_id.as_str()}).show_ui(ui,|ui|{
                             ui.selectable_value(&mut self.agent_project_id,String::new(),"None");
-                            for project in project_ids {if ui.selectable_value(&mut self.agent_project_id,project.clone(),project).clicked(){self.agent_skill_id.clear();}}
+                            for project in project_ids {if ui.selectable_value(&mut self.agent_project_id,project.clone(),project).clicked(){self.agent_skill_id.clear();self.agent_memory_target=None;}}
                         });
-                        let enabled=self.agent_skill_id.is_empty()&&project_ids.contains(&self.agent_project_id)&&!self.draft.trim().is_empty()&&self.draft.len()<=MAX_PROMPT_BYTES;
+                        let enabled=self.agent_skill_id.is_empty()&&self.agent_memory_target.is_none()&&project_ids.contains(&self.agent_project_id)&&!self.draft.trim().is_empty()&&self.draft.len()<=MAX_PROMPT_BYTES;
                         let review=ui.add_enabled(enabled,egui::Button::new("Review project context and question"));
                         self.last_layout.agent_project_review_button=Some(review.rect);
                         if review.clicked(){self.review_agent_project_context(id);}
                     });
                 }
+                ui.horizontal_wrapped(|ui|{
+                    use nero_config::curated_memory::Target;
+                    let label=match self.agent_memory_target{Some(Target::Memory)=>"Memory notes (MEMORY.md)",Some(Target::User)=>"User notes (USER.md)",None=>"Select persistent memory"};
+                    egui::ComboBox::from_id_salt(("agent-memory-context",id)).selected_text(label).show_ui(ui,|ui|{
+                        ui.selectable_value(&mut self.agent_memory_target,None,"None");
+                        for (target,label) in [(Target::Memory,"Memory notes (MEMORY.md)"),(Target::User,"User notes (USER.md)")]{
+                            if ui.selectable_value(&mut self.agent_memory_target,Some(target),label).clicked(){self.agent_skill_id.clear();self.agent_project_id.clear();self.agent_memory_target=Some(target);}
+                        }
+                    });
+                    let enabled=self.agent_skill_id.is_empty()&&self.agent_project_id.is_empty()&&self.agent_memory_target.is_some()&&!self.draft.trim().is_empty()&&self.draft.len()<=MAX_PROMPT_BYTES;
+                    let review=ui.add_enabled(enabled,egui::Button::new("Review memory and question"));
+                    self.last_layout.agent_memory_review_button=Some(review.rect);
+                    if review.clicked(){self.review_agent_memory_context(id);}
+                });
             }
             AgentView::SkillReview{review,session,expires}=>{
                 self.last_layout.agent_skill_review_visible=true;
@@ -991,7 +1040,7 @@ impl Desktop {
                 // conversation snapshot and exact project/context revision.
                 let current=self.store.as_ref().and_then(|s|s.load_snapshot(session).ok()).is_some_and(|(_,_,snapshot)|
                     self.reviewed_agent.as_mut().is_some_and(|a|a.project_context_review_current(session,&review.id,Some(&snapshot))));
-                if !current{if let Some(a)=self.reviewed_agent.as_mut(){a.cancel(session,&review.id);}self.agent_view=None;self.draft.clear();self.composer=None;self.agent_project_id.clear();return;}
+                if !current{if let Some(a)=self.reviewed_agent.as_mut(){a.cancel(session,&review.id);}self.agent_view=None;self.draft.clear();self.composer=None;self.agent_project_id.clear();self.agent_memory_target=None;return;}
                 self.last_layout.agent_project_review_visible=true;
                 ui.ctx().request_repaint_after(expires.saturating_duration_since(std::time::Instant::now()));
                 Frame::new().fill(p.panel).stroke(egui::Stroke::new(1_f32,p.line)).corner_radius(egui::CornerRadius::same(14)).inner_margin(egui::Margin::same(10)).show(ui,|ui|{
@@ -1014,6 +1063,40 @@ impl Desktop {
                     });
                     if let Some(decision)=decision{self.decide_agent_project_context(&review.id,decision);}
                 });
+            }
+            AgentView::MemoryContextReview{review,session,expires}=>{
+                // Final owner render freshness check against current selected
+                // conversation snapshot and exact project/context revision.
+                let current=self.store.as_ref().and_then(|s|s.load_snapshot(session).ok()).is_some_and(|(_,_,snapshot)|
+                    self.reviewed_agent.as_mut().is_some_and(|a|a.memory_context_review_current(session,&review.id,Some(&snapshot))));
+                if !current{if let Some(a)=self.reviewed_agent.as_mut(){a.cancel(session,&review.id);}self.agent_view=None;self.draft.clear();self.composer=None;self.agent_project_id.clear();self.agent_memory_target=None;return;}
+                self.last_layout.agent_memory_review_visible=true;
+                ui.ctx().request_repaint_after(expires.saturating_duration_since(std::time::Instant::now()));
+                Frame::new().fill(p.panel).stroke(egui::Stroke::new(1_f32,p.line)).corner_radius(egui::CornerRadius::same(14)).inner_margin(egui::Margin::same(10)).show(ui,|ui|{
+                    ui.label(RichText::new("Review exact memory and question").strong());
+                    ScrollArea::vertical().id_salt(("agent-memory-context-exact-review",&review.id)).max_height((ui.available_height()-80.).clamp(60.,250.)).auto_shrink([false,true]).show(ui,|ui|{
+                        ui.label(MEMORY_CONTEXT_DISCLOSURE);
+                        for line in [format!("Conversation: {session}"),format!("Memory target: {}",match review.target{nero_config::curated_memory::Target::Memory=>"Memory notes (MEMORY.md)",nero_config::curated_memory::Target::User=>"User notes (USER.md)"}),format!("Revision: {}",review.revision),format!("Model route: {}",review.route),format!("Destination: {}",review.destination)]{
+                            ui.add(egui::Label::new(line).wrap().selectable(true));
+                        }
+                        ui.label(RichText::new("Exact question").strong());ui.add(egui::Label::new(&review.question).wrap().selectable(true));
+                        ui.label(RichText::new("Full reviewed memory").strong());ui.add(egui::Label::new(RichText::new(&review.body).monospace()).wrap().selectable(true));
+                    });
+                    ui.label(RichText::new("One-use owner review. Nothing has been sent yet.").small().color(p.muted));
+                    let mut decision=None;
+                    ui.horizontal_wrapped(|ui|{
+                        let approve=ui.button("Approve sending exact memory and question");self.last_layout.agent_memory_approve_button=Some(approve.rect);
+                        if approve.clicked(){decision=Some(ReviewDecision::Approve);}
+                        let deny=ui.button("Deny");self.last_layout.agent_memory_deny_button=Some(deny.rect);
+                        if deny.clicked(){decision=Some(ReviewDecision::Deny);}
+                    });
+                    if let Some(decision)=decision{self.decide_agent_memory_context(&review.id,decision);}
+                });
+                if matches!(self.agent_view.as_ref(),Some(AgentView::MemoryContextReview{review:pending,..}) if pending.id==review.id){
+                    let current=self.store.as_ref().and_then(|s|s.load_snapshot(session).ok()).is_some_and(|(_,_,snapshot)|
+                        self.reviewed_agent.as_mut().is_some_and(|a|a.memory_context_review_current(session,&review.id,Some(&snapshot))));
+                    if !current{if let Some(a)=self.reviewed_agent.as_mut(){a.cancel(session,&review.id);}self.agent_view=None;self.draft.clear();self.composer=None;self.agent_memory_target=None;ui.ctx().request_repaint();}
+                }
             }
             AgentView::Running{destination,..}=>{
                 ui.label("Agent is working on the submitted question.");
@@ -1840,7 +1923,7 @@ impl Desktop {
         } else {
         ScrollArea::vertical()
             .id_salt("chat-messages")
-            .max_height((available - if matches!(self.agent_view,Some(AgentView::SkillReview{..}|AgentView::ProjectContextReview{..})){360.}else if matches!(self.agent_view,Some(AgentView::Ready{..})){310.}else if self.agent_view.is_some(){220.}else if self.agent_eligible(){138.}else{108.}).max(50.))
+            .max_height((available - if matches!(self.agent_view,Some(AgentView::SkillReview{..}|AgentView::ProjectContextReview{..}|AgentView::MemoryContextReview{..})){360.}else if matches!(self.agent_view,Some(AgentView::Ready{..})){345.}else if self.agent_view.is_some(){220.}else if self.agent_eligible(){138.}else{108.}).max(50.))
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 if self.agent_view.is_none(){self.utc_pilot_ui(ui,p);}
@@ -3864,6 +3947,81 @@ mod native_desktop_text_tests {
             let before=rows(&home,"native-one");paint(&mut app,&ctx,vec![]);
             assert!(!app.last_layout.agent_project_review_visible);assert!(!app.reviewed_agent.as_mut().unwrap().decide_project_context("native-one",&id,ReviewDecision::Approve));assert_eq!(ep.count(),0);assert_eq!(rows(&home,"native-one"),before);
         }
+    }
+    const MEMORY_NOTES:&str="Memory fixture: prefer verified access review.";
+    const USER_NOTES:&str="User fixture: prefer concise evidence.";
+    const MEMORY_QUESTION:&str="Synthetic question using selected memory";
+    fn memory_context_fixture(home:&tempfile::TempDir)->tempfile::TempDir{
+        use std::os::unix::fs::PermissionsExt;
+        use nero_config::curated_memory::{CuratedMemory,Target,Edit};
+        let path=home.path().canonicalize().unwrap();
+        CuratedMemory::new(path.clone()).edit(Target::Memory,Edit::Add(MEMORY_NOTES)).unwrap();
+        CuratedMemory::new(path).edit(Target::User,Edit::Add(USER_NOTES)).unwrap();
+        let other=tempfile::tempdir().unwrap();
+        let path=other.path().canonicalize().unwrap();
+        std::fs::set_permissions(&path,std::fs::Permissions::from_mode(0o700)).unwrap();
+        CuratedMemory::new(path).edit(Target::Memory,Edit::Add("PRIVATE_OTHER_PROFILE_MEMORY")).unwrap();
+        other
+    }
+    fn open_memory_context_review(app:&mut Desktop,ctx:&Context,target:nero_config::curated_memory::Target){
+        paint(app,ctx,vec![]);let mode=app.last_layout.agent_mode_button.unwrap();click(app,ctx,mode);
+        assert!(matches!(app.agent_view,Some(AgentView::Ready{..})));
+        app.draft=MEMORY_QUESTION.into();app.agent_memory_target=Some(target);
+        paint(app,ctx,vec![]);paint(app,ctx,vec![]);
+        let button=app.last_layout.agent_memory_review_button.unwrap();click(app,ctx,button);paint(app,ctx,vec![]);
+        assert!(app.last_layout.agent_memory_review_visible&&!app.can_send()&&!app.can_rename());
+    }
+    #[test]
+    fn selected_memory_context_actual_desktop_exact_both_targets(){
+        use nero_config::curated_memory::Target;
+        for target in [Target::Memory,Target::User]{
+            let ep=Endpoint::new(Mode::SkillAdvisory);let(home,_project)=reviewed_agent_home(&ep);let _other=memory_context_fixture(&home);
+            let before=rows(&home,"native-one");let mut app=Desktop::from_store(Store::new(home.path().to_path_buf()));app.select("native-one");
+            let ctx=Context::default();open_memory_context_review(&mut app,&ctx,target);
+            let (selected,other)=if target==Target::Memory{(MEMORY_NOTES,USER_NOTES)}else{(USER_NOTES,MEMORY_NOTES)};
+            let id=match app.agent_view.as_ref().unwrap(){AgentView::MemoryContextReview{review,session,..}=>{
+                assert_eq!(session,"native-one");assert_eq!(review.target,target);assert_eq!(review.body,selected);assert_eq!(review.question,MEMORY_QUESTION);assert!(review.revision.starts_with("sha256:"));review.id.clone()
+            },_=>panic!("review")};
+            assert_eq!(ep.count(),0);assert_eq!(rows(&home,"native-one"),before);
+            assert!(!app.reviewed_agent.as_mut().unwrap().decide_skill("native-one",&id,ReviewDecision::Approve));
+            assert!(!app.reviewed_agent.as_mut().unwrap().decide_project_context("native-one",&id,ReviewDecision::Approve));
+            let approve=app.last_layout.agent_memory_approve_button.unwrap();click(&mut app,&ctx,approve);
+            let deadline=Instant::now()+Duration::from_secs(7);
+            while !app.last_layout.agent_saved&&Instant::now()<deadline{paint(&mut app,&ctx,vec![]);thread::sleep(Duration::from_millis(10));}
+            assert!(app.last_layout.agent_saved);assert_eq!(ep.count(),1);
+            let after=rows(&home,"native-one");assert_eq!(after.len(),before.len()+2);assert_eq!(after[before.len()].2.as_deref(),Some(MEMORY_QUESTION));
+            assert_eq!(after.last().unwrap().2.as_deref(),Some("Advisory: unconditional access needs owner review. Tests not run."));
+            assert!(after[before.len()..].iter().all(|r|!r.2.as_deref().unwrap_or("").contains(selected)));
+            let calls=ep.requests.lock().unwrap();let sent=calls[0].to_string();assert!(sent.contains(selected)&&sent.contains(MEMORY_QUESTION));assert!(!sent.contains(other)&&!sent.contains("PRIVATE_OTHER_PROFILE_MEMORY")&&!sent.contains("ordinary saved context"));
+        }
+    }
+    #[test]
+    fn selected_memory_context_actual_desktop_deny_stale_and_replaced_session(){
+        use nero_config::curated_memory::{CuratedMemory,Target,Edit};
+        for kind in 0..4{
+            let ep=Endpoint::new(Mode::SkillAdvisory);let(home,_project)=reviewed_agent_home(&ep);let _other=memory_context_fixture(&home);
+            let mut app=Desktop::from_store(Store::new(home.path().to_path_buf()));app.select("native-one");let ctx=Context::default();open_memory_context_review(&mut app,&ctx,Target::Memory);
+            let id=app.agent_view.as_ref().unwrap().active_id().unwrap().to_owned();
+            if kind==0{let deny=app.last_layout.agent_memory_deny_button.unwrap();click(&mut app,&ctx,deny);}
+            else if kind==1{CuratedMemory::new(home.path().canonicalize().unwrap()).edit(Target::Memory,Edit::Add("Changed selected memory")).unwrap();}
+            else if kind==2{nero_agent::session_scope::delete_http_session(home.path(),"native-one").unwrap();nero_agent::session_scope::create_http_session(home.path(),"native-one","Replacement",None).unwrap();}
+            else{app.select("native-two");}
+            let before=rows(&home,"native-one");paint(&mut app,&ctx,vec![]);
+            assert!(!app.last_layout.agent_memory_review_visible);assert!(!app.reviewed_agent.as_mut().unwrap().decide_memory_context("native-one",&id,ReviewDecision::Approve));assert_eq!(ep.count(),0);assert_eq!(rows(&home,"native-one"),before);
+        }
+    }
+    #[test]
+    fn selected_memory_context_actual_desktop_aggregate_ask_still_separate(){
+        let ep=Endpoint::new(Mode::ReviewedAgent);let(home,_project)=reviewed_agent_home(&ep);let _other=memory_context_fixture(&home);
+        let mut app=Desktop::from_store(Store::new(home.path().to_path_buf()));app.select("native-one");let ctx=Context::default();open_memory_context_review(&mut app,&ctx,nero_config::curated_memory::Target::Memory);
+        let approve=app.last_layout.agent_memory_approve_button.unwrap();click(&mut app,&ctx,approve);wait_agent_review(&mut app,&ctx);assert_eq!(ep.count(),1);
+        let (id,review_id)=match app.agent_view.as_ref().unwrap(){AgentView::Review{id,review,..}=>(id.clone(),review.id.clone()),_=>panic!("separate counts review")};
+        assert!(!app.reviewed_agent.as_mut().unwrap().decide_memory_context("native-one",&id,ReviewDecision::Approve));
+        app.decide_agent(&id,&review_id,ReviewDecision::Approve);
+        let deadline=Instant::now()+Duration::from_secs(7);while !app.last_layout.agent_saved&&Instant::now()<deadline{paint(&mut app,&ctx,vec![]);thread::sleep(Duration::from_millis(10));}
+        assert!(app.last_layout.agent_saved);assert_eq!(ep.count(),2);
+        let calls=ep.requests.lock().unwrap();let first=calls[0]["messages"].as_array().unwrap();let second=calls[1]["messages"].as_array().unwrap();assert_eq!(first.len(),3);assert_eq!(second.len(),5);assert_eq!(&second[..3],first.as_slice());
+        let counts:Value=serde_json::from_str(second[4]["content"].as_str().unwrap()).unwrap();assert_eq!(counts,serde_json::json!({"registered":1,"ready":1,"missing_or_changed":0}));
     }
     #[test]
     fn reviewed_agent_actual_desktop_mode_review_persist_and_independent_panels(){

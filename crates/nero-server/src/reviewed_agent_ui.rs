@@ -2,16 +2,18 @@
 //! web use the same controller so mode/intent/review/cancel semantics cannot
 //! drift. No provider, registry, credentials, prompt history or raw grant
 //! enters this presentation adapter.
-use crate::native_chat::reviewed_agent::{NativeReviewedAgentHost,ReviewedAgentStatus,ReviewedSkillIntent,ReviewedProjectContextIntent};
+use crate::native_chat::reviewed_agent::{NativeReviewedAgentHost,ReviewedAgentStatus,ReviewedSkillIntent,ReviewedProjectContextIntent,ReviewedMemoryContextIntent};
 use nero_agent::approval_broker::{ApprovalReview,ReviewDecision};
 use std::{path::PathBuf,sync::Arc,time::{Duration,Instant}};
 
 pub const SKILL_DISCLOSURE:&str="Approval sends this exact question and reviewed skill body as advisory context, without saved chat history, to the shown local model. The endpoint may relay requests and the model may echo skill text into its saved answer. Project counts, if requested, still require a separate owner approval. No scripts, plugins, supporting files, additional tools, or work execution.";
+pub const MEMORY_CONTEXT_DISCLOSURE:&str="Approval sends this exact question and reviewed persistent notes as advisory context, without saved chat history, to the shown local model. The endpoint may relay requests; the model may echo memory text into its saved answer. Project counts still require separate owner approval. No automatic retrieval, memory writes, skill, project file or extra tool access.";
 pub const PROJECT_CONTEXT_DISCLOSURE:&str="Approval sends this exact question and the reviewed project instruction body as advisory context, without saved chat history, to the shown local model. The endpoint may relay requests; the model may echo context into its saved answer. Project counts still require a separate owner approval. It does not grant file, command, skill, or additional tool access.";
 pub const DISCLOSURE:&str="Sends only this question and fixed instructions to the shown local model, not saved chat history. The model may request aggregate project counts once; only your separate approval allows reading and sending the counts. No project names, paths, file contents, other tools or work execution. A successful reviewed turn is saved in this conversation. The loopback service may relay requests elsewhere.";
 #[derive(Clone)]
 pub enum AgentView {
     Ready { id:String,destination:String, project_ids:Vec<String> },
+    MemoryContextReview { review:Arc<ReviewedMemoryContextIntent>, session:String, expires:Instant },
     ProjectContextReview { review:Arc<ReviewedProjectContextIntent>, session:String, expires:Instant },
     SkillReview { review:Arc<ReviewedSkillIntent>, session:String, expires:Instant },
     Running { id:String,destination:String },
@@ -23,11 +25,11 @@ pub enum AgentView {
 }
 impl AgentView {
     pub fn active_id(&self)->Option<&str>{
-        match self{Self::Ready{id,..}|Self::Running{id,..}|Self::Review{id,..}|Self::Cancelling{id,..}|Self::Saved{id,..}|Self::Failed{id}=>Some(id),Self::SkillReview{review,..}=>Some(&review.id),Self::ProjectContextReview{review,..}=>Some(&review.id),Self::ClosingPrior=>None}
+        match self{Self::Ready{id,..}|Self::Running{id,..}|Self::Review{id,..}|Self::Cancelling{id,..}|Self::Saved{id,..}|Self::Failed{id}=>Some(id),Self::SkillReview{review,..}=>Some(&review.id),Self::ProjectContextReview{review,..}=>Some(&review.id),Self::MemoryContextReview{review,..}=>Some(&review.id),Self::ClosingPrior=>None}
     }
 }
 struct Chosen{session:String,id:String,destination:String}
-enum Attachment{Skill(Arc<ReviewedSkillIntent>),Project(Arc<ReviewedProjectContextIntent>)}
+enum Attachment{Skill(Arc<ReviewedSkillIntent>),Project(Arc<ReviewedProjectContextIntent>),Memory(Arc<ReviewedMemoryContextIntent>)}
 struct Ready{chosen:Chosen,expires:Instant,attachment:Option<Attachment>}
 struct Running{chosen:Chosen,visible:bool}
 pub struct ReviewedAgentUi {
@@ -144,6 +146,36 @@ impl ReviewedAgentUi{
         if !current{self.ready=None;self.host.cancel(session,id);}
         current
     }
+    /// Convert only an exact ordinary Ready to one explicitly selected memory target.
+    /// The fixed target selector does not read or enumerate either store.
+    pub fn review_memory_context(&mut self,session:&str,id:&str,target:nero_config::curated_memory::Target,question:String)->bool{
+        if self.destination().is_none()||self.active.is_some()||!self.ready.as_ref().is_some_and(|r|
+            r.attachment.is_none()&&r.chosen.session==session&&r.chosen.id==id&&r.expires>Instant::now())
+            {return false;}
+        self.ready=None;self.host.cancel(session,id);
+        match self.host.issue_memory_context(session,target,question){
+            Ok(review)=>{
+                let chosen=Chosen{session:session.into(),id:review.id.clone(),destination:format!("{} · {}",review.destination,review.route)};
+                self.ready=Some(Ready{chosen,attachment:Some(Attachment::Memory(Arc::new(review))),expires:Instant::now()+Duration::from_secs(60)});
+                true
+            }
+            Err(_)=>{self.host.leave_view();false}
+        }
+    }
+    pub fn decide_memory_context(&mut self,session:&str,id:&str,decision:ReviewDecision)->bool{
+        if self.destination().is_none()||self.active.is_some()||!self.ready.as_ref().is_some_and(|r|
+            matches!(r.attachment,Some(Attachment::Memory(_)))&&r.chosen.session==session&&r.chosen.id==id&&r.expires>Instant::now()){return false;}
+        let Some(ready)=self.ready.take()else{return false;};
+        if self.host.decide_memory_context(session,id,decision).is_err(){self.host.cancel(session,id);return false;}
+        if decision==ReviewDecision::Approve{self.active=Some(Running{chosen:ready.chosen,visible:true});}
+        true
+    }
+    pub fn memory_context_review_current(&mut self,session:&str,id:&str,snapshot:Option<&nero_agent::session_scope::HttpSessionSnapshot>)->bool{
+        if !self.ready.as_ref().is_some_and(|r|matches!(r.attachment,Some(Attachment::Memory(_)))&&r.chosen.session==session&&r.chosen.id==id){return false;}
+        let current=self.host.memory_context_intent_current(session,id,snapshot)&&self.ready.as_ref().is_some_and(|r|r.expires>Instant::now());
+        if !current{self.ready=None;self.host.cancel(session,id);}
+        current
+    }
     pub fn saved_matches(&mut self,session:&str,id:&str,snapshot:&nero_agent::session_scope::HttpSessionSnapshot)->bool{
         self.active.as_ref().is_some_and(|a|a.visible&&a.chosen.session==session&&a.chosen.id==id)
             &&self.host.saved_matches(session,id,snapshot)
@@ -206,10 +238,14 @@ impl ReviewedAgentUi{
         if let Some(id)=self.ready.as_ref().filter(|r|matches!(r.attachment,Some(Attachment::Project(_)))).map(|r|r.chosen.id.clone()){
             if !self.project_context_review_current(session,&id,None){return None;}
         }
+        if let Some(id)=self.ready.as_ref().filter(|r|matches!(r.attachment,Some(Attachment::Memory(_)))).map(|r|r.chosen.id.clone()){
+            if !self.memory_context_review_current(session,&id,None){return None;}
+        }
         if let Some(r)=self.ready.as_ref(){
             return Some(match r.attachment.as_ref(){
                 Some(Attachment::Skill(review))=>AgentView::SkillReview{review:review.clone(),session:r.chosen.session.clone(),expires:r.expires},
                 Some(Attachment::Project(review))=>AgentView::ProjectContextReview{review:review.clone(),session:r.chosen.session.clone(),expires:r.expires},
+                Some(Attachment::Memory(review))=>AgentView::MemoryContextReview{review:review.clone(),session:r.chosen.session.clone(),expires:r.expires},
                 None=>AgentView::Ready{id:r.chosen.id.clone(),destination:r.chosen.destination.clone(),project_ids:self.project_ids()},
             });
         }
