@@ -4,7 +4,7 @@
 //! the reserved local provider entry;
 //! YAML formatting/comments may be normalized. Other values are preserved.
 use std::{path::{Path,PathBuf},time::{Duration,Instant}};
-pub use crate::config::ConversationChoice;
+pub use crate::config::{ConversationChoice,AgentTimingChoice};
 
 pub const ROUTE: &str = "nero-local";
 pub const DEFAULT_OLLAMA_PORT: u16 = 11434;
@@ -54,6 +54,7 @@ pub struct LocalModelReview {
     agent_enabled: Option<bool>,
     history_enabled:Option<bool>,
     conversation_choice:Option<ConversationChoice>,
+    timing_choice:Option<AgentTimingChoice>,
     configured_route:bool,
     expires: Instant,
     #[cfg(unix)]
@@ -66,6 +67,7 @@ impl LocalModelReview {
     pub fn agent_enabled(&self)->Option<bool>{self.agent_enabled}
     pub fn history_enabled(&self)->Option<bool>{self.history_enabled}
     pub fn conversation_choice(&self)->Option<ConversationChoice>{self.conversation_choice}
+    pub fn timing_choice(&self)->Option<AgentTimingChoice>{self.timing_choice}
     pub fn configured_route(&self)->bool{self.configured_route}
     pub fn expires(&self)->Instant{self.expires}
     /// Read-only exact private scope and TTL match. Callers may withhold a
@@ -141,7 +143,7 @@ pub fn review(home:&Path,model:&str,port:u16)->Result<LocalModelReview,SetupErro
         let (raw,revision)=crate::private_file::read_reviewed_profile_config(home).map_err(|_|SetupError::Unavailable)?;
         // Do not retain raw proposal (which may contain unrelated private data).
         let _=build(raw.as_deref(),model,port)?;
-        Ok(LocalModelReview{home:home.to_path_buf(),model:model.into(),route:format!("{ROUTE}:{model}"),endpoint:format!("http://127.0.0.1:{port}/v1"),port,agent_enabled:None,history_enabled:None,conversation_choice:None,configured_route:false,expires:Instant::now()+REVIEW_TTL,revision})
+        Ok(LocalModelReview{home:home.to_path_buf(),model:model.into(),route:format!("{ROUTE}:{model}"),endpoint:format!("http://127.0.0.1:{port}/v1"),port,agent_enabled:None,history_enabled:None,conversation_choice:None,timing_choice:None,configured_route:false,expires:Instant::now()+REVIEW_TTL,revision})
     }
     #[cfg(not(unix))] {let _=home;Err(SetupError::Unavailable)}
 }
@@ -183,7 +185,7 @@ pub fn review_agent_mode(home:&Path,enabled:bool)->Result<LocalModelReview,Setup
         let (_,destination,previous)=build_agent(raw.as_deref(),enabled)?;
         if previous==enabled{return Err(SetupError::Changed);}
         Ok(LocalModelReview{home:home.to_path_buf(),model:destination.model,route:destination.route,endpoint:destination.base,
-            port:0,agent_enabled:Some(enabled),history_enabled:None,conversation_choice:None,configured_route:false,expires:Instant::now()+REVIEW_TTL,revision})
+            port:0,agent_enabled:Some(enabled),history_enabled:None,conversation_choice:None,timing_choice:None,configured_route:false,expires:Instant::now()+REVIEW_TTL,revision})
     }
     #[cfg(not(unix))]{let _=(home,enabled);Err(SetupError::Unavailable)}
 }
@@ -244,7 +246,7 @@ pub fn review_history_mode(home:&Path,enabled:bool)->Result<LocalModelReview,Set
         // eligible selected route. Absence already OFF remains a no-op.
         if previous==enabled&&(enabled||!had_metadata){return Err(SetupError::Changed);}
         Ok(LocalModelReview{home:home.to_path_buf(),model:destination.model,route:destination.route,endpoint:destination.base,
-            port:0,agent_enabled:None,history_enabled:Some(enabled),conversation_choice:None,configured_route:false,expires:Instant::now()+REVIEW_TTL,revision})
+            port:0,agent_enabled:None,history_enabled:Some(enabled),conversation_choice:None,timing_choice:None,configured_route:false,expires:Instant::now()+REVIEW_TTL,revision})
     }
     #[cfg(not(unix))]{let _=(home,enabled);Err(SetupError::Unavailable)}
 }
@@ -364,7 +366,146 @@ pub fn review_conversation_default(home:&Path,choice:ConversationChoice)->Result
         let expected=if choice==ConversationChoice::AgentDefault{ConversationMode::AgentDefault}else{ConversationMode::ChatOnly};
         if previous==expected{return Err(SetupError::Changed);}
         Ok(LocalModelReview{home:home.to_path_buf(),model:destination.model,route:destination.route,endpoint:destination.base,
-            port:0,agent_enabled:None,history_enabled:None,conversation_choice:Some(choice),configured_route:false,expires:Instant::now()+REVIEW_TTL,revision})
+            port:0,agent_enabled:None,history_enabled:None,conversation_choice:Some(choice),timing_choice:None,configured_route:false,expires:Instant::now()+REVIEW_TTL,revision})
+    }
+    #[cfg(not(unix))]{let _=(home,choice);Err(SetupError::Unavailable)}
+}
+
+/// Held effective timing metadata. A stale present preference must never
+/// fall through as standard or authorize a new destination. None means
+/// unavailable/malformed selected private config, not permission to send.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum AgentTimingMode{Standard,ReadOnlySlow,ReviewRequired}
+
+#[cfg(unix)]
+const TIMING_KEY:&str="native_reviewed_timing";
+#[cfg(unix)]
+fn timing_profile_binding(home:&Path,revision:&crate::private_file::ProfileConfigRevision)->String{
+    use sha2::{Sha256,Digest};
+    let mut h=Sha256::new();
+    h.update(b"nero-reviewed-timing-profile-v1");
+    h.update(revision.conversation_binding(home).as_bytes());
+    format!("sha256:{:x}",h.finalize())
+}
+#[cfg(unix)]
+fn timing_config_binding(value:&serde_yaml::Value,profile:&str)->Result<String,SetupError>{
+    use sha2::{Sha256,Digest};
+    let mut copy=value.clone();
+    copy.as_mapping_mut().ok_or(SetupError::Incompatible)?.remove(&serde_yaml::Value::String(TIMING_KEY.into()));
+    // Include all other YAML values (including unknown/nested/provider
+    // fields), not just the typed subset. Serialize normalized values so
+    // the authorized atomic metadata publication can be checked on reload.
+    // The binding stays in the owner-private config and is never projected.
+    let normalized=serde_yaml::to_string(&copy).map_err(|_|SetupError::Incompatible)?;
+    if normalized.len()>2*1024*1024{return Err(SetupError::Incompatible);}
+    let mut h=Sha256::new();
+    h.update(b"nero-reviewed-timing-config-v1");h.update(profile.as_bytes());
+    h.update((normalized.len() as u64).to_be_bytes());h.update(normalized.as_bytes());
+    Ok(format!("sha256:{:x}",h.finalize()))
+}
+#[cfg(unix)]
+fn timing_mode(config:&crate::GatewayConfig,value:&serde_yaml::Value,home:&Path,revision:&crate::private_file::ProfileConfigRevision)->Option<AgentTimingMode>{
+    let map=value.as_mapping()?;
+    if !map.contains_key(&serde_yaml::Value::String(TIMING_KEY.into())){
+        return Some(AgentTimingMode::Standard);
+    }
+    let Some(p)=config.native_reviewed_timing.as_ref()else{return Some(AgentTimingMode::ReviewRequired);};
+    let Some(d)=crate::reviewed_local::reviewed_local_destination(config)else{return Some(AgentTimingMode::ReviewRequired);};
+    let current_mode=conversation_mode_from_value(config,&revision.conversation_binding(home),value);
+    let profile=timing_profile_binding(home,revision);
+    let binding=timing_config_binding(value,&profile).ok()?;
+    Some(if p.choice==AgentTimingChoice::ReadOnlySlow&&matches!(current_mode,ConversationMode::AgentDefault|ConversationMode::OnDemand)
+        &&valid_model(&d.model)&&p.route==d.route&&p.model==d.model&&p.endpoint==d.base
+        &&p.profile_binding==profile&&p.config_binding==binding{AgentTimingMode::ReadOnlySlow}else{AgentTimingMode::ReviewRequired})
+}
+/// Read only; exact raw private config revision is checked before and after
+/// status projection. No credentials resolved, no route/agent granted.
+pub fn agent_timing_status(home:&Path)->Option<AgentTimingMode>{
+    #[cfg(unix)]{
+        let(raw,revision)=crate::private_file::read_reviewed_profile_config(home).ok()?;
+        let raw=raw.as_deref()?;
+        let value:serde_yaml::Value=serde_yaml::from_slice(raw).ok()?;
+        let config:crate::GatewayConfig=serde_yaml::from_slice(raw).ok()?;
+        crate::validate_config(&config).ok()?;
+        let mode=timing_mode(&config,&value,home,&revision)?;
+        crate::private_file::read_reviewed_profile_config(home).ok().filter(|(_,r)|r==&revision)?;
+        Some(mode)
+    }
+    #[cfg(not(unix))]{let _=home;None}
+}
+/// Exact selected loaded config admission for a future held runtime.
+/// Never reload or accept ambient/merged provider configuration by value
+/// alone; caller still owns its independent physical loaded stamp/claim.
+pub fn loaded_agent_timing_status(home:&Path,loaded:&crate::GatewayConfig)->Option<AgentTimingMode>{
+    #[cfg(unix)]{
+        let(raw,revision)=crate::private_file::read_reviewed_profile_config(home).ok()?;
+        let raw=raw.as_deref()?;
+        let value:serde_yaml::Value=serde_yaml::from_slice(raw).ok()?;
+        let config:crate::GatewayConfig=serde_yaml::from_slice(raw).ok()?;
+        crate::validate_config(&config).ok()?;
+        if &config!=loaded{return None;}
+        let mode=timing_mode(&config,&value,home,&revision)?;
+        crate::private_file::read_reviewed_profile_config(home).ok().filter(|(_,r)|r==&revision)?;
+        Some(mode)
+    }
+    #[cfg(not(unix))]{let _=(home,loaded);None}
+}
+#[cfg(unix)]
+fn build_timing(raw:Option<&[u8]>,home:&Path,revision:&crate::private_file::ProfileConfigRevision,choice:AgentTimingChoice)
+    ->Result<(Vec<u8>,crate::reviewed_local::ReviewedLocalDestination,AgentTimingMode),SetupError>{
+    let raw=raw.ok_or(SetupError::Incompatible)?;
+    let mut value:serde_yaml::Value=serde_yaml::from_slice(raw).map_err(|_|SetupError::Incompatible)?;
+    let config:crate::GatewayConfig=serde_yaml::from_slice(raw).map_err(|_|SetupError::Incompatible)?;
+    crate::validate_config(&config).map_err(|_|SetupError::Incompatible)?;
+    // Clearing stale metadata is explicit and may use an eligible
+    // disabled-agent local route, but opting into slow requires current
+    // reviewed Agent semantics and actual eligible selected destination.
+    let d=conversation_destination(&config).ok_or(SetupError::Incompatible)?;
+    let previous=timing_mode(&config,&value,home,revision).ok_or(SetupError::Incompatible)?;
+    let key=serde_yaml::Value::String(TIMING_KEY.into());
+    match choice{
+        AgentTimingChoice::Standard=>{
+            value.as_mapping_mut().ok_or(SetupError::Incompatible)?.remove(&key);
+        },
+        AgentTimingChoice::ReadOnlySlow=>{
+            if !matches!(conversation_mode_from_value(&config,&revision.conversation_binding(home),&value),ConversationMode::AgentDefault|ConversationMode::OnDemand)
+                ||crate::reviewed_local::reviewed_local_destination(&config).is_none(){return Err(SetupError::Incompatible);}
+            let profile=timing_profile_binding(home,revision);
+            let config_binding=timing_config_binding(&value,&profile)?;
+            let preference=crate::config::ReviewedAgentTimingPreference{
+                choice,route:d.route.clone(),model:d.model.clone(),endpoint:d.base.clone(),profile_binding:profile,config_binding,
+            };
+            value.as_mapping_mut().ok_or(SetupError::Incompatible)?.insert(key,serde_yaml::to_value(preference).map_err(|_|SetupError::Incompatible)?);
+        },
+    }
+    let output=serde_yaml::to_string(&value).map_err(|_|SetupError::Incompatible)?.into_bytes();
+    if output.len()>2*1024*1024{return Err(SetupError::Incompatible);}
+    let after:crate::GatewayConfig=serde_yaml::from_slice(&output).map_err(|_|SetupError::Incompatible)?;
+    crate::validate_config(&after).map_err(|_|SetupError::Incompatible)?;
+    let expected=match choice{AgentTimingChoice::Standard=>AgentTimingMode::Standard,AgentTimingChoice::ReadOnlySlow=>AgentTimingMode::ReadOnlySlow};
+    if timing_mode(&after,&value,home,revision)!=Some(expected){return Err(SetupError::Incompatible);}
+    // A timing review changes only this one top-level property. Other
+    // provider/history/conversation/unknown values remain exactly equal.
+    let mut before_value:serde_yaml::Value=serde_yaml::from_slice(raw).map_err(|_|SetupError::Incompatible)?;
+    before_value.as_mapping_mut().ok_or(SetupError::Incompatible)?.remove(&serde_yaml::Value::String(TIMING_KEY.into()));
+    let mut after_value:serde_yaml::Value=serde_yaml::from_slice(&output).map_err(|_|SetupError::Incompatible)?;
+    if timing_mode(&after,&after_value,home,revision)!=Some(expected){return Err(SetupError::Incompatible);}
+    after_value.as_mapping_mut().ok_or(SetupError::Incompatible)?.remove(&serde_yaml::Value::String(TIMING_KEY.into()));
+    if before_value!=after_value{return Err(SetupError::Incompatible);}
+    Ok((output,d,previous))
+}
+/// Held existing model-settings CAS phase. No provider request, timing
+/// activation or mutation grant. Standard explicitly clears stale metadata;
+/// a genuinely absent/standard choice is already a no-op.
+pub fn review_agent_timing(home:&Path,choice:AgentTimingChoice)->Result<LocalModelReview,SetupError>{
+    #[cfg(unix)]{
+        let(raw,revision)=crate::private_file::read_reviewed_profile_config(home).map_err(|_|SetupError::Unavailable)?;
+        let(_,d,previous)=build_timing(raw.as_deref(),home,&revision,choice)?;
+        let expected=match choice{AgentTimingChoice::Standard=>AgentTimingMode::Standard,AgentTimingChoice::ReadOnlySlow=>AgentTimingMode::ReadOnlySlow};
+        if previous==expected{return Err(SetupError::Changed);}
+        if !crate::private_file::read_reviewed_profile_config(home).is_ok_and(|(_,r)|r==revision){return Err(SetupError::Changed);}
+        Ok(LocalModelReview{home:home.to_path_buf(),model:d.model,route:d.route,endpoint:d.base,
+            port:0,agent_enabled:None,history_enabled:None,conversation_choice:None,timing_choice:Some(choice),configured_route:false,expires:Instant::now()+REVIEW_TTL,revision})
     }
     #[cfg(not(unix))]{let _=(home,choice);Err(SetupError::Unavailable)}
 }
@@ -538,7 +679,7 @@ pub fn review_configured_route(home:&Path,selection:ConfiguredModelSelection,rou
         let(_,candidate)=build_configured_route(raw.as_deref(),route)?;
         if &candidate!=selected||!selection.still_current(home){return Err(SetupError::Changed);}
         Ok(LocalModelReview{home:home.to_path_buf(),model:candidate.model,route:candidate.route,endpoint:candidate.endpoint,
-            port:0,agent_enabled:None,history_enabled:None,conversation_choice:None,configured_route:true,expires:Instant::now()+REVIEW_TTL,revision})
+            port:0,agent_enabled:None,history_enabled:None,conversation_choice:None,timing_choice:None,configured_route:true,expires:Instant::now()+REVIEW_TTL,revision})
     }
     #[cfg(not(unix))]{let _=(selection,route);Err(SetupError::Unavailable)}
 }
@@ -571,12 +712,14 @@ pub fn save(home:&Path,review:LocalModelReview)->Result<LocalModelSaved,SetupErr
         use sha2::{Digest,Sha256};
         let expected=crate::private_file::update_reviewed_profile_config(home,&review.revision,|raw|{
             if Instant::now()>=review.expires{return Err(std::io::Error::other("Model review expired"));}
-            let output=match (review.agent_enabled,review.history_enabled,review.conversation_choice,review.configured_route){
-                (Some(enabled),None,None,false)=>build_agent(raw.as_deref(),enabled).map(|(bytes,_,_)|bytes),
-                (None,Some(enabled),None,false)=>build_history(raw.as_deref(),enabled).map(|(bytes,_,_,_)|bytes),
-                (None,None,Some(choice),false)=>build_conversation(raw.as_deref(),&review.revision.conversation_binding(home),choice).map(|(bytes,_,_)|bytes),
-                (None,None,None,true)=>build_configured_route(raw.as_deref(),&review.route).map(|(bytes,_)|bytes),
-                (None,None,None,false)=>build(raw.as_deref(),&review.model,review.port),
+            let output=match (review.agent_enabled,review.history_enabled,review.conversation_choice,review.timing_choice,review.configured_route){
+                (Some(enabled),None,None,None,false)=>build_agent(raw.as_deref(),enabled).map(|(bytes,_,_)|bytes),
+                (None,Some(enabled),None,None,false)=>build_history(raw.as_deref(),enabled).map(|(bytes,_,_,_)|bytes),
+                (None,None,Some(choice),None,false)=>build_conversation(raw.as_deref(),&review.revision.conversation_binding(home),choice).map(|(bytes,_,_)|bytes),
+                (None,None,None,Some(choice),false)=>build_timing(raw.as_deref(),home,&review.revision,choice).and_then(|(bytes,d,_)|
+                    if d.route==review.route&&d.model==review.model&&d.base==review.endpoint{Ok(bytes)}else{Err(SetupError::Changed)}),
+                (None,None,None,None,true)=>build_configured_route(raw.as_deref(),&review.route).map(|(bytes,_)|bytes),
+                (None,None,None,None,false)=>build(raw.as_deref(),&review.model,review.port),
                 _=>Err(SetupError::Incompatible),
             }
                 .map_err(|_|std::io::Error::other("Reviewed model settings not accepted"))?;
@@ -606,6 +749,104 @@ mod tests{
         crate::private_file::write_private_file(&home.join("config.yaml"),bytes).unwrap();
     }
     const CONVERSATION_CONFIG:&[u8]=b"model: 'nero-local:qwen3.5:0.8b'\nllm_providers:\n  nero-local: {base_url: 'http://127.0.0.1:11434/v1'}\n  other: {api_key: 'SYNTHETIC_NOT_A_REAL_KEY'}\nunknown_future_value: {hello: [1, 2]}\n";
+    fn timing_fixture(home:&Path){
+        write(home,CONVERSATION_CONFIG);
+        save(home,review_conversation_default(home,ConversationChoice::AgentDefault).unwrap()).unwrap();
+        save(home,review_history_mode(home,true).unwrap()).unwrap();
+    }
+    fn value(home:&Path)->serde_yaml::Value{
+        serde_yaml::from_slice(&std::fs::read(home.join("config.yaml")).unwrap()).unwrap()
+    }
+    fn put_value(home:&Path,doc:&serde_yaml::Value){
+        write(home,serde_yaml::to_string(doc).unwrap().as_bytes());
+    }
+    #[test]
+    fn reviewed_read_only_timing_exact_review_save_loaded_match_and_standard_clear(){
+        let temp=private();let home=temp.path().canonicalize().unwrap();timing_fixture(&home);
+        let path=home.join("config.yaml");let before=std::fs::read(&path).unwrap();
+        assert_eq!(agent_timing_status(&home),Some(AgentTimingMode::Standard));
+        assert!(matches!(review_agent_timing(&home,AgentTimingChoice::Standard),Err(SetupError::Changed)));
+        let old:crate::GatewayConfig=serde_yaml::from_slice(&before).unwrap();
+        let reviewed=review_agent_timing(&home,AgentTimingChoice::ReadOnlySlow).unwrap();
+        assert_eq!(reviewed.timing_choice(),Some(AgentTimingChoice::ReadOnlySlow));
+        assert_eq!(reviewed.model(),"qwen3.5:0.8b");assert_eq!(reviewed.route(),"nero-local:qwen3.5:0.8b");
+        assert_eq!(reviewed.endpoint(),"http://127.0.0.1:11434/v1");assert!(reviewed.still_current(&home));
+        assert_eq!(std::fs::read(&path).unwrap(),before);
+        let saved=save(&home,reviewed).unwrap();assert!(saved.still_current(&home));
+        assert_eq!(agent_timing_status(&home),Some(AgentTimingMode::ReadOnlySlow));
+        assert_eq!(loaded_agent_timing_status(&home,&old),None);
+        let raw=std::fs::read(&path).unwrap();let loaded:crate::GatewayConfig=serde_yaml::from_slice(&raw).unwrap();
+        assert_eq!(loaded_agent_timing_status(&home,&loaded),Some(AgentTimingMode::ReadOnlySlow));
+        let typed=loaded.native_reviewed_timing.as_ref().unwrap();
+        assert_eq!(typed.choice,AgentTimingChoice::ReadOnlySlow);
+        assert!(typed.profile_binding.starts_with("sha256:")&&typed.config_binding.starts_with("sha256:"));
+        assert_eq!(typed.profile_binding.len(),71);assert_eq!(typed.config_binding.len(),71);
+        let mut after=value(&home);after.as_mapping_mut().unwrap().remove(&serde_yaml::Value::String(TIMING_KEY.into()));
+        assert_eq!(after,serde_yaml::from_slice::<serde_yaml::Value>(&before).unwrap());
+        assert_eq!(history_mode_status(&home),Some(true));
+        assert_eq!(conversation_mode_status(&home),Some(ConversationMode::AgentDefault));
+        assert!(matches!(review_agent_timing(&home,AgentTimingChoice::ReadOnlySlow),Err(SetupError::Changed)));
+        let clear=review_agent_timing(&home,AgentTimingChoice::Standard).unwrap();
+        assert_eq!(clear.timing_choice(),Some(AgentTimingChoice::Standard));assert!(clear.still_current(&home));
+        save(&home,clear).unwrap();assert!(!saved.still_current(&home));
+        assert_eq!(value(&home),after);assert_eq!(agent_timing_status(&home),Some(AgentTimingMode::Standard));
+        assert!(loaded_agent_timing_status(&home,&loaded).is_none());
+    }
+    #[test]
+    fn reviewed_timing_stale_route_unknown_value_foreign_copy_and_exact_clear(){
+        let temp=private();let home=temp.path().canonicalize().unwrap();timing_fixture(&home);
+        save(&home,review_agent_timing(&home,AgentTimingChoice::ReadOnlySlow).unwrap()).unwrap();
+        let original=value(&home);
+        let foreign=private();let foreign=foreign.path().canonicalize().unwrap();put_value(&foreign,&original);
+        assert_eq!(agent_timing_status(&foreign),Some(AgentTimingMode::ReviewRequired));
+        assert!(matches!(review_agent_timing(&foreign,AgentTimingChoice::ReadOnlySlow),Err(SetupError::Incompatible)));
+        for change in 0..4{
+            let mut changed=original.clone();
+            match change{
+                0=>{changed["unknown_future_value"]["hello"]=serde_yaml::from_str("[1,3]").unwrap();},
+                1=>{changed["llm_providers"]["nero-local"]["base_url"]="http://127.0.0.1:11435/v1".into();},
+                2=>{changed["native_reviewed_agent"]=false.into();},
+                _=>{changed[TIMING_KEY]=serde_yaml::Value::Null;},
+            }
+            put_value(&home,&changed);
+            assert_eq!(agent_timing_status(&home),Some(AgentTimingMode::ReviewRequired),"change {change}");
+            let loaded:crate::GatewayConfig=serde_yaml::from_value(changed.clone()).unwrap();
+            assert_eq!(loaded_agent_timing_status(&home,&loaded),Some(AgentTimingMode::ReviewRequired));
+            let clear=review_agent_timing(&home,AgentTimingChoice::Standard).unwrap();
+            save(&home,clear).unwrap();
+            changed.as_mapping_mut().unwrap().remove(&serde_yaml::Value::String(TIMING_KEY.into()));
+            assert_eq!(value(&home),changed);assert_eq!(agent_timing_status(&home),Some(AgentTimingMode::Standard));
+        }
+        put_value(&home,&original);
+        let mut malformed=original.clone();malformed[TIMING_KEY]["choice"]="invented".into();
+        put_value(&home,&malformed);assert_eq!(agent_timing_status(&home),None);
+        assert!(matches!(review_agent_timing(&home,AgentTimingChoice::Standard),Err(SetupError::Incompatible)));
+        let mut stale=original.clone();stale["unknown_future_value"]["hello"]=serde_yaml::from_str("[1,4]").unwrap();
+        put_value(&home,&stale);assert_eq!(agent_timing_status(&home),Some(AgentTimingMode::ReviewRequired));
+        save(&home,review_agent_timing(&home,AgentTimingChoice::ReadOnlySlow).unwrap()).unwrap();
+        assert_eq!(agent_timing_status(&home),Some(AgentTimingMode::ReadOnlySlow));
+    }
+    #[test]
+    fn reviewed_timing_private_cas_rejects_same_bytes_inode_swap_foreign_save_and_expiry(){
+        let temp=private();let home=temp.path().canonicalize().unwrap();timing_fixture(&home);
+        let foreign=private();let foreign=foreign.path().canonicalize().unwrap();timing_fixture(&foreign);
+        let path=home.join("config.yaml");let raw=std::fs::read(&path).unwrap();
+        let foreign_raw=std::fs::read(foreign.join("config.yaml")).unwrap();
+        let review=review_agent_timing(&home,AgentTimingChoice::ReadOnlySlow).unwrap();
+        assert!(matches!(save(&foreign,review),Err(SetupError::Changed)));
+        assert_eq!(std::fs::read(foreign.join("config.yaml")).unwrap(),foreign_raw);
+        let review=review_agent_timing(&home,AgentTimingChoice::ReadOnlySlow).unwrap();
+        write(&home,&raw);assert!(!review.still_current(&home));
+        assert!(matches!(save(&home,review),Err(SetupError::Changed)));assert_eq!(std::fs::read(&path).unwrap(),raw);
+        let mut expired=review_agent_timing(&home,AgentTimingChoice::ReadOnlySlow).unwrap();
+        expired.expires=Instant::now()-Duration::from_secs(1);
+        assert!(matches!(save(&home,expired),Err(SetupError::Expired)));assert_eq!(std::fs::read(&path).unwrap(),raw);
+        let saved=save(&home,review_agent_timing(&home,AgentTimingChoice::ReadOnlySlow).unwrap()).unwrap();
+        let exact=std::fs::read(&path).unwrap();write(&home,&exact);
+        assert!(!saved.still_current(&home),"same-value replacement revokes the exact pending reload receipt");
+        std::fs::set_permissions(&path,std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(agent_timing_status(&home),None);assert!(matches!(review_agent_timing(&home,AgentTimingChoice::Standard),Err(SetupError::Unavailable)));
+    }
     const ROUTE_ROSTER_CONFIG:&[u8]=br#"
 model: 'nero-local:qwen3.5:0.8b'
 llm_providers:

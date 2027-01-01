@@ -78,6 +78,11 @@ pub struct GatewayConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native_conversation_default: Option<ReviewedConversationPreference>,
 
+    /// Held timing metadata only. Absent is the legacy five-second bound.
+    /// Never changes provider selection, approval or mutation authority.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_reviewed_timing: Option<ReviewedAgentTimingPreference>,
+
     /// Terminal / command-execution backend settings.
     #[serde(default)]
     pub terminal: TerminalConfig,
@@ -163,6 +168,23 @@ pub struct ReviewedConversationPreference{
     pub profile_binding:String,
 }
 
+#[derive(Debug,Clone,Copy,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(rename_all="snake_case")]
+pub enum AgentTimingChoice{Standard,ReadOnlySlow}
+
+#[derive(Debug,Clone,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReviewedAgentTimingPreference{
+    pub choice:AgentTimingChoice,
+    pub route:String,
+    pub model:String,
+    pub endpoint:String,
+    pub profile_binding:String,
+    /// Private complete configuration binding, excluding only this field.
+    /// Not a credential, grant or public model metadata.
+    pub config_binding:String,
+}
+
 impl Default for GatewayConfig {
     fn default() -> Self {
         Self {
@@ -180,6 +202,7 @@ impl Default for GatewayConfig {
             native_reviewed_agent: false,
             native_reviewed_history: None,
             native_conversation_default: None,
+            native_reviewed_timing:None,
             terminal: TerminalConfig::default(),
             web: ToolCapabilityConfig::default(),
             image_gen: ToolCapabilityConfig::default(),

@@ -182,6 +182,7 @@ fn summary(state: &HttpServerState) -> ProfileSummary {
         local_skill_candidates:None,
         memory_receipt:None,
         skill_receipt:None,
+        skill_patch_receipt:None,
         effective: None,
         rename: None,
         skill_compat: None,
@@ -373,6 +374,12 @@ fn render_chat_page_artifact(
     if let Some(crate::reviewed_agent_ui::AgentView::HistoryReview{review,..})=&agent_view{
         if !crate::native_reviewed_agent_web::history_review_matches(state,&session_id,&review.id,&snapshot){agent_view=None;}
     }
+    if let Some(crate::reviewed_agent_ui::AgentView::ScopedSkillPatchScopeReview{review,..})=&agent_view{
+        if !crate::native_reviewed_agent_web::skill_patch_scope_matches(state,&session_id,&review.id,&snapshot){agent_view=None;}
+    }
+    if let Some(crate::reviewed_agent_ui::AgentView::ScopedSkillPatchReview{id,review,..})=&agent_view{
+        if !crate::native_reviewed_agent_web::skill_patch_review_matches(state,&session_id,id,&review.id,&snapshot){agent_view=None;}
+    }
     if let Some(crate::reviewed_agent_ui::AgentView::ScopedSkillCreateScopeReview{review,..})=&agent_view{
         if !crate::native_reviewed_agent_web::skill_create_scope_matches(state,&session_id,&review.id,&snapshot){agent_view=None;}
     }
@@ -429,13 +436,21 @@ fn render_chat_page_artifact(
     data.agent_default=mode==ConversationMode::AgentDefault;
     data.memory_receipt=crate::native_reviewed_agent_web::memory_receipt(state);
     data.skill_receipt=crate::native_reviewed_agent_web::skill_receipt(state);
+    data.skill_patch_receipt=crate::native_reviewed_agent_web::skill_patch_receipt(state);
+    // A held patch intentionally stops after publication instead of replaying
+    // a stale source artifact; the exact receipt, not a generic chat-failure
+    // card, is the primary result.
+    if data.skill_patch_receipt.as_ref().is_some_and(|r|matches!(&agent_view,Some(crate::reviewed_agent_ui::AgentView::Failed{id}) if id==&r.id)){
+        agent_view=None;
+    }
     if data.agent_default&&matches!(&agent_view,None|Some(crate::reviewed_agent_ui::AgentView::Saved{..})){
-        if !show_settings&&review.is_none()&&data.memory_receipt.is_none()&&data.skill_receipt.is_none(){
+        if !show_settings&&review.is_none()&&data.memory_receipt.is_none()&&data.skill_receipt.is_none()&&data.skill_patch_receipt.is_none(){
             data.default_agent_composer=crate::native_reviewed_agent_web::default_composer(state,&session_id,&snapshot);
             data.default_context_entry=crate::native_reviewed_agent_web::default_context_entry(state,&session_id,&snapshot);
         }
         if data.default_agent_composer.is_none(){
-            data.conversation_block=Some(if data.skill_receipt.is_some(){"Acknowledge the pending reusable skill outcome before sending."}
+            data.conversation_block=Some(if data.skill_patch_receipt.is_some(){"Acknowledge the pending skill enhancement outcome before sending."}
+                else if data.skill_receipt.is_some(){"Acknowledge the pending reusable skill outcome before sending."}
                 else if data.memory_receipt.is_some(){"Acknowledge the pending memory outcome before sending."}
                 else if nero_config::local_model_setup::stale_history_preference(&state.nero_home)||nero_config::local_model_setup::history_mode_status(&state.nero_home).is_none(){"Reviewed history needs review. Review its stale setting in Settings. Prior history will not be silently omitted."}
                 else{"The selected Agent composer is unavailable. Return to this conversation or review its settings. No text-only fallback."});
@@ -447,7 +462,7 @@ fn render_chat_page_artifact(
         data.conversation_block=Some("Conversation default needs review or settings need restart. No message can be sent until the selected profile is reviewed. No text-only fallback.");
     }
     data.reviewed_agent_view=agent_view;
-    if !show_settings&&review.is_none()&&data.memory_receipt.is_none()&&data.skill_receipt.is_none()&&data.reviewed_agent_view.is_none()
+    if !show_settings&&review.is_none()&&data.memory_receipt.is_none()&&data.skill_receipt.is_none()&&data.skill_patch_receipt.is_none()&&data.reviewed_agent_view.is_none()
         &&(data.default_agent_composer.is_some()||composer.is_some()){
         data.model_picker=crate::native_model_setup_web::model_picker(state,&session_id,&snapshot,
             data.default_agent_composer.as_ref().map(|display|display.ticket.as_str()));
@@ -500,6 +515,12 @@ fn render_chat_page_artifact(
     if let Some(crate::reviewed_agent_ui::AgentView::HistoryReview{review,..})=&data.reviewed_agent_view {
         if !crate::native_reviewed_agent_web::history_review_matches(state,&session_id,&review.id,&snapshot){return Err(StatusCode::CONFLICT);}
     }
+    if let Some(crate::reviewed_agent_ui::AgentView::ScopedSkillPatchScopeReview{review,..})=&data.reviewed_agent_view{
+        if !crate::native_reviewed_agent_web::skill_patch_scope_matches(state,&session_id,&review.id,&snapshot){return Err(StatusCode::CONFLICT);}
+    }
+    if let Some(crate::reviewed_agent_ui::AgentView::ScopedSkillPatchReview{id,review,..})=&data.reviewed_agent_view{
+        if !crate::native_reviewed_agent_web::skill_patch_review_matches(state,&session_id,id,&review.id,&snapshot){return Err(StatusCode::CONFLICT);}
+    }
     if let Some(crate::reviewed_agent_ui::AgentView::ScopedSkillCreateScopeReview{review,..})=&data.reviewed_agent_view{
         if !crate::native_reviewed_agent_web::skill_create_scope_matches(state,&session_id,&review.id,&snapshot){return Err(StatusCode::CONFLICT);}
     }
@@ -520,6 +541,9 @@ fn render_chat_page_artifact(
     }
     if let Some(expected)=&data.skill_receipt{
         if crate::native_reviewed_agent_web::skill_receipt(state).as_ref()!=Some(expected){return Err(StatusCode::CONFLICT);}
+    }
+    if let Some(expected)=&data.skill_patch_receipt{
+        if crate::native_reviewed_agent_web::skill_patch_receipt(state).as_ref()!=Some(expected){return Err(StatusCode::CONFLICT);}
     }
     Ok(Html(rendered))
 }

@@ -36,6 +36,8 @@ pub enum AgentView {
     Ready { id:String,destination:String, project_ids:Vec<String>,history_enabled:bool },
     HistoryReview { review:Arc<ReviewedHistoryIntent>,session:String,expires:Instant },
     ScopedScopeReview { review:Arc<ReviewedScopedIntent>,session:String,expires:Instant },
+    ScopedSkillPatchScopeReview { review:Arc<ReviewedScopedIntent>,session:String,expires:Instant },
+    ScopedSkillPatchReview { id:String,destination:String,review:ScopedSkillPatchReview },
     ScopedSkillCreateScopeReview { review:Arc<ReviewedScopedIntent>,session:String,expires:Instant },
     ScopedSkillCreateReview { id:String,destination:String,review:ScopedSkillCreateReview },
     ScopedMemoryWriteReview { id:String,destination:String,review:ScopedMemoryWriteReview },
@@ -52,7 +54,7 @@ pub enum AgentView {
 }
 impl AgentView {
     pub fn active_id(&self)->Option<&str>{
-        match self{Self::Ready{id,..}|Self::Running{id,..}|Self::Review{id,..}|Self::ScopedToolReview{id,..}|Self::ScopedMemoryWriteReview{id,..}|Self::ScopedSkillCreateReview{id,..}|Self::Cancelling{id,..}|Self::Saved{id,..}|Self::Failed{id}=>Some(id),Self::SkillReview{review,..}=>Some(&review.id),Self::ProjectContextReview{review,..}=>Some(&review.id),Self::MemoryContextReview{review,..}=>Some(&review.id),Self::HistoryReview{review,..}=>Some(&review.id),Self::ScopedScopeReview{review,..}|Self::ScopedSkillCreateScopeReview{review,..}=>Some(&review.id),Self::ClosingPrior=>None}
+        match self{Self::Ready{id,..}|Self::Running{id,..}|Self::Review{id,..}|Self::ScopedToolReview{id,..}|Self::ScopedMemoryWriteReview{id,..}|Self::ScopedSkillCreateReview{id,..}|Self::ScopedSkillPatchReview{id,..}|Self::Cancelling{id,..}|Self::Saved{id,..}|Self::Failed{id}=>Some(id),Self::SkillReview{review,..}=>Some(&review.id),Self::ProjectContextReview{review,..}=>Some(&review.id),Self::MemoryContextReview{review,..}=>Some(&review.id),Self::HistoryReview{review,..}=>Some(&review.id),Self::ScopedScopeReview{review,..}|Self::ScopedSkillCreateScopeReview{review,..}|Self::ScopedSkillPatchScopeReview{review,..}=>Some(&review.id),Self::ClosingPrior=>None}
     }
 }
 struct Chosen{session:String,id:String,destination:String}
@@ -736,7 +738,12 @@ impl ReviewedAgentUi{
         self.busy();self.skill_inbox.as_ref()?.patch_projection(&self.home)
     }
     pub fn acknowledge_skill_patch_receipt(&mut self,id:&str)->bool{
-        self.busy();self.skill_inbox.as_ref().is_some_and(|inbox|inbox.acknowledge_patch(&self.home,id))
+        self.busy();
+        if !self.skill_inbox.as_ref().is_some_and(|inbox|inbox.acknowledge_patch(&self.home,id)){return false;}
+        if self.active.as_ref().is_some_and(|active|active.chosen.id==id&&!active.skill_patch){
+            self.leave_view();self.active=None;
+        }
+        true
     }
     pub fn skill_receipt(&mut self)->Option<ScopedSkillReceiptProjection>{
         self.busy();self.skill_inbox.as_ref()?.projection(&self.home)
@@ -866,7 +873,6 @@ impl ReviewedAgentUi{
         }){
             if skill_patch{
                 self.skill_patch_scope_review(session,&id,None)?;
-                return None;
             }else if skill_create{
                 self.skill_create_scope_review(session,&id,None)?;
             }else if !self.scoped_review_current(session,&id,None){return None;}
@@ -877,6 +883,7 @@ impl ReviewedAgentUi{
                 Some(Attachment::Project(review))=>AgentView::ProjectContextReview{review:review.clone(),session:r.chosen.session.clone(),expires:r.expires},
                 Some(Attachment::Memory(review))=>AgentView::MemoryContextReview{review:review.clone(),session:r.chosen.session.clone(),expires:r.expires},
                 Some(Attachment::History(review))=>AgentView::HistoryReview{review:review.clone(),session:r.chosen.session.clone(),expires:r.expires},
+                Some(Attachment::Scoped(review)) if review.patch_skill.is_some()=>AgentView::ScopedSkillPatchScopeReview{review:review.clone(),session:r.chosen.session.clone(),expires:r.expires},
                 Some(Attachment::Scoped(review)) if review.create_skill.is_some()=>AgentView::ScopedSkillCreateScopeReview{review:review.clone(),session:r.chosen.session.clone(),expires:r.expires},
                 Some(Attachment::Scoped(review))=>AgentView::ScopedScopeReview{review:review.clone(),session:r.chosen.session.clone(),expires:r.expires},
                 None=>AgentView::Ready{id:r.chosen.id.clone(),destination:r.chosen.destination.clone(),project_ids:self.project_ids(),history_enabled:self.history_enabled()},
@@ -890,6 +897,9 @@ impl ReviewedAgentUi{
         let destination=active.chosen.destination.clone();
         match self.host.poll(session,&id){
             Ok(ReviewedAgentStatus::Running)=>{
+                if self.owns_active_skill_patch(session,&id){
+                    if let Some(review)=self.host.scoped_skill_patch_review(session,&id).filter(|r|self.host.scoped_skill_patch_review_current(session,&id,&r.id,None)){return Some(AgentView::ScopedSkillPatchReview{id,destination,review});}
+                }
                 if self.owns_active_skill_create(session,&id){
                     if let Some(review)=self.host.scoped_skill_create_review(session,&id).filter(|r|self.host.scoped_skill_create_review_current(session,&id,&r.id,None)){
                         return Some(AgentView::ScopedSkillCreateReview{id,destination,review});

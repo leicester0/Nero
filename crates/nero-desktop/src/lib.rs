@@ -15,7 +15,7 @@ use nero_config::config::ConversationChoice;
 use nero_server::native_chat::reviewed_agent::DefaultAgentComposer;
 use nero_config::project_registry::{ProjectEntry, ProjectEntryKind, ProjectStatus, ProjectStore, ProjectSummary};
 use nero_server::native_settings::NativeSettings;
-use nero_server::reviewed_agent_ui::{ReviewedAgentUi,SkillCreateReceiptInbox,AgentView,DISCLOSURE,SKILL_DISCLOSURE,PROJECT_CONTEXT_DISCLOSURE,MEMORY_CONTEXT_DISCLOSURE,HISTORY_DISCLOSURE,SCOPED_SCOPE_DISCLOSURE,SCOPED_TOOL_DISCLOSURE,SCOPED_MEMORY_WRITE_SCOPE_DISCLOSURE,SCOPED_MEMORY_WRITE_DISCLOSURE,MEMORY_RECEIPT_LIFETIME,MEMORY_RECEIPT_PARTIAL,SCOPED_SKILL_CREATE_SCOPE_DISCLOSURE,SCOPED_SKILL_CREATE_DISCLOSURE,SKILL_RECEIPT_LIFETIME,SKILL_RECEIPT_PARTIAL};
+use nero_server::reviewed_agent_ui::{ReviewedAgentUi,SkillCreateReceiptInbox,AgentView,DISCLOSURE,SKILL_DISCLOSURE,PROJECT_CONTEXT_DISCLOSURE,MEMORY_CONTEXT_DISCLOSURE,HISTORY_DISCLOSURE,SCOPED_SCOPE_DISCLOSURE,SCOPED_TOOL_DISCLOSURE,SCOPED_MEMORY_WRITE_SCOPE_DISCLOSURE,SCOPED_MEMORY_WRITE_DISCLOSURE,MEMORY_RECEIPT_LIFETIME,MEMORY_RECEIPT_PARTIAL,SCOPED_SKILL_CREATE_SCOPE_DISCLOSURE,SCOPED_SKILL_CREATE_DISCLOSURE,SKILL_RECEIPT_LIFETIME,SKILL_RECEIPT_PARTIAL,SCOPED_SKILL_PATCH_SCOPE_DISCLOSURE,SCOPED_SKILL_PATCH_DISCLOSURE,SKILL_PATCH_RECEIPT_PARTIAL};
 use nero_server::native_chat::reviewed_agent::{ScopedMemoryTerminalReceipt,MemoryTerminalPublication,SkillTerminalPublication};
 use nero_server::desktop_utc::{DesktopUtcDecision,DesktopUtcOutcome,DesktopUtcPilot,DesktopUtcReview,DesktopUtcReplyReadDecision,DesktopUtcForwardReview,DesktopUtcForwardDecision,DesktopUtcReplyOutcome};
 use nero_server::native_skill_compat::{DescriptionReport,DescriptionSelection,SkillSelection,SkillReport,SkillReview};
@@ -46,8 +46,13 @@ enum AgentContextChoice {
     History,
     Skill(String),
     Project(String),
-    ScopedProject{project:String,skill:String,history:bool,memory:Option<nero_config::curated_memory::Target>,write:Option<nero_config::curated_memory::Target>,create_skill:Option<String>},
+    ScopedProject{project:String,skill:String,history:bool,memory:Option<nero_config::curated_memory::Target>,write:Option<nero_config::curated_memory::Target>,create_skill:Option<String>,patch_skill:bool},
     Memory(nero_config::curated_memory::Target),
+}
+fn patch_skill_id_candidate(id:&str)->bool{
+    !id.is_empty()&&id.len()<=64&&id!="nero-agent"
+        &&id.as_bytes().first().is_some_and(|b|b.is_ascii_lowercase()||b.is_ascii_digit())
+        &&id.bytes().all(|b|b.is_ascii_lowercase()||b.is_ascii_digit()||matches!(b,b'.'|b'-'|b'_'))
 }
 impl AgentContextChoice {
     fn none(&self)->bool{matches!(self,Self::None)}
@@ -182,6 +187,12 @@ pub struct LayoutProof {
     pub agent_scoped_create_deny:Option<Rect>,
     pub skill_receipt_status:Option<&'static str>,
     pub skill_receipt_chat_saved:Option<bool>,
+    pub agent_scoped_patch_option:Option<Rect>,
+    pub agent_scoped_patch_scope_visible:bool,
+    pub agent_scoped_patch_review_visible:bool,
+    pub agent_scoped_patch_approve:Option<Rect>,
+    pub agent_scoped_patch_deny:Option<Rect>,
+    pub skill_patch_receipt_visible:bool,
     pub skill_receipt_visible:bool,
     pub skill_receipt_ack:Option<Rect>,
     pub skill_close_blocked:bool,
@@ -411,6 +422,7 @@ pub struct Desktop {
     // separate typed skill-create UI is held.
     skill_receipts:SkillCreateReceiptInbox,
     agent_skill_create_scope:bool,
+    agent_skill_patch_scope:bool,
     agent_write_scope:bool,
     agent_view:Option<AgentView>,
     agent_sent_draft:Option<String>,
@@ -508,6 +520,7 @@ impl Desktop {
             memory_receipts:vec![],
             skill_receipts:SkillCreateReceiptInbox::default(),
             agent_skill_create_scope:false,
+            agent_skill_patch_scope:false,
             agent_write_scope:false,
             agent_view:None,
             agent_sent_draft:None,
@@ -1268,7 +1281,7 @@ impl Desktop {
     fn leave_reviewed_agent_view(&mut self){
         self.clear_scoped_skill_roster();
         if let Some(agent)=self.reviewed_agent.as_mut(){agent.leave_view();}
-        self.agent_view=None;self.agent_sent_draft=None;self.agent_context=AgentContextChoice::None;self.agent_write_scope=false;self.agent_skill_create_scope=false;self.default_pending_scope=None;self.default_context_entry=None;
+        self.agent_view=None;self.agent_sent_draft=None;self.agent_context=AgentContextChoice::None;self.agent_write_scope=false;self.agent_skill_create_scope=false;self.agent_skill_patch_scope=false;self.default_pending_scope=None;self.default_context_entry=None;
     }
     fn close_reviewed_agent_profile(&mut self){
         self.leave_reviewed_agent_view();
@@ -1311,9 +1324,11 @@ impl Desktop {
         }
         true
     }
-    fn acknowledge_skill_receipt(&mut self,id:&str)->bool{
+    fn acknowledge_skill_receipt(&mut self,id:&str)->bool{self.acknowledge_skill_result(id,false)}
+    fn acknowledge_skill_patch_receipt(&mut self,id:&str)->bool{self.acknowledge_skill_result(id,true)}
+    fn acknowledge_skill_result(&mut self,id:&str,patch:bool)->bool{
         let Some(home)=self.store.as_ref().map(|s|s.home())else{return false;};
-        if !self.skill_receipts.acknowledge(home,id){return false;}
+        if !(if patch{self.skill_receipts.acknowledge_patch(home,id)}else{self.skill_receipts.acknowledge(home,id)}){return false;}
         // Only metadata restoration after exact acknowledgment, not a
         // retry or provider request. Never hold inbox lock around host.
         if !self.show_settings&&!self.search_open&&self.agent_view.is_none()
@@ -1327,26 +1342,40 @@ impl Desktop {
     fn skill_receipt_ui(&mut self,ui:&mut Ui,p:Palette){
         if !self.skill_receipt_blocked(){return;}
         let Some(home)=self.store.as_ref().map(|s|s.home().to_path_buf())else{return;};
-        let Some(projection)=self.skill_receipts.projection(&home)else{
+        let create=self.skill_receipts.projection(&home);
+        let patch=self.skill_receipts.patch_projection(&home);
+        if create.is_some()&&patch.is_some(){return;} // ambiguous owner state fails closed
+        let is_patch=patch.is_some();
+        let current=|inbox:&SkillCreateReceiptInbox|if is_patch{inbox.patch_projection(&home)}else{inbox.projection(&home)};
+        let Some(projection)=create.or(patch)else{
             let own=self.selected.as_ref().zip(self.agent_view.as_ref().and_then(AgentView::active_id))
-                .is_some_and(|(session,id)|self.reviewed_agent.as_ref().is_some_and(|a|a.owns_active_skill_create(&session.id,id)));
-            ui.label(RichText::new(if own{"Skill creation turn in progress. Review its remaining approvals or cancel; other sends and changes are blocked."}else{"A skill operation is pending or requires acknowledgment in its original private profile. Send and settings changes are blocked."}).small().color(p.muted));
+                .is_some_and(|(session,id)|self.reviewed_agent.as_ref().is_some_and(|a|(a.owns_active_skill_create(&session.id,id)||a.owns_active_skill_patch(&session.id,id))));
+            ui.label(RichText::new(if own{"Skill change turn in progress. Review its remaining approvals or cancel; other sends and changes are blocked."}else{"A skill operation is pending or requires acknowledgment in its original private profile. Send and settings changes are blocked."}).small().color(p.muted));
             ui.ctx().request_repaint_after(Duration::from_millis(100));return;
         };
-        if self.skill_receipts.projection(&home).as_ref()!=Some(&projection){return;}
+        if current(&self.skill_receipts).as_ref()!=Some(&projection){return;}
         let status=match projection.publication{SkillTerminalPublication::Saved=>"Saved",SkillTerminalPublication::Uncertain=>"Publication uncertain",SkillTerminalPublication::NotPublished=>"Not published"};
-        self.last_layout.skill_receipt_visible=true;self.last_layout.skill_receipt_status=Some(status);self.last_layout.skill_receipt_chat_saved=Some(projection.chat_saved);
+        self.last_layout.skill_receipt_visible=true;self.last_layout.skill_patch_receipt_visible=is_patch;self.last_layout.skill_receipt_status=Some(status);self.last_layout.skill_receipt_chat_saved=Some(projection.chat_saved);
         Frame::new().fill(p.panel).stroke(egui::Stroke::new(1_f32,p.line)).corner_radius(egui::CornerRadius::same(12)).inner_margin(egui::Margin::same(8)).show(ui,|ui|{
-            ui.label(RichText::new(format!("Skill creation · {} · {status}",projection.name)).strong());
-            ui.label(if projection.chat_saved{"Chat save confirmed."}else{"Chat save was not confirmed."});
+            ui.label(RichText::new(format!("{} · {} · {status}",if is_patch{"Skill edit"}else{"Skill creation"},projection.name)).strong());
+            ui.label(if is_patch{
+                match (projection.publication,projection.chat_saved){
+                    (SkillTerminalPublication::NotPublished,true)=>"No skill edit was published. Chat save confirmed.",
+                    (SkillTerminalPublication::Saved,true)=>"The skill edit was saved. Chat save confirmed.",
+                    (SkillTerminalPublication::Uncertain,true)=>"Skill edit publication is uncertain. Chat save confirmed.",
+                    (SkillTerminalPublication::Saved,false)=>"The skill edit was saved. This turn ended without a saved chat reply.",
+                    (SkillTerminalPublication::NotPublished,false)=>"No skill edit was published. Chat save was not confirmed.",
+                    (SkillTerminalPublication::Uncertain,false)=>"Skill edit publication is uncertain. Chat save was not confirmed.",
+                }
+            }else if projection.chat_saved{"Chat save confirmed."}else{"Chat save was not confirmed."});
             ui.add(egui::Label::new(SKILL_RECEIPT_LIFETIME).wrap());
-            if projection.publication==SkillTerminalPublication::Uncertain||(projection.publication==SkillTerminalPublication::Saved&&!projection.chat_saved){ui.add(egui::Label::new(SKILL_RECEIPT_PARTIAL).wrap());}
+            if projection.publication==SkillTerminalPublication::Uncertain||(projection.publication==SkillTerminalPublication::Saved&&!projection.chat_saved){ui.add(egui::Label::new(if is_patch{SKILL_PATCH_RECEIPT_PARTIAL}else{SKILL_RECEIPT_PARTIAL}).wrap());}
             ui.add(egui::Label::new("Acknowledge the historical result before sending or changing settings. No rollback, install, activation or automatic retry is performed.").wrap());
             let ack=ui.button("Acknowledge skill result");self.last_layout.skill_receipt_ack=Some(ack.rect);
-            if ack.clicked()&&self.acknowledge_skill_receipt(&projection.id){self.notice=Some(if self.text_context.is_none(){"Skill result acknowledged. Refresh the selected profile before sending."}else{"Skill result acknowledged."}.into());}
+            if ack.clicked()&&current(&self.skill_receipts).as_ref()==Some(&projection)&&(if is_patch{self.acknowledge_skill_patch_receipt(&projection.id)}else{self.acknowledge_skill_receipt(&projection.id)}){self.notice=Some(if self.text_context.is_none(){"Skill result acknowledged. Refresh the selected profile before sending."}else{"Skill result acknowledged."}.into());}
         });
-        if self.skill_receipts.projection(&home).as_ref()!=Some(&projection){
-            self.last_layout.skill_receipt_visible=false;self.last_layout.skill_receipt_ack=None;self.last_layout.skill_receipt_status=None;self.last_layout.skill_receipt_chat_saved=None;ui.ctx().request_repaint();
+        if current(&self.skill_receipts).as_ref()!=Some(&projection){
+            self.last_layout.skill_receipt_visible=false;self.last_layout.skill_patch_receipt_visible=false;self.last_layout.skill_receipt_ack=None;self.last_layout.skill_receipt_status=None;self.last_layout.skill_receipt_chat_saved=None;ui.ctx().request_repaint();
         }
     }
     fn memory_receipt_ui(&mut self,ui:&mut Ui,p:Palette){
@@ -1395,7 +1424,7 @@ impl Desktop {
     fn prepare_agent(&mut self){
         if self.default_mode()&&self.memory_write_blocked(){return;}
         if !self.agent_eligible(){return;}
-        self.clear_scoped_skill_roster();self.agent_write_scope=false;self.agent_skill_create_scope=false;self.default_composer=None;
+        self.clear_scoped_skill_roster();self.agent_write_scope=false;self.agent_skill_create_scope=false;self.agent_skill_patch_scope=false;self.default_composer=None;
         let Some(session)=self.selected.as_ref().map(|s|s.id.clone())else{return;};
         self.leave_utc_view();
         let prepared=if self.default_mode(){
@@ -1567,10 +1596,11 @@ impl Desktop {
         if self.skill_receipt_blocked(){return;}
         if self.pending.is_some()||self.utc_turn.is_some()||!self.retired_agents.is_empty()||self.model_reload_required
             ||self.show_settings||self.search_open||self.draft.trim().is_empty()||self.draft.len()>MAX_PROMPT_BYTES{return;}
-        let AgentContextChoice::ScopedProject{project,skill,history,memory,write,create_skill}=&self.agent_context else{return;};
+        let AgentContextChoice::ScopedProject{project,skill,history,memory,write,create_skill,patch_skill}=&self.agent_context else{return;};
         if project.is_empty()||skill.is_empty()||skill.len()>256{return;}
         let Some(session)=self.selected.as_ref().map(|s|s.id.clone())else{return;};
-        let project=project.clone();let skill=skill.clone();let history=*history;let memory=*memory;let write=*write;let create_skill=create_skill.clone();
+        let project=project.clone();let skill=skill.clone();let history=*history;let memory=*memory;let write=*write;let create_skill=create_skill.clone();let patch_skill=*patch_skill;
+        if patch_skill&&(!self.default_mode()||!self.conversation_mode_current()||!patch_skill_id_candidate(&skill)||write.is_some()||create_skill.is_some()||self.memory_write_blocked()){self.notice=Some("Select one existing root portable skill for an edit. No model request was made.".into());return;}
         if create_skill.as_ref().is_some_and(|name|name.is_empty()||name.len()>64)||create_skill.is_some()&&(!self.default_mode()||write.is_some()||self.memory_write_blocked()){return;}
         if write.is_some()&&(write==memory||self.memory_write_blocked()){self.notice=Some("Choose a distinct write target and acknowledge any pending memory result first. No model request was made.".into());return;}
         if let Some(selected)=self.scoped_roster_selected.as_ref(){
@@ -1578,10 +1608,11 @@ impl Desktop {
                 self.clear_scoped_skill_roster();self.notice=Some("Selected local skill changed. Find again or enter an exact ID. No model request was made.".into());return;
             }
         }
-        if !self.reviewed_agent.as_mut().is_some_and(|a|match (write,create_skill){
-            (None,Some(name))=>a.review_scoped_with_skill_create(&session,id,&project,vec![skill],self.draft.clone(),history,memory,name).is_some(),
-            (Some(target),None)=>a.review_scoped_with_memory_add(&session,id,&project,vec![skill],self.draft.clone(),history,memory,target),
-            (None,None)=>a.review_scoped(&session,id,&project,vec![skill],self.draft.clone(),history,memory),
+        if !self.reviewed_agent.as_mut().is_some_and(|a|match (write,create_skill,patch_skill){
+            (None,Some(name),false)=>a.review_scoped_with_skill_create(&session,id,&project,vec![skill],self.draft.clone(),history,memory,name).is_some(),
+            (Some(target),None,false)=>a.review_scoped_with_memory_add(&session,id,&project,vec![skill],self.draft.clone(),history,memory,target),
+            (None,None,true)=>a.review_scoped_with_skill_patch(&session,id,&project,vec![skill.clone()],self.draft.clone(),history,memory,skill).is_some(),
+            (None,None,false)=>a.review_scoped(&session,id,&project,vec![skill],self.draft.clone(),history,memory),
             _=>false,
         }){
             self.notice=Some("Selected project or skill scope unavailable or changed. No model request was made.".into());
@@ -1661,6 +1692,62 @@ impl Desktop {
             self.notice=Some("Skill creation denied; the turn is closing. Inspect its terminal result before retrying.".into());
         }else{self.agent_view=self.reviewed_agent.as_mut().and_then(|a|a.view(&session));}
     }
+    fn decide_agent_skill_patch_scope(&mut self,id:&str,decision:ReviewDecision){
+        if !self.default_mode()||self.pending.is_some()||self.utc_turn.is_some()||!self.retired_agents.is_empty()||self.model_reload_required||self.show_settings||self.search_open{return;}
+        if decision==ReviewDecision::Approve&&(self.skill_receipt_blocked()||self.memory_write_blocked()){return;}
+        let Some(session)=self.selected.as_ref().map(|s|s.id.clone())else{return;};
+        if !matches!(self.agent_view.as_ref(),Some(AgentView::ScopedSkillPatchScopeReview{review,session:chosen,..}) if review.id==id&&chosen==&session&&review.patch_skill.is_some()){return;}
+        if !self.skill_patch_scope_current(&session,id){self.discard_skill_patch_scope(&session,id);return;}
+        if self.reviewed_agent.as_mut().is_some_and(|a|a.decide_skill_patch_scope(&session,id,decision)){
+            if decision==ReviewDecision::Approve{
+                self.agent_skill_patch_scope=true;self.agent_sent_draft=None;self.draft.clear();
+            }else{
+                self.composer=None;self.default_composer=None;
+                self.notice=Some("Skill edit scope denied. Nothing was sent. Reopen the conversation to review again; unsent draft kept.".into());
+            }
+        }else{self.discard_skill_patch_scope(&session,id);return;}
+        self.agent_context=AgentContextChoice::None;
+        self.agent_view=self.reviewed_agent.as_mut().and_then(|a|a.view(&session));
+    }
+    fn skill_patch_scope_current(&mut self,session:&str,id:&str)->bool{
+        self.default_mode()&&self.conversation_mode_current()&&self.selected.as_ref().is_some_and(|s|s.id==session)
+            &&self.store.as_ref().and_then(|s|s.load_snapshot(session).ok()).is_some_and(|(_,_,snapshot)|
+                self.reviewed_agent.as_mut().is_some_and(|a|a.skill_patch_scope_review(session,id,Some(&snapshot)).is_some()))
+    }
+    fn discard_skill_patch_scope(&mut self,session:&str,id:&str){
+        if let Some(a)=self.reviewed_agent.as_mut(){a.cancel(session,id);}
+        self.agent_view=None;self.composer=None;self.default_composer=None;self.agent_context=AgentContextChoice::None;self.draft.clear();
+        self.notice=Some("Skill edit scope changed or expired. No approval accepted. Reopen this conversation.".into());
+    }
+    fn skill_patch_proposal_current(&mut self,session:&str,id:&str,review_id:&str)->bool{
+        self.selected.as_ref().is_some_and(|s|s.id==session)
+            &&self.store.as_ref().and_then(|s|s.load_snapshot(session).ok()).is_some_and(|(_,_,snapshot)|
+                self.reviewed_agent.as_mut().is_some_and(|a|a.owns_active_skill_patch(session,id)&&a.scoped_skill_patch_review_current(session,id,review_id,Some(&snapshot))))
+    }
+    fn refresh_skill_patch_after_refusal(&mut self,session:&str,id:&str,review_id:&str){
+        let next=self.reviewed_agent.as_mut().and_then(|a|a.view(session));
+        if matches!(next.as_ref(),Some(AgentView::ScopedSkillPatchReview{id:active,review,..}) if active==id&&review.id==review_id){
+            if let Some(a)=self.reviewed_agent.as_mut(){a.cancel(session,id);}
+            self.agent_view=None;
+        }else{self.agent_view=next;}
+        self.composer=None;self.default_composer=None;self.agent_sent_draft=None;self.agent_context=AgentContextChoice::None;
+        self.notice=Some("Skill edit review changed or was not accepted. Inspect its terminal result before retrying.".into());
+    }
+    fn decide_agent_skill_patch(&mut self,id:&str,review_id:&str,decision:ReviewDecision){
+        if self.pending.is_some()||self.utc_turn.is_some()||!self.retired_agents.is_empty()||self.model_reload_required||self.show_settings||self.search_open{return;}
+        let Some(session)=self.selected.as_ref().map(|s|s.id.clone())else{return;};
+        if !matches!(self.agent_view.as_ref(),Some(AgentView::ScopedSkillPatchReview{id:chosen,review,..}) if chosen==id&&review.id==review_id){return;}
+        if !self.skill_patch_proposal_current(&session,id,review_id)
+            ||!self.reviewed_agent.as_mut().is_some_and(|a|a.decide_scoped_skill_patch(&session,id,review_id,decision)){
+            self.refresh_skill_patch_after_refusal(&session,id,review_id);return;
+        }
+        self.agent_sent_draft=None;self.composer=None;self.default_composer=None;
+        if decision==ReviewDecision::Deny{
+            if let Some(a)=self.reviewed_agent.as_mut(){a.cancel(&session,id);}
+            self.agent_view=None;
+            self.notice=Some("Skill edit denied; the turn is closing. Inspect its terminal result before retrying.".into());
+        }else{self.agent_view=self.reviewed_agent.as_mut().and_then(|a|a.view(&session));}
+    }
     fn discard_scoped_tool_view(&mut self,session:&str,id:&str){
         if let Some(agent)=self.reviewed_agent.as_mut(){agent.cancel(session,id);}
         self.agent_view=None;self.agent_sent_draft=None;self.composer=None;self.agent_context=AgentContextChoice::None;
@@ -1681,7 +1768,7 @@ impl Desktop {
     }
     fn decide_agent_scoped_tool(&mut self,id:&str,review_id:&str,decision:ReviewDecision){
         if decision==ReviewDecision::Approve&&self.skill_receipt_blocked()
-            &&!self.selected.as_ref().is_some_and(|s|self.reviewed_agent.as_ref().is_some_and(|a|a.owns_active_skill_create(&s.id,id))){return;}
+            &&!self.selected.as_ref().is_some_and(|s|self.reviewed_agent.as_ref().is_some_and(|a|(a.owns_active_skill_create(&s.id,id)||a.owns_active_skill_patch(&s.id,id)))){return;}
         if self.pending.is_some()||self.utc_turn.is_some()||!self.retired_agents.is_empty()||self.model_reload_required||self.show_settings||self.search_open{return;}
         let Some(session)=self.selected.as_ref().map(|s|s.id.clone())else{return;};
         if !matches!(self.agent_view.as_ref(),Some(AgentView::ScopedToolReview{id:chosen,review,..}) if chosen==id&&review.id==review_id){return;}
@@ -1732,7 +1819,7 @@ impl Desktop {
         self.clear_scoped_skill_roster();
         let Some(session)=self.selected.as_ref().map(|s|s.id.clone())else{return;};
         if self.reviewed_agent.as_mut().is_some_and(|a|a.cancel(&session,id)){
-            if self.agent_skill_create_scope{self.agent_sent_draft=None;self.notice=Some("Skill operation is closing. Inspect its terminal result before any retry.".into());}
+            if self.agent_skill_patch_scope||self.agent_skill_create_scope{self.agent_sent_draft=None;self.notice=Some("Skill operation is closing. Inspect its terminal result before any retry.".into());}
             else if self.agent_write_scope{self.agent_sent_draft=None;self.notice=Some("Memory operation is closing. Inspect the terminal memory result before any retry.".into());}
             else if self.agent_sent_draft.take().is_some(){
                 self.notice=Some("Agent closed. The local model may have received your question or separately approved content; inspect the conversation before retrying.".into());
@@ -1795,6 +1882,14 @@ impl Desktop {
                 let id=id.clone();let review_id=review.id.clone();
                 if !self.skill_create_proposal_current(&session,&id,&review_id){self.refresh_skill_create_after_refusal(&session,&id,&review_id);}
             }
+            if let Some(AgentView::ScopedSkillPatchScopeReview{review,..})=self.agent_view.as_ref(){
+                let id=review.id.clone();
+                if !self.skill_patch_scope_current(&session,&id){self.discard_skill_patch_scope(&session,&id);}
+            }
+            if let Some(AgentView::ScopedSkillPatchReview{id,review,..})=self.agent_view.as_ref(){
+                let id=id.clone();let review_id=review.id.clone();
+                if !self.skill_patch_proposal_current(&session,&id,&review_id){self.refresh_skill_patch_after_refusal(&session,&id,&review_id);}
+            }
             if let Some(AgentView::ScopedToolReview{id,review,..})=self.agent_view.as_ref(){
                 let id=id.clone();let review_id=review.id.clone();
                 let valid=self.store.as_ref().and_then(|s|s.load_snapshot(&session).ok()).is_some_and(|(_,_,snapshot)|
@@ -1811,7 +1906,7 @@ impl Desktop {
                 self.agent_context=AgentContextChoice::None;self.composer=None;
                 self.notice=Some("The reviewed request expired or changed. Reopen this conversation; your unsent draft is unchanged.".into());
             }
-            if matches!(previous,Some(AgentView::SkillReview{..}|AgentView::ProjectContextReview{..}|AgentView::MemoryContextReview{..}|AgentView::HistoryReview{..}|AgentView::ScopedScopeReview{..}|AgentView::ScopedSkillCreateScopeReview{..}))&&self.agent_view.is_none(){
+            if matches!(previous,Some(AgentView::SkillReview{..}|AgentView::ProjectContextReview{..}|AgentView::MemoryContextReview{..}|AgentView::HistoryReview{..}|AgentView::ScopedScopeReview{..}|AgentView::ScopedSkillCreateScopeReview{..}|AgentView::ScopedSkillPatchScopeReview{..}))&&self.agent_view.is_none(){
                 // Never move an old reviewed question into a replacement or
                 // changed session's ordinary composer. No private projection.
                 self.draft.clear();self.agent_context=AgentContextChoice::None;self.composer=None;
@@ -1820,6 +1915,22 @@ impl Desktop {
             if matches!(previous,Some(AgentView::ScopedToolReview{..}))&&self.agent_view.is_none(){
                 self.agent_sent_draft=None;self.composer=None;self.agent_context=AgentContextChoice::None;
                 self.notice=Some("Scoped read no longer available. Inspect the original conversation before retrying.".into());
+            }
+            // A patch attempt deliberately ends the worker without a chat
+            // response. Once the app-owned typed receipt has joined, that
+            // historical result is the only terminal projection for the
+            // no-chat outcome. A legitimate final reply without a patch
+            // attempt is instead reloaded only by the normal exact Saved
+            // receipt/snapshot path below; never suppress that response.
+            let joined_patch=self.agent_skill_patch_scope&&self.store.as_ref().is_some_and(|store|
+                self.skill_receipts.patch_projection(store.home()).is_some_and(|receipt|
+                    !receipt.chat_saved&&!matches!(self.agent_view,Some(AgentView::Saved{..}))
+                    &&self.agent_view.as_ref().and_then(AgentView::active_id).map_or(true,|id|id==receipt.id)));
+            if joined_patch{
+                if let Some(a)=self.reviewed_agent.as_mut(){a.leave_view();a.busy();}
+                self.agent_view=None;self.agent_sent_draft=None;self.composer=None;self.default_composer=None;
+                self.agent_context=AgentContextChoice::None;self.default_pending_scope=None;self.agent_skill_patch_scope=false;
+                self.notice=None;ctx.request_repaint();
             }
             if let Some(AgentView::Saved{id,history_enabled,..})=self.agent_view.clone(){
                 if !matches!(previous,Some(AgentView::Saved{..})){
@@ -1835,7 +1946,7 @@ impl Desktop {
                                 self.notice=Some("Agent reply saved to this conversation.".into());
                             }else{self.bind_composers(&session,&snapshot);}
                             self.selected=Some(selected);self.messages=messages;self.tabs_valid();
-                            self.agent_sent_draft=None;self.agent_write_scope=false;self.agent_skill_create_scope=false;self.default_pending_scope=None;
+                            self.agent_sent_draft=None;self.agent_write_scope=false;self.agent_skill_create_scope=false;self.agent_skill_patch_scope=false;self.default_pending_scope=None;
                             self.agent_context=if history_enabled{AgentContextChoice::History}else{AgentContextChoice::None};
                         }
                         _=>{
@@ -1847,7 +1958,8 @@ impl Desktop {
                     }
                 }
             }else if matches!(self.agent_view,Some(AgentView::Failed{..}))&&!matches!(previous,Some(AgentView::Failed{..})){
-                if self.agent_skill_create_scope{self.agent_sent_draft=None;self.composer=None;self.default_composer=None;self.notice=Some("The skill creation turn did not report a completed chat save. Inspect its terminal result; no automatic retry.".into());}
+                if self.agent_skill_patch_scope{self.agent_sent_draft=None;self.composer=None;self.default_composer=None;self.notice=Some("Skill edit turn is finishing. Inspect the typed outcome and original conversation before any retry.".into());}
+                else if self.agent_skill_create_scope{self.agent_sent_draft=None;self.composer=None;self.default_composer=None;self.notice=Some("The skill creation turn did not report a completed chat save. Inspect its terminal result; no automatic retry.".into());}
                 else if self.agent_write_scope{self.agent_sent_draft=None;self.composer=None;self.notice=Some("The memory-capable turn did not report a completed chat save. Inspect the terminal memory result; no automatic retry.".into());}
                 else if let Some(sent)=self.agent_sent_draft.take(){self.draft=sent;}
                 self.agent_write_scope=false;self.agent_skill_create_scope=false;self.default_pending_scope=None;
@@ -1914,7 +2026,7 @@ impl Desktop {
                                             self.last_layout.agent_context_options.push((format!("{}:{project}",if history{"scoped-history"}else{"scoped"}),option.rect));
                                             if option.clicked(){
                                                 if !matches!(&self.agent_context,AgentContextChoice::ScopedProject{project:id,history:selected,..} if id==project&&*selected==history){
-                                                    chosen=Some(AgentContextChoice::ScopedProject{project:project.clone(),skill:String::new(),history,memory:None,write:None,create_skill:None});
+                                                    chosen=Some(AgentContextChoice::ScopedProject{project:project.clone(),skill:String::new(),history,memory:None,write:None,create_skill:None,patch_skill:false});
                                                 }
                                             }
                                         }
@@ -1941,7 +2053,7 @@ impl Desktop {
                         let mut roster_dirty=false;
                         let can_create_skill=self.default_mode()&&self.conversation_mode_current()&&!self.skill_receipt_blocked();
                         let write_blocked=if matches!(self.agent_context,AgentContextChoice::ScopedProject{..}){self.memory_write_blocked()}else{false};
-                        if let AgentContextChoice::ScopedProject{skill,memory,write,create_skill,..}=&mut self.agent_context{
+                        if let AgentContextChoice::ScopedProject{skill,memory,write,create_skill,patch_skill,..}=&mut self.agent_context{
                             ui.label(RichText::new("Permitted portable skill ID (required)").small().color(p.muted));
                             let input=ui.add(egui::TextEdit::singleline(skill).char_limit(256).hint_text("review/advisory").desired_width((ui.available_width()-8.).max(24.)));
                             self.last_layout.agent_scoped_skill_input=Some(input.rect);
@@ -1965,19 +2077,22 @@ impl Desktop {
                             if write_blocked&&write.is_some(){*write=None;roster_dirty=true;}
                             ui.horizontal_wrapped(|ui|{
                                 ui.label(RichText::new("Propose change").small().color(p.muted));
-                                let label=|target:Option<Target>|match target{None=>"No memory addition",Some(Target::Memory)=>"Memory notes",Some(Target::User)=>"User notes"};
+                                let label=|target:Option<Target>|match target{None=>"No change",Some(Target::Memory)=>"Memory notes",Some(Target::User)=>"User notes"};
                                 ui.add_enabled_ui(!write_blocked,|ui|{
-                                    let picker=egui::ComboBox::from_id_salt(("scoped-memory-write-choice",id)).selected_text(if create_skill.is_some(){"New reusable skill"}else{label(*write)})
+                                    let picker=egui::ComboBox::from_id_salt(("scoped-memory-write-choice",id)).selected_text(if *patch_skill{"Improve selected skill"}else if create_skill.is_some(){"New reusable skill"}else{label(*write)})
                                         .width(ui.available_width().min(185.).max(40.)).show_ui(ui,|ui|{
                                             for target in [None,Some(Target::Memory),Some(Target::User)]{
                                                 if target.is_some()&&target==*memory{continue;}
-                                                let option=ui.selectable_label(create_skill.is_none()&&*write==target,label(target));self.last_layout.agent_scoped_write_options.push((target,option.rect));
-                                                if option.clicked()&&(*write!=target||create_skill.is_some()){*write=target;*create_skill=None;roster_dirty=true;}
+                                                let option=ui.selectable_label(!*patch_skill&&create_skill.is_none()&&*write==target,label(target));self.last_layout.agent_scoped_write_options.push((target,option.rect));
+                                                if option.clicked()&&(*write!=target||create_skill.is_some()||*patch_skill){*write=target;*create_skill=None;*patch_skill=false;roster_dirty=true;}
                                             }
                                             if can_create_skill{
                                                 let option=ui.selectable_label(create_skill.is_some(),"New reusable skill");
                                                 self.last_layout.agent_scoped_create_option=Some(option.rect);
-                                                if option.clicked()&&create_skill.is_none(){*write=None;*create_skill=Some(String::new());roster_dirty=true;}
+                                                if option.clicked()&&create_skill.is_none(){*write=None;*patch_skill=false;*create_skill=Some(String::new());roster_dirty=true;}
+                                                let option=ui.selectable_label(*patch_skill,"Improve selected existing skill");
+                                                self.last_layout.agent_scoped_patch_option=Some(option.rect);
+                                                if option.clicked()&&!*patch_skill{*write=None;*create_skill=None;*patch_skill=true;roster_dirty=true;}
                                             }
                                         });
                                     self.last_layout.agent_scoped_write_picker=Some(picker.response.rect);
@@ -1991,6 +2106,7 @@ impl Desktop {
                                 roster_dirty|=input.changed();
                                 ui.label(RichText::new("Proposal only; you will review the full document before any save.").small().color(p.muted));
                             }
+                            if *patch_skill{ui.label(RichText::new("Choose one existing root portable skill above (no category or path). Exact instruction edit proposal only; separate approval required.").small().color(p.muted));}
                             if write_blocked{ui.label(RichText::new("Acknowledge pending memory result before another proposed change.").small().color(p.muted));}
                         }
                         if roster_dirty{self.clear_scoped_skill_roster();}
@@ -2010,7 +2126,7 @@ impl Desktop {
                                 AgentContextChoice::History=>*history_enabled,
                                 AgentContextChoice::Skill(id)=>!id.is_empty()&&id.len()<=256,
                                 AgentContextChoice::Project(id)=>project_ids.contains(id),
-                                AgentContextChoice::ScopedProject{project,skill,history,memory,write,create_skill}=>project_ids.contains(project)&&!skill.is_empty()&&skill.len()<=256&&(!*history||*history_enabled)&&(write.is_none()||(!write_blocked&&write!=memory))&&create_skill.as_ref().map_or(true,|name|can_create_skill&&!write_blocked&&write.is_none()&&!name.is_empty()&&name.len()<=64),
+                                AgentContextChoice::ScopedProject{project,skill,history,memory,write,create_skill,patch_skill}=>project_ids.contains(project)&&!skill.is_empty()&&skill.len()<=256&&(!*history||*history_enabled)&&(write.is_none()||(!write_blocked&&write!=memory))&&create_skill.as_ref().map_or(true,|name|can_create_skill&&!write_blocked&&write.is_none()&&!name.is_empty()&&name.len()<=64)&&(!*patch_skill||(can_create_skill&&!write_blocked&&write.is_none()&&create_skill.is_none()&&patch_skill_id_candidate(skill))),
                             };
                             let button=if self.agent_context.none(){
                                 let button=send_button(ui,enabled,p).on_hover_text("Send reviewed agent question without added context");
@@ -2174,18 +2290,19 @@ impl Desktop {
                 }
                 if let Some(decision)=decision{self.decide_agent_history(&review.id,decision);}
             }
-            AgentView::ScopedScopeReview{review,session,expires}|AgentView::ScopedSkillCreateScopeReview{review,session,expires}=>{
+            AgentView::ScopedScopeReview{review,session,expires}|AgentView::ScopedSkillCreateScopeReview{review,session,expires}|AgentView::ScopedSkillPatchScopeReview{review,session,expires}=>{
                 let creation=matches!(view,AgentView::ScopedSkillCreateScopeReview{..});
-                if creation!=review.create_skill.is_some(){self.discard_skill_create_scope(session,&review.id);return;}
-                let current=if creation{self.skill_create_scope_current(session,&review.id)}else{self.store.as_ref().and_then(|s|s.load_snapshot(session).ok()).is_some_and(|(_,_,snapshot)|
+                let patch=matches!(view,AgentView::ScopedSkillPatchScopeReview{..});
+                if creation!=review.create_skill.is_some()||patch!=review.patch_skill.is_some()||patch&&(review.create_skill.is_some()||review.write_target.is_some()){self.discard_skill_create_scope(session,&review.id);return;}
+                let current=if patch{self.skill_patch_scope_current(session,&review.id)}else if creation{self.skill_create_scope_current(session,&review.id)}else{self.store.as_ref().and_then(|s|s.load_snapshot(session).ok()).is_some_and(|(_,_,snapshot)|
                     self.reviewed_agent.as_mut().is_some_and(|a|a.scoped_review_current(session,&review.id,Some(&snapshot))))};
                 if !current{if let Some(a)=self.reviewed_agent.as_mut(){a.cancel(session,&review.id);}self.agent_view=None;self.draft.clear();self.composer=None;self.agent_context=AgentContextChoice::None;return;}
-                self.last_layout.agent_scoped_scope_visible=true;self.last_layout.agent_scoped_create_scope_visible=creation;
+                self.last_layout.agent_scoped_scope_visible=true;self.last_layout.agent_scoped_create_scope_visible=creation;self.last_layout.agent_scoped_patch_scope_visible=patch;
                 ui.ctx().request_repaint_after(expires.saturating_duration_since(std::time::Instant::now()));
                 Frame::new().fill(p.panel).stroke(egui::Stroke::new(1_f32,p.line)).corner_radius(egui::CornerRadius::same(14)).inner_margin(egui::Margin::same(10)).show(ui,|ui|{
-                    ui.label(RichText::new(if creation{"Review scope to propose a new skill"}else if review.write_target.is_some(){"Review exact project scope and memory addition proposal permission"}else{"Review exact read-only project scope"}).strong());
+                    ui.label(RichText::new(if patch{"Review scope to improve an existing skill"}else if creation{"Review scope to propose a new skill"}else if review.write_target.is_some(){"Review exact project scope and memory addition proposal permission"}else{"Review exact read-only project scope"}).strong());
                     let review_body=ScrollArea::vertical().id_salt(("agent-scoped-initial-review",&review.id)).max_height((ui.available_height()-80.).clamp(60.,250.)).auto_shrink([false,true]).show(ui,|ui|{
-                        ui.add(egui::Label::new(if creation{SCOPED_SKILL_CREATE_SCOPE_DISCLOSURE}else if review.write_target.is_some(){SCOPED_MEMORY_WRITE_SCOPE_DISCLOSURE}else{SCOPED_SCOPE_DISCLOSURE}).wrap());
+                        ui.add(egui::Label::new(if patch{SCOPED_SKILL_PATCH_SCOPE_DISCLOSURE}else if creation{SCOPED_SKILL_CREATE_SCOPE_DISCLOSURE}else if review.write_target.is_some(){SCOPED_MEMORY_WRITE_SCOPE_DISCLOSURE}else{SCOPED_SCOPE_DISCLOSURE}).wrap());
                         for line in [format!("Conversation: {session}"),format!("Project: {}",review.project_id),format!("Registered folder: {}",review.folder.display()),format!("Permitted skill IDs: {}",review.skills.join(", ")),format!("Model route: {}",review.route),format!("Destination: {}",review.destination)]{ui.add(egui::Label::new(line).wrap().selectable(true));}
                         if let Some(history)=&review.history{
                             ui.label(RichText::new("Exact prior visible conversation pairs").strong());
@@ -2205,6 +2322,11 @@ impl Desktop {
                             ui.label(RichText::new(format!("Addition proposal target: {}",match target{nero_config::curated_memory::Target::Memory=>"Memory notes",nero_config::curated_memory::Target::User=>"User notes"})).strong());
                             ui.add(egui::Label::new(format!("Target revision: {}",review.write_revision.as_deref().unwrap_or("Unavailable"))).wrap().selectable(true));
                         }else{ui.label("No memory addition is permitted.");}
+                        if let Some(name)=&review.patch_skill{
+                            ui.label(RichText::new("Existing skill edit target").strong());
+                            ui.add(egui::Label::new(format!("Name: {name}")).wrap().selectable(true));
+                            ui.add(egui::Label::new(format!("Baseline revision: {}",review.patch_revision.as_deref().unwrap_or("Unavailable"))).wrap().selectable(true));
+                        }
                         if let Some(name)=&review.create_skill{
                             ui.label(RichText::new("New skill proposal target").strong());
                             ui.add(egui::Label::new(format!("Name: {name}")).wrap().selectable(true));
@@ -2212,7 +2334,7 @@ impl Desktop {
                         }
                         ui.label(RichText::new("Exact question").strong());ui.add(egui::Label::new(&review.question).wrap().selectable(true));
                     });
-                    if creation{
+                    if creation||patch{
                         self.last_layout.agent_scoped_create_review_body=Some(review_body.inner_rect);
                         self.last_layout.agent_scoped_create_review_extent=review_body.content_size.y;
                         self.last_layout.agent_scoped_create_review_offset=review_body.state.offset.y;
@@ -2220,15 +2342,15 @@ impl Desktop {
                     ui.label(RichText::new("One-use scope review; nothing has been sent yet.").small().color(p.muted));
                     let mut decision=None;
                     ui.horizontal_wrapped(|ui|{
-                        let approve=ui.button(if creation{"Approve scope and skill proposal"}else if review.write_target.is_some(){"Approve question, read preparation and addition proposal"}else{"Approve scoped question and read preparation"});self.last_layout.agent_scoped_scope_approve=Some(approve.rect);
+                        let approve=ui.button(if patch{"Approve scope and edit proposal"}else if creation{"Approve scope and skill proposal"}else if review.write_target.is_some(){"Approve question, read preparation and addition proposal"}else{"Approve scoped question and read preparation"});self.last_layout.agent_scoped_scope_approve=Some(approve.rect);
                         if approve.clicked(){decision=Some(ReviewDecision::Approve);}
                         let deny=ui.button("Deny");self.last_layout.agent_scoped_scope_deny=Some(deny.rect);
                         if deny.clicked(){decision=Some(ReviewDecision::Deny);}
                     });
-                    let current=if creation{self.skill_create_scope_current(session,&review.id)}else{self.store.as_ref().and_then(|s|s.load_snapshot(session).ok()).is_some_and(|(_,_,snapshot)|
+                    let current=if patch{self.skill_patch_scope_current(session,&review.id)}else if creation{self.skill_create_scope_current(session,&review.id)}else{self.store.as_ref().and_then(|s|s.load_snapshot(session).ok()).is_some_and(|(_,_,snapshot)|
                         self.reviewed_agent.as_mut().is_some_and(|a|a.scoped_review_current(session,&review.id,Some(&snapshot))))};
-                    if !current{if let Some(a)=self.reviewed_agent.as_mut(){a.cancel(session,&review.id);}self.agent_view=None;self.draft.clear();self.composer=None;self.agent_context=AgentContextChoice::None;self.last_layout.agent_scoped_scope_visible=false;self.last_layout.agent_scoped_create_scope_visible=false;self.last_layout.agent_scoped_memory_review_visible=false;self.last_layout.agent_scoped_write_scope_visible=false;ui.ctx().request_repaint();return;}
-                    if let Some(decision)=decision{if creation{self.decide_agent_skill_create_scope(&review.id,decision);}else{self.decide_agent_scoped(&review.id,decision);}}
+                    if !current{if let Some(a)=self.reviewed_agent.as_mut(){a.cancel(session,&review.id);}self.agent_view=None;self.draft.clear();self.composer=None;self.agent_context=AgentContextChoice::None;self.last_layout.agent_scoped_scope_visible=false;self.last_layout.agent_scoped_create_scope_visible=false;self.last_layout.agent_scoped_patch_scope_visible=false;self.last_layout.agent_scoped_memory_review_visible=false;self.last_layout.agent_scoped_write_scope_visible=false;ui.ctx().request_repaint();return;}
+                    if let Some(decision)=decision{if patch{self.decide_agent_skill_patch_scope(&review.id,decision);}else if creation{self.decide_agent_skill_create_scope(&review.id,decision);}else{self.decide_agent_scoped(&review.id,decision);}}
                 });
             }
             AgentView::ScopedToolReview{id,destination,review}=>{
@@ -2312,6 +2434,39 @@ impl Desktop {
                     if let Some(decision)=decision{self.decide_agent_skill_create(id,&review.id,decision);}
                 });
             }
+            AgentView::ScopedSkillPatchReview{id,destination,review}=>{
+                let Some(session)=self.selected.as_ref().map(|s|s.id.clone())else{return;};
+                if !self.skill_patch_proposal_current(&session,id,&review.id){self.refresh_skill_patch_after_refusal(&session,id,&review.id);ui.ctx().request_repaint();return;}
+                self.last_layout.agent_scoped_patch_review_visible=true;
+                Frame::new().fill(p.panel).stroke(egui::Stroke::new(1_f32,p.line)).corner_radius(egui::CornerRadius::same(14)).inner_margin(egui::Margin::same(10)).show(ui,|ui|{
+                    ui.label(RichText::new("Review exact skill instruction change").strong());
+                    let review_body=ScrollArea::vertical().id_salt(("agent-skill-patch-review",&review.id)).max_height((ui.available_height()-80.).clamp(60.,250.)).auto_shrink([false,true]).show(ui,|ui|{
+                        ui.add(egui::Label::new(SCOPED_SKILL_PATCH_DISCLOSURE).wrap());
+                        for line in [format!("Name: {}",review.name),format!("Baseline revision: {}",review.baseline_revision),format!("Candidate revision: {}",review.candidate_revision),format!("Model: {destination}"),format!("Destination: {}",review.destination)]{ui.add(egui::Label::new(line).wrap().selectable(true));}
+                        ui.label(RichText::new("Old literal anchor").strong());
+                        ui.add(egui::Label::new(RichText::new(&review.old_literal).monospace()).wrap().selectable(true));
+                        ui.label(RichText::new("Replacement literal").strong());
+                        ui.add(egui::Label::new(RichText::new(&review.new_literal).monospace()).wrap().selectable(true));
+                        ui.label(RichText::new("Complete before document (literal)").strong());
+                        ui.add(egui::Label::new(RichText::new(&review.before).monospace()).wrap().selectable(true));
+                        ui.label(RichText::new("Complete after document (literal)").strong());
+                        ui.add(egui::Label::new(RichText::new(&review.after).monospace()).wrap().selectable(true));
+                        ui.label(RichText::new("Original question").strong());ui.add(egui::Label::new(&review.question).wrap().selectable(true));
+                    });
+                    self.last_layout.agent_scoped_create_review_body=Some(review_body.inner_rect);
+                    self.last_layout.agent_scoped_create_review_extent=review_body.content_size.y;
+                    self.last_layout.agent_scoped_create_review_offset=review_body.state.offset.y;
+                    let mut decision=None;
+                    ui.horizontal_wrapped(|ui|{
+                        let approve=ui.button("Approve this skill edit");self.last_layout.agent_scoped_patch_approve=Some(approve.rect);
+                        if approve.clicked(){decision=Some(ReviewDecision::Approve);}
+                        let deny=ui.button("Deny and cancel turn");self.last_layout.agent_scoped_patch_deny=Some(deny.rect);
+                        if deny.clicked(){decision=Some(ReviewDecision::Deny);}
+                    });
+                    if !self.skill_patch_proposal_current(&session,id,&review.id){self.refresh_skill_patch_after_refusal(&session,id,&review.id);self.last_layout.agent_scoped_patch_review_visible=false;ui.ctx().request_repaint();return;}
+                    if let Some(decision)=decision{self.decide_agent_skill_patch(id,&review.id,decision);}
+                });
+            }
             AgentView::Running{destination,..}=>{
                 ui.label("Agent is working on the submitted question.");
                 ui.label(RichText::new(format!("Model: {destination}")).small().color(p.muted));
@@ -2333,10 +2488,10 @@ impl Desktop {
                 });
             }
             AgentView::Cancelling{..}|AgentView::ClosingPrior=>{ui.label("Closing the previous agent turn. Wait for it to finish before sending another message.");}
-            AgentView::Failed{..}=>{ui.label("Agent did not report a completed save. Inspect the conversation before retrying. The local model may have received the question or separately approved content.");}
+            AgentView::Failed{..}=>{ui.label(if self.agent_skill_patch_scope{"Skill edit turn is finishing. Inspect the typed outcome and original conversation before any retry."}else{"Agent did not report a completed save. Inspect the conversation before retrying. The local model may have received the question or separately approved content."});}
         }
         if let Some(id)=view.active_id(){
-            let running=matches!(view,AgentView::Running{..}|AgentView::Review{..}|AgentView::ScopedToolReview{..}|AgentView::ScopedMemoryWriteReview{..}|AgentView::ScopedSkillCreateReview{..}|AgentView::Cancelling{..});
+            let running=matches!(view,AgentView::Running{..}|AgentView::Review{..}|AgentView::ScopedToolReview{..}|AgentView::ScopedMemoryWriteReview{..}|AgentView::ScopedSkillCreateReview{..}|AgentView::ScopedSkillPatchReview{..}|AgentView::Cancelling{..});
             let label=if self.default_mode(){if running{"Cancel turn"}else{"Return to conversation"}}else if running{"Cancel agent and return to text"}else{"Return to text mode"};
             let exit=ui.button(label);self.last_layout.agent_exit_button=Some(exit.rect);
             if exit.clicked(){self.exit_agent(id);}
@@ -2632,7 +2787,7 @@ impl Desktop {
                 if display.review_history{
                     self.agent_sent_draft=None;self.agent_context=AgentContextChoice::History;
                 }else{self.agent_sent_draft=Some(std::mem::take(&mut self.draft));self.agent_context=AgentContextChoice::None;}
-                self.agent_write_scope=false;self.agent_skill_create_scope=false;self.agent_view=self.reviewed_agent.as_mut().and_then(|a|a.view(&session));
+                self.agent_write_scope=false;self.agent_skill_create_scope=false;self.agent_skill_patch_scope=false;self.agent_view=self.reviewed_agent.as_mut().and_then(|a|a.view(&session));
                 ctx.request_repaint();
             }else{self.notice=Some("Agent question was not accepted. Reopen the conversation or review Settings. Draft kept.".into());}
             return;
@@ -3168,8 +3323,8 @@ impl Desktop {
         let mut scroll=ScrollArea::vertical()
             .id_salt(("chat-messages",self.profile_generation,self.view_generation))
             .stick_to_bottom(true)
-            .max_height((available - if matches!(self.agent_view,Some(AgentView::SkillReview{..}|AgentView::ProjectContextReview{..}|AgentView::MemoryContextReview{..}|AgentView::HistoryReview{..}|AgentView::ScopedScopeReview{..}|AgentView::ScopedToolReview{..}|AgentView::ScopedMemoryWriteReview{..}|AgentView::ScopedSkillCreateScopeReview{..}|AgentView::ScopedSkillCreateReview{..})){360.}else if matches!(self.agent_view,Some(AgentView::Ready{..}|AgentView::Saved{..})){
-                let base=if matches!(self.agent_context,AgentContextChoice::ScopedProject{..}){(if self.scoped_roster_open{342.}else{316.})+if matches!(self.agent_context,AgentContextChoice::ScopedProject{create_skill:Some(_),..}){68.}else{0.}}else if matches!(self.agent_context,AgentContextChoice::Skill(_)){232.}else if self.agent_context.none(){182.}else{208.};
+            .max_height((available - if matches!(self.agent_view,Some(AgentView::SkillReview{..}|AgentView::ProjectContextReview{..}|AgentView::MemoryContextReview{..}|AgentView::HistoryReview{..}|AgentView::ScopedScopeReview{..}|AgentView::ScopedToolReview{..}|AgentView::ScopedMemoryWriteReview{..}|AgentView::ScopedSkillCreateScopeReview{..}|AgentView::ScopedSkillCreateReview{..}|AgentView::ScopedSkillPatchScopeReview{..}|AgentView::ScopedSkillPatchReview{..})){360.}else if matches!(self.agent_view,Some(AgentView::Ready{..}|AgentView::Saved{..})){
+                let base=if matches!(self.agent_context,AgentContextChoice::ScopedProject{..}){(if self.scoped_roster_open{342.}else{316.})+if matches!(self.agent_context,AgentContextChoice::ScopedProject{create_skill:Some(_),..}){68.}else if matches!(self.agent_context,AgentContextChoice::ScopedProject{patch_skill:true,..}){42.}else{0.}}else if matches!(self.agent_context,AgentContextChoice::Skill(_)){232.}else if self.agent_context.none(){182.}else{208.};
                 base+if ui.available_width()<420.{42.}else{0.}
             }else if self.agent_view.is_some(){220.}else{(if self.agent_eligible(){138.}else{108.})+(self.text_composer_height.max(72.)-56.)}).max(if matches!(self.agent_view,Some(AgentView::Ready{..}|AgentView::Saved{..})){8.}else{50.}))
             .auto_shrink([false, false]);
@@ -5042,6 +5197,9 @@ mod native_desktop_text_tests {
         MemoryWriteBlocked,
         SkillCreate,
         SkillCreatePartial,
+        SkillPatch,
+        SkillPatchNoEdit,
+        SkillPatchReadOnlyReply,
     }
 
     struct Endpoint {
@@ -5088,6 +5246,8 @@ mod native_desktop_text_tests {
                             let scoped_calls=value.get("messages").and_then(Value::as_array).map(|v|v.iter().filter(|m|m["role"]=="tool").count()).unwrap_or(0);
                             let scoped_invalid=value.get("messages").and_then(Value::as_array).is_some_and(|v|v.iter().any(|m|m["role"]=="user"&&m["content"].as_str().is_some_and(|s|s=="Scoped traversal fixture")));
                             let create_allowed=value["tools"].as_array().is_some_and(|tools|tools.iter().any(|t|t["function"]["name"]=="skill_manage"));
+                            let patch_read=value["messages"].as_array().and_then(|messages|messages.iter().find(|m|m["role"]=="tool"))
+                                .and_then(|m|m["content"].as_str()).and_then(|body|serde_json::from_str::<Value>(body).ok());
                             model_requests.lock().unwrap().push(value);
                             if matches!(mode, Mode::Blocked|Mode::UtcBlocked) || (matches!(mode,Mode::UtcReplyBlocked)&&is_forward) || (matches!(mode,Mode::MemoryWriteBlocked)&&scoped_calls>0) {
                                 let (ready, cv) = &*model_release;
@@ -5108,6 +5268,22 @@ mod native_desktop_text_tests {
                                 }else{
                                     ("200 OK",r#"{"model":"fixture-model","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"Memory addition saved."}}]}"#)
                                 }
+                            } else if create_allowed&&(matches!(mode,Mode::SkillPatchNoEdit)||(matches!(mode,Mode::SkillPatchReadOnlyReply)&&scoped_calls>0)){
+                                ("200 OK",r#"{"model":"fixture-model","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"No instruction change needed; reviewed advisory saved."}}]}"#)
+                            } else if matches!(mode,Mode::SkillPatch|Mode::SkillPatchReadOnlyReply)&&create_allowed{
+                                let emit=|id:&str,name:&str,args:Value|serde_json::json!({"model":"fixture-model","choices":[{"index":0,"finish_reason":"tool_calls","message":{"role":"assistant","content":null,"tool_calls":[{"id":id,"type":"function","function":{"name":name,"arguments":args.to_string()}}]}}]}).to_string();
+                                let body=if scoped_calls==0{
+                                    emit("patch-read","skill_view",serde_json::json!({"name":PATCH_SKILL_NAME}))
+                                }else if scoped_calls==1{
+                                    let reviewed=patch_read.as_ref().expect("exact read relay");
+                                    assert_eq!(reviewed["name"],PATCH_SKILL_NAME);
+                                    assert!(reviewed["content"].as_str().unwrap().contains(PATCH_SKILL_BEFORE));
+                                    emit("patch-write","skill_manage",serde_json::json!({"action":"patch","name":PATCH_SKILL_NAME,"expected_revision":reviewed["revision"],"old_string":PATCH_SKILL_BEFORE,"new_string":PATCH_SKILL_AFTER}))
+                                }else{r#"{"model":"wrong-model","choices":[]}"#.into()};
+                                let response=format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len());
+                                let _=stream.write_all(response.as_bytes());continue;
+                            } else if matches!(mode,Mode::SkillPatch){
+                                ("200 OK",r#"{"model":"fixture-model","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"No patch grant; ordinary reply."}}]}"#)
                             } else if matches!(mode,Mode::SkillCreate|Mode::SkillCreatePartial)&&create_allowed{
                                 let emit=|id:&str,name:&str,args:Value|serde_json::json!({"model":"fixture-model","choices":[{"index":0,"finish_reason":"tool_calls","message":{"role":"assistant","content":null,"tool_calls":[{"id":id,"type":"function","function":{"name":name,"arguments":args.to_string()}}]}}]}).to_string();
                                 let body=match scoped_calls{
@@ -5810,6 +5986,9 @@ mod native_desktop_text_tests {
         open_scoped_agent_review_kind(app,ctx,history,memory,write,None,question)
     }
     fn open_scoped_agent_review_kind(app:&mut Desktop,ctx:&Context,history:bool,memory:Option<nero_config::curated_memory::Target>,write:Option<nero_config::curated_memory::Target>,create:Option<&str>,question:&str){
+        open_scoped_agent_review_mutation(app,ctx,history,memory,write,create,false,question);
+    }
+    fn open_scoped_agent_review_mutation(app:&mut Desktop,ctx:&Context,history:bool,memory:Option<nero_config::curated_memory::Target>,write:Option<nero_config::curated_memory::Target>,create:Option<&str>,patch:bool,question:&str){
         paint(app,ctx,vec![]);paint(app,ctx,vec![]);
         if app.default_mode(){
             assert!(app.last_layout.agent_mode_button.is_none());
@@ -5824,7 +6003,7 @@ mod native_desktop_text_tests {
         click(app,ctx,option);paint(app,ctx,vec![]);paint(app,ctx,vec![]);
         assert!(app.last_layout.agent_scoped_skill_input.is_some());
         if let AgentContextChoice::ScopedProject{project,skill,history:include,memory:selected,write,..}=&mut app.agent_context{
-            assert_eq!(project,"agent-project");assert_eq!(*include,history);assert_eq!(*selected,None);assert_eq!(*write,None);*skill="review/advisory".into();
+            assert_eq!(project,"agent-project");assert_eq!(*include,history);assert_eq!(*selected,None);assert_eq!(*write,None);*skill=if patch{PATCH_SKILL_NAME}else{"review/advisory"}.into();
         }else{panic!("exact selected scope");}
         paint(app,ctx,vec![]);paint(app,ctx,vec![]);
         if memory.is_some(){
@@ -5846,6 +6025,12 @@ mod native_desktop_text_tests {
             let option=app.last_layout.agent_scoped_create_option.unwrap();click(app,ctx,option);paint(app,ctx,vec![]);paint(app,ctx,vec![]);
             let input=app.last_layout.agent_scoped_create_name.unwrap();click(app,ctx,input);paint(app,ctx,vec![egui::Event::Text(name.into())]);paint(app,ctx,vec![]);
             assert!(matches!(&app.agent_context,AgentContextChoice::ScopedProject{create_skill:Some(chosen),write:None,..} if chosen==name));assert_eq!(app.draft,question);
+        }
+        if patch{
+            let picker=app.last_layout.agent_scoped_write_picker.unwrap();click(app,ctx,picker);paint(app,ctx,vec![]);
+            let option=app.last_layout.agent_scoped_patch_option.unwrap();click(app,ctx,option);paint(app,ctx,vec![]);paint(app,ctx,vec![]);
+            assert!(matches!(&app.agent_context,AgentContextChoice::ScopedProject{skill,patch_skill:true,write:None,create_skill:None,..} if skill==PATCH_SKILL_NAME));
+            assert_eq!(app.draft,question);
         }
         let button=app.last_layout.agent_scoped_review_button.unwrap();click(app,ctx,button);paint(app,ctx,vec![]);
         assert!(app.last_layout.agent_scoped_scope_visible&&!app.can_send()&&!app.can_rename());
@@ -6094,11 +6279,12 @@ mod native_desktop_text_tests {
         paint_at(app,ctx,size,vec![egui::Event::PointerButton{pos,button:egui::PointerButton::Primary,pressed:true,modifiers:egui::Modifiers::NONE}]);
         paint_at(app,ctx,size,vec![egui::Event::PointerButton{pos,button:egui::PointerButton::Primary,pressed:false,modifiers:egui::Modifiers::NONE}]);
     }
-    fn assert_creation_review_geometry(app:&Desktop,size:egui::Vec2,proposal:bool)->(Rect,Rect,Rect){
+    fn assert_creation_review_geometry(app:&Desktop,size:egui::Vec2,proposal:bool)->(Rect,Rect,Rect){assert_skill_mutation_review_geometry(app,size,proposal,false)}
+    fn assert_skill_mutation_review_geometry(app:&Desktop,size:egui::Vec2,proposal:bool,patch:bool)->(Rect,Rect,Rect){
         let layout=&app.last_layout;
-        assert!(if proposal{layout.agent_scoped_create_review_visible}else{layout.agent_scoped_create_scope_visible});
+        assert!(match (proposal,patch){(true,true)=>layout.agent_scoped_patch_review_visible,(false,true)=>layout.agent_scoped_patch_scope_visible,(true,false)=>layout.agent_scoped_create_review_visible,(false,false)=>layout.agent_scoped_create_scope_visible});
         let body=layout.agent_scoped_create_review_body.expect("actual clipped review body");
-        let (approve,deny)=if proposal{(layout.agent_scoped_create_approve.unwrap(),layout.agent_scoped_create_deny.unwrap())}
+        let (approve,deny)=if proposal{if patch{(layout.agent_scoped_patch_approve.unwrap(),layout.agent_scoped_patch_deny.unwrap())}else{(layout.agent_scoped_create_approve.unwrap(),layout.agent_scoped_create_deny.unwrap())}}
             else{(layout.agent_scoped_scope_approve.unwrap(),layout.agent_scoped_scope_deny.unwrap())};
         let cancel=layout.agent_exit_button.unwrap();
         let chat=layout.chat.unwrap().intersect(Rect::from_min_size(egui::Pos2::ZERO,size));
@@ -6165,6 +6351,174 @@ mod native_desktop_text_tests {
         assert_eq!(rows(&home,"native-one").last().unwrap().2.as_deref(),Some("No creation grant; ordinary reply."));
         assert!(!ep.requests.lock().unwrap()[0]["tools"].as_array().unwrap().iter().any(|t|t["function"]["name"]=="skill_manage"));
         assert!(!home.path().join("skills").join(CREATE_SKILL_NAME).exists()&&!app.skill_receipts.blocked());
+    }
+
+    const PATCH_SKILL_NAME:&str="patch-review-guide";
+    const PATCH_SKILL_BEFORE:&str="Confirm observed evidence.";
+    const PATCH_SKILL_AFTER:&str="Verify observed evidence.";
+    const PATCH_SKILL_DOC:&str="---\nname: patch-review-guide\ndescription: Reviewed local method.\nversion: v1\n---\n\n# Review\nConfirm observed evidence.\nKeep the source unchanged.";
+    fn native_patch_skill_fixture(ep:&Endpoint)->(tempfile::TempDir,tempfile::TempDir,tempfile::TempDir,std::path::PathBuf){
+        let(home,project,other)=scoped_agent_fixture(ep,false);
+        let dir=home.path().join("skills").join(PATCH_SKILL_NAME);
+        std::fs::create_dir(&dir).unwrap();
+        #[cfg(unix)]{use std::os::unix::fs::PermissionsExt;std::fs::set_permissions(&dir,std::fs::Permissions::from_mode(0o700)).unwrap();}
+        let path=dir.join("SKILL.md");nero_config::private_file::write_private_file(&path,PATCH_SKILL_DOC.as_bytes()).unwrap();
+        local_model_setup::save(home.path(),local_model_setup::review_conversation_default(home.path(),ConversationChoice::AgentDefault).unwrap()).unwrap();
+        (home,project,other,path)
+    }
+    fn wait_skill_patch_proposal(app:&mut Desktop,ctx:&Context){
+        let deadline=Instant::now()+Duration::from_secs(7);
+        while !app.last_layout.agent_scoped_patch_review_visible&&Instant::now()<deadline{paint(app,ctx,vec![]);thread::sleep(Duration::from_millis(10));}
+        assert!(app.last_layout.agent_scoped_patch_review_visible,"expected distinct exact skill edit proposal");
+    }
+    fn native_patch_narrow_scroll(app:&mut Desktop,ctx:&Context,proposal:bool,ep:&Endpoint,path:&std::path::Path){
+        for size in [egui::vec2(1024.,700.),egui::vec2(850.,600.)]{
+            paint_at(app,ctx,size,vec![]);paint_at(app,ctx,size,vec![]);
+            let (body,_,_)=assert_skill_mutation_review_geometry(app,size,proposal,true);
+            let offset=app.last_layout.agent_scoped_create_review_offset;
+            paint_at(app,ctx,size,vec![egui::Event::PointerMoved(body.center()),egui::Event::MouseWheel{unit:egui::MouseWheelUnit::Point,delta:egui::vec2(0.,if offset>3.{1000.}else{-1000.}),modifiers:egui::Modifiers::NONE}]);
+            for _ in 0..4{paint_at(app,ctx,size,vec![]);}
+            assert!((app.last_layout.agent_scoped_create_review_offset-offset).abs()>1.,"literal review must actually scroll");
+            assert_skill_mutation_review_geometry(app,size,proposal,true);
+            assert_eq!(ep.count(),if proposal{2}else{0});assert_eq!(std::fs::read_to_string(path).unwrap(),PATCH_SKILL_DOC);
+        }
+    }
+    #[test]
+    fn scoped_skill_patch_actual_desktop_exact_reviews_saved_without_chat_and_denials(){
+        for scenario in ["save","save-profile-switch","deny-scope","stale-scope","deny-read","deny-proposal","stale-target"]{
+            let ep=Endpoint::new(Mode::SkillPatch);let(home,_project,_other,path)=native_patch_skill_fixture(&ep);
+            let before=rows(&home,"native-one");
+            let mut app=Desktop::from_store(Store::new(home.path().to_path_buf()));app.select("native-one");let ctx=Context::default();
+            open_scoped_agent_review_mutation(&mut app,&ctx,false,None,None,None,true,"Skill patch fixture");
+            assert_eq!(ep.count(),0);assert_eq!(std::fs::read_to_string(&path).unwrap(),PATCH_SKILL_DOC);
+            let id=match app.agent_view.as_ref().unwrap(){AgentView::ScopedSkillPatchScopeReview{review,..}=>{
+                assert_eq!(review.patch_skill.as_deref(),Some(PATCH_SKILL_NAME));assert_eq!(review.skills,vec![PATCH_SKILL_NAME]);
+                assert!(review.patch_revision.is_some()&&review.create_skill.is_none()&&review.write_target.is_none());review.id.clone()
+            },_=>panic!("exact patch scope")};
+            assert!(app.last_layout.agent_scoped_patch_scope_visible&&!app.skill_receipts.blocked());
+            assert!(!app.reviewed_agent.as_mut().unwrap().decide_scoped("native-one",&id,ReviewDecision::Approve));
+            assert!(!app.reviewed_agent.as_mut().unwrap().decide_skill_create_scope("native-one",&id,ReviewDecision::Approve));
+            if scenario=="stale-scope"{
+                let snapshot=snapshot_http_session(home.path(),"native-one").unwrap();
+                nero_agent::session_scope::append_http_turn(home.path(),"native-one",&snapshot.identity,&snapshot.revision,"Changed question","Changed answer",None).unwrap();
+                let changed=rows(&home,"native-one");app.decide_agent_skill_patch_scope(&id,ReviewDecision::Approve);paint(&mut app,&ctx,vec![]);
+                assert_eq!(ep.count(),0);assert!(!app.skill_receipts.blocked()&&!app.last_layout.agent_scoped_patch_scope_visible&&!app.can_send());assert_eq!(rows(&home,"native-one"),changed);continue;
+            }
+            if scenario=="deny-scope"{
+                let button=app.last_layout.agent_scoped_scope_deny.unwrap();click(&mut app,&ctx,button);paint(&mut app,&ctx,vec![]);
+                assert_eq!(ep.count(),0);assert!(!app.skill_receipts.blocked()&&!app.can_send());assert_eq!(rows(&home,"native-one"),before);continue;
+            }
+            if scenario=="save"{
+                native_patch_narrow_scroll(&mut app,&ctx,false,&ep,&path);
+                let size=egui::vec2(850.,600.);let (_,approve,_)=assert_skill_mutation_review_geometry(&app,size,false,true);click_at(&mut app,&ctx,size,approve);
+            }else{let button=app.last_layout.agent_scoped_scope_approve.unwrap();click(&mut app,&ctx,button);}
+            wait_scoped_agent_tool(&mut app,&ctx);
+            assert_eq!(ep.count(),1);assert_eq!(std::fs::read_to_string(&path).unwrap(),PATCH_SKILL_DOC);
+            let read_id=match app.agent_view.as_ref().unwrap(){AgentView::ScopedToolReview{id:active,review,..}=>{
+                assert_eq!(active,&id);assert_eq!(review.name,PATCH_SKILL_NAME);assert!(review.body.contains(PATCH_SKILL_BEFORE));review.id.clone()
+            },_=>panic!("separate exact old-body read")};
+            assert!(!app.reviewed_agent.as_mut().unwrap().decide_scoped_skill_patch("native-one",&id,&read_id,ReviewDecision::Approve));
+            assert!(!app.can_send()&&!app.can_rename()&&!app.may_edit_model());
+            if scenario=="deny-read"{
+                let button=app.last_layout.agent_scoped_tool_deny.unwrap();click(&mut app,&ctx,button);
+            }else{
+                let button=app.last_layout.agent_scoped_tool_approve.unwrap();click(&mut app,&ctx,button);wait_skill_patch_proposal(&mut app,&ctx);
+                assert_eq!(ep.count(),2);assert_eq!(std::fs::read_to_string(&path).unwrap(),PATCH_SKILL_DOC);assert_eq!(rows(&home,"native-one"),before);
+                let review_id=match app.agent_view.as_ref().unwrap(){AgentView::ScopedSkillPatchReview{id:active,review,..}=>{
+                    assert_eq!(active,&id);assert_eq!(review.name,PATCH_SKILL_NAME);assert_eq!(review.before,PATCH_SKILL_DOC);
+                    assert_eq!(review.after,PATCH_SKILL_DOC.replace(PATCH_SKILL_BEFORE,PATCH_SKILL_AFTER));assert_ne!(review.baseline_revision,review.candidate_revision);
+                    assert_eq!(review.old_literal,PATCH_SKILL_BEFORE);assert_eq!(review.new_literal,PATCH_SKILL_AFTER);review.id.clone()
+                },_=>panic!("distinct full before/after proposal")};
+                assert!(!app.reviewed_agent.as_mut().unwrap().decide_scoped_tool("native-one",&id,&review_id,ReviewDecision::Approve));
+                assert!(!app.reviewed_agent.as_mut().unwrap().decide_scoped_skill_create("native-one",&id,&review_id,ReviewDecision::Approve));
+                assert!(!app.reviewed_agent.as_mut().unwrap().decide_scoped_memory_write("native-one",&id,&review_id,ReviewDecision::Approve));
+                assert!(!app.reviewed_agent.as_mut().unwrap().decide("native-one",&id,&review_id,ReviewDecision::Approve));
+                if scenario=="stale-target"{
+                    nero_config::private_file::write_private_file(&path,PATCH_SKILL_DOC.as_bytes()).unwrap();
+                    app.decide_agent_skill_patch(&id,&review_id,ReviewDecision::Approve);
+                }else if scenario=="save"{
+                    native_patch_narrow_scroll(&mut app,&ctx,true,&ep,&path);
+                    let size=egui::vec2(850.,600.);let (_,approve,_)=assert_skill_mutation_review_geometry(&app,size,true,true);click_at(&mut app,&ctx,size,approve);
+                }else{
+                    let button=if scenario=="save-profile-switch"{app.last_layout.agent_scoped_patch_approve.unwrap()}else{app.last_layout.agent_scoped_patch_deny.unwrap()};click(&mut app,&ctx,button);
+                }
+            }
+            wait_skill_create_receipt(&mut app,&ctx);paint(&mut app,&ctx,vec![]);
+            let saved=scenario.starts_with("save");
+            let calls=if scenario=="deny-read"{1}else{2};
+            assert_eq!(ep.count(),calls,"patch never requests a final model response");
+            let receipt=app.skill_receipts.patch_projection(home.path()).unwrap();
+            assert!(receipt.publication==if saved{SkillTerminalPublication::Saved}else{SkillTerminalPublication::NotPublished});
+            assert!(!receipt.chat_saved&&app.last_layout.skill_patch_receipt_visible);assert_eq!(app.last_layout.skill_receipt_chat_saved,Some(false));
+            assert_eq!(std::fs::read_to_string(&path).unwrap(),if saved{PATCH_SKILL_DOC.replace(PATCH_SKILL_BEFORE,PATCH_SKILL_AFTER)}else{PATCH_SKILL_DOC.into()});
+            assert_eq!(rows(&home,"native-one"),before,"no patch response or raw ledger persisted");
+            assert!(app.agent_view.is_none()&&!app.can_send()&&!app.may_edit_model());
+            assert!(!app.acknowledge_skill_receipt(&receipt.id)&&app.skill_receipts.projection(home.path()).is_none());
+            assert!(!app.acknowledge_skill_patch_receipt("wrong-id"));
+            if scenario=="save-profile-switch"{
+                let foreign=home_for_foreign_skill_fixture(&ep);
+                app.set_store(Store::new(foreign.path().to_path_buf()));app.select("native-one");paint(&mut app,&ctx,vec![]);
+                assert!(app.skill_receipts.blocked()&&!app.last_layout.skill_patch_receipt_visible&&!app.acknowledge_skill_patch_receipt(&receipt.id));
+                app.set_store(Store::new(home.path().to_path_buf()));app.select("native-one");paint(&mut app,&ctx,vec![]);paint(&mut app,&ctx,vec![]);
+                assert!(app.last_layout.skill_patch_receipt_visible);
+            }
+            let ack=app.last_layout.skill_receipt_ack.unwrap();click(&mut app,&ctx,ack);paint(&mut app,&ctx,vec![]);
+            assert!(!app.skill_receipts.blocked()&&!app.last_layout.skill_patch_receipt_visible);
+            assert_eq!(ep.count(),calls);
+        }
+    }
+    #[test]
+    fn scoped_skill_patch_no_edit_final_chat_visible_and_typed_acked(){
+        const ANSWER:&str="No instruction change needed; reviewed advisory saved.";
+        fn has_text(shape:&egui::Shape,text:&str)->bool{
+            match shape{egui::Shape::Text(value)=>value.galley.text().contains(text),egui::Shape::Vec(children)=>children.iter().any(|child|has_text(child,text)),_=>false}
+        }
+        for read in [false,true]{
+            let ep=Endpoint::new(if read{Mode::SkillPatchReadOnlyReply}else{Mode::SkillPatchNoEdit});
+            let(home,_project,_other,path)=native_patch_skill_fixture(&ep);
+            let before=rows(&home,"native-one");
+            let mut app=Desktop::from_store(Store::new(home.path().to_path_buf()));app.select("native-one");let ctx=Context::default();
+            open_scoped_agent_review_mutation(&mut app,&ctx,false,None,None,None,true,"Skill patch fixture advisory without edit");
+            assert_eq!(ep.count(),0);
+            let approve=app.last_layout.agent_scoped_scope_approve.unwrap();click(&mut app,&ctx,approve);
+            if read{
+                wait_scoped_agent_tool(&mut app,&ctx);assert_eq!(ep.count(),1);
+                assert!(matches!(app.agent_view.as_ref(),Some(AgentView::ScopedToolReview{review,..}) if review.name==PATCH_SKILL_NAME));
+                let approve=app.last_layout.agent_scoped_tool_approve.unwrap();click(&mut app,&ctx,approve);
+            }
+            wait_skill_create_receipt(&mut app,&ctx);paint(&mut app,&ctx,vec![]);paint(&mut app,&ctx,vec![]);
+            let calls=if read{2}else{1};assert_eq!(ep.count(),calls);
+            let receipt=app.skill_receipts.patch_projection(home.path()).expect("typed patch outcome");
+            assert!(receipt.publication==SkillTerminalPublication::NotPublished&&receipt.chat_saved);
+            assert!(app.last_layout.skill_patch_receipt_visible&&app.last_layout.skill_receipt_chat_saved==Some(true));
+            assert_eq!(std::fs::read_to_string(&path).unwrap(),PATCH_SKILL_DOC);
+            let after=rows(&home,"native-one");assert_eq!(&after[..before.len()],before.as_slice());
+            assert_eq!(after.len(),before.len()+if read{4}else{2});assert_eq!(after.last().unwrap().2.as_deref(),Some(ANSWER));
+            // Actual exact committed-chat reload must populate the visible
+            // selected conversation, not only the database or receipt.
+            assert!(app.agent_view.is_none()&&app.messages.last().is_some_and(|message|message.assistant&&message.text==ANSWER));
+            let output=ctx.run(egui::RawInput{screen_rect:Some(Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(1440.,900.))),..Default::default()},|c|app.paint(c));
+            assert!(output.shapes.iter().any(|shape|has_text(&shape.shape,"No skill edit was published. Chat save confirmed.")));
+            assert!(output.shapes.iter().any(|shape|has_text(&shape.shape,ANSWER)));
+            assert!(!output.shapes.iter().any(|shape|has_text(&shape.shape,"without a saved chat reply")));
+            assert!(!app.can_send()&&!app.may_edit_model()&&!app.acknowledge_skill_receipt(&receipt.id));
+            let ack=app.last_layout.skill_receipt_ack.unwrap();click(&mut app,&ctx,ack);paint(&mut app,&ctx,vec![]);
+            assert!(!app.skill_receipts.blocked()&&!app.acknowledge_skill_patch_receipt(&receipt.id));assert_eq!(ep.count(),calls);
+            assert!(app.messages.last().is_some_and(|message|message.text==ANSWER));assert_eq!(rows(&home,"native-one"),after);
+        }
+    }
+    #[test]
+    fn scoped_skill_patch_default_send_has_no_patch_grant(){
+        let ep=Endpoint::new(Mode::SkillPatch);let(home,_project,_other,path)=native_patch_skill_fixture(&ep);
+        let mut app=Desktop::from_store(Store::new(home.path().to_path_buf()));app.select("native-one");let ctx=Context::default();
+        app.draft="Please improve my existing skill".into();paint(&mut app,&ctx,vec![]);paint(&mut app,&ctx,vec![]);
+        assert!(app.last_layout.default_agent_composer&&app.last_layout.agent_mode_button.is_none()&&app.last_layout.agent_scoped_patch_option.is_none());
+        let button=app.last_layout.send_button.unwrap();click(&mut app,&ctx,button);
+        let end=Instant::now()+Duration::from_secs(7);
+        while !rows(&home,"native-one").last().is_some_and(|row|row.2.as_deref()==Some("No patch grant; ordinary reply."))&&Instant::now()<end{paint(&mut app,&ctx,vec![]);thread::sleep(Duration::from_millis(10));}
+        assert_eq!(ep.count(),1);assert_eq!(rows(&home,"native-one").last().unwrap().2.as_deref(),Some("No patch grant; ordinary reply."));
+        assert!(!ep.requests.lock().unwrap()[0]["tools"].as_array().unwrap().iter().any(|t|t["function"]["name"]=="skill_manage"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(),PATCH_SKILL_DOC);assert!(!app.skill_receipts.blocked());
     }
 
     const MEMORY_WRITE_ENTRY:&str="Use verified owner access evidence in future.";

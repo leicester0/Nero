@@ -139,6 +139,7 @@ fn arb_gateway_config() -> impl Strategy<Value = GatewayConfig> {
                 native_reviewed_agent,
                 native_reviewed_history,
                 native_conversation_default,
+                native_reviewed_timing:None,
                 terminal: TerminalConfig::default(),
                 web: ToolCapabilityConfig::default(),
                 image_gen: ToolCapabilityConfig::default(),

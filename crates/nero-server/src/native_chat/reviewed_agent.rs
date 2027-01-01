@@ -1741,6 +1741,9 @@ Review the supplied diff. Distinguish observed findings from unrun tests.";
             let emit=|id:&str,name:&str,args:Value|Json(json!({"model":"fixture-model","choices":[{"index":0,"finish_reason":"tool_calls","message":{"role":"assistant","content":null,"tool_calls":[{"id":id,"type":"function","function":{"name":name,"arguments":args.to_string()}}]}}]}));
             if calls.is_empty(){
                 assert!(!body.to_string().contains(PATCH_BEFORE));
+                if question.ends_with("no-proposal"){
+                    return Json(json!({"model":"fixture-model","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"No enhancement needed; reviewed task only."}}]}));
+                }
                 if question.ends_with("early"){return emit("patch-too-early","skill_manage",json!({"action":"patch","name":PATCH_NAME,"expected_revision":format!("sha256:{}","0".repeat(64)),"old_string":PATCH_BEFORE,"new_string":PATCH_AFTER}));}
                 return emit("patch-read","skill_view",json!({"name":PATCH_NAME}));
             }
@@ -3566,7 +3569,7 @@ Review the supplied diff. Distinguish observed findings from unrun tests.";
         assert!(ui.open_default_context_entry("owned",&details,&snapshot));
         let Some(AgentView::Ready{id,..})=ui.view("owned")else{panic!("Ready");};
         let scope=ui.review_scoped_with_skill_patch("owned",&id,"project-k",vec![PATCH_NAME.into()],"Skill patch fixture success".into(),false,None,PATCH_NAME.into()).expect("held scope");
-        assert!(ui.view("owned").is_none(),"no active generic patch card");
+        assert!(matches!(ui.view("owned"),Some(AgentView::ScopedSkillPatchScopeReview{review,..}) if review.id==scope.id),"distinct typed patch card only");
         assert!(matches!(ui.skill_patch_view("owned"),Some(HeldSkillPatchView::Scope{review,..}) if review.id==scope.id));
         assert!(ui.skill_patch_scope_review("owned",&scope.id,Some(&snapshot)).is_some());
         assert!(!ui.scoped_review_current("owned",&scope.id,Some(&snapshot)));
@@ -3665,6 +3668,136 @@ Review the supplied diff. Distinguish observed findings from unrun tests.";
             assert_eq!(reopened.skill_patch_receipt().unwrap().id,receipt.id);assert!(reopened.acknowledge_skill_patch_receipt(&receipt.id));
             assert!(!reopened.acknowledge_skill_patch_receipt(&receipt.id)&&!inbox.blocked());
             assert_eq!(f.calls(),2);assert_eq!(std::fs::read_to_string(&path).unwrap(),if mode==0{PATCH_DOC.replace(PATCH_BEFORE,PATCH_AFTER)}else{PATCH_DOC.into()});
+        }
+    }
+
+    #[tokio::test(flavor="multi_thread",worker_threads=2)]
+    async fn active_skill_patch_browser_exact_read_review_partial_stale_and_origin_ack(){
+        use axum::{body::Body,extract::ConnectInfo,http::{Request,StatusCode}};
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+        async fn call_origin(app:&Router,method:&str,path:&str,form:&str,origin:&str)->(StatusCode,String){
+            let req=Request::builder().method(method).uri(path).header("Host","127.0.0.1:8080")
+                .header("Origin",origin).header("content-type","application/x-www-form-urlencoded")
+                .extension(ConnectInfo("127.0.0.1:54321".parse::<std::net::SocketAddr>().unwrap()))
+                .body(Body::from(form.to_owned())).unwrap();
+            let res=app.clone().oneshot(req).await.unwrap();
+            let status=res.status();let body=res.into_body().collect().await.unwrap().to_bytes();
+            (status,String::from_utf8(body.to_vec()).unwrap())
+        }
+        async fn call(app:&Router,method:&str,path:&str,form:&str)->(StatusCode,String){
+            call_origin(app,method,path,form,"http://127.0.0.1:8080").await
+        }
+        async fn wrong_origin(app:&Router,path:&str,form:&str){
+            let (status,html)=call_origin(app,"POST",path,form,"http://127.0.0.1:9876").await;
+            assert_eq!(status,StatusCode::FORBIDDEN);assert!(!html.contains(PATCH_NAME)&&!html.contains(PATCH_BEFORE)&&!html.contains(PATCH_AFTER));
+        }
+        fn token(html:&str,field:&str)->String{
+            html.split_once(&format!("name=\"{field}\" value=\"")).expect("typed owner form").1.split('"').next().unwrap().into()
+        }
+        async fn wait(app:&Router,session:&str,marker:&str)->String{
+            let path=format!("/native/chat/{session}");let deadline=Instant::now()+Duration::from_secs(10);
+            loop{
+                let (status,html)=call(app,"GET",&path,"").await;
+                if status==StatusCode::OK&&html.contains(marker){return html;}
+                assert!(Instant::now()<deadline,"waiting for {marker}; HTTP {status}");tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        }
+        for mode in 0..5{
+            let f=Fixture::new().await;let path=prepare_patch_fixture(&f);enable_default(&f.home);
+            let config_path=f.home.join("config.yaml");
+            let mut loaded:GatewayConfig=serde_yaml::from_slice(&std::fs::read(&config_path).unwrap()).unwrap();
+            loaded.home_dir=Some(f.home.to_string_lossy().into());
+            nero_config::private_file::write_private_file(&config_path,serde_yaml::to_string(&loaded).unwrap().as_bytes()).unwrap();
+            let state=crate::HttpServerState::build_for_listener(loaded).await.unwrap();let app=crate::router(state.clone());
+            let initial=snapshot_http_session(&f.home,"owned").unwrap();
+            let page=wait(&app,"owned","name=\"context_ticket\"").await;assert!(!page.contains("name=\"improve_skill\""));
+            let context=token(&page,"context_ticket");
+            assert_eq!(call(&app,"POST","/native/chat/owned/agent/default-context",&format!("context_ticket={context}")).await.0,StatusCode::SEE_OTHER);
+            let ready=wait(&app,"owned","name=\"improve_skill\"").await;let id=token(&ready,"agent_id");
+            let question=if mode==4{"Skill+patch+fixture+no-proposal"}else{"Skill+patch+fixture+success"};
+            let compose=format!("agent_id={id}&action=review&context=scope%3Aproject-k&skill_id={PATCH_NAME}&question={question}&improve_skill=selected");
+            for extra in ["&create_skill=new-review-guide","&memory_write=memory"]{
+                assert_eq!(call(&app,"POST","/native/chat/owned/agent/compose",&format!("{compose}{extra}")).await.0,StatusCode::CONFLICT);
+            }
+            assert_eq!(call(&app,"POST","/native/chat/owned/agent/compose",&compose).await.0,StatusCode::SEE_OTHER);
+            let scope=wait(&app,"owned","approve_skill_patch_scope").await;
+            assert!(scope.contains(PATCH_NAME));assert!(!scope.contains(PATCH_BEFORE)&&!scope.contains(PATCH_AFTER));assert_eq!(f.calls(),0);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(),PATCH_DOC);
+            let id=token(&scope,"agent_id");
+            assert_eq!(call(&app,"POST","/native/chat/owned/agent/scoped-decision",&format!("agent_id={id}&decision=approve_scoped")).await.0,StatusCode::CONFLICT);
+            assert_eq!(call(&app,"POST","/native/chat/owned/agent/skill-create-scope-decision",&format!("agent_id={id}&decision=approve_skill_create_scope")).await.0,StatusCode::CONFLICT);
+            let start=format!("agent_id={id}&decision=approve_skill_patch_scope");
+            wrong_origin(&app,"/native/chat/owned/agent/skill-patch-scope-decision",&start).await;
+            assert_eq!(f.calls(),0);
+            if mode==3{
+                let _=call(&app,"GET","/native/chat/other","").await;
+                assert_eq!(call(&app,"POST","/native/chat/owned/agent/skill-patch-scope-decision",&start).await.0,StatusCode::CONFLICT);
+                assert_eq!(f.calls(),0);assert!(!state.native_skill_receipts.blocked());continue;
+            }
+            assert_eq!(call(&app,"POST","/native/chat/other/agent/skill-patch-scope-decision",&start).await.0,StatusCode::CONFLICT);
+            assert_eq!(call(&app,"POST","/native/chat/owned/agent/skill-patch-scope-decision",&start).await.0,StatusCode::SEE_OTHER);
+            assert!(state.native_skill_receipts.blocked());
+            if mode==4{
+                let joined=wait(&app,"owned","Acknowledge skill enhancement outcome").await;
+                assert!(joined.contains("No skill enhancement was published.")&&joined.contains("Chat completion confirmed."));
+                assert!(joined.contains("No enhancement needed; reviewed task only."));
+                assert!(!joined.contains("Chat not completed.")&&!joined.contains("name=\"default_ticket\""));
+                let rows=snapshot_http_session(&f.home,"owned").unwrap().messages;
+                assert_eq!(rows.len(),initial.messages.len()+2);
+                assert_eq!(rows[rows.len()-2].content.as_deref(),Some("Skill patch fixture no-proposal"));
+                assert_eq!(rows[rows.len()-1].content.as_deref(),Some("No enhancement needed; reviewed task only."));
+                assert_eq!(f.calls(),1);assert_eq!(std::fs::read_to_string(&path).unwrap(),PATCH_DOC);
+                let receipt=state.native_skill_receipts.patch_projection(&f.home).unwrap();
+                assert!(receipt.chat_saved&&receipt.publication==SkillTerminalPublication::NotPublished);
+                assert!(state.native_skill_receipts.projection(&f.home).is_none());
+                let historical=wait(&app,"other","Acknowledge skill enhancement outcome").await;
+                let ri=token(&historical,"receipt_id");assert_eq!(ri,receipt.id);
+                let ack=format!("receipt_id={ri}");
+                assert_eq!(call(&app,"POST","/native/chat/other/agent/skill-receipt-ack",&ack).await.0,StatusCode::CONFLICT);
+                wrong_origin(&app,"/native/chat/other/agent/skill-patch-receipt-ack",&ack).await;
+                assert!(state.native_skill_receipts.blocked());
+                assert_eq!(call(&app,"POST","/native/chat/other/agent/skill-patch-receipt-ack",&ack).await.0,StatusCode::SEE_OTHER);
+                assert_eq!(call(&app,"POST","/native/chat/other/agent/skill-patch-receipt-ack",&ack).await.0,StatusCode::CONFLICT);
+                assert!(!state.native_skill_receipts.blocked());assert_eq!(f.calls(),1);
+                assert_eq!(std::fs::read_to_string(&path).unwrap(),PATCH_DOC);continue;
+            }
+            let read=wait(&app,"owned","approve_scoped_content").await;assert!(read.contains(PATCH_BEFORE));assert!(!read.contains(PATCH_AFTER));assert_eq!(f.calls(),1);
+            let ri=token(&read,"review_id");
+            assert_eq!(call(&app,"POST","/native/chat/owned/agent/scoped-skill-patch-decision",&format!("agent_id={id}&review_id={ri}&decision=approve_skill_patch")).await.0,StatusCode::CONFLICT);
+            assert_eq!(call(&app,"POST","/native/chat/owned/agent/scoped-tool-decision",&format!("agent_id={id}&review_id={ri}&decision=approve_scoped_content")).await.0,StatusCode::SEE_OTHER);
+            let proposal=wait(&app,"owned","Full candidate SKILL.md").await;
+            assert!(proposal.contains("Full original SKILL.md")&&proposal.contains(PATCH_BEFORE)&&proposal.contains(PATCH_AFTER)&&proposal.contains("Candidate revision"));
+            assert_eq!(f.calls(),2);assert_eq!(std::fs::read_to_string(&path).unwrap(),PATCH_DOC);
+            let ri=token(&proposal,"review_id");
+            assert_eq!(call(&app,"POST","/native/chat/owned/agent/scoped-skill-create-decision",&format!("agent_id={id}&review_id={ri}&decision=approve_skill_create")).await.0,StatusCode::CONFLICT);
+            assert_eq!(call(&app,"POST","/native/chat/owned/agent/scoped-tool-decision",&format!("agent_id={id}&review_id={ri}&decision=approve_scoped_content")).await.0,StatusCode::CONFLICT);
+            assert_eq!(call(&app,"POST","/native/chat/new","title=Blocked+active+patch").await.0,StatusCode::CONFLICT);
+            let decision=if mode==1{"deny_skill_patch"}else{"approve_skill_patch"};
+            let form=format!("agent_id={id}&review_id={ri}&decision={decision}");
+            wrong_origin(&app,"/native/chat/owned/agent/scoped-skill-patch-decision",&form).await;assert_eq!(std::fs::read_to_string(&path).unwrap(),PATCH_DOC);
+            if mode==2{nero_config::private_file::write_private_file(&path,PATCH_DOC.as_bytes()).unwrap();}
+            assert_eq!(call(&app,"POST","/native/chat/owned/agent/scoped-skill-patch-decision",&form).await.0,if mode==2{StatusCode::CONFLICT}else{StatusCode::SEE_OTHER});
+            assert_eq!(call(&app,"POST","/native/chat/owned/agent/scoped-skill-patch-decision",&form).await.0,StatusCode::CONFLICT);
+            let _joined=wait(&app,"owned","Acknowledge skill enhancement outcome").await;
+            let historical=wait(&app,"other","Acknowledge skill enhancement outcome").await;
+            assert!(historical.contains(if mode==0{"Skill enhancement saved."}else{"No skill enhancement was published."}));assert!(historical.contains("Chat not completed."));
+            assert!(!historical.contains(PATCH_BEFORE)&&!historical.contains(PATCH_AFTER)&&!historical.contains("name=\"default_ticket\""));
+            assert!(state.native_skill_receipts.blocked());assert!(state.native_skill_receipts.projection(&f.home).is_none());
+            assert_eq!(call(&app,"POST","/native/chat/new","title=Blocked+joined+patch").await.0,StatusCode::CONFLICT);
+            let ri=token(&historical,"receipt_id");let ack=format!("receipt_id={ri}");
+            assert_eq!(call(&app,"POST","/native/chat/other/agent/skill-receipt-ack",&ack).await.0,StatusCode::CONFLICT);
+            wrong_origin(&app,"/native/chat/other/agent/skill-patch-receipt-ack",&ack).await;
+            // Same-path profile replacement cannot acknowledge original.
+            let archived=f.home.with_file_name("archived-patch-profile");std::fs::rename(&f.home,&archived).unwrap();
+            std::fs::create_dir(&f.home).unwrap();std::fs::set_permissions(&f.home,std::fs::Permissions::from_mode(0o700)).unwrap();
+            assert!(state.native_skill_receipts.patch_projection(&f.home).is_none());assert!(!state.native_skill_receipts.acknowledge_patch(&f.home,&ri));assert!(state.native_skill_receipts.blocked());
+            std::fs::remove_dir(&f.home).unwrap();std::fs::rename(&archived,&f.home).unwrap();
+            assert_eq!(call(&app,"POST","/native/chat/other/agent/skill-patch-receipt-ack",&ack).await.0,StatusCode::SEE_OTHER);
+            assert_eq!(call(&app,"POST","/native/chat/other/agent/skill-patch-receipt-ack",&ack).await.0,StatusCode::CONFLICT);
+            assert!(!state.native_skill_receipts.blocked());assert_eq!(f.calls(),2);
+            assert_eq!(snapshot_http_session(&f.home,"owned").unwrap().revision,initial.revision);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(),if mode==0{PATCH_DOC.replace(PATCH_BEFORE,PATCH_AFTER)}else{PATCH_DOC.into()});
         }
     }
 
