@@ -15,7 +15,7 @@ use nero_agent::session_scope::{
     HttpSessionSnapshot,
 };
 use nero_config::{
-    reviewed_https::{HeldCredentialReview, HeldCredentialScope},
+    reviewed_https::{HeldCredentialReview, HeldCredentialScope, RemoteCatalogSelection},
     GatewayConfig,
 };
 use nero_core::Message;
@@ -49,11 +49,64 @@ fn not_cancelled(cancel: &AtomicBool) -> bool {
     !cancel.load(Ordering::Acquire)
 }
 impl HeldChatReview {
+    // Previous isolated bare-key fixture only. Never use this for a
+    // registered provider; its credential review independently refuses it.
+    #[cfg(test)]
     fn prepare(
         home: &Path,
         owner: &Arc<GatewayConfig>,
         session: &str,
         route: HeldHttpsRoute,
+        question: &str,
+        review_visible_history: bool,
+    ) -> Result<Self, PinError> {
+        let credentials =
+            HeldCredentialReview::prepare_for_loaded(home, route.clone(), owner.as_ref())
+                .map_err(|_| PinError::Refused)?;
+        Self::prepare_inner(
+            home,
+            owner,
+            session,
+            route,
+            credentials,
+            question,
+            review_visible_history,
+        )
+    }
+    /// Explicit registered model/credential scope only, inactive catalog.
+    /// This held preparation is not reachable via any UI or active route.
+    fn prepare_registered(
+        home: &Path,
+        owner: &Arc<GatewayConfig>,
+        session: &str,
+        selection: RemoteCatalogSelection,
+        route: HeldHttpsRoute,
+        question: &str,
+        review_visible_history: bool,
+    ) -> Result<Self, PinError> {
+        let credentials = HeldCredentialReview::prepare_registered_for_loaded(
+            home,
+            selection,
+            route.clone(),
+            owner.as_ref(),
+        )
+        .map_err(|_| PinError::Refused)?;
+        Self::prepare_inner(
+            home,
+            owner,
+            session,
+            route,
+            credentials,
+            question,
+            review_visible_history,
+        )
+    }
+    fn prepare_inner(
+        home: &Path,
+        owner: &Arc<GatewayConfig>,
+        session: &str,
+        route: HeldHttpsRoute,
+        credentials: HeldCredentialReview,
         question: &str,
         review_visible_history: bool,
     ) -> Result<Self, PinError> {
@@ -69,9 +122,6 @@ impl HeldChatReview {
         } else {
             vec![json!({"role":"user","content":question})]
         };
-        let credentials =
-            HeldCredentialReview::prepare_for_loaded(home, route.clone(), owner.as_ref())
-                .map_err(|_| PinError::Refused)?;
         let ticket = Ticket {
             home: home.into(),
             profile: stamp,
@@ -335,7 +385,8 @@ mod tests {
             std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
             let r = route();
             let raw=format!("model: '{}:{}'\nllm_providers:\n  {}:\n    base_url: '{}'\n    api_key: '${{{}}}'\n",r.provider(),r.model(),r.provider(),r.base(),r.credential_ref());
-            crate::native_chat::profile_stamp(&home).unwrap_or_else(|_| panic!("fixture profile identity unavailable"));
+            crate::native_chat::profile_stamp(&home)
+                .unwrap_or_else(|_| panic!("fixture profile identity unavailable"));
             nero_config::private_file::write_private_file(
                 &home.join("config.yaml"),
                 raw.as_bytes(),
@@ -575,5 +626,293 @@ mod tests {
         tls.assert_zero();
         assert_eq!(f.snapshot().revision, old.revision);
         f.assert_idle();
+    }
+    // Full real registered path: private catalog review/save, private
+    // credential-pair review/save, fresh loaded owner and exact held turn.
+    // Global runtime still selects local, never an executable remote entry.
+    impl Fixture {
+        fn registered(bind: bool) -> Self {
+            use nero_config::reviewed_https::RemoteChange;
+            let mut f = Self::new();
+            nero_config::private_file::write_private_file(&f.home.join("config.yaml"),
+                b"model: 'local:fixture-model'\nllm_providers:\n  local: {base_url: 'http://127.0.0.1:11434/v1'}\n").unwrap();
+            nero_config::private_file::write_private_file(
+                &f.home.join(".env"),
+                b"OTHER=synthetic\n",
+            )
+            .unwrap();
+            f.catalog_change(RemoteChange::AddProvider {
+                alias: "fixture".into(),
+                base: route().base().into(),
+                model: route().model().into(),
+            });
+            if bind {
+                f.bind_registered();
+            }
+            f
+        }
+        fn reload_registered(&mut self) {
+            self.owner = Arc::new(
+                serde_yaml::from_slice(&std::fs::read(self.home.join("config.yaml")).unwrap())
+                    .unwrap(),
+            );
+        }
+        fn catalog_change(&mut self, change: nero_config::reviewed_https::RemoteChange) {
+            use nero_config::reviewed_https::{
+                remote_catalog, review_remote_change, save_remote_change_if,
+            };
+            let selected = remote_catalog(&self.home).unwrap();
+            let review = review_remote_change(&self.home, selected, change).unwrap();
+            save_remote_change_if(&self.home, review, || true).unwrap();
+            self.reload_registered();
+        }
+        fn bind_registered(&self) {
+            use nero_config::reviewed_https::{
+                remote_catalog, review_remote_credential, save_remote_credential_if,
+                RemoteCredentialChange,
+            };
+            let review = review_remote_credential(
+                &self.home,
+                remote_catalog(&self.home).unwrap(),
+                route().provider(),
+                RemoteCredentialChange::BindOrReplace(SECRET.into()),
+            )
+            .unwrap();
+            assert!(save_remote_credential_if(&self.home, review, || true)
+                .unwrap()
+                .still_current(&self.home));
+        }
+        fn registered_review(
+            &self,
+            requested: HeldHttpsRoute,
+            history: bool,
+        ) -> Result<HeldChatReview, PinError> {
+            HeldChatReview::prepare_registered(
+                &self.home,
+                &self.owner,
+                "owned",
+                nero_config::reviewed_https::remote_catalog(&self.home).unwrap(),
+                requested,
+                QUESTION,
+                history,
+            )
+        }
+    }
+    #[tokio::test]
+    async fn held_https_registered_actual_bound_pair_tls_exact_model_history_and_receipt() {
+        use nero_config::reviewed_https::RemoteChange;
+        let mut f = Fixture::registered(true);
+        // Add a second model without changing credential origin/generation.
+        // Only selected exact registered model may use the binding.
+        f.catalog_change(RemoteChange::AddModel {
+            id: route().provider().into(),
+            model: "vendor/other".into(),
+        });
+        let other =
+            HeldHttpsRoute::from_supplied_metadata("fixture", route().base(), "vendor/other")
+                .unwrap();
+        let missing = HeldHttpsRoute::from_supplied_metadata(
+            "fixture",
+            route().base(),
+            "vendor/not-registered",
+        )
+        .unwrap();
+        assert!(f.registered_review(missing, false).is_err());
+        let wrong_origin = HeldHttpsRoute::from_supplied_metadata(
+            "fixture",
+            "https://alternate.nero-fixture.example.com/v1",
+            "vendor/other",
+        )
+        .unwrap();
+        assert!(f.registered_review(wrong_origin, false).is_err());
+        let config = std::fs::read(f.home.join("config.yaml")).unwrap();
+        let before = f.snapshot();
+        let review = f.registered_review(other, true).unwrap();
+        let mut expected = Fixture::expected(true);
+        expected["model"] = "vendor/other".into();
+        assert_eq!(
+            Value::Array(review.reviewed_messages().to_vec()),
+            expected["messages"]
+        );
+        let tls=Tls::authenticated(Mode::TextPayload(br#"{"model":"vendor/other","choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"fixture"}}]}"#),expected).await;
+        let cancel = AtomicBool::new(false);
+        tls.assert_zero();
+        let receipt = review
+            .execute_with_connector(
+                &f.home,
+                &f.owner,
+                "owned",
+                &cancel,
+                &|| true,
+                |route, deadline| {
+                    let tls = &tls;
+                    async move { Ok(tls.authenticated_pin(&route, deadline)) }
+                },
+            )
+            .await
+            .unwrap();
+        let after = f.snapshot();
+        assert!(receipt.matches_snapshot("owned", &after));
+        assert_eq!(after.messages.len(), 4);
+        for (old, new) in before.messages.iter().zip(after.messages.iter()) {
+            assert_eq!(old.id, new.id);
+            assert_eq!(old.created_at, new.created_at);
+        }
+        assert_eq!(after.messages[3].content.as_deref(), Some("fixture"));
+        tls.assert_counts(1, 1);
+        f.assert_idle();
+        // No config/default change; reserved remote entries still invalid.
+        assert_eq!(std::fs::read(f.home.join("config.yaml")).unwrap(), config);
+        assert_eq!(f.owner.model.as_deref(), Some("local:fixture-model"));
+        assert!(!f.owner.llm_providers.contains_key(route().provider()));
+        assert!(nero_config::validate_config(&f.owner).is_ok());
+    }
+    #[tokio::test]
+    async fn held_https_registered_actual_bare_partial_foreign_or_old_generation_no_connection() {
+        use nero_config::reviewed_https::RemoteChange;
+        let mut f = Fixture::registered(false);
+        let before = f.snapshot();
+        let tls = Tls::authenticated(Mode::Ok, Fixture::expected(false)).await;
+        let cancel = AtomicBool::new(false);
+        // Even an exact generated bare key without binding is not auth.
+        nero_config::private_file::write_private_file(
+            &f.home.join(".env"),
+            format!("{}={SECRET}\n", route().credential_ref()).as_bytes(),
+        )
+        .unwrap();
+        let review = f.registered_review(route(), false).unwrap();
+        assert!(review
+            .execute_with_connector(
+                &f.home,
+                &f.owner,
+                "owned",
+                &cancel,
+                &|| true,
+                |route, deadline| {
+                    let tls = &tls;
+                    async move { Ok(tls.authenticated_pin(&route, deadline)) }
+                }
+            )
+            .await
+            .is_err());
+        tls.assert_zero();
+        assert_eq!(f.snapshot().revision, before.revision);
+        f.assert_idle();
+        // Explicitly independent fixture repair, NOT credential management
+        // silently adopting partial data. Complete pair written through review.
+        nero_config::private_file::write_private_file(&f.home.join(".env"), b"OTHER=synthetic\n")
+            .unwrap();
+        f.bind_registered();
+        let mut foreign = Fixture::registered(false);
+        let foreign_before = foreign.snapshot();
+        for name in ["config.yaml", ".env"] {
+            let bytes = std::fs::read(f.home.join(name)).unwrap();
+            nero_config::private_file::write_private_file(&foreign.home.join(name), &bytes)
+                .unwrap();
+        }
+        foreign.reload_registered();
+        let review = foreign.registered_review(route(), false).unwrap();
+        assert!(review
+            .execute_with_connector(
+                &foreign.home,
+                &foreign.owner,
+                "owned",
+                &cancel,
+                &|| true,
+                |route, deadline| {
+                    let tls = &tls;
+                    async move { Ok(tls.authenticated_pin(&route, deadline)) }
+                }
+            )
+            .await
+            .is_err());
+        tls.assert_zero();
+        assert_eq!(foreign.snapshot().revision, foreign_before.revision);
+        foreign.assert_idle();
+        // Endpoint rotation changes generation, even if original alias/key
+        // remain; this exact alternate registered model cannot use old marker.
+        let pending = f.registered_review(route(), false).unwrap();
+        f.catalog_change(RemoteChange::EditEndpoint {
+            id: route().provider().into(),
+            base: "https://alternate.nero-fixture.example.com/v1".into(),
+        });
+        assert!(pending
+            .execute_with_connector(
+                &f.home,
+                &f.owner,
+                "owned",
+                &cancel,
+                &|| true,
+                |route, deadline| {
+                    let tls = &tls;
+                    async move { Ok(tls.authenticated_pin(&route, deadline)) }
+                }
+            )
+            .await
+            .is_err());
+        let alternate = HeldHttpsRoute::from_supplied_metadata(
+            "fixture",
+            "https://alternate.nero-fixture.example.com/v1",
+            "vendor/model",
+        )
+        .unwrap();
+        let review = f.registered_review(alternate, false).unwrap();
+        assert!(review
+            .execute_with_connector(
+                &f.home,
+                &f.owner,
+                "owned",
+                &cancel,
+                &|| true,
+                |route, deadline| {
+                    let tls = &tls;
+                    async move { Ok(tls.authenticated_pin(&route, deadline)) }
+                }
+            )
+            .await
+            .is_err());
+        tls.assert_zero();
+        assert_eq!(f.snapshot().revision, before.revision);
+        f.assert_idle();
+    }
+    #[tokio::test]
+    async fn held_https_registered_actual_cancel_and_binding_replacement_no_commit() {
+        for mode in [Mode::PartialBody, Mode::GatedReply] {
+            let f = Fixture::registered(true);
+            let before = f.snapshot();
+            let cancel = AtomicBool::new(false);
+            let tls = Tls::authenticated(mode, Fixture::expected(false)).await;
+            let review = f.registered_review(route(), false).unwrap();
+            let send = review.execute_with_connector(
+                &f.home,
+                &f.owner,
+                "owned",
+                &cancel,
+                &|| true,
+                |route, deadline| {
+                    let tls = &tls;
+                    async move { Ok(tls.authenticated_pin(&route, deadline)) }
+                },
+            );
+            let interrupt = async {
+                tls.wait_paused().await;
+                if matches!(mode, Mode::GatedReply) {
+                    let path = f.home.join(".env");
+                    let bytes = std::fs::read(&path).unwrap();
+                    nero_config::private_file::write_private_file(&path, &bytes).unwrap();
+                    tls.release();
+                } else {
+                    cancel.store(true, Ordering::Release);
+                }
+            };
+            let (result, ()) = tokio::join!(send, interrupt);
+            assert!(result.is_err());
+            assert_eq!(f.snapshot().revision, before.revision);
+            tls.assert_counts(1, 1);
+            f.assert_idle();
+            if matches!(mode, Mode::PartialBody) {
+                tls.wait_closed().await;
+            }
+        }
     }
 }

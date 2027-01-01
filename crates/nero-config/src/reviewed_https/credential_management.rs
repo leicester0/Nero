@@ -285,15 +285,28 @@ fn edit(
 }
 /// Private selected pair check used after approved write and later by the
 /// actual active owner-bound credential admission. No value/matcher exposed.
-fn bound_pair(bytes: &[u8], target: &CredentialTarget) -> Result<bool, RemoteCredentialError> {
+/// Internal registered auth reader, only AFTER exact trusted approval and
+/// descriptor snapshot. No public raw-key getter. A bare/unbound, copied,
+/// stale-generation or incomplete pair is never an authenticated route.
+pub(super) fn bound_bearer<'a>(
+    bytes: &'a [u8],
+    target: &CredentialTarget,
+) -> Result<Option<&'a str>, RemoteCredentialError> {
     if !target.still_current(&target.home) {
-        return Ok(false);
+        return Ok(None);
     }
     let text = std::str::from_utf8(bytes).map_err(|_| RemoteCredentialError::Unavailable)?;
     let marker =
         marker_name(target.route.credential_ref()).ok_or(RemoteCredentialError::Unavailable)?;
     let found = pair(text, target.route.credential_ref(), &marker)?;
-    Ok(found.key.is_some() && found.marker == Some(binding(target).as_str()))
+    if found.marker == Some(binding(target).as_str()) && target.still_current(&target.home) {
+        Ok(found.key)
+    } else {
+        Ok(None)
+    }
+}
+fn bound_pair(bytes: &[u8], target: &CredentialTarget) -> Result<bool, RemoteCredentialError> {
+    Ok(bound_bearer(bytes, target)?.is_some())
 }
 
 /// Metadata + private stat-only proof and consumed sensitive change.

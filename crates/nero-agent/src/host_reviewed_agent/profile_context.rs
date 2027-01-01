@@ -11,6 +11,7 @@ use std::{path::PathBuf,sync::Arc,time::{Duration,Instant}};
 
 // Held building block, deliberately unconnected to active schemas/routes.
 mod skill_view;
+pub use skill_view::ProfileSkillTurn;
 
 struct Selected{
     scope:Scope,files:ProfilePromptFiles,index:ProfileSkillIndex,
@@ -543,6 +544,142 @@ mod tests{
         assert_eq!(profile_context_policy_mode(&f.home),Some(ProfileContextMode::AggregateOnly));
         assert!(f.review("Restored aggregate-only",false).matches_persisted_policy());
         assert!(!v2_review().matches_persisted_policy());
+    }
+    const WIRE_SKILL_BODY:&str="# Fixture workflow\nReview the synthetic diff and report only observed findings.";
+    struct SkillWireProvider{
+        calls:AtomicUsize,mode:&'static str,question:String,prior:Vec<Message>,route:String,endpoint:String,skill_path:PathBuf,
+    }
+    #[async_trait::async_trait]
+    impl LlmProvider for SkillWireProvider{
+        fn reviewed_local_destination(&self)->Option<(String,String)>{Some((self.route.clone(),self.endpoint.clone()))}
+        async fn chat_completion(&self,m:&[Message],tools:&[ToolSchema],_:Option<u32>,_:Option<f64>,_:Option<&str>,_:Option<&Value>)->Result<LlmResponse,AgentError>{
+            let attempt=self.calls.fetch_add(1,Ordering::SeqCst);
+            assert_eq!(tools.len(),2);
+            let skill=tools.iter().find(|s|s.name=="skill_view").unwrap();
+            assert_eq!(skill.parameters.additional_properties,Some(false));
+            assert_eq!(skill.parameters.properties.as_ref().unwrap()["name"]["enum"],json!(["selected-guide"]));
+            assert!(tools.iter().any(|s|s.name=="project_summary"));
+            let q=1+self.prior.len();
+            assert_eq!(m[0],Message::system(super::super::PROFILE_SKILL_SYSTEM_PROMPT));
+            assert_eq!(&m[1..q],self.prior.as_slice());
+            assert_eq!(m[q],Message::user(&self.question));
+            let first=attempt==0;
+            let interaction=if first{
+                assert_eq!(m.len(),q+1);
+                assert!(!format!("{m:?}").contains(WIRE_SKILL_BODY));
+                if self.mode=="no-tool"{
+                    Message::assistant("Synthetic final, no skill needed.")
+                }else{
+                    let(name,args)=match self.mode{
+                        "aggregate"=>("project_summary","{}"),
+                        "foreign"=>("skill_view","{\"name\":\"foreign-guide\"}"),
+                        "duplicate"=>("skill_view","{\"name\":\"selected-guide\",\"name\":\"selected-guide\"}"),
+                        "other-tool"=>("read_file","{\"path\":\"SKILL.md\"}"),
+                        _=>("skill_view","{\"name\":\"selected-guide\"}"),
+                    };
+                    Message::assistant_with_tool_calls(None,vec![ToolCall{id:"actual-profile-call".into(),function:FunctionCall{name:name.into(),arguments:args.into()}}])
+                }
+            }else{
+                assert_eq!(attempt,1);assert_eq!(m.len(),q+3);
+                let tool_id=m[q+1].tool_calls.as_ref().unwrap()[0].id.as_str();
+                assert_eq!(tool_id,"actual-profile-call");assert_eq!(m[q+2].tool_call_id.as_deref(),Some(tool_id));
+                let data:Value=serde_json::from_str(m[q+2].content.as_deref().unwrap()).unwrap();
+                if self.mode=="aggregate"{assert_eq!(data,json!({"registered":0,"ready":0,"missing_or_changed":0}));}
+                else{assert_eq!(data["name"],"selected-guide");assert_eq!(data["content"],WIRE_SKILL_BODY);assert!(data["revision"].as_str().unwrap().starts_with("sha256:"));}
+                if self.mode=="stale-during-response"{let raw=std::fs::read_to_string(&self.skill_path).unwrap();private(&self.skill_path,&raw);}
+                if self.mode=="second-call"{Message::assistant_with_tool_calls(None,vec![ToolCall{id:"another".into(),function:FunctionCall{name:"project_summary".into(),arguments:"{}".into()}}])}
+                else{Message::assistant("Synthetic final from observed result.")}
+            };
+            let reason=if interaction.tool_calls.is_some(){"tool_calls"}else{"stop"};
+            Ok(LlmResponse{message:interaction,model:"fixture-model".into(),usage:None,finish_reason:Some(reason.into())})
+        }
+        fn chat_completion_stream(&self,_:&[Message],_:&[ToolSchema],_:Option<u32>,_:Option<f64>,_:Option<&str>,_:Option<&Value>)->BoxStream<'static,Result<StreamChunk,AgentError>>{
+            panic!("held profile skill has no streaming")
+        }
+    }
+    #[test]
+    fn held_profile_skill_v2_real_shared_agentloop_wire_and_guarded_claim_commit(){
+        use crate::{approval_broker::{ApprovalBroker,ReviewDecision},session_scope::{append_claimed_profile_agent_result_with_guarded_receipt,context_preference::AbsentContextPreference}};
+        for mode in ["approve","aggregate","no-tool","deny","cancel","stale-before-review","stale-during-response","stale-final-commit","second-call","foreign","duplicate","other-tool"]{
+            let f=Fixture::new();enable_default(&f.home);
+            let skill=f.home.join("skills/selected-guide/SKILL.md");
+            private(&skill,&format!("---\nname: selected-guide\nversion: v1\n---\n{WIRE_SKILL_BODY}"));
+            assert_eq!(ProfileContextPolicyReview::prepare_enable_candidate_skill_view(f.home.clone()).unwrap().save(||true),ProfilePolicySaveOutcome::SavedCurrent);
+            let question="Review the synthetic diff";
+            let review=ProfileContextReview::prepare_candidate_skill_view(f.home.clone(),"owned".into(),question.into(),false).unwrap();
+            let p=Arc::new(SkillWireProvider{calls:AtomicUsize::new(0),mode,question:question.into(),
+                prior:vec![Message::user(review.prompt())],route:review.route().into(),
+                endpoint:format!("{}/chat/completions",review.destination()),skill_path:skill.clone()});
+            let context=review.approve_for_persisted_policy().unwrap();
+            // Actual lower durable claim, synthetic profile absence retained
+            // through guarded append. Full timed native admission/transport
+            // and surface adoption are the next integration stage.
+            let(claim,before)=LegacyHttpTurnClaim::acquire(&f.home,"owned").unwrap();
+            let claim=Arc::new(claim);
+            let absence=Arc::new(AbsentContextPreference::capture(&f.home,"owned").unwrap());
+            let claim_check=claim.clone();let absent_check=absence.clone();
+            let broker=Arc::new(ApprovalBroker::default());let interrupt=InterruptController::new();
+            let turn=ProfileSkillTurn::new(context,broker.clone(),interrupt.clone(),
+                Arc::new(move||claim_check.still_owned().is_ok()&&absent_check.still_current())).unwrap();
+            let callback=broker.callback(f.home.clone(),"owned".into()).unwrap();
+            let agent=ReviewedProjectAgent::new(f.home.clone(),"owned".into(),p.clone(),"fixture-model".into(),Default::default(),callback,interrupt).unwrap();
+            let outcome=std::thread::scope(|scope|{
+                let worker_turn=turn.clone();
+                let worker=scope.spawn(move||tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap()
+                    .block_on(agent.run_with_profile_candidate_skill_for_commit(worker_turn)));
+                if !["no-tool","foreign","duplicate","other-tool"].contains(&mode){
+                    let until=Instant::now()+Duration::from_secs(5);
+                    loop{
+                        if mode=="aggregate"{
+                            if let Some(r)=broker.review(&f.home,"owned"){
+                                assert!(turn.review(&before).is_none());assert_eq!(p.calls.load(Ordering::SeqCst),1);
+                                assert!(broker.decide(&f.home,"owned",&r.id,ReviewDecision::Approve));break;
+                            }
+                        }else if let Some(r)=turn.review(&before){
+                            assert_eq!(r.body,WIRE_SKILL_BODY);assert_eq!(p.calls.load(Ordering::SeqCst),1);
+                            assert!(broker.review(&f.home,"owned").is_none());
+                            assert!(!broker.decide(&f.home,"owned",&r.id,ReviewDecision::Approve));
+                            assert!(!turn.decide(&before,&uuid::Uuid::new_v4().to_string(),ReviewDecision::Approve));
+                            match mode{
+                                "deny"=>assert!(turn.decide(&before,&r.id,ReviewDecision::Deny)),
+                                "cancel"=>turn.cancel(),
+                                "stale-before-review"=>{
+                                    let raw=std::fs::read_to_string(&skill).unwrap();private(&skill,&raw);
+                                    assert!(turn.review(&before).is_none());assert!(!turn.decide(&before,&r.id,ReviewDecision::Approve));
+                                },
+                                _=>assert!(turn.decide(&before,&r.id,ReviewDecision::Approve)),
+                            }
+                            break;
+                        }
+                        if worker.is_finished()||Instant::now()>=until{turn.cancel();panic!("actual profile skill review unavailable for {mode}");}
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                }
+                worker.join().unwrap()
+            });
+            match mode{
+                "approve"|"aggregate"|"no-tool"|"stale-final-commit"=>{
+                    let (result,proof)=outcome.unwrap();assert!(proof.completion_current());
+                    assert!(result.messages.iter().all(|m|!m.content.as_deref().unwrap_or_default().contains(WIRE_SKILL_BODY)));
+                    assert!(result.messages.iter().all(|m|!m.content.as_deref().unwrap_or_default().contains("SELECTED identity fixture")));
+                    if mode=="stale-final-commit"{let raw=std::fs::read_to_string(&skill).unwrap();private(&skill,&raw);}
+                    let saved=append_claimed_profile_agent_result_with_guarded_receipt(&f.home,"owned",&before,question,&result.messages,"local:fixture-model",
+                        claim.id(),&absence,&||proof.completed_sources_current());
+                    if mode=="stale-final-commit"{assert!(saved.is_err());assert!(!proof.completed_sources_current());}
+                    else{assert!(saved.is_ok());}
+                    assert_eq!(p.calls.load(Ordering::SeqCst),if mode=="no-tool"{1}else{2});
+                },
+                _=>{assert!(outcome.is_err());assert_eq!(p.calls.load(Ordering::SeqCst),if ["second-call","stale-during-response"].contains(&mode){2}else{1});},
+            }
+            drop(turn);drop(claim);
+            let after=snapshot_http_session(&f.home,"owned").unwrap();
+            assert_eq!(after.messages.len(),match mode{"approve"|"aggregate"=>4,"no-tool"=>2,_=>0});
+            assert!(after.messages.iter().all(|row|{
+                let content=row.content.as_deref().unwrap_or_default();
+                !content.contains(WIRE_SKILL_BODY)&&!content.contains("SELECTED identity fixture")&&!content.contains("selected-guide")
+            }));
+            assert!(snapshot_http_session(&f.other,"owned").unwrap().messages.is_empty());
+        }
     }
     #[test]
     fn held_profile_policy_own_config_write_and_sqlite_commit_keep_exact_source_binding(){

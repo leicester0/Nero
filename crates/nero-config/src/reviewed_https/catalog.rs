@@ -508,6 +508,47 @@ mod unix {
             generation: record.generation.clone(),
         })
     }
+    /// Exact registered *model* choice, unlike credential provisioning
+    /// which is provider-wide. A model absent/retired from selection, or
+    /// supplied endpoint mismatch, cannot inherit the provider's binding.
+    pub(crate) fn select_registered_target(
+        home: &Path,
+        selection: RemoteCatalogSelection,
+        requested: &HeldHttpsRoute,
+    ) -> Result<CredentialTarget, RemoteSetupError> {
+        if !selection.entries(home).is_some_and(|rows| {
+            rows.iter().any(|row| {
+                row.id == requested.provider()
+                    && row.base == requested.base()
+                    && row.models.iter().any(|m| m == requested.model())
+            })
+        }) {
+            return Err(RemoteSetupError::Changed);
+        }
+        let mut target = select_credential_target(home, selection, requested.provider())?;
+        if target.route.base() != requested.base()
+            || target.route.credential_ref() != requested.credential_ref()
+            || !target.still_current(home)
+        {
+            return Err(RemoteSetupError::Changed);
+        }
+        target.route = requested.clone();
+        Ok(target)
+    }
+    impl CredentialTarget {
+        pub(crate) fn matches_loaded(&self, home: &Path, loaded: &GatewayConfig) -> bool {
+            if home != self.home {
+                return false;
+            }
+            let Ok((Some(raw), revision)) = crate::private_file::read_reviewed_profile_config(home)
+            else {
+                return false;
+            };
+            revision == self.revision
+                && serde_yaml::from_slice::<GatewayConfig>(&raw).is_ok_and(|cfg| &cfg == loaded)
+                && self.still_current(home)
+        }
+    }
     pub struct RemoteCatalogReview {
         home: PathBuf,
         revision: ProfileConfigRevision,
@@ -630,7 +671,7 @@ pub use unix::{
     RemoteCatalogSaved, RemoteCatalogSelection, RemoteChange, RemoteProviderView, RemoteSetupError,
 };
 #[cfg(unix)]
-pub(crate) use unix::{select_credential_target, CredentialTarget};
+pub(crate) use unix::{select_credential_target, select_registered_target, CredentialTarget};
 
 #[cfg(all(test, unix))]
 mod tests {

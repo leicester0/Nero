@@ -45,6 +45,11 @@ impl InterruptController {
         }
     }
 
+    /// Held native owner adapters must share the exact cancellation state.
+    pub(crate) fn same_instance(&self,other:&Self)->bool{
+        Arc::ptr_eq(&self.flag,&other.flag)&&Arc::ptr_eq(&self.redirect_message,&other.redirect_message)
+    }
+
     /// Request the agent to interrupt its current loop.
     ///
     /// Optionally provide a redirect message (e.g. new user input that

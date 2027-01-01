@@ -2,7 +2,11 @@
 //! reserved HTTPS namespace is still rejected by global config admission.
 //! No credential bytes before explicit trusted owner review; no raw-key
 //! getter, serialization, ambient environment lookup, write, or network.
-use super::HeldHttpsRoute;
+use super::{
+    catalog::{select_registered_target, CredentialTarget},
+    credential_management::bound_bearer,
+    HeldHttpsRoute, RemoteCatalogSelection,
+};
 use crate::private_file::{
     held_https_env_identity, read_held_https_env, read_reviewed_profile_config, HttpsEnvIdentity,
     ProfileConfigRevision,
@@ -152,10 +156,14 @@ fn allowed(guard: &dyn Fn() -> bool) -> bool {
 
 /// Opaque single-use metadata review, selected physical private profile,
 /// complete raw config revision and stat-only existing .env proof.
+enum CredentialSource {
+    CatalogFreeFixture(ProfileConfigRevision),
+    Registered(CredentialTarget),
+}
 pub struct HeldCredentialReview {
     home: PathBuf,
     route: HeldHttpsRoute,
-    config: ProfileConfigRevision,
+    source: CredentialSource,
     env: HttpsEnvIdentity,
     expires: Instant,
 }
@@ -172,13 +180,14 @@ impl HeldCredentialReview {
         Ok(Self {
             home: home.into(),
             route,
-            config,
+            source: CredentialSource::CatalogFreeFixture(config),
             env,
             expires: Instant::now() + TTL,
         })
     }
-    /// Bound to the immutable exact loaded config (no ambient environment
-    /// merge or normalization). This held mode is not an active loader yet.
+    /// Catalog-free historical synthetic fixture only, bound to immutable
+    /// exact loaded config (no ambient merge). Never use for a registered
+    /// provider or actual selected remote route.
     pub fn prepare_for_loaded(
         home: &Path,
         route: HeldHttpsRoute,
@@ -190,15 +199,63 @@ impl HeldCredentialReview {
         let observed: crate::GatewayConfig =
             serde_yaml::from_slice(raw.as_deref().ok_or(HeldCredentialError::Refused)?)
                 .map_err(|_| HeldCredentialError::Refused)?;
-        if &observed != loaded || revision != review.config || !review.current(home) {
+        if &observed != loaded
+            || !matches!(&review.source,CredentialSource::CatalogFreeFixture(expected) if expected==&revision)
+            || !review.current(home)
+        {
             return refuse();
         }
         Ok(review)
     }
+    /// Actual registered held route: exact current catalog selection and
+    /// explicit model, exact immutable private loaded config (still inactive),
+    /// and stat-only private .env proof. No bearer read before owner approval.
+    /// This is NOT a selected default or active remote mode.
+    pub fn prepare_registered_for_loaded(
+        home: &Path,
+        selection: RemoteCatalogSelection,
+        route: HeldHttpsRoute,
+        loaded: &crate::GatewayConfig,
+    ) -> Result<Self, HeldCredentialError> {
+        let target = select_registered_target(home, selection, &route)
+            .map_err(|_| HeldCredentialError::Refused)?;
+        let env = held_https_env_identity(home).map_err(|_| HeldCredentialError::Refused)?;
+        if target.revision.root_identity() != env.root_identity()
+            || !target.matches_loaded(home, loaded)
+            || held_https_env_identity(home).map_err(|_| HeldCredentialError::Refused)? != env
+        {
+            return refuse();
+        }
+        Ok(Self {
+            home: home.into(),
+            route,
+            source: CredentialSource::Registered(target),
+            env,
+            expires: Instant::now() + TTL,
+        })
+    }
     fn same_sources(&self, home: &Path) -> bool {
         home == self.home
-            && selected_config(home, &self.route).is_ok_and(|r| r == self.config)
+            && match &self.source {
+                CredentialSource::CatalogFreeFixture(config) => {
+                    selected_config(home, &self.route).is_ok_and(|r| &r == config)
+                }
+                CredentialSource::Registered(target) => {
+                    target.route == self.route && target.still_current(home)
+                }
+            }
             && held_https_env_identity(home).is_ok_and(|r| r == self.env)
+    }
+    fn selected_bearer(&self, bytes: &[u8]) -> Result<String, HeldCredentialError> {
+        match &self.source {
+            CredentialSource::CatalogFreeFixture(_) => {
+                exact_bearer(bytes, self.route.credential_ref())
+            }
+            CredentialSource::Registered(target) => bound_bearer(bytes, target)
+                .map_err(|_| HeldCredentialError::Refused)?
+                .map(str::to_owned)
+                .ok_or(HeldCredentialError::Refused),
+        }
     }
     fn current(&self, home: &Path) -> bool {
         Instant::now() < self.expires && self.same_sources(home) && Instant::now() < self.expires
@@ -216,7 +273,7 @@ impl HeldCredentialReview {
         }
         let (bytes, revision) =
             read_held_https_env(home, &self.env).map_err(|_| HeldCredentialError::Refused)?;
-        let bearer = exact_bearer(&bytes, self.route.credential_ref())?;
+        let bearer = self.selected_bearer(&bytes)?;
         if !self.current(home) || !allowed(guard) || !self.current(home) {
             return refuse();
         }
@@ -286,7 +343,9 @@ impl HeldCredentialScope {
             return false;
         };
         revision == self.revision
-            && exact_bearer(&bytes, self.review.route.credential_ref())
+            && self
+                .review
+                .selected_bearer(&bytes)
                 .is_ok_and(|s| s == self.bearer)
             && self.review.same_sources(home)
             && Instant::now() < self.execution_deadline
@@ -417,5 +476,89 @@ mod tests {
             crate::private_file::write_private_file(&path, bad.as_bytes()).unwrap();
             assert!(HeldCredentialReview::prepare(&f.home, route()).is_err());
         }
+    }
+    #[test]
+    fn held_https_registered_credential_exact_loaded_model_and_single_sensitive_header() {
+        use crate::reviewed_https::{
+            remote_catalog, review_remote_change, review_remote_credential, save_remote_change_if,
+            save_remote_credential_if, RemoteChange, RemoteCredentialChange,
+        };
+        let f = Fixture::new();
+        let r = route();
+        // Inactive registered metadata and actual explicit generated-pair
+        // binding, not the historical bare-key fixture selected config.
+        crate::private_file::write_private_file(
+            &f.home.join("config.yaml"),
+            b"model: local:fixture\n",
+        )
+        .unwrap();
+        crate::private_file::write_private_file(&f.home.join(".env"), b"OTHER=synthetic\n")
+            .unwrap();
+        let change = review_remote_change(
+            &f.home,
+            remote_catalog(&f.home).unwrap(),
+            RemoteChange::AddProvider {
+                alias: "fixture".into(),
+                base: r.base().into(),
+                model: r.model().into(),
+            },
+        )
+        .unwrap();
+        save_remote_change_if(&f.home, change, || true).unwrap();
+        let change = review_remote_change(
+            &f.home,
+            remote_catalog(&f.home).unwrap(),
+            RemoteChange::AddModel {
+                id: r.provider().into(),
+                model: "vendor/other".into(),
+            },
+        )
+        .unwrap();
+        save_remote_change_if(&f.home, change, || true).unwrap();
+        let change = review_remote_credential(
+            &f.home,
+            remote_catalog(&f.home).unwrap(),
+            r.provider(),
+            RemoteCredentialChange::BindOrReplace(SECRET.into()),
+        )
+        .unwrap();
+        save_remote_credential_if(&f.home, change, || true).unwrap();
+        let loaded: crate::GatewayConfig =
+            serde_yaml::from_slice(&std::fs::read(f.home.join("config.yaml")).unwrap()).unwrap();
+        let wrong_loaded = crate::GatewayConfig::default();
+        assert!(HeldCredentialReview::prepare_registered_for_loaded(
+            &f.home,
+            remote_catalog(&f.home).unwrap(),
+            route(),
+            &wrong_loaded
+        )
+        .is_err());
+        let review = || {
+            HeldCredentialReview::prepare_registered_for_loaded(
+                &f.home,
+                remote_catalog(&f.home).unwrap(),
+                route(),
+                &loaded,
+            )
+            .unwrap()
+        };
+        let mut scope = review().approve_if(&f.home, &|| true).unwrap();
+        let alternate =
+            HeldHttpsRoute::from_supplied_metadata("fixture", r.base(), "vendor/other").unwrap();
+        assert!(scope
+            .take_authorization_header(&f.home, &alternate, &|| true)
+            .is_err());
+        assert!(scope
+            .take_authorization_header(&f.home, &r, &|| true)
+            .is_err()); // one-use even rejected
+        let mut scope = review().approve_if(&f.home, &|| true).unwrap();
+        assert!(!scope.text_excludes_bearer(SECRET));
+        assert!(scope
+            .take_authorization_header(&f.home, &r, &|| true)
+            .unwrap()
+            .is_sensitive());
+        assert!(scope
+            .take_authorization_header(&f.home, &r, &|| true)
+            .is_err());
     }
 }
