@@ -1017,6 +1017,30 @@ impl AgentLoop {
         Ok(())
     }
 
+    // Managed local aliases are admitted only by the already trusted reviewed
+    // native adapter. Reject all generic routing overrides BEFORE credentials,
+    // hooks, smart/cost routing, fallback or primary I/O. Include both route
+    // model and explicit provider because a model prefix may otherwise be
+    // stripped and silently sent to a different primary endpoint.
+    fn ensure_managed_local_route_allowed(&self,route:Option<&TurnRuntimeRoute>,active_model:Option<&str>)->Result<(),AgentError>{
+        if self.host_reviewed_read{return Ok(());}
+        let managed=|s:&str|nero_config::provider_model_setup::managed_local_namespace(s.trim());
+        let managed_model=|s:&str|managed(s.split_once(':').map_or(s,|(p,_)|p));
+        let managed_opt=|v:Option<&str>|v.is_some_and(managed);
+        let managed_model_opt=|v:Option<&str>|v.is_some_and(managed_model);
+        if managed_model(&self.config.model)||managed_opt(self.config.provider.as_deref())
+            ||managed_model_opt(self.config.retry.fallback_model.as_deref())
+            ||managed_model_opt(self.config.cost_guard_degrade_model.as_deref())
+            ||self.config.smart_model_routing.cheap_model.as_ref().is_some_and(|c|
+                managed_opt(c.provider.as_deref())||managed_model_opt(c.model.as_deref()))
+            ||managed_model_opt(active_model)
+            ||route.is_some_and(|r|managed_model(&r.model)||managed_opt(r.provider.as_deref())
+                ||managed_model(&r.signature.model)||managed_opt(r.signature.provider.as_deref())){
+            return Err(AgentError::Config("Managed local models require the reviewed native runtime.".into()));
+        }
+        Ok(())
+    }
+
     /// Only the internal scoped native factory supplies its fixed, bounded
     /// prompt. It retains all host-reviewed transport/dispatch restrictions.
     pub(crate) fn with_host_reviewed_prompt(mut self,prompt:String)->Self{
@@ -1921,6 +1945,9 @@ impl AgentLoop {
         api_mode: Option<&ApiMode>,
         credential_pool: Option<&Arc<CredentialPool>>,
     ) -> Result<Arc<dyn LlmProvider>, AgentError> {
+        if nero_config::provider_model_setup::managed_local_namespace(provider){
+            return Err(AgentError::Config("Managed local models require the reviewed native runtime.".into()));
+        }
         if nero_config::retired_provider::retired_provider_name(provider)
             || self
                 .resolve_runtime_base_url(provider, route_base_url)
@@ -2382,6 +2409,7 @@ impl AgentLoop {
         tool_schemas: &[ToolSchema],
         route: Option<&TurnRuntimeRoute>,
     ) -> Result<nero_core::LlmResponse, AgentError> {
+        self.ensure_managed_local_route_allowed(route,None)?;
         self.ensure_legacy_http_claim()?;
         if self.host_reviewed_read {
             self.interrupt.check_interrupt()?;
@@ -2676,6 +2704,7 @@ impl AgentLoop {
         active_model: &str,
         on_chunk: &(dyn Fn(StreamChunk) + Send + Sync),
     ) -> Result<StreamCollectOutcome, AgentError> {
+        self.ensure_managed_local_route_allowed(route,Some(active_model))?;
         self.ensure_legacy_http_claim()?;
         let api_messages = self.messages_for_api_call(ctx);
         let default_extra_body = self.extra_body_for_api_mode(&self.config.api_mode);
@@ -2871,6 +2900,7 @@ impl AgentLoop {
         messages: Vec<Message>,
         tools: Option<Vec<ToolSchema>>,
     ) -> Result<AgentResult, AgentError> {
+        self.ensure_managed_local_route_allowed(None,None)?;
         self.ensure_legacy_http_claim()?;
         let mut ctx = ContextManager::default_budget();
         let mut tool_errors: Vec<nero_core::ToolErrorRecord> = Vec::new();
@@ -3543,6 +3573,7 @@ impl AgentLoop {
         tools: Option<Vec<ToolSchema>>,
         on_chunk: Option<Box<dyn Fn(StreamChunk) + Send + Sync>>,
     ) -> Result<AgentResult, AgentError> {
+        self.ensure_managed_local_route_allowed(None,None)?;
         self.ensure_legacy_http_claim()?;
         if self.host_reviewed_read {
             return Err(AgentError::LlmApi("Reviewed host mode requires nonstreaming completion.".into()));
@@ -4515,6 +4546,8 @@ impl AgentLoop {
         cheap: &CheapModelRouteConfig,
         explicit_api_key: Option<String>,
     ) -> Result<ResolvedCheapRuntime, ()> {
+        if self.ensure_managed_local_route_allowed(None,cheap.model.as_deref()).is_err()
+            ||cheap.provider.as_deref().is_some_and(|p|nero_config::provider_model_setup::managed_local_namespace(p.trim())){return Err(());}
         let provider_raw = cheap.provider.as_deref().map(str::trim).unwrap_or("");
         if provider_raw.is_empty() {
             return Err(());
@@ -4600,7 +4633,7 @@ impl AgentLoop {
     }
 
     fn resolve_smart_runtime_route(&self, messages: &[Message]) -> Option<TurnRuntimeRoute> {
-        if self.host_reviewed_read { return None; }
+        if self.host_reviewed_read||self.ensure_managed_local_route_allowed(None,None).is_err(){return None;}
         let text = self.latest_user_text(messages)?;
         let primary = self.primary_runtime_snapshot();
         let outcome = resolve_turn_route(
@@ -4665,6 +4698,7 @@ impl AgentLoop {
         &self,
         ctx: &mut ContextManager,
     ) -> Result<Option<Message>, AgentError> {
+        self.ensure_managed_local_route_allowed(None,None)?;
         self.ensure_legacy_http_claim()?;
         if self.host_reviewed_read { return Ok(None); }
         ctx.add_message(Message::system(
@@ -5163,6 +5197,57 @@ fn merge_usage(existing: Option<UsageStats>, new: &UsageStats) -> UsageStats {
 mod tests {
     use super::*;
     use nero_core::JsonSchema;
+
+    #[tokio::test]
+    async fn managed_local_runtime_overrides_refuse_before_any_primary_or_stream_call(){
+        use std::sync::atomic::{AtomicUsize,Ordering};
+        struct Count(Arc<AtomicUsize>);
+        #[async_trait::async_trait]
+        impl LlmProvider for Count{
+            async fn chat_completion(&self,_:&[Message],_:&[ToolSchema],_:Option<u32>,_:Option<f64>,_:Option<&str>,_:Option<&Value>)->Result<nero_core::LlmResponse,AgentError>{
+                self.0.fetch_add(1,Ordering::SeqCst);Err(AgentError::LlmApi("synthetic primary unexpectedly called".into()))
+            }
+            fn chat_completion_stream(&self,_:&[Message],_:&[ToolSchema],_:Option<u32>,_:Option<f64>,_:Option<&str>,_:Option<&Value>)->futures::stream::BoxStream<'static,Result<StreamChunk,AgentError>>{
+                self.0.fetch_add(1,Ordering::SeqCst);futures::stream::empty().boxed()
+            }
+        }
+        const ALIAS:&str="nero-managed-local-removed";
+        let counts=Arc::new(AtomicUsize::new(0));
+        let route=format!("{ALIAS}:synthetic-model");
+        let check=|result:Result<AgentResult,AgentError>|{
+            assert!(matches!(&result,Err(AgentError::Config(s)) if s=="Managed local models require the reviewed native runtime."));
+            assert_eq!(counts.load(Ordering::SeqCst),0);
+        };
+        for kind in 0..6{
+            let mut config=AgentConfig::default();
+            config.model="openai:primary".into();
+            match kind{
+                0=>config.model=route.clone(),
+                1=>config.provider=Some(ALIAS.into()),
+                2=>config.retry.fallback_model=Some(route.clone()),
+                3=>config.cost_guard_degrade_model=Some(route.clone()),
+                4|5=>{config.smart_model_routing.enabled=true;config.smart_model_routing.cheap_model=Some(CheapModelRouteConfig{
+                    provider:Some(if kind==4{ALIAS}else{"openai"}.into()),
+                    model:Some(if kind==5{route.clone()}else{"cheap".into()}),
+                    base_url:None,api_key_env:Some("SYNTHETIC_DO_NOT_READ".into())});},
+                _=>unreachable!(),
+            }
+            let agent=AgentLoop::new(config,Arc::new(ToolRegistry::new()),Arc::new(Count(counts.clone())));
+            check(agent.run(vec![Message::user("fixture")],None).await);
+            check(agent.run_stream(vec![Message::user("fixture")],None,Some(Box::new(|_|{}))).await);
+        }
+        // Dynamic route input, not just static config: direct nonstream and
+        // stream collection reject provider/route override before fallback.
+        let agent=AgentLoop::new(AgentConfig::default(),Arc::new(ToolRegistry::new()),Arc::new(Count(counts.clone())));
+        let ctx=ContextManager::default_budget();
+        let mut dynamic=agent.turn_route_cost_guard(route.clone());
+        assert!(matches!(agent.call_llm_with_retry_inner(&ctx,&[],Some(&dynamic)).await,Err(AgentError::Config(_))));
+        assert!(matches!(agent.collect_stream_llm_response(&ctx,&[],Some(&dynamic),&route,&|_|{}).await,Err(AgentError::Config(_))));
+        dynamic.model="openai:ordinary".into();dynamic.provider=Some(ALIAS.into());
+        assert!(matches!(agent.call_llm_with_retry_inner(&ctx,&[],Some(&dynamic)).await,Err(AgentError::Config(_))));
+        assert!(matches!(agent.collect_stream_llm_response(&ctx,&[],Some(&dynamic),"openai:ordinary",&|_|{}).await,Err(AgentError::Config(_))));
+        assert_eq!(counts.load(Ordering::SeqCst),0);
+    }
 
     #[cfg(unix)]
     #[tokio::test(flavor="multi_thread",worker_threads=4)]

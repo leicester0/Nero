@@ -799,6 +799,105 @@ mod native_send {
         f.app=nero_server::router(state.clone());f.state=state;
         f
     }
+    fn provider_intent(html:&str)->String{
+        let marker="name=\"provider_intent\" value=\"";
+        let mut ids=html.split(marker).skip(1).map(|tail|tail.split('"').next().unwrap());
+        let id=ids.next().expect("actual provider settings form missing");
+        assert!(uuid::Uuid::parse_str(id).is_ok()&&ids.all(|other|other==id));
+        id.into()
+    }
+    async fn provider_management_review(f:&Fixture,fields:&[(&str,&str)])->(StatusCode,String){
+        let(status,page)=body(&f.app,get("/native/settings/providers")).await;
+        assert_eq!(status,StatusCode::OK);
+        let id=provider_intent(&page);let mut form=vec![("provider_intent",id.as_str())];form.extend_from_slice(fields);
+        body(&f.app,post_model("/native/settings/providers/review",ORIGIN,&form)).await
+    }
+    async fn provider_management_save(f:&mut Fixture,fields:&[(&str,&str)]){
+        let(status,review)=provider_management_review(f,fields).await;assert_eq!(status,StatusCode::OK,"{review}");
+        assert!(review.contains("Review exact provider change")&&!review.contains("synthetic-not-a-secret"));
+        let token=model_token(&review,"provider_save_token");
+        let(status,saved)=body(&f.app,post_model("/native/settings/providers/save",ORIGIN,&[("provider_save_token",&token)])).await;
+        assert_eq!(status,StatusCode::OK,"{saved}");assert!(saved.contains("Provider settings saved"));
+        assert_eq!(body(&f.app,post_model("/native/settings/providers/save",ORIGIN,&[("provider_save_token",&token)])).await.0,StatusCode::CONFLICT);
+        let(_,blocked)=body(&f.app,get("/native/chat/native-one")).await;
+        assert!(!blocked.contains("/native/chat/native-one/send")&&!blocked.contains("/agent/default-send"));
+        let config=serde_yaml::from_slice(&std::fs::read(f.state.nero_home.join("config.yaml")).unwrap()).unwrap();
+        let state=HttpServerState::build_for_listener(config).await.unwrap();f.app=nero_server::router(state.clone());f.state=state;
+    }
+    async fn provider_management_select(f:&mut Fixture,id:&str,model:&str){
+        let(status,review)=provider_management_review(f,&[("provider_action","select_model"),("provider_id",id),("model",model)]).await;
+        assert_eq!(status,StatusCode::OK,"{review}");assert!(review.contains("Review exact configured model change"));
+        let token=model_token(&review,"model_save_token");
+        assert_eq!(body(&f.app,post_model("/native/settings/model/save",ORIGIN,&[("model_save_token",&token)])).await.0,StatusCode::OK);
+        let config=serde_yaml::from_slice(&std::fs::read(f.state.nero_home.join("config.yaml")).unwrap()).unwrap();
+        let state=HttpServerState::build_for_listener(config).await.unwrap();f.app=nero_server::router(state.clone());f.state=state;
+    }
+    #[tokio::test]
+    async fn managed_provider_settings_actual_two_endpoints_models_review_chatonly_and_agent(){
+        let mut f=listener_fixture().await;let other=listener_fixture().await;
+        const A:&str="nero-managed-local-alpha";const B:&str="nero-managed-local-beta";
+        let port_a=reqwest::Url::parse(f.state.config.llm_providers["custom"].base_url.as_deref().unwrap()).unwrap().port().unwrap().to_string();
+        let port_b=reqwest::Url::parse(other.state.config.llm_providers["custom"].base_url.as_deref().unwrap()).unwrap().port().unwrap().to_string();
+        let path=f.state.nero_home.join("config.yaml");let initial=std::fs::read(&path).unwrap();
+        let(_,page)=body(&f.app,get("/native/settings/providers")).await;assert!(page.contains("Add provider")&&!page.contains("synthetic-not-a-secret"));
+        let id=provider_intent(&page);let form=[("provider_intent",id.as_str()),("provider_action","add_provider"),("provider_id","alpha"),("port",port_a.as_str()),("model","fixture-model")];
+        assert_eq!(body(&f.app,post_model("/native/settings/providers/review",Some("http://wrong.local"),&form)).await.0,StatusCode::FORBIDDEN);
+        assert_eq!(body(&other.app,post_model("/native/settings/providers/review",ORIGIN,&form)).await.0,StatusCode::CONFLICT);
+        let mut bad=form.to_vec();bad.push(("api_key","synthetic-not-a-real-key"));
+        assert!(body(&f.app,post_model("/native/settings/providers/review",ORIGIN,&bad)).await.0.is_client_error());
+        let(status,review)=body(&f.app,post_model("/native/settings/providers/review",ORIGIN,&form)).await;
+        assert_eq!(status,StatusCode::OK);assert_eq!(std::fs::read(&path).unwrap(),initial);
+        let stale=model_token(&review,"provider_save_token");
+        nero_config::private_file::write_private_file(&path,&initial).unwrap();
+        assert_eq!(body(&f.app,post_model("/native/settings/providers/save",ORIGIN,&[("provider_save_token",&stale)])).await.0,StatusCode::CONFLICT);
+        assert_eq!(f.model.count(),0);assert_eq!(other.model.count(),0);
+        let config=serde_yaml::from_slice(&initial).unwrap();let state=HttpServerState::build_for_listener(config).await.unwrap();
+        f.app=nero_server::router(state.clone());f.state=state;
+        provider_management_save(&mut f,&[("provider_action","add_provider"),("provider_id","alpha"),("port",&port_a),("model","fixture-model")]).await;
+        provider_management_save(&mut f,&[("provider_action","add_model"),("provider_id",A),("model","alternate-fixture")]).await;
+        provider_management_save(&mut f,&[("provider_action","add_provider"),("provider_id","beta"),("port",&port_b),("model","fixture-model")]).await;
+        assert_eq!(f.state.config.model.as_deref(),Some("custom:local-fixture"));
+        assert_eq!(f.model.count(),0);assert_eq!(other.model.count(),0);
+        provider_management_select(&mut f,A,"fixture-model").await;
+        let(_,blocked)=body(&f.app,get("/native/chat/native-one")).await;
+        assert!(!blocked.contains("/native/chat/native-one/send")&&!blocked.contains("/agent/default-send"));
+        // Exact explicit modern ChatOnly choice, then actual keyless native
+        // Text to A, not implicit legacy or fake provider routing.
+        select_default_web(&mut f,"chat_only").await;
+        let(_,ready)=body(&f.app,get("/native/chat/native-one")).await;
+        assert!(ready.contains("/native/chat/native-one/send")&&!ready.contains("/agent/prepare"));
+        assert!(ready.contains("nero-managed-local-alpha:alternate-fixture")&&ready.contains("nero-managed-local-beta:fixture-model"));
+        let text=model_token(&ready,"ticket");
+        assert_eq!(body(&f.app,post_text("native-one",&text,ORIGIN,"actual managed local text")).await.0,StatusCode::SEE_OTHER);
+        assert_eq!(f.model.count(),1);assert_eq!(other.model.count(),0);
+        {let calls=f.model.requests.lock().unwrap();assert_eq!(calls[0].1["model"],"fixture-model");assert!(calls[0].0.is_none()&&calls[0].1.get("tools").is_none());}
+        provider_management_select(&mut f,B,"fixture-model").await;
+        let(_,blocked)=body(&f.app,get("/native/chat/native-one")).await;
+        assert!(!blocked.contains("/native/chat/native-one/send")&&!blocked.contains("/agent/default-send"));
+        select_default_web(&mut f,"agent_default").await;
+        other.model.mode.store(17,Ordering::SeqCst);
+        let(_,ready)=body(&f.app,get("/native/chat/native-one")).await;
+        assert!(ready.contains("/agent/default-send")&&!ready.contains("/agent/prepare")&&!ready.contains("/native/chat/native-one/send"));
+        let id=model_token(&ready,"default_ticket");
+        assert_eq!(body(&f.app,post_model("/native/chat/native-one/agent/default-send",ORIGIN,&[("default_ticket",&id),("text","actual managed local agent")])).await.0,StatusCode::SEE_OTHER);
+        let deadline=std::time::Instant::now()+Duration::from_secs(7);
+        loop{
+            let(_,page)=body(&f.app,get("/native/chat/native-one")).await;
+            if page.contains("Advisory: unconditional access needs owner review.")&&page.contains("/agent/default-send"){break;}
+            assert!(std::time::Instant::now()<deadline);tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(f.model.count(),1);assert_eq!(other.model.count(),1);
+        {let calls=other.model.requests.lock().unwrap();assert_eq!(calls[0].1["model"],"fixture-model");assert!(calls[0].0.is_none()&&calls[0].1["tools"].is_array());}
+        let(status,_)=provider_management_review(&f,&[("provider_action","remove_provider"),("provider_id",B)]).await;
+        assert_eq!(status,StatusCode::CONFLICT); // active provider cannot delete
+        provider_management_save(&mut f,&[("provider_action","remove_model"),("provider_id",A),("model","alternate-fixture")]).await;
+        provider_management_save(&mut f,&[("provider_action","remove_provider"),("provider_id",A)]).await;
+        assert!(!f.state.config.llm_providers.contains_key(A));
+        let(_,page)=body(&f.app,get("/native/settings/providers")).await;
+        assert!(!page.contains(A)&&page.contains(B));
+        assert_eq!(f.model.count(),1);assert_eq!(other.model.count(),1);
+    }
+
     #[tokio::test]
     async fn native_text_composer_actual_model_pill_preserves_reviewed_settings_and_send(){
         let f=listener_fixture().await;let query="/native/chat/native-one";

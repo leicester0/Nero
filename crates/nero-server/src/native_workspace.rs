@@ -688,7 +688,7 @@ fn configured_model_pill(model:Option<&str>,data:&ProfileSummary)->String{
             let _=write!(out,r#"<button class="configured-model-row" type="submit" form="configured-model-picker-form" name="configured_route" value="{}"><span>{}</span><small>{}</small></button>"#,escape(&row.route),escape(&row.model),escape(&row.route));
         }
     }
-    out.push_str(r#"<a class="configured-model-settings" href="/native/settings/model" target="_blank" rel="noopener">Review another local model…</a></div></details>"#);out
+    out.push_str(r#"<a class="configured-model-settings" href="/native/settings/model" target="_blank" rel="noopener">Review another local model…</a><a class="configured-model-settings" href="/native/settings/providers" target="_blank" rel="noopener">Manage providers &amp; models…</a></div></details>"#);out
 }
 
 pub fn render_chat(
@@ -1127,7 +1127,7 @@ pub fn render_new(sessions: &[Session]) -> String {
 pub fn render_settings(sessions: &[Session], data: &ProfileSummary) -> String {
     let mut details=String::new();
     if data.model_setup_available{
-        details.push_str(r#"<section class="card model-setup-card"><h2>Local model</h2><p>Configure the exact name of an installed Ollama model and optional reviewed Agent mode without using a terminal.</p><a class="model-setup-link" href="/native/settings/model">Configure local model and Agent mode</a></section>"#);
+        details.push_str(r#"<section class="card model-setup-card"><h2>Local model</h2><p>Configure the exact name of an installed Ollama model and optional reviewed Agent mode without using a terminal.</p><a class="model-setup-link" href="/native/settings/model">Configure local model and Agent mode</a><p><a class="model-setup-link" href="/native/settings/providers">Providers &amp; models</a></p></section>"#);
     }
     if data.model_restart_required{
         details.push_str(r#"<p role="status" class="muted">Saved model settings require a local Nero server restart. Native and legacy model sending remains disabled until restart.</p>"#);

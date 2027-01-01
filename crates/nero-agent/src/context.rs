@@ -377,7 +377,7 @@ fn resolve_nero_home(nero_home_override: Option<&str>) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(".nero"))
 }
 
-fn builtin_personality(name: &str) -> Option<&'static str> {
+pub(crate) fn builtin_personality(name: &str) -> Option<&'static str> {
     match name {
         "coder" => Some(BUILTIN_PERSONALITY_CODER),
         "writer" => Some(BUILTIN_PERSONALITY_WRITER),

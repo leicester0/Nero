@@ -689,6 +689,9 @@ pub fn validate_config(config: &GatewayConfig) -> Result<(), ConfigError> {
         }
     }
 
+    if !crate::provider_model_setup::catalog_valid(config){
+        return Err(ConfigError::ValidationError("Managed local provider catalog is invalid or selected route is unavailable".into()));
+    }
     Ok(())
 }
 

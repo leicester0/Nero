@@ -1294,3 +1294,6 @@ mod boundary_tests {
         }
     }
 }
+
+#[cfg(unix)]
+pub mod shared_shell_preview;

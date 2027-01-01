@@ -21,6 +21,8 @@ mod version;
 
 pub use guard::SkillGuard;
 pub use roster::{PortableSkillRoster,selected_skill_metadata_current};
+#[cfg(unix)]
+pub use roster::ProfileSkillIndex;
 pub use hub::{SkillUpdate, SkillsHubClient};
 pub use skill::{SkillError, SkillManager};
 pub use store::{FileSkillStore, SkillStore, ReviewedPromptSkill, MAX_REVIEWED_PROMPT_SKILL_BYTES};

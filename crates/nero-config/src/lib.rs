@@ -11,6 +11,7 @@ pub mod config;
 pub mod loader;
 pub mod named_profile;
 pub mod local_model_setup;
+pub mod provider_model_setup;
 pub mod managed_gateway;
 pub mod merge;
 pub mod paths;
@@ -19,6 +20,8 @@ pub mod private_file;
 #[cfg(unix)]
 mod profile_lock;
 pub mod curated_memory;
+#[cfg(unix)]
+pub mod profile_prompt;
 pub mod retired_provider;
 pub mod reviewed_local;
 pub mod platform;

@@ -14,7 +14,7 @@ const MAX_PAIRS: usize = 25;
 const MAX_BYTES: usize = 48 * 1024;
 const MAX_MESSAGE_BYTES: usize = 20_000;
 
-fn visible_pairs(snapshot: &HttpSessionSnapshot) -> Result<Vec<Message>, AgentError> {
+pub(super) fn visible_pairs(snapshot: &HttpSessionSnapshot) -> Result<Vec<Message>, AgentError> {
     let mut pairs = Vec::new();
     let mut question = None;
     let mut pending = HashSet::new();

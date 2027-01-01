@@ -112,6 +112,7 @@ mod unix {
         file: Option<ExactFile>,
     }
     impl ProfileConfigRevision{
+        pub(crate) fn root_identity(&self)->(u64,u64){self.root}
         pub(crate) fn matches_file_identity(&self,dev:u64,ino:u64)->bool{
             self.file.as_ref().is_some_and(|f|f.dev==dev&&f.ino==ino)
         }
@@ -192,6 +193,27 @@ mod unix {
         if config_root(&strict_state_dir(&path)?)?!=result.1.root{return Err(unsafe_path());}
         Ok(result)
     }
+    /// Fixed profile prompt source only. No arbitrary path or ambient home.
+    pub(crate) fn read_reviewed_profile_soul(home:&Path)->io::Result<(Option<Vec<u8>>,ProfileConfigRevision)> {
+        let dir=directory(home,false)?;
+        let result=config_snapshot_limit(&dir,std::ffi::OsStr::new("SOUL.md"),8192)?;
+        if config_root(&directory(home,false)?)?!=result.1.root{return Err(unsafe_path());}
+        Ok(result)
+    }
+    /// Optional exact private personalities directory and explicit slug. Its
+    /// missing state is distinct from an existing directory/missing file.
+    pub(crate) fn read_reviewed_profile_personality(home:&Path,slug:&str)
+        ->io::Result<Option<(Option<Vec<u8>>,ProfileConfigRevision)>>{
+        if slug.is_empty()||slug.len()>64||!slug.bytes().all(|b|b.is_ascii_lowercase()||b.is_ascii_digit()||b==b'-'||b==b'_'){
+            return Err(unsafe_path());
+        }
+        let path=home.join("personalities");
+        let dir=match strict_state_dir(&path){Ok(dir)=>dir,Err(e) if e.kind()==io::ErrorKind::NotFound=>return Ok(None),Err(e)=>return Err(e)};
+        let filename=format!("{slug}.md");
+        let result=config_snapshot_limit(&dir,std::ffi::OsStr::new(&filename),8192)?;
+        if config_root(&strict_state_dir(&path)?)?!=result.1.root{return Err(unsafe_path());}
+        Ok(Some(result))
+    }
     pub(crate) fn read_reviewed_profile_config(home:&Path)->io::Result<(Option<Vec<u8>>,ProfileConfigRevision)> {
         let dir=directory(home,false)?;
         let result=config_snapshot(&dir,std::ffi::OsStr::new("config.yaml"))?;
@@ -203,6 +225,16 @@ mod unix {
         edit:impl FnOnce(Option<Vec<u8>>)->io::Result<(Option<Vec<u8>>,T)>
     )->io::Result<T>{
         update_private_file_inner(&home.join("config.yaml"),Some(revision),edit,None)
+    }
+    /// Exact private config CAS with final synchronous owner admission
+    /// and publication notification. No provider call or custom file path.
+    pub(crate) fn update_reviewed_profile_config_guarded<T>(
+        home:&Path,revision:&ProfileConfigRevision,
+        edit:impl FnOnce(Option<Vec<u8>>)->io::Result<(Option<Vec<u8>>,T)>,
+        before_publish:&dyn Fn()->bool,published:&dyn Fn(u64,u64),
+    )->io::Result<T>{
+        update_private_file_inner(&home.join("config.yaml"),Some(revision),edit,
+            Some(MemoryWriteHooks{limit:CONFIG_MAX,before_publish,published}))
     }
     struct MemoryWriteHooks<'a>{limit:usize,before_publish:&'a dyn Fn()->bool,published:&'a dyn Fn(u64,u64)}
     /// Only the selected memory target, exact existing private parent, and
@@ -439,7 +471,9 @@ mod unix {
     }
 }
 #[cfg(unix)]
-pub(crate) use unix::{ProfileConfigRevision,read_reviewed_profile_config,update_reviewed_profile_config,read_reviewed_memory_target,update_reviewed_memory_target};
+pub(crate) use unix::{ProfileConfigRevision,read_reviewed_profile_config,update_reviewed_profile_config,update_reviewed_profile_config_guarded,read_reviewed_memory_target,update_reviewed_memory_target};
+#[cfg(unix)]
+pub(crate) use unix::{read_reviewed_profile_soul,read_reviewed_profile_personality};
 /// Private digest of the exact loaded config revision for held remembered
 /// selection metadata. Includes device/inode/raw bytes and ctime, never raw
 /// configuration or credentials. No connection/dispatch authorization.

@@ -21,6 +21,8 @@ use serde::Deserialize;
 use nero_config::{config::{ConversationChoice,AgentTimingChoice},local_model_setup::{ConversationMode,AgentTimingMode}};
 use std::time::{Duration,Instant};
 
+mod providers;
+
 const TTL:Duration=Duration::from_secs(120);
 #[derive(PartialEq,Eq)]
 struct Scope {
@@ -38,6 +40,8 @@ impl Scope{
 enum Phase{
     Intent,
     Save(LocalModelReview),
+    ProviderIntent(nero_config::provider_model_setup::ProviderSelection),
+    ProviderSave(nero_config::provider_model_setup::ProviderReview),
 }
 struct Pending {
     id:String,
@@ -90,6 +94,9 @@ pub(crate) fn leave_view(state:&HttpServerState){
 }
 pub(crate) fn router()->Router<HttpServerState>{
     Router::new()
+        .route("/native/settings/providers",get(providers::page))
+        .route("/native/settings/providers/review",post(providers::review))
+        .route("/native/settings/providers/save",post(providers::save))
         .route("/native/settings/model",get(page))
         .route("/native/settings/model/review",post(review))
         .route("/native/chat/{session}/model-picker/review",post(review_picker))
@@ -228,6 +235,7 @@ async fn page(State(state):State<HttpServerState>)->Response{
         r#"<section class="card model-setup-card"><h2>Local model</h2><p>Configure an installed Ollama model for this profile. Setup does not connect to the endpoint or send a message.</p><p class="muted">Use the exact on-device model name. Known cloud tags are refused; Nero cannot verify whether a loopback service relays requests elsewhere.</p><form action="/native/settings/model/review" method="post" class="model-setup-form"><input type="hidden" name="model_intent" value="{}"><label for="local-model-name">Ollama model name</label><input id="local-model-name" name="model_name" maxlength="{}" placeholder="e.g. qwen3.5:0.8b" required><label for="local-model-port">Local port</label><input id="local-model-port" name="port" inputmode="numeric" pattern="[0-9]{{1,5}}" maxlength="5" value="{}" required><button type="submit">Review local model</button></form></section>"#,
         escape(&id),local_model_setup::MAX_MODEL_CHARS,local_model_setup::DEFAULT_OLLAMA_PORT
     );
+    content.push_str(r#"<section class="card model-setup-card"><h2>Providers &amp; models</h2><p>Manage several named local providers and their exact model IDs. Model availability is not automatically tested.</p><a class="model-setup-link" href="/native/settings/providers">Manage providers &amp; models</a></section>"#);
     let saved_mode=local_model_setup::conversation_mode_status(&state.nero_home);
     let saved_label=match saved_mode{Some(ConversationMode::AgentDefault)=>"Agent default",Some(ConversationMode::ChatOnly)=>"Chat only",Some(ConversationMode::OnDemand)=>"Legacy Agent on demand",Some(ConversationMode::LegacyChatOnly)=>"Legacy text chat",_=>"Review required or unavailable"};
     write_conversation_settings(&mut content,&id,saved_label,local_model_setup::agent_mode_status(&state.nero_home).is_some(),saved_mode);

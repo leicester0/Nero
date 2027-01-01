@@ -106,6 +106,9 @@ pub struct GatewayConfig {
     /// Named LLM provider configurations.
     #[serde(default)]
     pub llm_providers: HashMap<String, LlmProviderConfig>,
+    /// Owner-reviewed managed local model catalog, not an authorization.
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub native_provider_catalog:Option<crate::provider_model_setup::NativeProviderCatalog>,
 
     /// Optional per-turn smart model routing (cheap-vs-strong).
     #[serde(default)]
@@ -209,6 +212,7 @@ impl Default for GatewayConfig {
             tts: ToolCapabilityConfig::default(),
             browser: ToolCapabilityConfig::default(),
             llm_providers: HashMap::new(),
+            native_provider_catalog:None,
             smart_model_routing: SmartModelRoutingConfig::default(),
             proxy: None,
             approval: ApprovalConfig::default(),

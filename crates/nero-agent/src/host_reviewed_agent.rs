@@ -42,6 +42,10 @@ mod memory_context;
 mod history;
 mod scoped_tools;
 #[cfg(unix)]
+mod profile_context;
+#[cfg(unix)]
+pub use profile_context::{ProfileContextReview,ApprovedProfileContext};
+#[cfg(unix)]
 mod worker_proposal;
 #[cfg(unix)]
 pub use worker_proposal::{DeveloperOperation,DeveloperWorkProposal,DeveloperWorkReview,VerifiedIsolatedWorkerLease};
@@ -54,13 +58,15 @@ enum ApprovedContext {
     Project(ApprovedProjectContext),
     Memory(ApprovedMemoryContext),
     History(ApprovedHistory),
+    #[cfg(unix)]
+    Profile(ApprovedProfileContext),
 }
 impl ApprovedContext {
     fn matches(&self,scope:&Scope,model:&str,provider:&dyn LlmProvider)->bool{
-        match self {Self::Skill(x)=>x.matches(scope,model,provider),Self::Project(x)=>x.matches(scope,model,provider),Self::Memory(x)=>x.matches(scope,model,provider),Self::History(x)=>x.matches(scope,model,provider)}
+        match self {Self::Skill(x)=>x.matches(scope,model,provider),Self::Project(x)=>x.matches(scope,model,provider),Self::Memory(x)=>x.matches(scope,model,provider),Self::History(x)=>x.matches(scope,model,provider),#[cfg(unix)] Self::Profile(x)=>x.matches(scope,model,provider)}
     }
-    fn current(&self)->bool{match self{Self::Skill(x)=>x.current(),Self::Project(x)=>x.current(),Self::Memory(x)=>x.current(),Self::History(x)=>x.current()}}
-    fn context_messages(&self)->Vec<Message>{match self{Self::Skill(x)=>vec![Message::user(x.context_message())],Self::Project(x)=>vec![Message::user(x.context_message())],Self::Memory(x)=>vec![Message::user(x.context_message())],Self::History(x)=>x.messages().to_vec()}}
+    fn current(&self)->bool{match self{Self::Skill(x)=>x.current(),Self::Project(x)=>x.current(),Self::Memory(x)=>x.current(),Self::History(x)=>x.current(),#[cfg(unix)] Self::Profile(x)=>x.current()}}
+    fn context_messages(&self)->Vec<Message>{match self{Self::Skill(x)=>vec![Message::user(x.context_message())],Self::Project(x)=>vec![Message::user(x.context_message())],Self::Memory(x)=>vec![Message::user(x.context_message())],Self::History(x)=>x.messages().to_vec(),#[cfg(unix)] Self::Profile(x)=>x.messages()}}
 }
 
 pub use selected_skill::{ApprovedSkillContext, SelectedSkillReview};
@@ -255,6 +261,14 @@ impl ReviewedMemoryContextCompletion{
 pub struct ReviewedHistoryCompletion(Arc<ApprovedContext>);
 impl ReviewedHistoryCompletion{pub fn still_current(&self)->bool{self.0.current()}}
 
+/// Held exact frozen context through the enclosing host's guarded commit.
+#[cfg(unix)]
+pub struct ReviewedProfileContextCompletion(Arc<ApprovedContext>);
+#[cfg(unix)]
+impl ReviewedProfileContextCompletion{
+    pub fn still_current(&self)->bool{self.0.current()}
+}
+
 /// Opaque one-use worker adapter. The caller supplies only a trusted
 /// provider instance (not a model-selected provider) and exact approval
 /// callback. Do not invoke on an async UI event thread: approval can block.
@@ -357,6 +371,17 @@ impl ReviewedProjectAgent {
         let selected=Arc::new(ApprovedContext::History(history));
         let result=self.run_inner(question,Some(selected.clone())).await?;
         Ok((result,ReviewedHistoryCompletion(selected)))
+    }
+    /// Held normal profile prompt assembly using the SAME reviewed native
+    /// AgentLoop and aggregate-only separate Ask registry. No active route.
+    #[cfg(unix)]
+    pub async fn run_with_profile_context_for_commit(self,context:ApprovedProfileContext)
+        ->Result<(AgentResult,ReviewedProfileContextCompletion),AgentError>{
+        if !context.matches(&self.scope,&self.model,self.provider.as_ref())||!context.matches_approval(&self.approval){return Err(refused());}
+        let question=context.question().to_owned();
+        let selected=Arc::new(ApprovedContext::Profile(context));
+        let result=self.run_inner(question,Some(selected.clone())).await?;
+        Ok((result,ReviewedProfileContextCompletion(selected)))
     }
     async fn run_inner(
         self,

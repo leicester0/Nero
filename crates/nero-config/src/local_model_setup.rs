@@ -268,6 +268,11 @@ fn conversation_destination(config:&crate::GatewayConfig)->Option<crate::reviewe
 }
 fn conversation_mode(config:&crate::GatewayConfig,binding:&str)->ConversationMode{
     let Some(preference)=&config.native_conversation_default else{
+        // A newly managed local route has no implicit legacy text/agent
+        // authority. The owner must explicitly select its conversation mode.
+        if config.model.as_deref().and_then(|m|m.split_once(':')).is_some_and(|(p,_)|crate::provider_model_setup::managed_local_namespace(p)){
+            return ConversationMode::ReviewRequired;
+        }
         return if config.native_reviewed_agent{ConversationMode::OnDemand}else{ConversationMode::LegacyChatOnly};
     };
     let Some(destination)=conversation_destination(config)else{return ConversationMode::ReviewRequired;};
@@ -311,7 +316,8 @@ pub fn conversation_mode_status(home:&Path)->Option<ConversationMode>{
 /// broad generic tool runtime. Existing truly absent private config is
 /// supported only for pre-choice disabled-agent legacy profiles.
 pub fn legacy_generic_dispatch_allowed(home:&Path,loaded:&crate::GatewayConfig)->bool{
-    if loaded.native_conversation_default.is_some()||loaded.native_reviewed_timing.is_some(){return false;}
+    if loaded.native_conversation_default.is_some()||loaded.native_reviewed_timing.is_some()
+        ||loaded.model.as_deref().and_then(|m|m.split_once(':')).is_some_and(|(p,_)|crate::provider_model_setup::managed_local_namespace(p)){return false;}
     #[cfg(unix)]{
         match crate::private_file::read_reviewed_profile_config(home){
             Ok((Some(raw),_))=>{
@@ -323,6 +329,7 @@ pub fn legacy_generic_dispatch_allowed(home:&Path,loaded:&crate::GatewayConfig)-
                     ||map.contains_key(&serde_yaml::Value::String("native_reviewed_timing".into())){return false;}
                 let Ok(current)=serde_yaml::from_value::<crate::GatewayConfig>(value)else{return false;};
                 crate::validate_config(&current).is_ok()&&current.native_conversation_default.is_none()
+                    &&!current.model.as_deref().and_then(|m|m.split_once(':')).is_some_and(|(p,_)|crate::provider_model_setup::managed_local_namespace(p))
                     &&current.native_reviewed_agent==loaded.native_reviewed_agent
             }
             Ok((None,_))=>!loaded.native_reviewed_agent,
@@ -587,8 +594,7 @@ impl ConfiguredModelSelection {
     pub fn expires(&self)->Instant{self.expires}
 }
 
-#[cfg(unix)]
-fn safe_configured_label(value:&str,model:bool)->bool{
+pub(crate) fn safe_configured_label(value:&str,model:bool)->bool{
     // Deliberately narrower than manual model input: do not project path-
     // like, URL-like or secret-looking labels merely because they parse.
     if value.is_empty()||value.len()>(if model{MAX_MODEL_CHARS}else{64})
@@ -632,7 +638,7 @@ fn credentials_in_config<'a>(value:&'a serde_yaml::Value,sensitive:bool,out:&mut
 }
 
 #[cfg(unix)]
-fn configured_candidates(raw:&[u8])->Result<Vec<ConfiguredModelCandidate>,SetupError>{
+pub(crate) fn configured_candidates(raw:&[u8])->Result<Vec<ConfiguredModelCandidate>,SetupError>{
     use std::collections::BTreeSet;
     let config:crate::GatewayConfig=serde_yaml::from_slice(raw).map_err(|_|SetupError::Incompatible)?;
     crate::validate_config(&config).map_err(|_|SetupError::Incompatible)?;
@@ -653,6 +659,10 @@ fn configured_candidates(raw:&[u8])->Result<Vec<ConfiguredModelCandidate>,SetupE
             if safe_configured_label(provider,false){routes.insert(route);}
         }
     }
+    for route in crate::provider_model_setup::catalog_routes(&config,&raw_value).map_err(|_|SetupError::Incompatible)?{
+        routes.insert(route);
+    }
+    if routes.len()>MAX_CONFIGURED_ROUTES{return Err(SetupError::Incompatible);}
     let mut eligible=Vec::new();
     for route in routes{
         let Some((provider,model))=route.split_once(':')else{continue;};
