@@ -171,6 +171,11 @@ impl HistoryReview {
     pub fn revision(&self) -> [u8; 32] {
         self.0.scope.revision
     }
+    /// Compare the actual physical conversation captured during prepare,
+    /// not only its content hash, to the original owner-visible snapshot.
+    pub fn matches_snapshot(&self,snapshot:&HttpSessionSnapshot)->bool{
+        self.0.scope.identity==snapshot.identity&&self.0.scope.revision==snapshot.revision
+    }
     pub fn still_current(&self) -> bool {
         self.0.current()
     }

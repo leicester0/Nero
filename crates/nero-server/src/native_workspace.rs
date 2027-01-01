@@ -790,7 +790,7 @@ pub(crate) fn render_chat_with_panels_artifact(
     }else if let Some(display)=&data.default_agent_composer{
         let _=write!(content,r#"<form class="chat-composer text-composer" method="post" action="/native/chat/{}/agent/default-send"><input type="hidden" name="default_ticket" value="{}">{}<label for="native-message">Message Nero</label><textarea id="native-message" name="text" required maxlength="8192" aria-describedby="native-destination native-sharing" placeholder="Message Nero"></textarea><div class="text-composer-actions">"#,escape(&selected.id),escape(&display.ticket),agent_preview_fields(&tabs));
         content.push_str(&composer_model_pill(Some(&display.model),data.model_setup_available,false));
-        let _=write!(content,r#"<button type="submit" aria-label="Send message">{}<span>Send</span></button></div></form><p class="composer-status" id="native-destination">Reviewed local assistant · <strong>{}</strong></p><p class="composer-status" id="native-sharing">This question only, no prior conversation history. The local model may relay requests; aggregate project counts require separate approval. No general file, command, or memory access.</p>"#,icon("send"),escape(&display.destination));
+        let _=write!(content,r#"<button type="submit" aria-label="Send message">{}<span>Send</span></button></div></form><p class="composer-status" id="native-destination">Reviewed local assistant · <strong>{}</strong></p><p class="composer-status" id="native-sharing">{} The local model may relay requests; aggregate project counts require separate approval. No general file, command, or memory access.</p>"#,icon("send"),escape(&display.destination),if display.review_history{"Send opens exact prior visible conversation history and question for review. No model request until you separately approve that transfer."}else{"This question only, no prior conversation history."});
     } else if let Some(composer) = composer.filter(|_| review.is_none()) {
         let _ = write!(
             content,
@@ -889,7 +889,7 @@ fn reviewed_agent_composer(session:&str,tabs:&PreviewTabs,view:&crate::reviewed_
         AgentView::Ready{id,destination,project_ids,history_enabled}|AgentView::Saved{id,destination,project_ids,history_enabled,..}=>{
             if matches!(view,AgentView::Saved{..}){out.push_str("<p>Agent reply saved to this conversation.</p>");}
             // An explicit default context entry is review-only. The ordinary
-            // question-only default Send remains in the separate main composer.
+            // Default Send remains in the separate main composer.
             let mut options=if agent_default{
                 if *history_enabled{String::from(r#"<option value="history" selected>Conversation history</option><option value="skill">Reusable skill</option>"#)}
                 else{String::from(r#"<option value="skill" selected>Reusable skill</option>"#)}

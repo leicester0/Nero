@@ -933,9 +933,109 @@ mod native_send {
                 let config=serde_yaml::from_slice(&std::fs::read(f.state.nero_home.join("config.yaml")).unwrap()).unwrap();
                 let state=HttpServerState::build_for_listener(config).await.unwrap();f.app=nero_server::router(state.clone());f.state=state;
                 let(_,blocked)=body(&f.app,get(query)).await;
-                assert!(blocked.contains("Reviewed history is enabled or needs review")&&!blocked.contains("/agent/default-send")&&!blocked.contains("/native/chat/native-one/send"));
+                assert!(blocked.contains("Send opens exact prior visible conversation history")&&blocked.contains("/agent/default-send")&&!blocked.contains("/native/chat/native-one/send"));
+                assert_ne!(model_token(&blocked,"default_ticket"),t);
             }
         }
+    }
+    async fn wait_default_restored(f:&Fixture,path:&str,reply:&str)->String{
+        let deadline=std::time::Instant::now()+Duration::from_secs(7);
+        loop{
+            let(status,html)=body(&f.app,get(path)).await;assert_eq!(status,StatusCode::OK);
+            if html.contains(reply)&&html.contains("/agent/default-send"){return html;}
+            assert!(std::time::Instant::now()<deadline,"Default composer did not restore after durable result");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+    #[tokio::test]
+    async fn agent_default_history_actual_http_two_main_sends_review_exact_history_once_each(){
+        let(mut f,_project)=history_preference_listener().await;
+        rusqlite::Connection::open(f.state.nero_home.join("sessions.db")).unwrap().execute(
+            "INSERT INTO messages(session_id,role,content,created_at) VALUES ('native-two','user','SYNTHETIC_SIBLING_PRIVATE','fixture')",[]).unwrap();
+        write_advisory_skill(&f,ADVISORY_SKILL);
+        select_default_web(&mut f,"agent_default").await;
+        let query="/native/chat/native-one";let send="/native/chat/native-one/agent/default-send";
+        let decide="/native/chat/native-one/agent/history-decision";
+        let original=rows(&f,"native-one");let sibling=rows(&f,"native-two");
+        let(_,mut page)=body(&f.app,get(query)).await;
+        let reply="Advisory: unconditional access needs owner review. Tests not run.";
+        for turn in 0..2{
+            let before=rows(&f,"native-one");
+            assert!(page.contains("Send opens exact prior visible conversation history")&&page.contains(">fixture-model</span>"));
+            assert_eq!(page.matches("name=\"text\"").count(),1);
+            assert!(!page.contains("/agent/prepare")&&!page.contains("/native/chat/native-one/send")&&!page.contains("Full reviewed conversation history"));
+            let ticket=model_token(&page,"default_ticket");
+            let q=format!("Default history follow-up {turn}");
+            let fields=[("default_ticket",ticket.as_str()),("text",q.as_str())];
+            assert_eq!(body(&f.app,post_model(send,Some("http://wrong.local"),&fields)).await.0,StatusCode::FORBIDDEN);
+            assert_eq!(body(&f.app,post_model("/native/chat/native-two/agent/default-send",ORIGIN,&fields)).await.0,StatusCode::CONFLICT);
+            assert_eq!(body(&f.app,post_text("native-one",&ticket,ORIGIN,"No ordinary fallback")).await.0,StatusCode::CONFLICT);
+            assert_eq!(body(&f.app,post_model(send,ORIGIN,&fields)).await.0,StatusCode::SEE_OTHER);
+            assert_eq!(body(&f.app,post_model(send,ORIGIN,&fields)).await.0,StatusCode::CONFLICT);
+            let(status,review)=body(&f.app,get(query)).await;assert_eq!(status,StatusCode::OK);
+            assert!(review.contains("Review exact conversation history and question")&&review.contains("Full reviewed conversation history")&&review.contains("visible previous answer")&&review.contains(&q));
+            if turn==1{assert!(review.contains("Default history follow-up 0")&&review.contains(reply));}
+            assert!(!review.contains("SYNTHETIC_SYSTEM_PRIVATE")&&!review.contains("SYNTHETIC_SIBLING_PRIVATE")&&!review.contains(ADVISORY_SKILL)&&!review.contains("/agent/default-send"));
+            assert_eq!(rows(&f,"native-one"),before);assert_eq!(f.model.count(),turn);
+            let token=agent_token(&review,decide,"agent_id");assert_ne!(token,ticket);
+            let fields=[("agent_id",token.as_str()),("decision","approve_history")];
+            assert_eq!(body(&f.app,post_model(decide,Some("http://wrong.local"),&fields)).await.0,StatusCode::FORBIDDEN);
+            assert_eq!(body(&f.app,post_model("/native/chat/native-two/agent/history-decision",ORIGIN,&fields)).await.0,StatusCode::CONFLICT);
+            assert_eq!(f.model.count(),turn);
+            assert_eq!(body(&f.app,post_model(decide,ORIGIN,&fields)).await.0,StatusCode::SEE_OTHER);
+            page=wait_default_restored(&f,query,reply).await;
+            assert_eq!(body(&f.app,post_model(decide,ORIGIN,&fields)).await.0,StatusCode::CONFLICT);
+            assert_eq!(f.model.count(),turn+1);
+            let after=rows(&f,"native-one");assert_eq!(after.len(),before.len()+2);assert_eq!(&after[..before.len()],before.as_slice());
+            assert_eq!(after[before.len()].2.as_deref(),Some(q.as_str()));assert_eq!(after.last().unwrap().2.as_deref(),Some(reply));
+        }
+        let after=rows(&f,"native-one");
+        assert_eq!(&after[..original.len()],original.as_slice());assert_eq!(rows(&f,"native-two"),sibling);
+        {
+            let calls=f.model.requests.lock().unwrap();
+            for (turn,(auth,request)) in calls.iter().enumerate(){
+                assert!(auth.is_none());assert_eq!(request["model"],"fixture-model");
+                let m=request["messages"].as_array().unwrap();
+                assert_eq!(m.len(),4+2*turn);assert_eq!(m[0]["role"],"system");
+                assert_eq!(m[1]["role"],"user");assert_eq!(m[1]["content"],"visible question");
+                assert_eq!(m[2]["role"],"assistant");assert_eq!(m[2]["content"],"visible previous answer");
+                if turn==1{assert_eq!(m[3]["content"],"Default history follow-up 0");assert_eq!(m[4]["content"],reply);}
+                assert_eq!(m.last().unwrap()["role"],"user");assert_eq!(m.last().unwrap()["content"],format!("Default history follow-up {turn}"));
+                let tools=request["tools"].as_array().unwrap();assert_eq!(tools.len(),1);assert_eq!(tools[0]["function"]["name"],"project_summary");
+                let wire=request.to_string();
+                for excluded in ["SYNTHETIC_SYSTEM_PRIVATE","SYNTHETIC_TOOL_PRIVATE","SYNTHETIC_SIBLING_PRIVATE","PRIVATE_AGENT_PROJECT",ADVISORY_SKILL]{assert!(!wire.contains(excluded));}
+            }
+        }
+        // Exact denial and later stale review must remain no-dispatch.
+        for stale in [false,true]{
+            let(_,page)=body(&f.app,get(query)).await;let ticket=model_token(&page,"default_ticket");
+            assert_eq!(body(&f.app,post_model(send,ORIGIN,&[("default_ticket",&ticket),("text","Never sent question")])).await.0,StatusCode::SEE_OTHER);
+            let(_,review)=body(&f.app,get(query)).await;let token=agent_token(&review,decide,"agent_id");
+            if stale{
+                rename_http_session(&f.state.nero_home,"native-one","Changed after exact review").unwrap();
+                assert_eq!(body(&f.app,post_model(decide,ORIGIN,&[("agent_id",&token),("decision","approve_history")])).await.0,StatusCode::CONFLICT);
+            }else{
+                assert_eq!(body(&f.app,post_model(decide,ORIGIN,&[("agent_id",&token),("decision","deny_history")])).await.0,StatusCode::SEE_OTHER);
+                assert_eq!(body(&f.app,post_model(decide,ORIGIN,&[("agent_id",&token),("decision","approve_history")])).await.0,StatusCode::CONFLICT);
+            }
+            assert_eq!(f.model.count(),2);assert_eq!(rows(&f,"native-one"),after);
+        }
+    }
+    #[tokio::test]
+    async fn agent_default_history_stale_metadata_never_falls_back_to_question_only(){
+        let(mut f,_project)=history_preference_listener().await;
+        select_default_web(&mut f,"agent_default").await;
+        let query="/native/chat/native-one";let(_,page)=body(&f.app,get(query)).await;let old=model_token(&page,"default_ticket");
+        let path=f.state.nero_home.join("config.yaml");
+        let mut config:serde_yaml::Value=serde_yaml::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        config["native_reviewed_history"]["model"]="stale-other-model".into();
+        nero_config::private_file::write_private_file(&path,serde_yaml::to_string(&config).unwrap().as_bytes()).unwrap();
+        assert!(nero_config::local_model_setup::stale_history_preference(&f.state.nero_home));
+        assert_eq!(body(&f.app,post_model("/native/chat/native-one/agent/default-send",ORIGIN,&[("default_ticket",&old),("text","Never silently omit history")])).await.0,StatusCode::CONFLICT);
+        let(status,blocked)=body(&f.app,get(query)).await;assert_eq!(status,StatusCode::OK);
+        assert!(!blocked.contains("/agent/default-send")&&!blocked.contains("/native/chat/native-one/send"));
+        assert_eq!(f.model.count(),0);
+        assert!(nero_config::local_model_setup::stale_history_preference(&f.state.nero_home));
     }
     #[tokio::test]
     async fn default_context_details_opens_only_exact_review_and_never_unreviewed_send(){
@@ -1034,7 +1134,7 @@ mod native_send {
         let(mut f,_project)=history_preference_listener().await;
         select_default_web(&mut f,"agent_default").await;
         let query="/native/chat/native-one";let(_,page)=body(&f.app,get(query)).await;
-        let entry=model_token(&page,"context_ticket");assert!(!page.contains("/agent/default-send")&&page.contains("Reviewed history is enabled or needs review"));
+        let entry=model_token(&page,"context_ticket");assert!(page.contains("/agent/default-send")&&page.contains("Send opens exact prior visible conversation history"));
         rename_http_session(&f.state.nero_home,"native-one","Renamed after context ticket").unwrap();
         let path="/native/chat/native-one/agent/default-context";
         assert_eq!(body(&f.app,post_model(path,ORIGIN,&[("context_ticket",&entry)])).await.0,StatusCode::CONFLICT);

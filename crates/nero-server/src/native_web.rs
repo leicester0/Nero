@@ -426,7 +426,7 @@ fn render_chat_page_artifact(
         }
         if data.default_agent_composer.is_none(){
             data.conversation_block=Some(if data.memory_receipt.is_some(){"Acknowledge the pending memory outcome before sending."}
-                else if nero_config::local_model_setup::stale_history_preference(&state.nero_home)||nero_config::local_model_setup::history_mode_status(&state.nero_home)!=Some(false){"Reviewed history is enabled or needs review. The question-only Agent default cannot send. Review selected history explicitly in Details, if available, or review its setting in Settings. Prior history will not be silently omitted."}
+                else if nero_config::local_model_setup::stale_history_preference(&state.nero_home)||nero_config::local_model_setup::history_mode_status(&state.nero_home).is_none(){"Reviewed history needs review. Review its stale setting in Settings. Prior history will not be silently omitted."}
                 else{"The selected Agent composer is unavailable. Return to this conversation or review its settings. No text-only fallback."});
         }
         // Saved is a terminal receipt; the default path must never expose

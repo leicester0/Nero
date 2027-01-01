@@ -82,15 +82,15 @@ impl ReviewedAgentUi{
     /// Future web/native surfaces keep their existing admission and selected
     /// view guards around explicit default submission.
     pub fn default_composer(&mut self,session:&str,snapshot:&nero_agent::session_scope::HttpSessionSnapshot)->Option<DefaultAgentComposer>{
-        if self.ready.is_some()||self.busy()||self.active.as_ref().is_some_and(|a|a.visible&&a.chosen.session!=session){return None;}
+        if self.ready.is_some()||self.busy()||self.retained_memory_receipt_pending()||self.active.as_ref().is_some_and(|a|a.visible&&a.chosen.session!=session){return None;}
         let display=self.host.default_composer(session,snapshot)?;
         self.default_session=Some(session.into());Some(display)
     }
     pub fn default_composer_current(&self,session:&str,id:&str,snapshot:&nero_agent::session_scope::HttpSessionSnapshot)->bool{
-        self.default_session.as_deref()==Some(session)&&self.ready.is_none()&&self.active.as_ref().is_none_or(|a|!a.visible||a.chosen.session==session)&&self.host.default_composer_current(session,id,snapshot)
+        self.default_session.as_deref()==Some(session)&&self.ready.is_none()&&!self.retained_memory_receipt_pending()&&self.active.as_ref().is_none_or(|a|!a.visible||a.chosen.session==session)&&self.host.default_composer_current(session,id,snapshot)
     }
     pub fn submit_default_question(&mut self,session:&str,id:&str,question:String)->bool{
-        if self.default_session.as_deref()!=Some(session)||self.ready.is_some()||self.busy()||self.active.as_ref().is_some_and(|a|a.visible&&a.chosen.session!=session){return false;}
+        if self.default_session.as_deref()!=Some(session)||self.ready.is_some()||self.busy()||self.retained_memory_receipt_pending()||self.active.as_ref().is_some_and(|a|a.visible&&a.chosen.session!=session){return false;}
         let Ok(intent)=self.host.start_default_question(session,id,question)else{return false;};
         self.default_session=None;self.default_context_entry=None;self.default_context_ready=None;self.clear_local_skills();
         self.active=Some(Running{chosen:Chosen{session:session.into(),id:intent.id,destination:intent.destination},visible:true,write_capable:false});
@@ -118,7 +118,7 @@ impl ReviewedAgentUi{
         self.default_context_entry.as_ref().map(|t|t.ticket.clone())
     }
     pub fn default_context_entry_current(&self,session:&str,id:&str,snapshot:&nero_agent::session_scope::HttpSessionSnapshot)->bool{
-        self.default_session.as_deref()==Some(session)&&self.ready.is_none()&&self.default_context_profile_current()&&self.default_context_entry.as_ref().is_some_and(|t|
+        self.default_session.as_deref()==Some(session)&&self.ready.is_none()&&!self.retained_memory_receipt_pending()&&self.default_context_profile_current()&&self.default_context_entry.as_ref().is_some_and(|t|
             t.ticket==id&&t.session==session&&t.identity==snapshot.identity&&t.revision==snapshot.revision&&t.expires>Instant::now()
                 &&nero_agent::session_scope::snapshot_http_session(&self.home,session).is_ok_and(|s|s.identity==t.identity&&s.revision==t.revision)
                 &&self.default_context_profile_current())
@@ -141,6 +141,35 @@ impl ReviewedAgentUi{
         let current=self.default_context_profile_current()&&self.ready.as_ref().is_some_and(|r|r.chosen.session==session&&r.chosen.id==id&&r.attachment.is_none()&&r.expires>Instant::now())
             &&nero_agent::session_scope::snapshot_http_session(&self.home,session).is_ok_and(|s|self.host.ready_intent_current(session,id,&s));
         if !current{self.leave_view();}current
+    }
+    /// Held history-capable main composer; callers must present the
+    /// existing exact HistoryReview and separate owner decision when its
+    /// returned metadata requires it. No draft or provider action here.
+    pub fn conversation_default_composer(&mut self,session:&str,snapshot:&nero_agent::session_scope::HttpSessionSnapshot)->Option<DefaultAgentComposer>{
+        if self.ready.is_some()||self.busy()||self.retained_memory_receipt_pending()||self.active.as_ref().is_some_and(|a|a.visible&&a.chosen.session!=session){return None;}
+        let display=self.host.conversation_default_composer(session,snapshot)?;
+        self.default_session=Some(session.into());Some(display)
+    }
+    pub fn conversation_default_composer_current(&self,session:&str,id:&str,snapshot:&nero_agent::session_scope::HttpSessionSnapshot)->bool{
+        self.default_session.as_deref()==Some(session)&&self.ready.is_none()&&!self.retained_memory_receipt_pending()&&self.active.as_ref().is_none_or(|a|!a.visible||a.chosen.session==session)&&self.host.conversation_default_composer_current(session,id,snapshot)
+    }
+    /// A valid explicit history preference changes Send into review only.
+    /// UI uses view(session) for the exact typed HistoryReview or Running.
+    /// Existing question-only surface stays unable to silently omit prior
+    /// history until it explicitly adopts this held API.
+    pub fn submit_default_conversation(&mut self,session:&str,id:&str,question:String)->bool{
+        match self.host.default_requires_history_review(){
+            Some(false)=>self.submit_default_question(session,id,question),
+            Some(true)=>{
+                if self.default_session.as_deref()!=Some(session)||self.ready.is_some()||self.busy()||self.retained_memory_receipt_pending()||self.active.as_ref().is_some_and(|a|a.visible&&a.chosen.session!=session){return false;}
+                let Ok(review)=self.host.review_default_history(session,id,question)else{return false;};
+                self.default_session=None;self.default_context_entry=None;self.default_context_ready=None;self.clear_local_skills();self.active=None;
+                let chosen=Chosen{session:session.into(),id:review.id.clone(),destination:format!("{} · {}",review.destination,review.route)};
+                self.ready=Some(Ready{chosen,attachment:Some(Attachment::History(Arc::new(review))),expires:Instant::now()+Duration::from_secs(60)});
+                true
+            },
+            None=>false,
+        }
     }
     pub fn destination(&self)->Option<String>{self.host.destination()}
     fn history_enabled(&self)->bool{
@@ -465,8 +494,11 @@ impl ReviewedAgentUi{
     pub fn memory_receipt(&mut self)->Option<ScopedMemoryReceiptProjection>{
         self.busy();self.memory_receipt.as_ref()?.for_profile(&self.home)
     }
+    fn retained_memory_receipt_pending(&self)->bool{
+        self.memory_receipt.is_some()||self.active.as_ref().is_some_and(|a|a.write_capable)
+    }
     pub fn has_pending_memory_receipt(&mut self)->bool{
-        self.busy();self.memory_receipt.is_some()||self.active.as_ref().is_some_and(|a|a.write_capable)
+        self.busy();self.retained_memory_receipt_pending()
     }
     pub fn acknowledge_memory_receipt(&mut self,id:&str)->bool{
         if self.memory_receipt().is_some_and(|r|r.id==id){self.memory_receipt=None;true}else{false}

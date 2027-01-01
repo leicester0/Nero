@@ -367,6 +367,7 @@ pub struct Desktop {
     conversation_mode:Option<ConversationMode>,
     conversation_setting_status:Option<ConversationMode>,
     default_composer:Option<DefaultAgentComposer>,
+    default_context_entry:Option<String>,
     // Ephemeral question display is scoped to the exact pre-dispatch row.
     default_pending_scope:Option<(nero_agent::session_scope::SessionDbIdentity,[u8;32],u64,u64)>,
     reviewed_agent:Option<ReviewedAgentUi>,
@@ -463,7 +464,7 @@ impl Desktop {
             notice: None,
             background_notice: None,
             text_context: None,
-            conversation_mode:None,conversation_setting_status:None,default_composer:None,default_pending_scope:None,
+            conversation_mode:None,conversation_setting_status:None,default_composer:None,default_context_entry:None,default_pending_scope:None,
             reviewed_agent:None,
             retired_agents:vec![],
             memory_receipts:vec![],
@@ -781,11 +782,14 @@ impl Desktop {
         self.conversation_mode_current()&&matches!(self.conversation_mode,Some(ConversationMode::LegacyChatOnly|ConversationMode::OnDemand|ConversationMode::ChatOnly))
     }
     fn bind_composers(&mut self,session:&str,snapshot:&nero_agent::session_scope::HttpSessionSnapshot){
-        self.composer=None;self.default_composer=None;
+        self.composer=None;self.default_composer=None;self.default_context_entry=None;
         if !self.conversation_mode_current(){return;}
         if self.default_mode(){
             if !self.memory_write_blocked()&&self.pending.is_none()&&self.utc_turn.is_none()&&self.retired_agents.is_empty(){
-                self.default_composer=self.reviewed_agent.as_mut().and_then(|a|a.default_composer(session,snapshot));
+                if let Some(agent)=self.reviewed_agent.as_mut(){
+                    self.default_composer=agent.conversation_default_composer(session,snapshot);
+                    self.default_context_entry=agent.default_context_entry(session,snapshot);
+                }
             }
         }else if self.ordinary_mode_current(){
             self.composer=self.text_context.as_ref().and_then(|ctx|native_chat::composer(ctx,session,snapshot));
@@ -795,12 +799,19 @@ impl Desktop {
         self.default_mode()&&self.conversation_mode_current()&&self.memory_receipts.is_empty()
             &&self.agent_ordinary_allowed()&&self.store.as_ref().zip(self.selected.as_ref())
             .zip(self.default_composer.as_ref()).is_some_and(|((store,selected),ticket)|store.load_snapshot(&selected.id).ok()
-                .is_some_and(|(_,_,snapshot)|self.reviewed_agent.as_ref().is_some_and(|a|a.default_composer_current(&selected.id,&ticket.ticket,&snapshot))))
+                .is_some_and(|(_,_,snapshot)|self.reviewed_agent.as_ref().is_some_and(|a|a.conversation_default_composer_current(&selected.id,&ticket.ticket,&snapshot))))
     }
     fn reject_stale_default_ticket(&mut self){
         if self.default_composer.is_some()&&!self.default_ticket_current(){
             self.default_composer=None;self.composer=None;
             self.notice=Some("Conversation or local model changed. Reopen this conversation or review Settings before sending. Draft kept.".into());
+        }
+        if let Some(id)=self.default_context_entry.as_ref(){
+            let current=self.default_mode()&&self.conversation_mode_current()&&self.memory_receipts.is_empty()&&self.agent_ordinary_allowed()
+                &&self.store.as_ref().zip(self.selected.as_ref()).is_some_and(|(store,session)|
+                    store.load_snapshot(&session.id).ok().is_some_and(|(_,_,snapshot)|
+                        self.reviewed_agent.as_ref().is_some_and(|a|a.default_context_entry_current(&session.id,id,&snapshot))));
+            if !current{self.default_context_entry=None;}
         }
         if !self.ordinary_mode_current(){self.composer=None;}
     }
@@ -1060,7 +1071,7 @@ impl Desktop {
     fn leave_reviewed_agent_view(&mut self){
         self.clear_scoped_skill_roster();
         if let Some(agent)=self.reviewed_agent.as_mut(){agent.leave_view();}
-        self.agent_view=None;self.agent_sent_draft=None;self.agent_context=AgentContextChoice::None;self.agent_write_scope=false;self.default_pending_scope=None;
+        self.agent_view=None;self.agent_sent_draft=None;self.agent_context=AgentContextChoice::None;self.agent_write_scope=false;self.default_pending_scope=None;self.default_context_entry=None;
     }
     fn close_reviewed_agent_profile(&mut self){
         self.leave_reviewed_agent_view();
@@ -1139,7 +1150,7 @@ impl Desktop {
     }
     fn agent_eligible(&self)->bool{
         self.conversation_mode_current()&&matches!(self.conversation_mode,Some(ConversationMode::OnDemand|ConversationMode::AgentDefault))
-            &&(!self.default_mode()||(self.memory_receipts.is_empty()&&self.store.as_ref().is_some_and(|s|!local_model_setup::stale_history_preference(s.home()))))
+            &&(!self.default_mode()||(self.memory_receipts.is_empty()&&self.default_context_entry.is_some()&&self.store.as_ref().is_some_and(|s|!local_model_setup::stale_history_preference(s.home()))))
             &&self.agent_ordinary_allowed()&&!self.model_reload_required&&self.pending.is_none()&&self.utc_turn.is_none()
             &&!self.show_settings&&!self.search_open&&self.rename_review.is_none()
             &&self.reviewed_agent.as_ref().is_some_and(|a|a.destination().is_some())
@@ -1152,13 +1163,18 @@ impl Desktop {
         self.clear_scoped_skill_roster();self.agent_write_scope=false;self.default_composer=None;
         let Some(session)=self.selected.as_ref().map(|s|s.id.clone())else{return;};
         self.leave_utc_view();
-        if self.reviewed_agent.as_mut().is_some_and(|a|a.prepare(&session)){
+        let prepared=if self.default_mode(){
+            let Some(entry)=self.default_context_entry.take()else{return;};
+            let Some((_,_,snapshot))=self.store.as_ref().and_then(|s|s.load_snapshot(&session).ok())else{return;};
+            self.reviewed_agent.as_mut().is_some_and(|a|a.open_default_context_entry(&session,&entry,&snapshot))
+        }else{self.reviewed_agent.as_mut().is_some_and(|a|a.prepare(&session))};
+        if prepared{
             self.agent_view=self.reviewed_agent.as_mut().and_then(|a|a.view(&session));
             self.agent_context=if matches!(self.agent_view,Some(AgentView::Ready{history_enabled:true,..})){AgentContextChoice::History}else{AgentContextChoice::None};
         }else{self.notice=Some("Reviewed Agent mode unavailable. Reload the selected profile before retrying.".into());}
     }
     fn start_agent(&mut self,id:&str){
-        if self.default_mode(){self.notice=Some("Choose the context to review, or reopen the conversation for question-only Send.".into());return;}
+        if self.default_mode(){self.notice=Some("Choose the context to review, or reopen the conversation to use main Send.".into());return;}
         if self.pending.is_some()||self.utc_turn.is_some()||!self.retired_agents.is_empty()||self.model_reload_required
             ||self.show_settings||self.search_open||!self.agent_context.none()||self.draft.trim().is_empty()||self.draft.len()>MAX_PROMPT_BYTES{return;}
         let Some(session)=self.selected.as_ref().map(|s|s.id.clone())else{return;};
@@ -1290,6 +1306,7 @@ impl Desktop {
         if self.agent_view.is_none(){self.agent_context=AgentContextChoice::None;self.composer=None;}
     }
     fn decide_agent_history(&mut self,id:&str,decision:ReviewDecision){
+        if self.default_mode()&&decision==ReviewDecision::Approve&&self.memory_write_blocked(){return;}
         if self.pending.is_some()||self.utc_turn.is_some()||!self.retired_agents.is_empty()||self.model_reload_required||self.show_settings||self.search_open{return;}
         let Some(session)=self.selected.as_ref().map(|s|s.id.clone())else{return;};
         let question=match self.agent_view.as_ref(){
@@ -1297,8 +1314,8 @@ impl Desktop {
         };
         if self.reviewed_agent.as_mut().is_some_and(|a|a.decide_history(&session,id,decision)){
             if decision==ReviewDecision::Approve{self.agent_sent_draft=Some(question);self.draft.clear();}
-            else{self.composer=None;self.notice=Some("History review denied. No model request was made. Select Agent mode again or reopen this conversation; your unsent draft is unchanged.".into());}
-        }else{self.draft.clear();self.composer=None;self.notice=Some("History review expired or changed. No approval was accepted.".into());}
+            else{self.composer=None;self.default_pending_scope=None;self.notice=Some("History review denied. No model request was made. Reopen this conversation to review again; your unsent draft is unchanged.".into());}
+        }else{self.draft.clear();self.composer=None;self.default_pending_scope=None;self.notice=Some("History review expired or changed. No approval was accepted.".into());}
         self.agent_context=AgentContextChoice::None;
         self.agent_view=self.reviewed_agent.as_mut().and_then(|a|a.view(&session));
     }
@@ -1434,6 +1451,12 @@ impl Desktop {
         }else{
             let session=self.selected.as_ref().unwrap().id.clone();
             self.agent_view=self.reviewed_agent.as_mut().and_then(|a|a.view(&session));
+            if self.default_mode(){
+                if let Some(AgentView::Ready{id,..})=self.agent_view.as_ref(){
+                    let current=self.reviewed_agent.as_mut().is_some_and(|a|a.default_context_ready_current(&session,id));
+                    if !current{self.agent_view=None;self.default_context_entry=None;}
+                }
+            }
             if let Some(AgentView::ProjectContextReview{review,..})=self.agent_view.as_ref() {
                 let valid=self.store.as_ref().and_then(|s|s.load_snapshot(&session).ok()).is_some_and(|(_,_,snapshot)|
                     self.reviewed_agent.as_mut().is_some_and(|a|a.project_context_review_current(&session,&review.id,Some(&snapshot))));
@@ -2225,11 +2248,13 @@ impl Desktop {
             let Some(session)=self.selected.as_ref().map(|s|s.id.clone())else{return;};
             let Some(display)=self.default_composer.take()else{return;};
             let Some((_,_,snapshot))=self.store.as_ref().and_then(|s|s.load_snapshot(&session).ok())else{return;};
-            if !self.reviewed_agent.as_ref().is_some_and(|a|a.default_composer_current(&session,&display.ticket,&snapshot)){return;}
-            self.composer=None;self.leave_utc_view();
-            if self.reviewed_agent.as_mut().is_some_and(|a|a.submit_default_question(&session,&display.ticket,self.draft.clone())){
+            if !self.reviewed_agent.as_ref().is_some_and(|a|a.conversation_default_composer_current(&session,&display.ticket,&snapshot)){return;}
+            self.composer=None;self.default_context_entry=None;self.leave_utc_view();
+            if self.reviewed_agent.as_mut().is_some_and(|a|a.submit_default_conversation(&session,&display.ticket,self.draft.clone())){
                 self.default_pending_scope=Some((snapshot.identity,snapshot.revision,self.profile_generation,self.view_generation));
-                self.agent_sent_draft=Some(std::mem::take(&mut self.draft));self.agent_context=AgentContextChoice::None;
+                if display.review_history{
+                    self.agent_sent_draft=None;self.agent_context=AgentContextChoice::History;
+                }else{self.agent_sent_draft=Some(std::mem::take(&mut self.draft));self.agent_context=AgentContextChoice::None;}
                 self.agent_write_scope=false;self.agent_view=self.reviewed_agent.as_mut().and_then(|a|a.view(&session));
                 ctx.request_repaint();
             }else{self.notice=Some("Agent question was not accepted. Reopen the conversation or review Settings. Draft kept.".into());}
@@ -2870,6 +2895,7 @@ impl Desktop {
             return;
         }
         let agent_default=self.default_mode();
+        let review_history=agent_default&&self.default_composer.as_ref().is_some_and(|c|c.review_history);
         let destination = if agent_default{self.default_composer.as_ref().map(|c|c.destination.clone())}
             else{self.composer.as_ref().map(|c|c.destination.clone())};
         let response_mode = self.composer.as_ref().map(|c|c.response_mode);
@@ -2910,7 +2936,10 @@ impl Desktop {
                 self.last_layout.composer_editor=Some(editor_rect);
                 ui.horizontal(|ui|{
                     ui.with_layout(Layout::right_to_left(Align::Center),|ui|{
-                        let send=send_button_sized(ui,self.can_send(),p,TEXT_SEND_DIAMETER).on_hover_text("Send text message");
+                        let enabled=self.can_send();
+                        let action=if review_history{"Review conversation history and question"}else if agent_default{"Send question to reviewed local agent"}else{"Send text message"};
+                        let send=send_button_sized(ui,enabled,p,TEXT_SEND_DIAMETER).on_hover_text(action);
+                        send.widget_info(||egui::WidgetInfo::labeled(egui::WidgetType::Button,enabled,action));
                         self.last_layout.send_button=Some(send.rect);clicked=send.clicked();
                         let pill=model_pill(ui,&model_label,model_enabled,p);
                         self.last_layout.composer_model_pill=Some(pill.rect);
@@ -2939,7 +2968,7 @@ impl Desktop {
         } else if agent_default {
             if let Some(destination)=destination{
                 ui.add(egui::Label::new(RichText::new(format!("Local model · {destination}")).small().color(p.muted)).wrap());
-                ui.label(RichText::new("Sends this question only. No prior messages; tool disclosure requires approval.").small().color(p.muted));
+                ui.label(RichText::new(if review_history{"Send opens exact conversation history and question review; nothing is sent until you approve."}else{"Sends this question only. No prior messages; tool disclosure requires approval."}).small().color(p.muted));
             }else{
                 if let Some(destination)=self.reviewed_agent.as_ref().and_then(|a|a.destination()){
                     ui.add(egui::Label::new(RichText::new(format!("Configured local model · {destination}")).small().color(p.muted)).wrap());
@@ -2948,12 +2977,12 @@ impl Desktop {
             }
             let details=ui.menu_button("Details",|ui|{
                 ui.set_max_width(320.);
-                ui.label("The selected local endpoint may relay requests. Successful agent replies are saved; reviewed project counts require separate approval. Question-only Send does not include persistent notes, files, skills or prior history.");
+                ui.label("The selected local endpoint may relay requests. Successful agent replies are saved; reviewed project counts require separate approval. When reviewed history is enabled, each Send opens a separate exact prior-visible-history and question review before any model request. No persistent notes, files or skills are sent automatically.");
                 if self.agent_eligible(){
                     let button=ui.button("Review selected context or history");self.last_layout.default_agent_context_review=Some(button.rect);
                     if button.clicked(){self.prepare_agent();ui.close_menu();}
                 }
-                if self.default_composer.is_none(){ui.label("If history review is enabled or stale, review history explicitly or review its setting before question-only Send.");}
+                if self.default_composer.is_none(){ui.label("If the saved history preference is stale, review it in Settings. Reopen the conversation after a denied or expired review.");}
             });
             self.last_layout.composer_details=Some(details.response.rect);
             if self.draft.len()>MAX_PROMPT_BYTES{ui.label("Message exceeds 8 KiB.");}
@@ -3017,7 +3046,7 @@ impl Desktop {
             ui.label(format!("Endpoint: {}",review.endpoint()));
             if let Some(choice)=review.conversation_choice(){
                 ui.label(RichText::new(match choice{ConversationChoice::AgentDefault=>"Agent default (recommended)",ConversationChoice::ChatOnly=>"Chat only"}).strong());
-                ui.label(match choice{ConversationChoice::AgentDefault=>"After explicit reload, Send runs the reviewed local agent for this question only. Existing reviewed history requires separate context review; no history, notes, skill or file is sent automatically. Tool disclosures require separate approval. Replies are saved. Local service may relay requests.",ConversationChoice::ChatOnly=>"After reload, Send uses text-only chat, including up to 50 recent visible messages (48 KiB prior context). Agent and reviewed history are disabled. Local service may relay requests."});
+                ui.label(match choice{ConversationChoice::AgentDefault=>"After explicit reload, Send runs the reviewed local agent for this question when history is off. If reviewed history is enabled, each Send opens an exact review of the prior visible history and question; nothing is sent until approved. Notes, skills and files require separate reviews. Tool disclosures require separate approval. Replies are saved. Local service may relay requests.",ConversationChoice::ChatOnly=>"After reload, Send uses text-only chat, including up to 50 recent visible messages (48 KiB prior context). Agent and reviewed history are disabled. Local service may relay requests."});
                 ui.label("Binds the choice to the exact private profile and model route shown above. No model request is made. Other config values remain; other running clients may need restart.");
             }else if let Some(enabled)=review.history_enabled(){
                 ui.label(RichText::new(if enabled{"Enable reviewed conversation history"}else{"Disable reviewed conversation history"}).strong());
@@ -5625,13 +5654,13 @@ mod native_desktop_text_tests {
     fn agent_default_actual_desktop_memory_receipt_blocks_send_until_exact_ack(){
         use nero_config::curated_memory::Target;
         for partial in [false,true]{
-            let ep=Endpoint::new(if partial{Mode::MemoryWritePartial}else{Mode::MemoryWrite});let(home,_project,_other)=scoped_agent_fixture(&ep,false);
+            let ep=Endpoint::new(if partial{Mode::MemoryWritePartial}else{Mode::MemoryWrite});let(home,_project,_other)=scoped_agent_fixture(&ep,partial);
             let _notes=memory_context_fixture(&home);
             local_model_setup::save(home.path(),local_model_setup::review_conversation_default(home.path(),ConversationChoice::AgentDefault).unwrap()).unwrap();
             let before=rows(&home,"native-one");
             let mut app=Desktop::from_store(Store::new(home.path().to_path_buf()));app.select("native-one");
             let ctx=Context::default();
-            open_scoped_agent_review(&mut app,&ctx,false,None,Some(Target::Memory),"Memory write fixture");
+            open_scoped_agent_review(&mut app,&ctx,partial,None,Some(Target::Memory),"Memory write fixture");
             let approve=app.last_layout.agent_scoped_scope_approve.unwrap();click(&mut app,&ctx,approve);wait_memory_write_review(&mut app,&ctx);
             let approve=app.last_layout.agent_scoped_write_approve.unwrap();click(&mut app,&ctx,approve);wait_memory_receipt(&mut app,&ctx);
             assert_eq!(ep.count(),2);assert_eq!(app.last_layout.memory_receipt_status,Some("Saved"));assert_eq!(app.last_layout.memory_receipt_chat_saved,Some(!partial));
@@ -5644,14 +5673,14 @@ mod native_desktop_text_tests {
             // Even an opaque host ticket supplied by a stale event must not
             // bypass the surface's retained terminal receipt.
             let snapshot=snapshot_http_session(home.path(),"native-one").unwrap();
-            app.default_composer=app.reviewed_agent.as_mut().and_then(|a|a.default_composer("native-one",&snapshot));
+            app.default_composer=app.reviewed_agent.as_mut().and_then(|a|a.conversation_default_composer("native-one",&snapshot));
             assert!(!app.can_send());app.start_send(&ctx);
             assert!(app.default_composer.is_none()&&app.composer.is_none());
             assert_eq!(ep.count(),2);assert_eq!(rows(&home,"native-one"),after);
             assert!(!app.acknowledge_memory_receipt("wrong-receipt"));
             paint(&mut app,&ctx,vec![]);let ack=app.last_layout.memory_receipt_ack.unwrap();click(&mut app,&ctx,ack);paint(&mut app,&ctx,vec![]);
             assert!(!app.last_layout.memory_receipt_visible&&!app.memory_write_blocked());
-            assert!(app.default_composer.is_some()&&app.can_send()&&app.composer.is_none());
+            assert!(app.default_composer.as_ref().is_some_and(|c|c.review_history==partial)&&app.can_send()&&app.composer.is_none());
             assert_eq!(app.draft,"No send before acknowledgment");assert_eq!(ep.count(),2);assert_eq!(rows(&home,"native-one"),after);
         }
     }
@@ -5995,12 +6024,12 @@ mod native_desktop_text_tests {
         app.start_send(&ctx);paint(&mut app,&ctx,vec![]);
         assert!(app.default_composer.is_none()&&app.composer.is_none()&&!app.can_send()&&app.draft=="Never send stale question");assert_eq!(ep.count(),0);
         app.select("native-one");paint(&mut app,&ctx,vec![]);assert!(app.can_send());
-        // Present history preference makes the main question-only path
-        // unavailable, including after explicit profile refresh.
+        // Changing history invalidates the old question-only ticket. A
+        // newly loaded valid preference changes main Send into review.
         local_model_setup::save(home.path(),local_model_setup::review_history_mode(home.path(),true).unwrap()).unwrap();
         app.start_send(&ctx);paint(&mut app,&ctx,vec![]);assert!(!app.can_send());assert_eq!(ep.count(),0);
         app.refresh();paint(&mut app,&ctx,vec![]);paint(&mut app,&ctx,vec![]);
-        assert!(app.default_composer.is_none()&&app.composer.is_none()&&app.last_layout.agent_mode_button.is_none()&&!app.can_send());
+        assert!(app.default_composer.as_ref().is_some_and(|c|c.review_history)&&app.composer.is_none()&&app.last_layout.agent_mode_button.is_none()&&app.can_send());
         assert_eq!(app.draft,"Never send stale question");
         let details=app.last_layout.composer_details.unwrap();click(&mut app,&ctx,details);paint(&mut app,&ctx,vec![]);
         let review=app.last_layout.default_agent_context_review.unwrap();click(&mut app,&ctx,review);paint(&mut app,&ctx,vec![]);
@@ -6009,6 +6038,19 @@ mod native_desktop_text_tests {
         let review=app.last_layout.agent_history_review_button.unwrap();click(&mut app,&ctx,review);paint(&mut app,&ctx,vec![]);
         assert!(app.last_layout.agent_history_review_visible);let deny=app.last_layout.agent_history_deny_button.unwrap();click(&mut app,&ctx,deny);
         paint(&mut app,&ctx,vec![]);assert_eq!(ep.count(),0);assert!(!app.can_send()&&app.composer.is_none());
+        // Same exact default route, stale explicit history metadata. It
+        // cannot be silently treated as history-off or enter Details.
+        let path=home.path().join("config.yaml");let valid=std::fs::read_to_string(&path).unwrap();
+        let (prefix,history)=valid.split_once("native_reviewed_history:").unwrap();
+        let changed=format!("{prefix}native_reviewed_history:{}",history.replacen("  model: fixture-model","  model: stale-model",1));
+        assert_ne!(changed,valid);
+        nero_config::private_file::write_private_file(&path,changed.as_bytes()).unwrap();
+        assert!(local_model_setup::stale_history_preference(home.path()));
+        app.refresh();paint(&mut app,&ctx,vec![]);
+        assert_eq!(app.conversation_mode,Some(ConversationMode::AgentDefault));
+        assert!(app.default_composer.is_none()&&app.default_context_entry.is_none()&&!app.can_send()&&app.composer.is_none());
+        assert_eq!(ep.count(),0);
+        nero_config::private_file::write_private_file(&path,valid.as_bytes()).unwrap();
         // Explicit choice's bound route is changed externally. No text
         // fallback on subsequent refresh, and no legacy Agent mode control.
         let path=home.path().join("config.yaml");let changed=std::fs::read_to_string(&path).unwrap().replace("model: fixture:fixture-model","model: fixture:changed-model");
@@ -6018,6 +6060,57 @@ mod native_desktop_text_tests {
         app.refresh();paint(&mut app,&ctx,vec![]);
         assert_eq!(app.conversation_mode,Some(ConversationMode::ReviewRequired));assert!(app.composer.is_none()&&app.default_composer.is_none()&&!app.can_send()&&app.last_layout.agent_mode_button.is_none());
         assert_eq!(ep.count(),0);assert_eq!(rows(&home,"native-one"),before);
+    }
+
+    #[test]
+    fn agent_default_actual_desktop_history_main_send_requires_new_exact_review_each_turn(){
+        let ep=Endpoint::new(Mode::SkillAdvisory);let(home,_project)=reviewed_agent_home(&ep);
+        rusqlite::Connection::open(home.path().join("sessions.db")).unwrap().execute("DELETE FROM messages WHERE session_id='native-one' AND role='tool'",[]).unwrap();
+        local_model_setup::save(home.path(),local_model_setup::review_conversation_default(home.path(),ConversationChoice::AgentDefault).unwrap()).unwrap();
+        local_model_setup::save(home.path(),local_model_setup::review_history_mode(home.path(),true).unwrap()).unwrap();
+        let before=rows(&home,"native-one");let mut app=Desktop::from_store(Store::new(home.path().to_path_buf()));app.select("native-one");
+        let ctx=Context::default();paint(&mut app,&ctx,vec![]);paint(&mut app,&ctx,vec![]);
+        assert!(app.default_composer.as_ref().is_some_and(|c|c.review_history)&&app.last_layout.agent_mode_button.is_none()&&app.composer.is_none());
+        for (n,question) in ["First reviewed follow-up","Second reviewed follow-up"].into_iter().enumerate(){
+            app.draft=question.into();paint(&mut app,&ctx,vec![]);
+            let prior=rows(&home,"native-one");
+            let expected:Vec<_>=app.messages.iter().map(|m|(if m.assistant{"assistant"}else{"user"},m.text.clone())).collect();
+            let old_ticket=app.default_composer.as_ref().unwrap().ticket.clone();
+            assert!(app.can_send());let send=app.last_layout.send_button.unwrap();click(&mut app,&ctx,send);paint(&mut app,&ctx,vec![]);
+            assert!(app.last_layout.agent_history_review_visible&&app.last_layout.agent_mode_button.is_none()&&!app.can_send());
+            assert_eq!(app.draft,question);assert_eq!(ep.count(),n);assert_eq!(rows(&home,"native-one"),prior);
+            let review_id=match app.agent_view.as_ref().unwrap(){
+                AgentView::HistoryReview{review,session,..}=>{
+                    assert_eq!(session,"native-one");assert_eq!(review.question,question);assert_eq!(review.route,"fixture:fixture-model");
+                    assert_eq!(review.destination,format!("http://{}/v1",ep.addr));
+                    assert_eq!(review.history.len(),expected.len());
+                    for (message,(role,content)) in review.history.iter().zip(&expected){
+                        assert_eq!(message.role,if *role=="user"{nero_core::MessageRole::User}else{nero_core::MessageRole::Assistant});
+                        assert_eq!(message.content.as_deref(),Some(content.as_str()));
+                    }
+                    review.id.clone()
+                },_=>panic!("expected exact main history review")
+            };
+            assert!(!app.reviewed_agent.as_mut().unwrap().decide_skill("native-one",&review_id,ReviewDecision::Approve));
+            assert!(!app.reviewed_agent.as_mut().unwrap().submit_default_conversation("native-one",&old_ticket,question.into()));
+            assert_eq!(ep.count(),n);
+            let approve=app.last_layout.agent_history_approve_button.unwrap();click(&mut app,&ctx,approve);
+            let until=Instant::now()+Duration::from_secs(7);
+            while (app.default_composer.is_none()||app.agent_view.is_some())&&Instant::now()<until{paint(&mut app,&ctx,vec![]);thread::sleep(Duration::from_millis(10));}
+            assert!(app.default_composer.as_ref().is_some_and(|c|c.review_history&&c.ticket!=old_ticket)&&app.agent_view.is_none());
+            assert!(app.last_layout.agent_mode_button.is_none()&&app.composer.is_none());assert_eq!(ep.count(),n+1);
+            let requests=ep.requests.lock().unwrap();let wire=requests[n]["messages"].as_array().unwrap();
+            assert_eq!(wire.len(),expected.len()+2);
+            for (msg,(role,content)) in wire[1..].iter().zip(&expected){assert_eq!(msg["role"],*role);assert_eq!(msg["content"],content.as_str());}
+            assert_eq!(wire.last().unwrap()["content"],question);drop(requests);
+            let after=rows(&home,"native-one");assert_eq!(after.len(),prior.len()+2);assert_eq!(&after[..prior.len()],prior.as_slice());
+        }
+        let after=rows(&home,"native-one");assert_eq!(after.len(),before.len()+4);
+        app.draft="Denied next follow-up".into();paint(&mut app,&ctx,vec![]);
+        let send=app.last_layout.send_button.unwrap();click(&mut app,&ctx,send);paint(&mut app,&ctx,vec![]);
+        assert!(app.last_layout.agent_history_review_visible);let deny=app.last_layout.agent_history_deny_button.unwrap();click(&mut app,&ctx,deny);paint(&mut app,&ctx,vec![]);
+        assert!(app.agent_view.is_none()&&app.default_composer.is_none()&&app.composer.is_none()&&!app.can_send());
+        assert_eq!(app.draft,"Denied next follow-up");assert_eq!(ep.count(),2);assert_eq!(rows(&home,"native-one"),after);
     }
 
     #[test]

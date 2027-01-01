@@ -70,11 +70,11 @@ pub(crate) fn default_context_entry_current(state:&HttpServerState,session:&str,
 }
 pub(crate) fn default_composer(state:&HttpServerState,session:&str,snapshot:&nero_agent::session_scope::HttpSessionSnapshot)->Option<crate::native_chat::reviewed_agent::DefaultAgentComposer>{
     if conversation_mode(state)!=ConversationMode::AgentDefault||!crate::native_mode_admission::agent_start_allowed(state)||!no_pending_memory_receipt(state){return None;}
-    state.native_reviewed_agent.lock().ok()?.as_mut()?.default_composer(session,snapshot)
+    state.native_reviewed_agent.lock().ok()?.as_mut()?.conversation_default_composer(session,snapshot)
 }
 pub(crate) fn default_composer_current(state:&HttpServerState,session:&str,id:&str,snapshot:&nero_agent::session_scope::HttpSessionSnapshot)->bool{
     conversation_mode(state)==ConversationMode::AgentDefault&&crate::native_mode_admission::agent_start_allowed(state)&&no_pending_memory_receipt(state)
-        &&state.native_reviewed_agent.lock().is_ok_and(|slot|slot.as_ref().is_some_and(|a|a.default_composer_current(session,id,snapshot)))
+        &&state.native_reviewed_agent.lock().is_ok_and(|slot|slot.as_ref().is_some_and(|a|a.conversation_default_composer_current(session,id,snapshot)))
 }
 pub(crate) fn available(state:&HttpServerState)->bool{
     !crate::native_model_setup_web::restart_required(state)&&state.native_reviewed_agent.lock().is_ok_and(|slot|
@@ -220,7 +220,7 @@ async fn default_send(State(state):State<HttpServerState>,Path(session):Path<Str
     let Ok(snapshot)=nero_agent::session_scope::snapshot_http_session(&state.nero_home,&session)else{return conflict();};
     native_web::clear_panels(&state);
     let Ok(mut slot)=state.native_reviewed_agent.lock()else{return conflict();};
-    if slot.as_mut().is_some_and(|agent|agent.default_composer_current(&session,&form.default_ticket,&snapshot)&&agent.submit_default_question(&session,&form.default_ticket,form.text)){
+    if slot.as_mut().is_some_and(|agent|agent.conversation_default_composer_current(&session,&form.default_ticket,&snapshot)&&agent.submit_default_conversation(&session,&form.default_ticket,form.text)){
         Redirect::to(&href).into_response()
     }else{conflict()}
 }
@@ -412,7 +412,7 @@ async fn history_decision(State(state):State<HttpServerState>,Path(session):Path
     let decision=match form.decision.as_str(){"approve_history"=>ReviewDecision::Approve,"deny_history"=>ReviewDecision::Deny,_=>return conflict()};
     let Ok(href)=native_web::reviewed_agent_href(&state,&session,form.tabs,form.active)else{return conflict();};
     let _admission=match crate::native_mode_admission::lock(&state){Ok(guard)=>guard,Err(response)=>return response};
-    if decision==ReviewDecision::Approve&&(!crate::native_mode_admission::agent_start_allowed(&state)||state.native_approvals.review(&state.nero_home,&session).is_some()){
+    if decision==ReviewDecision::Approve&&(!crate::native_mode_admission::agent_start_allowed(&state)||state.native_approvals.review(&state.nero_home,&session).is_some()||!no_pending_memory_receipt(&state)){
         return crate::native_mode_admission::conflict();
     }
     let Ok(mut slot)=state.native_reviewed_agent.lock()else{return conflict();};

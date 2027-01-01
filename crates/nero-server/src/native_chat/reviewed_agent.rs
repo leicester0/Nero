@@ -493,6 +493,7 @@ struct DefaultComposerTicket{
     profile:ProfileStamp,
     identity:SessionDbIdentity,
     revision:[u8;32],
+    review_history:bool,
     expires:Instant,
 }
 #[derive(Clone,PartialEq,Eq)]
@@ -500,6 +501,7 @@ pub struct DefaultAgentComposer{
     pub ticket:String,
     pub model:String,
     pub destination:String,
+    pub review_history:bool,
 }
 #[derive(Default)]
 struct HostState {
@@ -579,6 +581,27 @@ impl NativeReviewedAgentHost {
         local_provider_config(&self.context.config)?;
         Ok(stamp)
     }
+    fn history_default_profile(&self)->Result<ProfileStamp,ChatFailure>{
+        use nero_config::local_model_setup::{conversation_mode_status,history_mode_status,ConversationMode};
+        let stamp=self.context.stamp()?;
+        if self.context.config.native_conversation_default.as_ref().is_none_or(|c|c.choice!=nero_config::config::ConversationChoice::AgentDefault)
+            ||conversation_mode_status(&self.context.home)!=Some(ConversationMode::AgentDefault)
+            ||self.context.config.native_reviewed_history.is_none()
+            ||history_mode_status(&self.context.home)!=Some(true)
+            ||self.context.stamp()?!=stamp{return Err(ChatFailure::conflict());}
+        local_provider_config(&self.context.config)?;
+        Ok(stamp)
+    }
+    fn selected_default_profile(&self,review_history:bool)->Result<ProfileStamp,ChatFailure>{
+        if review_history{self.history_default_profile()}else{self.question_default_profile()}
+    }
+    /// Held unified default selector. Stale present metadata never falls
+    /// back to question-only even when effective history status is false.
+    pub fn default_requires_history_review(&self)->Option<bool>{
+        let review=self.context.config.native_reviewed_history.is_some();
+        self.selected_default_profile(review).ok()?;
+        Some(review)
+    }
     fn default_idle(state:&HostState)->bool{
         !state.closed&&state.intent.is_none()&&state.active.as_ref().is_none_or(|a|a.worker.is_none()&&(a.write_target.is_none()||a.receipt_taken))
     }
@@ -590,26 +613,41 @@ impl NativeReviewedAgentHost {
     /// load context, send a provider request, or start a worker. The one
     /// slot is reused for the same exact view until expiry.
     pub fn default_composer(&self,session:&str,snapshot:&HttpSessionSnapshot)->Option<DefaultAgentComposer>{
-        let profile=self.question_default_profile().ok()?;
+        self.default_composer_for(session,snapshot,false)
+    }
+    /// Held future single composer supporting *valid* reviewed history
+    /// preference. Existing question-only surface remains unchanged until
+    /// it can present the exact per-turn history decision.
+    pub fn conversation_default_composer(&self,session:&str,snapshot:&HttpSessionSnapshot)->Option<DefaultAgentComposer>{
+        self.default_composer_for(session,snapshot,self.default_requires_history_review()?)
+    }
+    fn default_composer_for(&self,session:&str,snapshot:&HttpSessionSnapshot,review_history:bool)->Option<DefaultAgentComposer>{
+        let profile=self.selected_default_profile(review_history).ok()?;
         let selected=local_provider_config(&self.context.config).ok()?;
         let mut state=self.state.lock().ok()?;
         if !Self::default_idle(&state){return None;}
         let current=snapshot_http_session(&self.context.home,session).ok()?;
-        if current.identity!=snapshot.identity||current.revision!=snapshot.revision||self.question_default_profile().ok()!=Some(profile.clone()){return None;}
-        if !state.default_composer.as_ref().is_some_and(|t|t.profile==profile&&Self::snapshot_default_matches(t,session,snapshot)){
-            state.default_composer=Some(DefaultComposerTicket{id:uuid::Uuid::new_v4().to_string(),session:session.into(),profile,identity:snapshot.identity.clone(),revision:snapshot.revision,expires:Instant::now()+INTENT_TTL});
+        if current.identity!=snapshot.identity||current.revision!=snapshot.revision||self.selected_default_profile(review_history).ok()!=Some(profile.clone()){return None;}
+        if !state.default_composer.as_ref().is_some_and(|t|t.review_history==review_history&&t.profile==profile&&Self::snapshot_default_matches(t,session,snapshot)){
+            state.default_composer=Some(DefaultComposerTicket{id:uuid::Uuid::new_v4().to_string(),session:session.into(),profile,identity:snapshot.identity.clone(),revision:snapshot.revision,review_history,expires:Instant::now()+INTENT_TTL});
         }
         let ticket=state.default_composer.as_ref()?;
-        Some(DefaultAgentComposer{ticket:ticket.id.clone(),model:selected.model.clone(),destination:format!("{} · {}",selected.url.origin().ascii_serialization(),selected.route)})
+        Some(DefaultAgentComposer{ticket:ticket.id.clone(),model:selected.model.clone(),destination:format!("{} · {}",selected.url.origin().ascii_serialization(),selected.route),review_history})
     }
     /// Literal pre/post-render recheck. No renewal or grant on a stale view.
     pub fn default_composer_current(&self,session:&str,id:&str,snapshot:&HttpSessionSnapshot)->bool{
-        let Ok(profile)=self.question_default_profile()else{return false;};
+        self.default_composer_current_for(session,id,snapshot,false)
+    }
+    pub fn conversation_default_composer_current(&self,session:&str,id:&str,snapshot:&HttpSessionSnapshot)->bool{
+        self.default_requires_history_review().is_some_and(|review|self.default_composer_current_for(session,id,snapshot,review))
+    }
+    fn default_composer_current_for(&self,session:&str,id:&str,snapshot:&HttpSessionSnapshot,review_history:bool)->bool{
+        let Ok(profile)=self.selected_default_profile(review_history)else{return false;};
         let Ok(state)=self.state.lock()else{return false;};
         Self::default_idle(&state)&&state.default_composer.as_ref().is_some_and(|t|
-            t.id==id&&t.profile==profile&&Self::snapshot_default_matches(t,session,snapshot)
+            t.id==id&&t.review_history==review_history&&t.profile==profile&&Self::snapshot_default_matches(t,session,snapshot)
             &&snapshot_http_session(&self.context.home,session).is_ok_and(|s|Self::snapshot_default_matches(t,session,&s))
-            &&self.question_default_profile().is_ok_and(|stamp|stamp==profile)&&t.expires>Instant::now())
+            &&self.selected_default_profile(review_history).is_ok_and(|stamp|stamp==profile)&&t.expires>Instant::now())
     }
     /// Held explicit question-only owner Send. A trusted surface must first
     /// hold its existing mode admission gate and confirm same selected view;
@@ -621,7 +659,7 @@ impl NativeReviewedAgentHost {
         let mut state=self.state.lock().map_err(|_|ChatFailure::unavailable())?;
         // Wrong/older/cross-session token cannot consume the current valid
         // one. An exact matching submission is one-use even if later stale.
-        if !state.default_composer.as_ref().is_some_and(|t|t.id==id&&t.session==session){return Err(ChatFailure::conflict());}
+        if !state.default_composer.as_ref().is_some_and(|t|t.id==id&&t.session==session&&!t.review_history){return Err(ChatFailure::conflict());}
         let ticket=state.default_composer.take().ok_or_else(ChatFailure::conflict)?;
         if !Self::default_idle(&state)||ticket.profile!=profile{return Err(ChatFailure::conflict());}
         let snapshot=snapshot_http_session(&self.context.home,session).map_err(scope_error)?;
@@ -639,6 +677,35 @@ impl NativeReviewedAgentHost {
         if intent.identity!=snapshot.identity||intent.revision!=snapshot.revision||self.question_default_profile()?!=profile||intent.expires<=Instant::now(){return Err(ChatFailure::conflict());}
         self.start_intent(&mut state,intent,question,None)?;
         Ok(issued)
+    }
+    /// Explicit default Send with valid history preference creates the
+    /// existing typed, literal history review only. The original visible
+    /// ticket's physical session is never rebound during prepare. No claim,
+    /// tool or provider call until the separate existing decide_history.
+    pub fn review_default_history(&self,session:&str,id:&str,question:String)->Result<ReviewedHistoryIntent,ChatFailure>{
+        if !valid_text(&question,MAX_PROMPT_BYTES){return Err(ChatFailure::bad("Enter a bounded non-empty question."));}
+        let profile=self.history_default_profile()?;
+        let mut state=self.state.lock().map_err(|_|ChatFailure::unavailable())?;
+        if !state.default_composer.as_ref().is_some_and(|t|t.id==id&&t.session==session&&t.review_history){return Err(ChatFailure::conflict());}
+        let ticket=state.default_composer.take().ok_or_else(ChatFailure::conflict)?;
+        if !Self::default_idle(&state)||ticket.profile!=profile{return Err(ChatFailure::conflict());}
+        let snapshot=snapshot_http_session(&self.context.home,session).map_err(scope_error)?;
+        if !Self::snapshot_default_matches(&ticket,session,&snapshot)||self.history_default_profile()?!=profile{return Err(ChatFailure::conflict());}
+        let review=HistoryReview::prepare(self.context.home.clone(),session.into(),question).map_err(|_|ChatFailure::unavailable())?;
+        // Check the actual review's identity as well as revision, then the
+        // current original scope. Never compose prior history from a
+        // different same-ID replacement even if content hash agrees.
+        if !review.matches_snapshot(&snapshot)||!review.still_current()
+            ||!snapshot_http_session(&self.context.home,session).is_ok_and(|s|Self::snapshot_default_matches(&ticket,session,&s))
+            ||self.history_default_profile()?!=profile||ticket.expires<=Instant::now(){return Err(ChatFailure::conflict());}
+        let projection=ReviewedHistoryIntent{
+            id:uuid::Uuid::new_v4().to_string(),revision:review.revision(),history:review.history().to_vec(),
+            question:review.question().into(),route:review.route().into(),destination:review.destination().into(),
+        };
+        state.active=None;
+        state.intent=Some(Intent{id:projection.id.clone(),session:session.into(),identity:ticket.identity,revision:ticket.revision,
+            expires:Instant::now()+INTENT_TTL,attachment:Some(IntentAttachment::History(review))});
+        Ok(projection)
     }
     pub fn issue(&self, session: &str) -> Result<ReviewedIntent, ChatFailure> {
         self.issue_inner(session, None)
@@ -805,8 +872,8 @@ impl NativeReviewedAgentHost {
         let Some(intent)=state.intent.as_ref().filter(|i|i.session==session&&i.id==id&&i.expires>Instant::now())else{return false;};
         let Some(IntentAttachment::History(review))=intent.attachment.as_ref()else{return false;};
         let matched=|s:&HttpSessionSnapshot|s.identity==intent.identity&&s.revision==intent.revision;
-        if review.revision()!=intent.revision||snapshot.is_some_and(|s|!matched(s)){return false;}
-        review.still_current()&&snapshot_http_session(&self.context.home,session).is_ok_and(|s|matched(&s))
+        if review.revision()!=intent.revision||snapshot.is_some_and(|s|!matched(s)||!review.matches_snapshot(s)){return false;}
+        review.still_current()&&snapshot_http_session(&self.context.home,session).is_ok_and(|s|matched(&s)&&review.matches_snapshot(&s))
             &&self.context.stamp().is_ok()&&intent.expires>Instant::now()
     }
     pub fn decide_history(&self,session:&str,id:&str,decision:ReviewDecision)->Result<(),ChatFailure>{
@@ -815,7 +882,8 @@ impl NativeReviewedAgentHost {
         let mut intent=Self::take_intent(&mut state,session,id)?;
         let Some(IntentAttachment::History(review))=intent.attachment.take()else{return Err(ChatFailure::conflict());};
         if decision==ReviewDecision::Deny{return Ok(());}
-        if review.revision()!=intent.revision{return Err(ChatFailure::conflict());}
+        if review.revision()!=intent.revision||!snapshot_http_session(&self.context.home,session)
+            .is_ok_and(|s|s.identity==intent.identity&&s.revision==intent.revision&&review.matches_snapshot(&s)){return Err(ChatFailure::conflict());}
         let question=review.question().to_owned();
         let grant=review.approve().map_err(|_|ChatFailure::conflict())?;
         self.start_intent(&mut state,intent,question,Some(ApprovedAttachment::History(grant)))
@@ -1839,7 +1907,9 @@ Review the supplied diff. Distinguish observed findings from unrun tests.";
         let host=NativeReviewedAgentHost::for_listener(f.home.clone(),&config).ok().expect("synthetic valid reviewed host request");
         let snapshot=snapshot_http_session(&f.home,"owned").unwrap();
         assert!(host.default_composer("owned",&snapshot).is_none());
+        assert!(host.conversation_default_composer("owned",&snapshot).is_none());
         assert!(host.start_default_question("owned","invented",DIFF_QUESTIONS[0].into()).is_err());
+        assert!(host.review_default_history("owned","invented",DIFF_QUESTIONS[0].into()).is_err());
         assert_eq!(f.calls(),0);
     }
 
@@ -1872,6 +1942,177 @@ Review the supplied diff. Distinguish observed findings from unrun tests.";
         let saved=snapshot_http_session(&f.home,"owned").unwrap();
         assert!(ui.default_composer("owned",&saved).is_some());
         assert_eq!(f.calls(),2);
+    }
+
+    #[tokio::test(flavor="multi_thread",worker_threads=2)]
+    async fn conversation_default_enabled_history_reviews_each_exact_turn_before_loopback(){
+        use nero_config::local_model_setup::{review_history_mode,save};
+        use crate::reviewed_agent_ui::{ReviewedAgentUi,AgentView};
+        let f=Fixture::new().await;enable_default(&f.home);
+        save(&f.home,review_history_mode(&f.home,true).unwrap()).unwrap();
+        let other=f.prepare_memory();
+        let foreign=snapshot_http_session(&other,"owned").unwrap();
+        nero_agent::session_scope::append_http_agent_result(&other,"owned",&foreign,"Foreign fixture question",
+            &[Message::user("Foreign fixture question"),Message::assistant("PRIVATE_FOREIGN_HISTORY")],"fixture").unwrap();
+        let conn=rusqlite::Connection::open(f.home.join("sessions.db")).unwrap();
+        conn.execute("INSERT INTO messages(session_id,role,content,created_at) VALUES('owned','system','HIDDEN_DEFAULT_HISTORY','fixture')",[]).unwrap();
+        drop(conn);
+        let mut ui=ReviewedAgentUi::open(f.home.clone()).unwrap();
+        for turn in 0..3{
+            let prior=snapshot_http_session(&f.home,"owned").unwrap();
+            assert!(ui.default_composer("owned",&prior).is_none(),"question-only does not silently omit enabled history");
+            let composer=ui.conversation_default_composer("owned",&prior).unwrap();
+            assert!(composer.review_history&&ui.conversation_default_composer_current("owned",&composer.ticket,&prior));
+            assert_eq!(f.calls(),turn);
+            assert!(!ui.submit_default_question("owned",&composer.ticket,DIFF_QUESTIONS[turn].into()));
+            assert!(ui.submit_default_conversation("owned",&composer.ticket,DIFF_QUESTIONS[turn].into()));
+            assert!(!ui.submit_default_conversation("owned",&composer.ticket,DIFF_QUESTIONS[turn].into()));
+            let Some(AgentView::HistoryReview{review,..})=ui.view("owned")else{panic!("expected exact default history review");};
+            assert_eq!(review.history.len(),turn*2);
+            assert_eq!(review.question,DIFF_QUESTIONS[turn]);
+            assert!(ui.history_review_current("owned",&review.id,Some(&prior)));
+            assert!(!ui.decide_skill("owned",&review.id,ReviewDecision::Approve));
+            assert_eq!(f.calls(),turn,"no provider before explicit history decision");
+            assert!(ui.decide_history("owned",&review.id,ReviewDecision::Approve));
+            let deadline=Instant::now()+Duration::from_secs(7);
+            loop{
+                if matches!(ui.view("owned"),Some(AgentView::Saved{..})){break;}
+                assert!(Instant::now()<deadline);tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let after=snapshot_http_session(&f.home,"owned").unwrap();
+            assert_eq!(after.messages.len(),prior.messages.len()+2);
+            for (a,b) in after.messages.iter().zip(&prior.messages){
+                assert_eq!((a.id,&a.role,&a.content,&a.tool_call_id,&a.tool_calls,&a.created_at),(b.id,&b.role,&b.content,&b.tool_call_id,&b.tool_calls,&b.created_at));
+            }
+            assert_eq!(after.messages.last().unwrap().content.as_deref(),Some(DIFF_ANSWERS[turn]));
+            let requests=f.mock.requests.lock().unwrap();
+            assert_eq!(requests.len(),turn+1);
+            let wire=requests[turn]["messages"].as_array().unwrap();
+            let normalized:Vec<_>=plain_wire(wire).iter().map(|m|json!({"role":m["role"],"content":m["content"]})).collect();
+            assert_eq!(normalized,ideal_wire(turn));
+            assert!(!requests[turn].to_string().contains("HIDDEN_DEFAULT_HISTORY")&&!requests[turn].to_string().contains("PRIVATE_FOREIGN_HISTORY"));
+        }
+    }
+
+    #[tokio::test(flavor="multi_thread",worker_threads=2)]
+    async fn conversation_default_history_controller_preserves_navigation_and_context_entry_ownership(){
+        use nero_config::local_model_setup::{review_history_mode,save};
+        use crate::reviewed_agent_ui::{ReviewedAgentUi,AgentView};
+        let f=Fixture::new().await;enable_default(&f.home);
+        save(&f.home,review_history_mode(&f.home,true).unwrap()).unwrap();
+        create_http_session(&f.home,"another","Separate fixture conversation",None).unwrap();
+        let snapshot=snapshot_http_session(&f.home,"owned").unwrap();
+        let mut ui=ReviewedAgentUi::open(f.home.clone()).unwrap();
+        let composer=ui.conversation_default_composer("owned",&snapshot).unwrap();
+        let context=ui.default_context_entry("owned",&snapshot).unwrap();
+        assert!(ui.default_context_entry_current("owned",&context,&snapshot));
+        assert!(!ui.submit_default_conversation("owned",&context,DIFF_QUESTIONS[0].into()));
+        assert!(ui.conversation_default_composer_current("owned",&composer.ticket,&snapshot));
+        let _=ui.view("another");
+        assert!(!ui.conversation_default_composer_current("owned",&composer.ticket,&snapshot));
+        assert!(!ui.submit_default_conversation("owned",&composer.ticket,DIFF_QUESTIONS[0].into()));
+        assert!(!ui.open_default_context_entry("owned",&context,&snapshot));
+        let fresh=ui.conversation_default_composer("owned",&snapshot).unwrap();
+        let details=ui.default_context_entry("owned",&snapshot).unwrap();
+        assert!(ui.open_default_context_entry("owned",&details,&snapshot));
+        let Some(AgentView::Ready{id,..})=ui.view("owned")else{panic!("expected context-only Ready");};
+        assert!(ui.default_context_ready_current("owned",&id));
+        assert!(!ui.start("owned",&id,DIFF_QUESTIONS[0].into()));
+        assert!(!ui.submit_default_conversation("owned",&fresh.ticket,DIFF_QUESTIONS[0].into()));
+        ui.leave_view();
+        let fresh=ui.conversation_default_composer("owned",&snapshot).unwrap();
+        let details=ui.default_context_entry("owned",&snapshot).unwrap();
+        assert!(ui.submit_default_conversation("owned",&fresh.ticket,DIFF_QUESTIONS[0].into()));
+        assert!(!ui.open_default_context_entry("owned",&details,&snapshot));
+        let Some(AgentView::HistoryReview{review,..})=ui.view("owned")else{panic!("expected exact history review");};
+        let _=ui.view("another");
+        assert!(!ui.decide_history("owned",&review.id,ReviewDecision::Approve));
+        assert_eq!(f.calls(),0);
+    }
+
+    #[tokio::test(flavor="multi_thread",worker_threads=2)]
+    async fn conversation_default_controller_retains_joined_memory_receipt_until_exact_ack(){
+        use nero_config::{curated_memory::Target,local_model_setup::{review_history_mode,save}};
+        use crate::reviewed_agent_ui::{ReviewedAgentUi,AgentView};
+        for history_enabled in [false,true]{
+            let f=Fixture::new().await;prepare_scoped_fixture(&f);let _other=f.prepare_memory();enable_default(&f.home);
+            if history_enabled{save(&f.home,review_history_mode(&f.home,true).unwrap()).unwrap();}
+            let mut ui=ReviewedAgentUi::open(f.home.clone()).unwrap();
+            let snapshot=snapshot_http_session(&f.home,"owned").unwrap();
+            let composer=ui.conversation_default_composer("owned",&snapshot).unwrap();
+            let context=ui.default_context_entry("owned",&snapshot).unwrap();
+            assert!(ui.open_default_context_entry("owned",&context,&snapshot));
+            let Some(AgentView::Ready{id,..})=ui.view("owned")else{panic!("expected context Ready");};
+            assert!(ui.review_scoped_with_memory_add("owned",&id,"project-k",vec!["review/advisory".into()],
+                "Memory write fixture full".into(),false,Some(Target::User),Target::Memory));
+            let Some(AgentView::ScopedScopeReview{review,..})=ui.view("owned")else{panic!("expected scoped review");};
+            assert!(ui.decide_scoped("owned",&review.id,ReviewDecision::Approve));
+            let deadline=Instant::now()+Duration::from_secs(7);
+            // No need to approve any relay or write. Cancel and join the
+            // accepted write-capable worker, then retain its actual outcome.
+            assert!(ui.cancel("owned",&review.id));
+            let receipt=loop{
+                if let Some(receipt)=ui.memory_receipt(){break receipt;}
+                assert!(Instant::now()<deadline,"worker receipt timed out");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            };
+            assert!(ui.has_pending_memory_receipt());
+            let snapshot=snapshot_http_session(&f.home,"owned").unwrap();
+            let calls=f.calls();
+            assert!(ui.conversation_default_composer("owned",&snapshot).is_none());
+            assert!(ui.default_composer("owned",&snapshot).is_none());
+            assert!(!ui.conversation_default_composer_current("owned",&composer.ticket,&snapshot));
+            assert!(!ui.default_composer_current("owned",&composer.ticket,&snapshot));
+            assert!(!ui.submit_default_conversation("owned",&composer.ticket,DIFF_QUESTIONS[0].into()));
+            assert!(!ui.submit_default_question("owned",&composer.ticket,DIFF_QUESTIONS[0].into()));
+            assert!(!ui.acknowledge_memory_receipt("wrong-receipt"));
+            assert_eq!(ui.memory_receipt().unwrap().id,receipt.id);
+            assert_eq!(f.calls(),calls);
+            assert!(ui.acknowledge_memory_receipt(&receipt.id));
+            assert!(!ui.has_pending_memory_receipt());
+            assert!(ui.conversation_default_composer("owned",&snapshot).is_some());
+            assert_eq!(f.calls(),calls);
+        }
+    }
+
+    #[tokio::test(flavor="multi_thread",worker_threads=2)]
+    async fn conversation_default_history_denial_stale_snapshot_and_revoked_preference_never_dispatch(){
+        use nero_config::local_model_setup::{review_history_mode,save};
+        use nero_agent::session_scope::rename_http_session;
+        let f=Fixture::new().await;enable_default(&f.home);
+        save(&f.home,review_history_mode(&f.home,true).unwrap()).unwrap();
+        let host=f.open();
+        let snapshot=snapshot_http_session(&f.home,"owned").unwrap();
+        let ticket=host.conversation_default_composer("owned",&snapshot).unwrap();
+        assert!(ticket.review_history);
+        assert!(host.review_default_history("other",&ticket.ticket,DIFF_QUESTIONS[0].into()).is_err());
+        assert!(host.start_default_question("owned",&ticket.ticket,DIFF_QUESTIONS[0].into()).is_err());
+        let reviewed=host.review_default_history("owned",&ticket.ticket,DIFF_QUESTIONS[0].into()).ok().expect("exact review");
+        assert!(host.review_default_history("owned",&ticket.ticket,DIFF_QUESTIONS[0].into()).is_err());
+        assert!(host.history_intent_current("owned",&reviewed.id,Some(&snapshot)));
+        assert_eq!(f.calls(),0);
+        assert!(host.decide_history("owned",&reviewed.id,ReviewDecision::Deny).is_ok());
+        assert!(host.decide_history("owned",&reviewed.id,ReviewDecision::Approve).is_err());
+        let ticket=host.conversation_default_composer("owned",&snapshot).unwrap();
+        rename_http_session(&f.home,"owned","Changed after render").unwrap();
+        assert!(host.review_default_history("owned",&ticket.ticket,DIFF_QUESTIONS[0].into()).is_err());
+        let snapshot=snapshot_http_session(&f.home,"owned").unwrap();
+        let ticket=host.conversation_default_composer("owned",&snapshot).unwrap();
+        let reviewed=host.review_default_history("owned",&ticket.ticket,DIFF_QUESTIONS[0].into()).ok().expect("fresh review");
+        rename_http_session(&f.home,"owned","Changed during history review").unwrap();
+        assert!(!host.history_intent_current("owned",&reviewed.id,None));
+        assert!(host.decide_history("owned",&reviewed.id,ReviewDecision::Approve).is_err());
+        let snapshot=snapshot_http_session(&f.home,"owned").unwrap();
+        let ticket=host.conversation_default_composer("owned",&snapshot).unwrap();
+        let reviewed=host.review_default_history("owned",&ticket.ticket,DIFF_QUESTIONS[0].into()).ok().expect("fresh review");
+        save(&f.home,review_history_mode(&f.home,false).unwrap()).unwrap();
+        assert!(host.decide_history("owned",&reviewed.id,ReviewDecision::Approve).is_err());
+        assert_eq!(f.calls(),0);
+        let fresh=f.open();
+        let ticket=fresh.conversation_default_composer("owned",&snapshot).unwrap();
+        assert!(!ticket.review_history,"explicit OFF only after new host");
+        assert!(fresh.review_default_history("owned",&ticket.ticket,DIFF_QUESTIONS[0].into()).is_err());
+        assert_eq!(f.calls(),0);
     }
 
     #[tokio::test(flavor="multi_thread",worker_threads=2)]
