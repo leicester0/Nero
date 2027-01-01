@@ -381,6 +381,7 @@ pub struct ScopedMemoryOutcome{
 /// evidence, not a crash-recovery ledger or transaction with the chat database.
 #[derive(Clone,Copy,PartialEq,Eq)]
 pub enum MemoryTerminalPublication{NotPublished,Saved,Uncertain}
+#[derive(Clone,PartialEq,Eq)]
 pub struct ScopedMemoryReceiptProjection{
     pub id:String,
     pub target:nero_config::curated_memory::Target,

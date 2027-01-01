@@ -13,7 +13,8 @@ use nero_agent::project_files::{FilesReview, ProjectFilesPanel, FilesTextReview,
 use nero_config::local_model_setup::{self,LocalModelReview,LocalModelSaved};
 use nero_config::project_registry::{ProjectEntry, ProjectEntryKind, ProjectStatus, ProjectStore, ProjectSummary};
 use nero_server::native_settings::NativeSettings;
-use nero_server::reviewed_agent_ui::{ReviewedAgentUi,AgentView,DISCLOSURE,SKILL_DISCLOSURE,PROJECT_CONTEXT_DISCLOSURE,MEMORY_CONTEXT_DISCLOSURE,HISTORY_DISCLOSURE,SCOPED_SCOPE_DISCLOSURE,SCOPED_TOOL_DISCLOSURE};
+use nero_server::reviewed_agent_ui::{ReviewedAgentUi,AgentView,DISCLOSURE,SKILL_DISCLOSURE,PROJECT_CONTEXT_DISCLOSURE,MEMORY_CONTEXT_DISCLOSURE,HISTORY_DISCLOSURE,SCOPED_SCOPE_DISCLOSURE,SCOPED_TOOL_DISCLOSURE,SCOPED_MEMORY_WRITE_SCOPE_DISCLOSURE,SCOPED_MEMORY_WRITE_DISCLOSURE,MEMORY_RECEIPT_LIFETIME,MEMORY_RECEIPT_PARTIAL};
+use nero_server::native_chat::reviewed_agent::{ScopedMemoryTerminalReceipt,MemoryTerminalPublication};
 use nero_server::desktop_utc::{DesktopUtcDecision,DesktopUtcOutcome,DesktopUtcPilot,DesktopUtcReview,DesktopUtcReplyReadDecision,DesktopUtcForwardReview,DesktopUtcForwardDecision,DesktopUtcReplyOutcome};
 use nero_server::native_skill_compat::{DescriptionReport,DescriptionSelection,SkillSelection,SkillReport,SkillReview};
 use nero_server::native_rename::{self,RenameReview,MAX_TITLE_CHARS};
@@ -43,7 +44,7 @@ enum AgentContextChoice {
     History,
     Skill(String),
     Project(String),
-    ScopedProject{project:String,skill:String,history:bool,memory:Option<nero_config::curated_memory::Target>},
+    ScopedProject{project:String,skill:String,history:bool,memory:Option<nero_config::curated_memory::Target>,write:Option<nero_config::curated_memory::Target>},
     Memory(nero_config::curated_memory::Target),
 }
 impl AgentContextChoice {
@@ -121,6 +122,17 @@ pub struct LayoutProof {
     pub agent_scoped_memory_picker:Option<Rect>,
     pub agent_scoped_memory_options:Vec<(Option<nero_config::curated_memory::Target>,Rect)>,
     pub agent_scoped_memory_review_visible:bool,
+    pub agent_scoped_write_picker:Option<Rect>,
+    pub agent_scoped_write_options:Vec<(Option<nero_config::curated_memory::Target>,Rect)>,
+    pub agent_scoped_write_scope_visible:bool,
+    pub agent_scoped_write_review_visible:bool,
+    pub agent_scoped_write_approve:Option<Rect>,
+    pub agent_scoped_write_deny:Option<Rect>,
+    pub memory_receipt_visible:bool,
+    pub memory_receipt_ack:Option<Rect>,
+    pub memory_receipt_status:Option<&'static str>,
+    pub memory_receipt_chat_saved:Option<bool>,
+    pub memory_close_blocked:bool,
     pub agent_scoped_review_button:Option<Rect>,
     pub agent_scoped_scope_visible:bool,
     pub agent_scoped_scope_approve:Option<Rect>,
@@ -319,6 +331,10 @@ pub struct Desktop {
     text_context: Option<NativeTextContext>,
     reviewed_agent:Option<ReviewedAgentUi>,
     retired_agents:Vec<ReviewedAgentUi>,
+    // Process-lifetime opaque receipts; no profile path, note body or
+    // historical result is displayed outside its original physical owner.
+    memory_receipts:Vec<ScopedMemoryTerminalReceipt>,
+    agent_write_scope:bool,
     agent_view:Option<AgentView>,
     agent_sent_draft:Option<String>,
     agent_context:AgentContextChoice,
@@ -408,6 +424,8 @@ impl Desktop {
             text_context: None,
             reviewed_agent:None,
             retired_agents:vec![],
+            memory_receipts:vec![],
+            agent_write_scope:false,
             agent_view:None,
             agent_sent_draft:None,
             agent_context:AgentContextChoice::None,
@@ -758,7 +776,7 @@ impl Desktop {
         self.agent_setting_status=None;self.history_setting_status=None;self.model_review=None;self.model_name.clear();self.model_port=local_model_setup::DEFAULT_OLLAMA_PORT.to_string();self.model_notice=None;
     }
     fn may_edit_model(&self)->bool{
-        self.show_settings&&self.store.is_some()&&self.pending.is_none()&&self.utc_turn.is_none()&&self.agent_ordinary_allowed()
+        self.show_settings&&self.store.is_some()&&self.pending.is_none()&&self.utc_turn.is_none()&&self.agent_ordinary_allowed()&&self.memory_receipts.is_empty()
     }
     fn review_local_model(&mut self){
         self.model_review=None;self.model_notice=None;
@@ -789,6 +807,7 @@ impl Desktop {
         }
     }
     fn save_local_model(&mut self){
+        if self.memory_write_blocked(){self.model_notice=Some("Acknowledge the pending memory result in its original private profile before saving settings.");return;}
         let Some((profile,view,review))=self.model_review.take()else{return;};
         if !self.may_edit_model()||profile!=self.profile_generation||view!=self.view_generation{return;}
         let Some(store)=self.store.as_ref()else{return;};
@@ -829,6 +848,7 @@ impl Desktop {
         }
     }
     fn reload_local_model(&mut self){
+        if self.memory_write_blocked(){self.model_notice=Some("Acknowledge the pending memory result in its original private profile before reloading settings.");return;}
         if self.pending.is_some()||self.utc_turn.is_some()||!self.agent_ordinary_allowed()||!self.model_reload_required{return;}
         let Some(store)=self.store.clone()else{return;};
         let Some(saved)=self.model_saved.as_ref()else{
@@ -951,13 +971,70 @@ impl Desktop {
     fn leave_reviewed_agent_view(&mut self){
         self.clear_scoped_skill_roster();
         if let Some(agent)=self.reviewed_agent.as_mut(){agent.leave_view();}
-        self.agent_view=None;self.agent_sent_draft=None;self.agent_context=AgentContextChoice::None;
+        self.agent_view=None;self.agent_sent_draft=None;self.agent_context=AgentContextChoice::None;self.agent_write_scope=false;
     }
     fn close_reviewed_agent_profile(&mut self){
         self.leave_reviewed_agent_view();
         if let Some(mut agent)=self.reviewed_agent.take(){
             agent.shutdown();
-            if agent.busy(){self.retired_agents.push(agent);}
+            if let Some(receipt)=agent.take_memory_receipt(){self.memory_receipts.push(receipt);}
+            if agent.busy()||agent.has_pending_memory_receipt(){self.retired_agents.push(agent);}
+        }
+    }
+    fn drain_memory_receipts(&mut self){
+        if let Some(agent)=self.reviewed_agent.as_mut(){
+            if let Some(receipt)=agent.take_memory_receipt(){self.memory_receipts.push(receipt);}
+        }
+        for agent in &mut self.retired_agents{
+            if let Some(receipt)=agent.take_memory_receipt(){self.memory_receipts.push(receipt);}
+        }
+        self.retired_agents.retain_mut(|agent|agent.busy()||agent.has_pending_memory_receipt());
+    }
+    fn memory_write_blocked(&mut self)->bool{
+        self.drain_memory_receipts();
+        !self.memory_receipts.is_empty()||self.reviewed_agent.as_mut().is_some_and(|a|a.has_pending_memory_receipt())
+            ||self.retired_agents.iter_mut().any(|a|a.has_pending_memory_receipt())
+    }
+    fn acknowledge_memory_receipt(&mut self,id:&str)->bool{
+        let Some(home)=self.store.as_ref().map(|s|s.home())else{return false;};
+        let Some(index)=self.memory_receipts.iter().position(|r|r.for_profile(home).is_some_and(|p|p.id==id))else{return false;};
+        // Repeat exact current physical profile check immediately before
+        // removing this one owner-acknowledged opaque receipt.
+        if !self.memory_receipts[index].for_profile(home).is_some_and(|p|p.id==id){return false;}
+        self.memory_receipts.remove(index);true
+    }
+    fn memory_receipt_ui(&mut self,ui:&mut Ui,p:Palette){
+        let Some(home)=self.store.as_ref().map(|s|s.home().to_path_buf())else{return;};
+        let projection=self.memory_receipts.iter().find_map(|r|r.for_profile(&home));
+        let Some(projection)=projection else{
+            if !self.memory_receipts.is_empty(){ui.label(RichText::new("Memory additions are unavailable until the pending operation is acknowledged in its original private profile.").small().color(p.muted));}
+            return;
+        };
+        // No path, session, raw note, old question, or unmatched receipt
+        // details are exposed. Receipt reports operation, not current data.
+        if !self.memory_receipts.iter().any(|r|r.for_profile(&home).is_some_and(|p|p.id==projection.id)){return;}
+        let target=match projection.target{nero_config::curated_memory::Target::Memory=>"Memory notes",nero_config::curated_memory::Target::User=>"User notes"};
+        let status=match projection.publication{
+            MemoryTerminalPublication::Saved=>"Saved",
+            MemoryTerminalPublication::Uncertain=>"Publication uncertain",
+            MemoryTerminalPublication::NotPublished=>"Not published",
+        };
+        self.last_layout.memory_receipt_visible=true;self.last_layout.memory_receipt_status=Some(status);
+        self.last_layout.memory_receipt_chat_saved=Some(projection.chat_saved);
+        Frame::new().fill(p.panel).stroke(egui::Stroke::new(1_f32,p.line)).corner_radius(egui::CornerRadius::same(12)).inner_margin(egui::Margin::same(8)).show(ui,|ui|{
+            ui.label(RichText::new(format!("{target} addition · {status}")).strong());
+            ui.add(egui::Label::new(if projection.chat_saved{"Chat save confirmed."}else{"Chat save was not confirmed."}).wrap());
+            if projection.publication==MemoryTerminalPublication::Uncertain||(projection.publication==MemoryTerminalPublication::Saved&&!projection.chat_saved){
+                ui.add(egui::Label::new(MEMORY_RECEIPT_PARTIAL).wrap());
+            }
+            ui.add(egui::Label::new(RichText::new(MEMORY_RECEIPT_LIFETIME).small().color(p.muted)).wrap());
+            ui.label(RichText::new("Acknowledge to allow another memory addition. No rollback or retry is performed.").small().color(p.muted));
+            let ack=ui.button("Acknowledge memory result");self.last_layout.memory_receipt_ack=Some(ack.rect);
+            if ack.clicked(){if self.acknowledge_memory_receipt(&projection.id){self.notice=Some("Memory result acknowledged.".into());}}
+        });
+        if !self.memory_receipts.iter().any(|r|r.for_profile(&home).is_some_and(|p|p.id==projection.id)){
+            self.last_layout.memory_receipt_visible=false;self.last_layout.memory_receipt_status=None;
+            self.last_layout.memory_receipt_chat_saved=None;self.last_layout.memory_receipt_ack=None;ui.ctx().request_repaint();
         }
     }
     fn agent_eligible(&self)->bool{
@@ -969,7 +1046,7 @@ impl Desktop {
     }
     fn prepare_agent(&mut self){
         if !self.agent_eligible(){return;}
-        self.clear_scoped_skill_roster();
+        self.clear_scoped_skill_roster();self.agent_write_scope=false;
         let Some(session)=self.selected.as_ref().map(|s|s.id.clone())else{return;};
         self.leave_utc_view();
         if self.reviewed_agent.as_mut().is_some_and(|a|a.prepare(&session)){
@@ -1124,16 +1201,20 @@ impl Desktop {
     fn review_agent_scoped(&mut self,id:&str){
         if self.pending.is_some()||self.utc_turn.is_some()||!self.retired_agents.is_empty()||self.model_reload_required
             ||self.show_settings||self.search_open||self.draft.trim().is_empty()||self.draft.len()>MAX_PROMPT_BYTES{return;}
-        let AgentContextChoice::ScopedProject{project,skill,history,memory}=&self.agent_context else{return;};
+        let AgentContextChoice::ScopedProject{project,skill,history,memory,write}=&self.agent_context else{return;};
         if project.is_empty()||skill.is_empty()||skill.len()>256{return;}
         let Some(session)=self.selected.as_ref().map(|s|s.id.clone())else{return;};
-        let project=project.clone();let skill=skill.clone();let history=*history;let memory=*memory;
+        let project=project.clone();let skill=skill.clone();let history=*history;let memory=*memory;let write=*write;
+        if write.is_some()&&(write==memory||self.memory_write_blocked()){self.notice=Some("Choose a distinct write target and acknowledge any pending memory result first. No model request was made.".into());return;}
         if let Some(selected)=self.scoped_roster_selected.as_ref(){
             if selected!=&skill||!self.reviewed_agent.as_mut().is_some_and(|a|a.select_local_skill(&session,id,&skill)){
                 self.clear_scoped_skill_roster();self.notice=Some("Selected local skill changed. Find again or enter an exact ID. No model request was made.".into());return;
             }
         }
-        if !self.reviewed_agent.as_mut().is_some_and(|a|a.review_scoped(&session,id,&project,vec![skill],self.draft.clone(),history,memory)){
+        if !self.reviewed_agent.as_mut().is_some_and(|a|match write{
+            Some(target)=>a.review_scoped_with_memory_add(&session,id,&project,vec![skill],self.draft.clone(),history,memory,target),
+            None=>a.review_scoped(&session,id,&project,vec![skill],self.draft.clone(),history,memory),
+        }){
             self.notice=Some("Selected project or skill scope unavailable or changed. No model request was made.".into());
         }
         self.clear_scoped_skill_roster();
@@ -1143,11 +1224,12 @@ impl Desktop {
     fn decide_agent_scoped(&mut self,id:&str,decision:ReviewDecision){
         if self.pending.is_some()||self.utc_turn.is_some()||!self.retired_agents.is_empty()||self.model_reload_required||self.show_settings||self.search_open{return;}
         let Some(session)=self.selected.as_ref().map(|s|s.id.clone())else{return;};
-        let question=match self.agent_view.as_ref(){
-            Some(AgentView::ScopedScopeReview{review,session:chosen,..}) if review.id==id&&chosen==&session=>review.question.clone(),_=>return,
+        let (question,write)=match self.agent_view.as_ref(){
+            Some(AgentView::ScopedScopeReview{review,session:chosen,..}) if review.id==id&&chosen==&session=>(review.question.clone(),review.write_target.is_some()),_=>return,
         };
+        if write&&decision==ReviewDecision::Approve&&self.memory_write_blocked(){self.notice=Some("A pending memory result must be acknowledged before another addition.".into());return;}
         if self.reviewed_agent.as_mut().is_some_and(|a|a.decide_scoped(&session,id,decision)){
-            if decision==ReviewDecision::Approve{self.agent_sent_draft=Some(question);self.draft.clear();}
+            if decision==ReviewDecision::Approve{self.agent_write_scope=write;self.agent_sent_draft=if write{None}else{Some(question)};self.draft.clear();}
             else{self.composer=None;self.notice=Some("Project scope denied. No model request was made. Select Agent mode again or reopen the conversation; the unsent draft is unchanged.".into());}
         }else{self.draft.clear();self.composer=None;self.notice=Some("Project scope review expired or changed. No approval was accepted.".into());}
         self.agent_context=AgentContextChoice::None;
@@ -1185,6 +1267,30 @@ impl Desktop {
             self.agent_view=self.reviewed_agent.as_mut().and_then(|a|a.view(&session));
         }
     }
+    fn refresh_memory_write_after_refusal(&mut self,session:&str,id:&str,review_id:&str){
+        let next=self.reviewed_agent.as_mut().and_then(|a|a.view(session));
+        if matches!(next.as_ref(),Some(AgentView::ScopedMemoryWriteReview{id:next_id,review,..}) if next_id==id&&review.id==review_id){
+            if let Some(a)=self.reviewed_agent.as_mut(){a.cancel(session,id);}self.agent_view=None;
+        }else{self.agent_view=next;}
+        self.composer=None;self.agent_sent_draft=None;self.agent_context=AgentContextChoice::None;
+        self.notice=Some("Memory addition review changed or was not accepted. Inspect the terminal result before retrying.".into());
+    }
+    fn decide_agent_memory_write(&mut self,id:&str,review_id:&str,decision:ReviewDecision){
+        if self.pending.is_some()||self.utc_turn.is_some()||!self.retired_agents.is_empty()||self.model_reload_required||self.show_settings||self.search_open{return;}
+        let Some(session)=self.selected.as_ref().map(|s|s.id.clone())else{return;};
+        if !matches!(self.agent_view.as_ref(),Some(AgentView::ScopedMemoryWriteReview{id:chosen,review,..}) if chosen==id&&review.id==review_id){return;}
+        if !self.reviewed_agent.as_mut().is_some_and(|a|a.decide_scoped_memory_write(&session,id,review_id,decision)){
+            self.refresh_memory_write_after_refusal(&session,id,review_id);return;
+        }
+        self.agent_sent_draft=None;
+        if decision==ReviewDecision::Deny{
+            if let Some(a)=self.reviewed_agent.as_mut(){a.cancel(&session,id);}
+            self.agent_view=None;self.composer=None;
+            self.notice=Some("Memory addition denied; the scoped turn is closing. Review its terminal result before retrying.".into());
+        }else{
+            self.agent_view=self.reviewed_agent.as_mut().and_then(|a|a.view(&session));
+        }
+    }
     fn decide_agent(&mut self,id:&str,review_id:&str,decision:ReviewDecision){
         if let Some(session)=self.selected.as_ref().map(|s|s.id.clone()){
             if !self.reviewed_agent.as_mut().is_some_and(|a|a.decide(&session,id,review_id,decision)){
@@ -1196,15 +1302,16 @@ impl Desktop {
         self.clear_scoped_skill_roster();
         let Some(session)=self.selected.as_ref().map(|s|s.id.clone())else{return;};
         if self.reviewed_agent.as_mut().is_some_and(|a|a.cancel(&session,id)){
-            if self.agent_sent_draft.take().is_some(){
-                self.notice=Some("Agent closed. The local model may have received your question or approved counts; inspect the conversation before retrying.".into());
+            if self.agent_write_scope{self.agent_sent_draft=None;self.notice=Some("Memory operation is closing. Inspect the terminal memory result before any retry.".into());}
+            else if self.agent_sent_draft.take().is_some(){
+                self.notice=Some("Agent closed. The local model may have received your question or separately approved content; inspect the conversation before retrying.".into());
             }
             self.agent_context=AgentContextChoice::None;
             self.agent_view=self.reviewed_agent.as_mut().and_then(|a|a.view(&session));
         }
     }
     fn poll_reviewed_agent(&mut self,ctx:&Context){
-        self.retired_agents.retain_mut(|agent|agent.busy());
+        self.drain_memory_receipts();
         let previous=self.agent_view.take();
         if self.show_settings||self.search_open||self.selected.is_none(){
             if let Some(agent)=self.reviewed_agent.as_mut(){agent.leave_view();agent.busy();}
@@ -1238,6 +1345,12 @@ impl Desktop {
                     self.reviewed_agent.as_mut().is_some_and(|a|a.scoped_tool_review_current(&session,&id,&review.id,Some(&snapshot))));
                 if !valid{self.refresh_scoped_after_refusal(&session,&id,&review_id);}
             }
+            if let Some(AgentView::ScopedMemoryWriteReview{id,review,..})=self.agent_view.as_ref(){
+                let id=id.clone();let review_id=review.id.clone();
+                let valid=self.store.as_ref().and_then(|s|s.load_snapshot(&session).ok()).is_some_and(|(_,_,snapshot)|
+                    self.reviewed_agent.as_mut().is_some_and(|a|a.scoped_memory_write_review_current(&session,&id,&review_id,Some(&snapshot))));
+                if !valid{self.refresh_memory_write_after_refusal(&session,&id,&review_id);}
+            }
             if matches!(previous,Some(AgentView::Ready{..}|AgentView::Saved{..}))&&self.agent_view.is_none(){
                 self.agent_context=AgentContextChoice::None;self.composer=None;
                 self.notice=Some("Agent mode expired or changed. Select Agent mode again or reopen this conversation; your unsent draft is unchanged.".into());
@@ -1261,7 +1374,7 @@ impl Desktop {
                         Some((selected,messages,snapshot)) if self.reviewed_agent.as_mut().is_some_and(|a|a.saved_matches(&session,&id,&snapshot))=>{
                             self.composer=self.text_context.as_ref().and_then(|ctx|native_chat::composer(ctx,&session,&snapshot));
                             self.selected=Some(selected);self.messages=messages;self.tabs_valid();
-                            self.agent_sent_draft=None;
+                            self.agent_sent_draft=None;self.agent_write_scope=false;
                             self.agent_context=if history_enabled{AgentContextChoice::History}else{AgentContextChoice::None};
                         }
                         _=>{
@@ -1273,9 +1386,12 @@ impl Desktop {
                     }
                 }
             }else if matches!(self.agent_view,Some(AgentView::Failed{..}))&&!matches!(previous,Some(AgentView::Failed{..})){
-                if let Some(sent)=self.agent_sent_draft.take(){self.draft=sent;}
+                if self.agent_write_scope{self.agent_sent_draft=None;self.composer=None;self.notice=Some("The memory-capable turn did not report a completed chat save. Inspect the terminal memory result; no automatic retry.".into());}
+                else if let Some(sent)=self.agent_sent_draft.take(){self.draft=sent;}
+                self.agent_write_scope=false;
             }
         }
+        self.drain_memory_receipts();
         if (self.scoped_roster_open||self.scoped_roster_selected.is_some())&&(!matches!(self.agent_view,Some(AgentView::Ready{..}|AgentView::Saved{..}))
             ||!matches!(self.agent_context,AgentContextChoice::ScopedProject{..})){self.clear_scoped_skill_roster();}
         if !self.retired_agents.is_empty()||self.reviewed_agent.as_mut().is_some_and(|a|a.busy()){
@@ -1336,7 +1452,7 @@ impl Desktop {
                                             self.last_layout.agent_context_options.push((format!("{}:{project}",if history{"scoped-history"}else{"scoped"}),option.rect));
                                             if option.clicked(){
                                                 if !matches!(&self.agent_context,AgentContextChoice::ScopedProject{project:id,history:selected,..} if id==project&&*selected==history){
-                                                    chosen=Some(AgentContextChoice::ScopedProject{project:project.clone(),skill:String::new(),history,memory:None});
+                                                    chosen=Some(AgentContextChoice::ScopedProject{project:project.clone(),skill:String::new(),history,memory:None,write:None});
                                                 }
                                             }
                                         }
@@ -1361,7 +1477,8 @@ impl Desktop {
                             self.last_layout.agent_context_skill_input=Some(input.rect);
                         }
                         let mut roster_dirty=false;
-                        if let AgentContextChoice::ScopedProject{skill,memory,..}=&mut self.agent_context{
+                        let write_blocked=if matches!(self.agent_context,AgentContextChoice::ScopedProject{..}){self.memory_write_blocked()}else{false};
+                        if let AgentContextChoice::ScopedProject{skill,memory,write,..}=&mut self.agent_context{
                             ui.label(RichText::new("Permitted portable skill ID (required)").small().color(p.muted));
                             let input=ui.add(egui::TextEdit::singleline(skill).char_limit(256).hint_text("review/advisory").desired_width((ui.available_width()-8.).max(24.)));
                             self.last_layout.agent_scoped_skill_input=Some(input.rect);
@@ -1376,12 +1493,30 @@ impl Desktop {
                                         for target in [None,Some(Target::Memory),Some(Target::User)]{
                                             let option=ui.selectable_label(*memory==target,label(target));
                                             self.last_layout.agent_scoped_memory_options.push((target,option.rect));
-                                            if option.clicked()&&*memory!=target{*memory=target;roster_dirty=true;}
+                                            if option.clicked()&&*memory!=target{*memory=target;if write.is_some()&&*write==target{*write=None;}roster_dirty=true;}
                                         }
                                     });
                                 self.last_layout.agent_scoped_memory_picker=Some(picker.response.rect);
                                 picker.response.on_hover_text("Select one persistent note to review with the exact scoped question. No note is read or sent on selection.");
                             });
+                            if write_blocked&&write.is_some(){*write=None;roster_dirty=true;}
+                            ui.horizontal_wrapped(|ui|{
+                                ui.label(RichText::new("Propose addition").small().color(p.muted));
+                                let label=|target:Option<Target>|match target{None=>"No memory addition",Some(Target::Memory)=>"Memory notes",Some(Target::User)=>"User notes"};
+                                ui.add_enabled_ui(!write_blocked,|ui|{
+                                    let picker=egui::ComboBox::from_id_salt(("scoped-memory-write-choice",id)).selected_text(label(*write))
+                                        .width(ui.available_width().min(185.).max(40.)).show_ui(ui,|ui|{
+                                            for target in [None,Some(Target::Memory),Some(Target::User)]{
+                                                if target.is_some()&&target==*memory{continue;}
+                                                let option=ui.selectable_label(*write==target,label(target));self.last_layout.agent_scoped_write_options.push((target,option.rect));
+                                                if option.clicked()&&*write!=target{*write=target;roster_dirty=true;}
+                                            }
+                                        });
+                                    self.last_layout.agent_scoped_write_picker=Some(picker.response.rect);
+                                    picker.response.on_hover_text("Permit an addition proposal only. A separate exact owner approval is required to save it.");
+                                });
+                            });
+                            if write_blocked{ui.label(RichText::new("Acknowledge pending memory result before another addition.").small().color(p.muted));}
                         }
                         if roster_dirty{self.clear_scoped_skill_roster();}
                         if matches!(self.agent_context,AgentContextChoice::ScopedProject{..}){self.scoped_roster_ui(ui,id,p);}
@@ -1399,7 +1534,7 @@ impl Desktop {
                                 AgentContextChoice::History=>*history_enabled,
                                 AgentContextChoice::Skill(id)=>!id.is_empty()&&id.len()<=256,
                                 AgentContextChoice::Project(id)=>project_ids.contains(id),
-                                AgentContextChoice::ScopedProject{project,skill,history,..}=>project_ids.contains(project)&&!skill.is_empty()&&skill.len()<=256&&(!*history||*history_enabled),
+                                AgentContextChoice::ScopedProject{project,skill,history,memory,write}=>project_ids.contains(project)&&!skill.is_empty()&&skill.len()<=256&&(!*history||*history_enabled)&&(write.is_none()||(!write_blocked&&write!=memory)),
                             };
                             let button=if self.agent_context.none(){
                                 let button=send_button(ui,enabled,p).on_hover_text("Send reviewed agent question without added context");
@@ -1570,9 +1705,9 @@ impl Desktop {
                 self.last_layout.agent_scoped_scope_visible=true;
                 ui.ctx().request_repaint_after(expires.saturating_duration_since(std::time::Instant::now()));
                 Frame::new().fill(p.panel).stroke(egui::Stroke::new(1_f32,p.line)).corner_radius(egui::CornerRadius::same(14)).inner_margin(egui::Margin::same(10)).show(ui,|ui|{
-                    ui.label(RichText::new("Review exact read-only project scope").strong());
+                    ui.label(RichText::new(if review.write_target.is_some(){"Review exact project scope and memory addition proposal permission"}else{"Review exact read-only project scope"}).strong());
                     ScrollArea::vertical().id_salt(("agent-scoped-initial-review",&review.id)).max_height((ui.available_height()-80.).clamp(60.,250.)).auto_shrink([false,true]).show(ui,|ui|{
-                        ui.add(egui::Label::new(SCOPED_SCOPE_DISCLOSURE).wrap());
+                        ui.add(egui::Label::new(if review.write_target.is_some(){SCOPED_MEMORY_WRITE_SCOPE_DISCLOSURE}else{SCOPED_SCOPE_DISCLOSURE}).wrap());
                         for line in [format!("Conversation: {session}"),format!("Project: {}",review.project_id),format!("Registered folder: {}",review.folder.display()),format!("Permitted skill IDs: {}",review.skills.join(", ")),format!("Model route: {}",review.route),format!("Destination: {}",review.destination)]{ui.add(egui::Label::new(line).wrap().selectable(true));}
                         if let Some(history)=&review.history{
                             ui.label(RichText::new("Exact prior visible conversation pairs").strong());
@@ -1587,19 +1722,24 @@ impl Desktop {
                             ui.add(egui::Label::new(format!("Revision: {}",memory.revision)).wrap().selectable(true));
                             ui.add(egui::Label::new(RichText::new(&memory.body).monospace()).wrap().selectable(true));
                         }else{ui.label("No persistent notes will be sent.");}
+                        if let Some(target)=review.write_target{
+                            self.last_layout.agent_scoped_write_scope_visible=true;
+                            ui.label(RichText::new(format!("Addition proposal target: {}",match target{nero_config::curated_memory::Target::Memory=>"Memory notes",nero_config::curated_memory::Target::User=>"User notes"})).strong());
+                            ui.add(egui::Label::new(format!("Target revision: {}",review.write_revision.as_deref().unwrap_or("Unavailable"))).wrap().selectable(true));
+                        }else{ui.label("No memory addition is permitted.");}
                         ui.label(RichText::new("Exact question").strong());ui.add(egui::Label::new(&review.question).wrap().selectable(true));
                     });
                     ui.label(RichText::new("One-use scope review; nothing has been sent yet.").small().color(p.muted));
                     let mut decision=None;
                     ui.horizontal_wrapped(|ui|{
-                        let approve=ui.button("Approve scoped question and read preparation");self.last_layout.agent_scoped_scope_approve=Some(approve.rect);
+                        let approve=ui.button(if review.write_target.is_some(){"Approve question, read preparation and addition proposal"}else{"Approve scoped question and read preparation"});self.last_layout.agent_scoped_scope_approve=Some(approve.rect);
                         if approve.clicked(){decision=Some(ReviewDecision::Approve);}
                         let deny=ui.button("Deny");self.last_layout.agent_scoped_scope_deny=Some(deny.rect);
                         if deny.clicked(){decision=Some(ReviewDecision::Deny);}
                     });
                     let current=self.store.as_ref().and_then(|s|s.load_snapshot(session).ok()).is_some_and(|(_,_,snapshot)|
                         self.reviewed_agent.as_mut().is_some_and(|a|a.scoped_review_current(session,&review.id,Some(&snapshot))));
-                    if !current{if let Some(a)=self.reviewed_agent.as_mut(){a.cancel(session,&review.id);}self.agent_view=None;self.draft.clear();self.composer=None;self.agent_context=AgentContextChoice::None;self.last_layout.agent_scoped_scope_visible=false;self.last_layout.agent_scoped_memory_review_visible=false;ui.ctx().request_repaint();return;}
+                    if !current{if let Some(a)=self.reviewed_agent.as_mut(){a.cancel(session,&review.id);}self.agent_view=None;self.draft.clear();self.composer=None;self.agent_context=AgentContextChoice::None;self.last_layout.agent_scoped_scope_visible=false;self.last_layout.agent_scoped_memory_review_visible=false;self.last_layout.agent_scoped_write_scope_visible=false;ui.ctx().request_repaint();return;}
                     if let Some(decision)=decision{self.decide_agent_scoped(&review.id,decision);}
                 });
             }
@@ -1629,6 +1769,34 @@ impl Desktop {
                     if let Some(decision)=decision{self.decide_agent_scoped_tool(id,&review.id,decision);}
                 });
             }
+            AgentView::ScopedMemoryWriteReview{id,destination,review}=>{
+                let Some(session)=self.selected.as_ref().map(|s|s.id.clone())else{return;};
+                let current=self.store.as_ref().and_then(|s|s.load_snapshot(&session).ok()).is_some_and(|(_,_,snapshot)|
+                    self.reviewed_agent.as_mut().is_some_and(|a|a.scoped_memory_write_review_current(&session,id,&review.id,Some(&snapshot))));
+                if !current{self.refresh_memory_write_after_refusal(&session,id,&review.id);ui.ctx().request_repaint();return;}
+                self.last_layout.agent_scoped_write_review_visible=true;
+                Frame::new().fill(p.panel).stroke(egui::Stroke::new(1_f32,p.line)).corner_radius(egui::CornerRadius::same(14)).inner_margin(egui::Margin::same(10)).show(ui,|ui|{
+                    ui.label(RichText::new("Review exact memory addition").strong());
+                    ScrollArea::vertical().id_salt(("agent-memory-addition-review",&review.id)).max_height((ui.available_height()-80.).clamp(60.,250.)).auto_shrink([false,true]).show(ui,|ui|{
+                        ui.add(egui::Label::new(SCOPED_MEMORY_WRITE_DISCLOSURE).wrap());
+                        let target=match review.target{nero_config::curated_memory::Target::Memory=>"Memory notes",nero_config::curated_memory::Target::User=>"User notes"};
+                        for line in [format!("Target: {target}"),format!("Revision: {}",review.revision),format!("Model: {destination}"),format!("Destination: {}",review.destination)]{ui.add(egui::Label::new(line).wrap().selectable(true));}
+                        ui.label(RichText::new("Exact addition").strong());ui.add(egui::Label::new(RichText::new(&review.entry).monospace()).wrap().selectable(true));
+                        ui.label(RichText::new("Original question").strong());ui.add(egui::Label::new(&review.question).wrap().selectable(true));
+                    });
+                    let mut decision=None;
+                    ui.horizontal_wrapped(|ui|{
+                        let approve=ui.button("Approve saving exact addition");self.last_layout.agent_scoped_write_approve=Some(approve.rect);
+                        if approve.clicked(){decision=Some(ReviewDecision::Approve);}
+                        let deny=ui.button("Deny and cancel turn");self.last_layout.agent_scoped_write_deny=Some(deny.rect);
+                        if deny.clicked(){decision=Some(ReviewDecision::Deny);}
+                    });
+                    let current=self.store.as_ref().and_then(|s|s.load_snapshot(&session).ok()).is_some_and(|(_,_,snapshot)|
+                        self.reviewed_agent.as_mut().is_some_and(|a|a.scoped_memory_write_review_current(&session,id,&review.id,Some(&snapshot))));
+                    if !current{self.refresh_memory_write_after_refusal(&session,id,&review.id);self.last_layout.agent_scoped_write_review_visible=false;ui.ctx().request_repaint();return;}
+                    if let Some(decision)=decision{self.decide_agent_memory_write(id,&review.id,decision);}
+                });
+            }
             AgentView::Running{destination,..}=>{
                 ui.label("Agent is working on the submitted question.");
                 ui.label(RichText::new(format!("Model: {destination}")).small().color(p.muted));
@@ -1650,10 +1818,10 @@ impl Desktop {
                 });
             }
             AgentView::Cancelling{..}|AgentView::ClosingPrior=>{ui.label("Closing the previous agent turn. Wait for it to finish before sending another message.");}
-            AgentView::Failed{..}=>{ui.label("Agent did not report a completed save. Inspect the conversation before retrying. The local model may have received the question or approved counts.");}
+            AgentView::Failed{..}=>{ui.label("Agent did not report a completed save. Inspect the conversation before retrying. The local model may have received the question or separately approved content.");}
         }
         if let Some(id)=view.active_id(){
-            let label=if matches!(view,AgentView::Running{..}|AgentView::Review{..}|AgentView::ScopedToolReview{..}|AgentView::Cancelling{..}){"Cancel agent and return to text"}else{"Return to text mode"};
+            let label=if matches!(view,AgentView::Running{..}|AgentView::Review{..}|AgentView::ScopedToolReview{..}|AgentView::ScopedMemoryWriteReview{..}|AgentView::Cancelling{..}){"Cancel agent and return to text"}else{"Return to text mode"};
             let exit=ui.button(label);self.last_layout.agent_exit_button=Some(exit.rect);
             if exit.clicked(){self.exit_agent(id);}
         }
@@ -2342,6 +2510,7 @@ impl Desktop {
     }
 
     fn central(&mut self, ui: &mut Ui, p: Palette) {
+        self.memory_receipt_ui(ui,p);
         if self.search_open {self.search_ui(ui,p);return;}
         let was_settings = self.show_settings;
         if was_settings {
@@ -2485,8 +2654,8 @@ impl Desktop {
         let mut scroll=ScrollArea::vertical()
             .id_salt(("chat-messages",self.profile_generation,self.view_generation))
             .stick_to_bottom(true)
-            .max_height((available - if matches!(self.agent_view,Some(AgentView::SkillReview{..}|AgentView::ProjectContextReview{..}|AgentView::MemoryContextReview{..}|AgentView::HistoryReview{..}|AgentView::ScopedScopeReview{..}|AgentView::ScopedToolReview{..})){360.}else if matches!(self.agent_view,Some(AgentView::Ready{..}|AgentView::Saved{..})){
-                let base=if matches!(self.agent_context,AgentContextChoice::ScopedProject{..}){if self.scoped_roster_open{312.}else{286.}}else if matches!(self.agent_context,AgentContextChoice::Skill(_)){232.}else if self.agent_context.none(){182.}else{208.};
+            .max_height((available - if matches!(self.agent_view,Some(AgentView::SkillReview{..}|AgentView::ProjectContextReview{..}|AgentView::MemoryContextReview{..}|AgentView::HistoryReview{..}|AgentView::ScopedScopeReview{..}|AgentView::ScopedToolReview{..}|AgentView::ScopedMemoryWriteReview{..})){360.}else if matches!(self.agent_view,Some(AgentView::Ready{..}|AgentView::Saved{..})){
+                let base=if matches!(self.agent_context,AgentContextChoice::ScopedProject{..}){if self.scoped_roster_open{342.}else{316.}}else if matches!(self.agent_context,AgentContextChoice::Skill(_)){232.}else if self.agent_context.none(){182.}else{208.};
                 base+if ui.available_width()<420.{42.}else{0.}
             }else if self.agent_view.is_some(){220.}else if self.agent_eligible(){138.}else{108.}).max(if matches!(self.agent_view,Some(AgentView::Ready{..}|AgentView::Saved{..})){8.}else{50.}))
             .auto_shrink([false, false]);
@@ -2656,7 +2825,7 @@ impl Desktop {
                 });
                 self.last_layout.composer_details=Some(details.response.rect);
                 if self.model_reload_required&&self.model_saved.is_some(){
-                    let reload=ui.button("Reload model");self.last_layout.model_reload_button=Some(reload.rect);
+                    let reload=ui.add_enabled(self.memory_receipts.is_empty()&&self.agent_ordinary_allowed(),egui::Button::new("Reload model"));self.last_layout.model_reload_button=Some(reload.rect);
                     if reload.clicked(){self.reload_local_model();}
                 }else{
                     let configure=ui.button("Configure model");self.last_layout.configure_model=Some(configure.rect);
@@ -2678,6 +2847,7 @@ impl Desktop {
     }
 
     fn local_model_setup_ui(&mut self,ui:&mut Ui,p:Palette){
+        let memory_blocked=self.memory_write_blocked();
         ui.heading("Local model");
         ui.label("Configure an installed Ollama model for this profile. No connection or message is sent during setup.");
         ui.label(RichText::new("Use the exact on-device model tag. Known cloud tags are refused; Nero cannot verify whether a loopback service relays requests elsewhere.").small().color(p.muted));
@@ -2697,20 +2867,20 @@ impl Desktop {
             }else if let Some(enabled)=review.agent_enabled(){
                 ui.label(RichText::new(if enabled{"Enable Agent mode"}else{"Disable Agent mode"}).strong());
                 ui.label("Changes the saved Agent setting after reload; disabling also clears its history preference. Other config values are preserved; YAML comments and formatting may change. No model request is made. Other running clients may need restart.");
-                ui.label("Agent mode requires explicit selection. A question-only send omits history; separate context or history review is available when enabled. only aggregate project counts may be sent after exact owner approval. Successful reviewed turns are saved. The local endpoint may relay requests. No general tool, file or worker access.");
+                ui.label("Agent mode requires explicit selection. A question-only send omits history. Selected history, notes, skill and bounded project reads require their own exact reviews. One memory addition may be proposed and requires separate approval before saving. Successful reviewed turns are saved; final replies may echo approved content. The local endpoint may relay requests. No general command, arbitrary file or worker access.");
             }else{
                 ui.label("Changes this profile's default model and clears the reviewed history preference after reload. Other config values are preserved; YAML comments and formatting may change. No key is used by this route. Other running clients may need restart.");
             }
             let save_label=if review.history_enabled().is_some(){"Save reviewed history setting"}else if review.agent_enabled().is_some(){"Save reviewed Agent setting"}else{"Save reviewed model"};
             ui.horizontal_wrapped(|ui|{
-                let save=ui.add_enabled(self.may_edit_model(),egui::Button::new(save_label));
+                let save=ui.add_enabled(!memory_blocked&&self.may_edit_model(),egui::Button::new(save_label));
                 self.last_layout.model_save_button=Some(save.rect);
                 if save.clicked(){self.save_local_model();}
                 if ui.button("Cancel").clicked(){self.model_review=None;}
             });
         }else{
             ui.label("Ollama model name");
-            let enabled=self.may_edit_model();
+            let enabled=!memory_blocked&&self.may_edit_model();
             ui.add_enabled(enabled,egui::TextEdit::singleline(&mut self.model_name).char_limit(local_model_setup::MAX_MODEL_CHARS).hint_text("e.g. qwen3.5:0.8b").desired_width(ui.available_width().min(320.)));
             ui.label("Local port");
             ui.add_enabled(enabled,egui::TextEdit::singleline(&mut self.model_port).char_limit(5).hint_text("11434").desired_width(100.));
@@ -2724,8 +2894,8 @@ impl Desktop {
             ui.heading("Agent mode");
             if let Some(enabled)=self.agent_setting_status{
                 ui.label(if enabled{"Saved setting: Enabled"}else{"Saved setting: Disabled"});
-                ui.label("Optional reviewed project summary. Question-only sends omit history; enabled context/history review requires exact approval. only aggregate project counts may be sent after exact approval. Successful turns are saved. The local endpoint may relay requests.");
-                let control=ui.add_enabled(self.may_edit_model(),egui::Button::new(if enabled{"Review: Disable Agent mode"}else{"Review: Enable Agent mode"}));
+                ui.label("Question-only sends omit history. Selected history, notes, skill and bounded project reads require exact review. A memory addition requires separate approval before saving. Successful turns are saved and can echo approved content. The local endpoint may relay requests.");
+                let control=ui.add_enabled(!memory_blocked&&self.may_edit_model(),egui::Button::new(if enabled{"Review: Disable Agent mode"}else{"Review: Enable Agent mode"}));
                 self.last_layout.agent_setting_review_button=Some(control.rect);
                 if control.clicked(){self.review_agent_setting(!enabled);}
             }else{
@@ -2737,18 +2907,18 @@ impl Desktop {
                 ui.separator();ui.heading("Conversation history");
                 ui.label(if enabled{"Saved preference: Enabled"}else{"Saved preference: Disabled"});
                 ui.label("Review prior visible messages before each follow-up in Agent chat. No standing permission to send history.");
-                let control=ui.add_enabled(self.may_edit_model(),egui::Button::new(if enabled{"Review: Disable reviewed conversation history"}else{"Review: Enable reviewed conversation history"}));
+                let control=ui.add_enabled(!memory_blocked&&self.may_edit_model(),egui::Button::new(if enabled{"Review: Disable reviewed conversation history"}else{"Review: Enable reviewed conversation history"}));
                 self.last_layout.history_setting_review_button=Some(control.rect);
                 if control.clicked(){self.review_history_setting(!enabled);}
             }
         }
         if self.model_reload_required{
-            let reload=ui.add_enabled(self.may_edit_model()&&self.model_saved.is_some(),egui::Button::new("Reload saved settings"));
+            let reload=ui.add_enabled(!memory_blocked&&self.may_edit_model()&&self.model_saved.is_some(),egui::Button::new("Reload saved settings"));
             self.last_layout.model_reload_button=Some(reload.rect);
             if reload.clicked(){self.reload_local_model();}
             if self.model_saved.is_none(){ui.label("Review and save the local model again before reload.");}
         }
-        if !self.may_edit_model(){ui.label("Finish or close the current request before changing models.");}
+        if memory_blocked{ui.label("Acknowledge the pending memory result in its original private profile before changing or reloading settings.");}else if !self.may_edit_model(){ui.label("Finish or close the current request before changing models.");}
         if let Some(notice)=self.model_notice{ui.label(RichText::new(notice).small().color(p.muted));}
     }
 
@@ -3184,6 +3354,15 @@ impl Desktop {
         self.poll_file_artifact(ctx);
         self.tabs_valid();
         self.last_layout = LayoutProof::default();
+        if ctx.input(|i|i.viewport().close_requested())&&self.memory_write_blocked(){
+            if self.reviewed_agent.as_mut().is_some_and(|a|a.has_pending_memory_receipt()){
+                self.leave_reviewed_agent_view();
+            }
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.last_layout.memory_close_blocked=true;
+            self.notice=Some("Acknowledge the pending memory result in its original private profile before closing. Forced termination loses in-process evidence.".into());
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
         let dark = self.dark.unwrap_or_else(|| ctx.style().visuals.dark_mode);
         let p = Palette::new(dark);
         let mut visuals = if dark {
@@ -4120,6 +4299,9 @@ mod native_desktop_text_tests {
         ReviewedAgent,
         SkillAdvisory,
         Scoped,
+        MemoryWrite,
+        MemoryWritePartial,
+        MemoryWriteBlocked,
     }
 
     struct Endpoint {
@@ -4166,7 +4348,7 @@ mod native_desktop_text_tests {
                             let scoped_calls=value.get("messages").and_then(Value::as_array).map(|v|v.iter().filter(|m|m["role"]=="tool").count()).unwrap_or(0);
                             let scoped_invalid=value.get("messages").and_then(Value::as_array).is_some_and(|v|v.iter().any(|m|m["role"]=="user"&&m["content"].as_str().is_some_and(|s|s=="Scoped traversal fixture")));
                             model_requests.lock().unwrap().push(value);
-                            if matches!(mode, Mode::Blocked|Mode::UtcBlocked) || (matches!(mode,Mode::UtcReplyBlocked)&&is_forward) {
+                            if matches!(mode, Mode::Blocked|Mode::UtcBlocked) || (matches!(mode,Mode::UtcReplyBlocked)&&is_forward) || (matches!(mode,Mode::MemoryWriteBlocked)&&scoped_calls>0) {
                                 let (ready, cv) = &*model_release;
                                 let guard = ready.lock().unwrap();
                                 let _guard = cv
@@ -4177,6 +4359,14 @@ mod native_desktop_text_tests {
                             }
                             let (status, body) = if matches!(mode, Mode::Failure) {
                                 ("502 Bad Gateway", "SYNTHETIC_PRIVATE_PROVIDER_FAILURE")
+                            } else if matches!(mode,Mode::MemoryWrite|Mode::MemoryWritePartial|Mode::MemoryWriteBlocked){
+                                if scoped_calls==0{
+                                    ("200 OK",r#"{"model":"fixture-model","choices":[{"index":0,"finish_reason":"tool_calls","message":{"role":"assistant","content":null,"tool_calls":[{"id":"memory-write","type":"function","function":{"name":"memory","arguments":"{\"action\":\"add\",\"target\":\"memory\",\"content\":\"Use verified owner access evidence in future.\"}"}}]}}]}"#)
+                                }else if matches!(mode,Mode::MemoryWritePartial){
+                                    ("200 OK",r#"{"model":"wrong-model","choices":[]}"#)
+                                }else{
+                                    ("200 OK",r#"{"model":"fixture-model","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"Memory addition saved."}}]}"#)
+                                }
                             } else if matches!(mode,Mode::Scoped){
                                 match scoped_calls{
                                     0 if scoped_invalid=>("200 OK",r#"{"model":"fixture-model","choices":[{"index":0,"finish_reason":"tool_calls","message":{"role":"assistant","content":null,"tool_calls":[{"id":"scoped-file","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"../outside.rs\"}"}}]}}]}"#),
@@ -4859,7 +5049,7 @@ mod native_desktop_text_tests {
         if history{local_model_setup::save(home.path(),local_model_setup::review_history_mode(home.path(),true).unwrap()).unwrap();}
         (home,project,other)
     }
-    fn open_scoped_agent_review(app:&mut Desktop,ctx:&Context,history:bool,memory:Option<nero_config::curated_memory::Target>,question:&str){
+    fn open_scoped_agent_review(app:&mut Desktop,ctx:&Context,history:bool,memory:Option<nero_config::curated_memory::Target>,write:Option<nero_config::curated_memory::Target>,question:&str){
         paint(app,ctx,vec![]);paint(app,ctx,vec![]);let mode=app.last_layout.agent_mode_button.unwrap();click(app,ctx,mode);
         app.draft=question.into();paint(app,ctx,vec![]);paint(app,ctx,vec![]);
         let picker=app.last_layout.agent_context_picker.unwrap();click(app,ctx,picker);paint(app,ctx,vec![]);
@@ -4868,8 +5058,8 @@ mod native_desktop_text_tests {
         let option=app.last_layout.agent_context_options.iter().find(|(name,_)|name==key).unwrap().1;
         click(app,ctx,option);paint(app,ctx,vec![]);paint(app,ctx,vec![]);
         assert!(app.last_layout.agent_scoped_skill_input.is_some());
-        if let AgentContextChoice::ScopedProject{project,skill,history:include,memory:selected}=&mut app.agent_context{
-            assert_eq!(project,"agent-project");assert_eq!(*include,history);assert_eq!(*selected,None);*skill="review/advisory".into();
+        if let AgentContextChoice::ScopedProject{project,skill,history:include,memory:selected,write}=&mut app.agent_context{
+            assert_eq!(project,"agent-project");assert_eq!(*include,history);assert_eq!(*selected,None);assert_eq!(*write,None);*skill="review/advisory".into();
         }else{panic!("exact selected scope");}
         paint(app,ctx,vec![]);paint(app,ctx,vec![]);
         if memory.is_some(){
@@ -4878,6 +5068,13 @@ mod native_desktop_text_tests {
             click(app,ctx,option);paint(app,ctx,vec![]);paint(app,ctx,vec![]);
             assert!(matches!(&app.agent_context,AgentContextChoice::ScopedProject{memory:selected,..} if *selected==memory));
             assert_eq!(app.draft,question);assert!(!app.last_layout.agent_scoped_memory_review_visible);
+        }
+        if write.is_some(){
+            let picker=app.last_layout.agent_scoped_write_picker.unwrap();click(app,ctx,picker);paint(app,ctx,vec![]);
+            assert!(!app.last_layout.agent_scoped_write_options.iter().any(|(target,_)|target.is_some()&&*target==memory));
+            let option=app.last_layout.agent_scoped_write_options.iter().find(|(target,_)|*target==write).unwrap().1;
+            click(app,ctx,option);paint(app,ctx,vec![]);paint(app,ctx,vec![]);
+            assert!(matches!(&app.agent_context,AgentContextChoice::ScopedProject{write:selected,..} if *selected==write));assert_eq!(app.draft,question);
         }
         let button=app.last_layout.agent_scoped_review_button.unwrap();click(app,ctx,button);paint(app,ctx,vec![]);
         assert!(app.last_layout.agent_scoped_scope_visible&&!app.can_send()&&!app.can_rename());
@@ -4892,10 +5089,10 @@ mod native_desktop_text_tests {
         let ep=Endpoint::new(Mode::Scoped);let(home,project,_other)=scoped_agent_fixture(&ep,true);
         let before=rows(&home,"native-one");let mut app=Desktop::from_store(Store::new(home.path().to_path_buf()));app.select("native-one");
         let preview=app.messages.iter().find(|m|m.assistant).unwrap().id;app.open_preview(preview);
-        let ctx=Context::default();open_scoped_agent_review(&mut app,&ctx,true,None,"Scoped reviewer fixture with history");
+        let ctx=Context::default();open_scoped_agent_review(&mut app,&ctx,true,None,None,"Scoped reviewer fixture with history");
         let id=match app.agent_view.as_ref().unwrap(){AgentView::ScopedScopeReview{review,session,..}=>{
             assert_eq!(session,"native-one");assert_eq!(review.project_id,"agent-project");assert_eq!(review.folder,project.path().canonicalize().unwrap());
-            assert_eq!(review.skills,vec!["review/advisory"]);assert_eq!(review.history.as_ref().unwrap().len(),2);assert!(review.memory.is_none());
+            assert_eq!(review.skills,vec!["review/advisory"]);assert_eq!(review.history.as_ref().unwrap().len(),2);assert!(review.memory.is_none());assert!(review.write_target.is_none());
             assert_eq!(review.question,"Scoped reviewer fixture with history");assert_eq!(review.route,"fixture:fixture-model");
             assert_eq!(review.destination,format!("http://{}/v1",ep.addr));review.id.clone()
         },_=>panic!("exact scope")};
@@ -5020,6 +5217,139 @@ mod native_desktop_text_tests {
         assert_eq!(ep.count(),0);assert_eq!(rows(&home,"native-one"),before);assert_eq!(rows(&other,"native-one"),other_before);
     }
 
+    const MEMORY_WRITE_ENTRY:&str="Use verified owner access evidence in future.";
+    fn wait_memory_write_review(app:&mut Desktop,ctx:&Context){
+        let end=Instant::now()+Duration::from_secs(7);
+        while !app.last_layout.agent_scoped_write_review_visible&&Instant::now()<end{paint(app,ctx,vec![]);thread::sleep(Duration::from_millis(10));}
+        assert!(app.last_layout.agent_scoped_write_review_visible,"expected exact addition review");
+    }
+    fn wait_memory_receipt(app:&mut Desktop,ctx:&Context){
+        let end=Instant::now()+Duration::from_secs(7);
+        while !app.last_layout.memory_receipt_visible&&Instant::now()<end{paint(app,ctx,vec![]);thread::sleep(Duration::from_millis(10));}
+        assert!(app.last_layout.memory_receipt_visible,"expected original-profile terminal memory result");
+    }
+    #[test]
+    fn scoped_memory_add_actual_desktop_saved_or_partial_requires_distinct_approval_and_ack(){
+        use nero_config::curated_memory::{CuratedMemory,Target};
+        for partial in [false,true]{
+            let ep=Endpoint::new(if partial{Mode::MemoryWritePartial}else{Mode::MemoryWrite});let(home,_project,_other)=scoped_agent_fixture(&ep,false);
+            let _other_profile=memory_context_fixture(&home);let before=rows(&home,"native-one");
+            let notes=CuratedMemory::new(home.path().canonicalize().unwrap());let original=notes.reviewed_snapshot(Target::Memory).unwrap();
+            let write_revision=notes.memory_add_baseline(Target::Memory).unwrap().revision().to_owned();
+            let mut app=Desktop::from_store(Store::new(home.path().to_path_buf()));app.select("native-one");
+            let ctx=Context::default();open_scoped_agent_review(&mut app,&ctx,false,Some(Target::User),Some(Target::Memory),"Memory write fixture");
+            let id=match app.agent_view.as_ref().unwrap(){AgentView::ScopedScopeReview{review,..}=>{
+                assert_eq!(review.write_target,Some(Target::Memory));assert_eq!(review.write_revision.as_deref(),Some(write_revision.as_str()));
+                assert_eq!(review.memory.as_ref().unwrap().target,Target::User);review.id.clone()
+            },_=>panic!("scope review")};
+            assert!(app.last_layout.agent_scoped_write_scope_visible);assert_eq!(ep.count(),0);assert_eq!(rows(&home,"native-one"),before);
+            fn has_text(shape:&egui::Shape,text:&str)->bool{
+                match shape{egui::Shape::Text(value)=>value.galley.text().contains(text),egui::Shape::Vec(children)=>children.iter().any(|child|has_text(child,text)),_=>false}
+            }
+            let output=ctx.run(egui::RawInput{screen_rect:Some(Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(1440.,900.))),..Default::default()},|c|app.paint(c));
+            assert!(output.shapes.iter().any(|s|has_text(&s.shape,"Review exact project scope and memory addition proposal permission")));
+            assert!(output.shapes.iter().any(|s|has_text(&s.shape,SCOPED_MEMORY_WRITE_SCOPE_DISCLOSURE)));
+            assert!(!output.shapes.iter().any(|s|has_text(&s.shape,"Review exact read-only project scope")||has_text(&s.shape,SCOPED_SCOPE_DISCLOSURE)));
+
+            let approve=app.last_layout.agent_scoped_scope_approve.unwrap();click(&mut app,&ctx,approve);wait_memory_write_review(&mut app,&ctx);
+            let review_id=match app.agent_view.as_ref().unwrap(){AgentView::ScopedMemoryWriteReview{id:active,review,..}=>{
+                assert_eq!(active,&id);assert_eq!(review.target,Target::Memory);assert_eq!(review.entry,MEMORY_WRITE_ENTRY);assert_eq!(review.question,"Memory write fixture");review.id.clone()
+            },_=>panic!("addition review")};
+            assert_eq!(ep.count(),1);assert_eq!(rows(&home,"native-one"),before);
+            assert_eq!(notes.reviewed_snapshot(Target::Memory).unwrap().body(),original.body());
+            assert!(!app.reviewed_agent.as_mut().unwrap().decide_scoped_tool("native-one",&id,&review_id,ReviewDecision::Approve));
+            assert!(!app.reviewed_agent.as_mut().unwrap().decide("native-one",&id,&review_id,ReviewDecision::Approve));
+            let approve=app.last_layout.agent_scoped_write_approve.unwrap();click(&mut app,&ctx,approve);wait_memory_receipt(&mut app,&ctx);
+            assert_eq!(ep.count(),2);assert_eq!(app.last_layout.memory_receipt_status,Some("Saved"));assert_eq!(app.last_layout.memory_receipt_chat_saved,Some(!partial));
+            assert!(notes.reviewed_snapshot(Target::Memory).unwrap().body().contains(MEMORY_WRITE_ENTRY));
+            assert_eq!(notes.reviewed_snapshot(Target::User).unwrap().body(),USER_NOTES);
+            assert!(app.draft.is_empty()&&app.agent_sent_draft.is_none()&&app.memory_write_blocked());
+            let after=rows(&home,"native-one");
+            if partial{assert_eq!(after,before);}else{
+                assert_eq!(after.len(),before.len()+4);assert_eq!(after.last().unwrap().2.as_deref(),Some("Memory addition saved."));
+                assert!(after[before.len()..].iter().all(|row|!row.2.as_deref().unwrap_or("").contains(MEMORY_WRITE_ENTRY)));
+            }
+            let calls=ep.requests.lock().unwrap();let last=calls[1]["messages"].as_array().unwrap().last().unwrap();
+            let receipt:Value=serde_json::from_str(last["content"].as_str().unwrap()).unwrap();assert_eq!(receipt,serde_json::json!({"status":"saved","target":"memory"}));drop(calls);
+            // Normal close must not drop the process-lifetime receipt.
+            let mut input=egui::RawInput{screen_rect:Some(Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(1440.,900.))),..Default::default()};
+            input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().events.push(egui::ViewportEvent::Close);
+            let result=ctx.run(input,|c|app.paint(c));
+            assert!(app.last_layout.memory_close_blocked&&result.viewport_output[&egui::ViewportId::ROOT].commands.iter().any(|c|matches!(c,egui::ViewportCommand::CancelClose)));
+            // Settings are reachable for receipt acknowledgment but must
+            // not change/reload configuration until that exact ack.
+            app.open_settings();paint(&mut app,&ctx,vec![]);paint(&mut app,&ctx,vec![]);
+            assert!(app.last_layout.memory_receipt_visible&&!app.may_edit_model());
+            let path=home.path().join("config.yaml");let config_before=std::fs::read(&path).unwrap();
+            app.model_name="fixture-model:latest".into();app.model_port=ep.addr.port().to_string();
+            app.review_local_model();assert!(app.model_review.is_none());
+            let review=local_model_setup::review(home.path(),&app.model_name,ep.addr.port()).unwrap();
+            app.model_review=Some((app.profile_generation,app.view_generation,review));
+            app.save_local_model();assert_eq!(std::fs::read(&path).unwrap(),config_before);
+            assert!(app.model_notice.unwrap().contains("Acknowledge the pending memory result"));
+            app.model_reload_required=true;app.reload_local_model();
+            assert!(app.model_reload_required&&app.model_notice.unwrap().contains("before reloading settings"));
+            app.model_reload_required=false;app.model_review=None;
+            let ack=app.last_layout.memory_receipt_ack.unwrap();click(&mut app,&ctx,ack);paint(&mut app,&ctx,vec![]);
+            assert!(!app.last_layout.memory_receipt_visible&&!app.memory_write_blocked()&&app.may_edit_model());
+            app.review_local_model();assert!(app.model_review.is_some());app.save_local_model();
+            assert!(app.model_reload_required&&app.model_saved.is_some());app.reload_local_model();
+            assert!(!app.model_reload_required&&app.text_context.is_some());assert_eq!(ep.count(),2);assert_eq!(rows(&home,"native-one"),after);
+        }
+    }
+
+    #[test]
+    fn scoped_memory_add_actual_desktop_receipt_survives_profile_switch_after_publication(){
+        use nero_config::curated_memory::{CuratedMemory,Target};
+        let ep=Endpoint::new(Mode::MemoryWriteBlocked);let(home,_project,_other)=scoped_agent_fixture(&ep,false);
+        let _other_profile=memory_context_fixture(&home);let before=rows(&home,"native-one");
+        let mut app=Desktop::from_store(Store::new(home.path().to_path_buf()));app.select("native-one");
+        let ctx=Context::default();open_scoped_agent_review(&mut app,&ctx,false,None,Some(Target::Memory),"Memory write fixture");
+        let approve=app.last_layout.agent_scoped_scope_approve.unwrap();click(&mut app,&ctx,approve);wait_memory_write_review(&mut app,&ctx);
+        let approve=app.last_layout.agent_scoped_write_approve.unwrap();click(&mut app,&ctx,approve);
+        let until=Instant::now()+Duration::from_secs(7);
+        while ep.count()<2&&Instant::now()<until{paint(&mut app,&ctx,vec![]);thread::sleep(Duration::from_millis(10));}
+        assert_eq!(ep.count(),2);assert!(CuratedMemory::new(home.path().canonicalize().unwrap()).reviewed_snapshot(Target::Memory).unwrap().body().contains(MEMORY_WRITE_ENTRY));
+        let(other,_project,_third)=scoped_agent_fixture(&ep,false);let _notes=memory_context_fixture(&other);let other_before=rows(&other,"native-one");
+        app.set_store(Store::new(other.path().to_path_buf()));app.select("native-one");ep.finish();
+        let end=Instant::now()+Duration::from_secs(7);while app.memory_receipts.is_empty()&&Instant::now()<end{paint(&mut app,&ctx,vec![]);thread::sleep(Duration::from_millis(10));}
+        assert_eq!(app.memory_receipts.len(),1);paint(&mut app,&ctx,vec![]);
+        assert!(!app.last_layout.memory_receipt_visible&&app.memory_write_blocked());
+        let projection=app.memory_receipts[0].for_profile(home.path()).unwrap();
+        assert!(projection.publication==MemoryTerminalPublication::Saved&&!projection.chat_saved);
+        assert!(!app.acknowledge_memory_receipt(&projection.id));assert_eq!(rows(&other,"native-one"),other_before);
+        assert!(app.draft.is_empty()&&app.agent_sent_draft.is_none());
+        app.set_store(Store::new(home.path().to_path_buf()));app.select("native-two");paint(&mut app,&ctx,vec![]);
+        assert!(app.last_layout.memory_receipt_visible&&app.last_layout.memory_receipt_status==Some("Saved")&&app.last_layout.memory_receipt_chat_saved==Some(false));
+        let ack=app.last_layout.memory_receipt_ack.unwrap();click(&mut app,&ctx,ack);paint(&mut app,&ctx,vec![]);
+        assert!(!app.memory_write_blocked()&&app.memory_receipts.is_empty());assert_eq!(rows(&home,"native-one"),before);
+        assert_eq!(ep.count(),2);
+    }
+
+    #[test]
+    fn scoped_memory_add_actual_desktop_denial_or_stale_target_not_published(){
+        use nero_config::curated_memory::{CuratedMemory,Target,Edit};
+        for stale in [false,true]{
+            let ep=Endpoint::new(Mode::MemoryWrite);let(home,_project,_other)=scoped_agent_fixture(&ep,false);
+            let _other_profile=memory_context_fixture(&home);let before=rows(&home,"native-one");
+            let notes=CuratedMemory::new(home.path().canonicalize().unwrap());
+            let mut app=Desktop::from_store(Store::new(home.path().to_path_buf()));app.select("native-one");
+            let ctx=Context::default();open_scoped_agent_review(&mut app,&ctx,false,None,Some(Target::Memory),"Memory write fixture");
+            let approve=app.last_layout.agent_scoped_scope_approve.unwrap();click(&mut app,&ctx,approve);wait_memory_write_review(&mut app,&ctx);
+            let (id,review_id)=match app.agent_view.as_ref().unwrap(){AgentView::ScopedMemoryWriteReview{id,review,..}=>(id.clone(),review.id.clone()),_=>panic!("review")};
+            if stale{
+                notes.edit(Target::Memory,Edit::Add("Owner changed target before decision")).unwrap();
+                app.decide_agent_memory_write(&id,&review_id,ReviewDecision::Approve);
+            }else{let deny=app.last_layout.agent_scoped_write_deny.unwrap();click(&mut app,&ctx,deny);}
+            wait_memory_receipt(&mut app,&ctx);
+            assert_eq!(app.last_layout.memory_receipt_status,Some("Not published"));assert_eq!(app.last_layout.memory_receipt_chat_saved,Some(false));
+            assert!(!notes.reviewed_snapshot(Target::Memory).unwrap().body().contains(MEMORY_WRITE_ENTRY));assert_eq!(rows(&home,"native-one"),before);assert_eq!(ep.count(),1);
+            assert!(app.draft.is_empty()&&app.memory_write_blocked());
+            let ack=app.last_layout.memory_receipt_ack.unwrap();click(&mut app,&ctx,ack);paint(&mut app,&ctx,vec![]);
+            assert!(!app.memory_write_blocked());assert_eq!(ep.count(),1);
+        }
+    }
+
     #[test]
     fn scoped_composite_actual_desktop_exact_history_and_selected_memory_then_separate_reads(){
         use nero_config::curated_memory::Target;
@@ -5031,7 +5361,7 @@ mod native_desktop_text_tests {
             let (selected,unselected,key)=if target==Target::Memory{(MEMORY_NOTES,USER_NOTES,"memory")}else{(USER_NOTES,MEMORY_NOTES,"user")};
             let mut app=Desktop::from_store(Store::new(home.path().to_path_buf()));app.select("native-one");
             let preview=app.messages.iter().find(|m|m.assistant).unwrap().id;app.open_preview(preview);
-            let ctx=Context::default();open_scoped_agent_review(&mut app,&ctx,true,Some(target),"Scoped composite question");
+            let ctx=Context::default();open_scoped_agent_review(&mut app,&ctx,true,Some(target),None,"Scoped composite question");
             assert!(app.last_layout.agent_scoped_memory_review_visible);assert_eq!(ep.count(),0);assert_eq!(rows(&home,"native-one"),before);
             let id=match app.agent_view.as_ref().unwrap(){AgentView::ScopedScopeReview{review,session,..}=>{
                 let memory=review.memory.as_ref().unwrap();assert_eq!(session,"native-one");assert_eq!(memory.target,target);
@@ -5088,7 +5418,7 @@ mod native_desktop_text_tests {
             let ep=Endpoint::new(Mode::Scoped);let(home,_project,_other)=scoped_agent_fixture(&ep,true);
             let _other_profile=memory_context_fixture(&home);let before=rows(&home,"native-one");
             let mut app=Desktop::from_store(Store::new(home.path().to_path_buf()));app.select("native-one");
-            let ctx=Context::default();open_scoped_agent_review(&mut app,&ctx,true,Some(Target::Memory),"Scoped composite stale fixture");
+            let ctx=Context::default();open_scoped_agent_review(&mut app,&ctx,true,Some(Target::Memory),None,"Scoped composite stale fixture");
             let id=app.agent_view.as_ref().unwrap().active_id().unwrap().to_owned();
             let edit_memory=||{
                 // Even same-byte physical replacement invalidates the exact
@@ -5122,7 +5452,7 @@ mod native_desktop_text_tests {
         for kind in 0..6{
             let ep=Endpoint::new(Mode::Scoped);let(home,project,_other)=scoped_agent_fixture(&ep,false);
             let before=rows(&home,"native-one");let mut app=Desktop::from_store(Store::new(home.path().to_path_buf()));app.select("native-one");
-            let ctx=Context::default();open_scoped_agent_review(&mut app,&ctx,false,None,if kind==4{"Scoped traversal fixture"}else{"Scoped reviewer fixture"});
+            let ctx=Context::default();open_scoped_agent_review(&mut app,&ctx,false,None,None,if kind==4{"Scoped traversal fixture"}else{"Scoped reviewer fixture"});
             let id=app.agent_view.as_ref().unwrap().active_id().unwrap().to_owned();
             if kind==0{let deny=app.last_layout.agent_scoped_scope_deny.unwrap();click(&mut app,&ctx,deny);paint(&mut app,&ctx,vec![]);
                 assert!(app.agent_view.is_none()&&!app.can_send());assert_eq!(ep.count(),0);assert_eq!(rows(&home,"native-one"),before);continue;}

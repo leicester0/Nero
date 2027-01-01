@@ -24,6 +24,8 @@ pub(crate) fn router()->Router<HttpServerState>{
         .route("/native/chat/{session}/agent/history-decision",post(history_decision))
         .route("/native/chat/{session}/agent/scoped-decision",post(scoped_decision))
         .route("/native/chat/{session}/agent/scoped-tool-decision",post(scoped_tool_decision))
+        .route("/native/chat/{session}/agent/scoped-memory-write-decision",post(scoped_memory_write_decision))
+        .route("/native/chat/{session}/agent/memory-receipt-ack",post(memory_receipt_ack))
         .route("/native/chat/{session}/agent/decide",post(decide))
         .route("/native/chat/{session}/agent/exit",post(exit))
 }
@@ -73,6 +75,16 @@ pub(crate) fn scoped_tool_review_matches(state:&HttpServerState,session:&str,id:
     !crate::native_model_setup_web::restart_required(state)&&state.native_reviewed_agent.lock().is_ok_and(|mut slot|
         slot.as_mut().is_some_and(|agent|agent.scoped_tool_review_current(session,id,review_id,Some(snapshot))))
 }
+pub(crate) fn scoped_memory_write_review_matches(state:&HttpServerState,session:&str,id:&str,review_id:&str,snapshot:&nero_agent::session_scope::HttpSessionSnapshot)->bool{
+    !crate::native_model_setup_web::restart_required(state)&&state.native_reviewed_agent.lock().is_ok_and(|mut slot|
+        slot.as_mut().is_some_and(|agent|agent.scoped_memory_write_review_current(session,id,review_id,Some(snapshot))))
+}
+pub(crate) fn memory_receipt(state:&HttpServerState)->Option<crate::native_chat::reviewed_agent::ScopedMemoryReceiptProjection>{
+    state.native_reviewed_agent.lock().ok()?.as_mut()?.memory_receipt()
+}
+pub(crate) fn no_pending_memory_receipt(state:&HttpServerState)->bool{
+    state.native_reviewed_agent.lock().is_ok_and(|mut slot|slot.as_mut().is_none_or(|agent|!agent.has_pending_memory_receipt()))
+}
 pub(crate) fn saved_matches(state:&HttpServerState,session:&str,id:&str,snapshot:&nero_agent::session_scope::HttpSessionSnapshot)->bool{
     !crate::native_model_setup_web::restart_required(state)&&state.native_reviewed_agent.lock().is_ok_and(|mut slot|
         slot.as_mut().is_some_and(|agent|agent.saved_matches(session,id,snapshot)))
@@ -99,17 +111,24 @@ struct ExitForm{agent_id:String,tabs:Option<String>,active:Option<i64>}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ComposeForm{
-    agent_id:String,question:String,context:String,action:String,skill_id:Option<String>,roster_selection:Option<String>,memory_context:Option<String>,tabs:Option<String>,active:Option<i64>,
+    agent_id:String,question:String,context:String,action:String,skill_id:Option<String>,roster_selection:Option<String>,memory_context:Option<String>,memory_write:Option<String>,tabs:Option<String>,active:Option<i64>,
 }
 async fn compose(State(state):State<HttpServerState>,Path(session):Path<String>,Form(form):Form<ComposeForm>)->Response{
-    let ComposeForm{agent_id,question,context,action,skill_id,roster_selection,memory_context,tabs,active}=form;
+    let ComposeForm{agent_id,question,context,action,skill_id,roster_selection,memory_context,memory_write,tabs,active}=form;
     let memory_target=match memory_context.as_deref(){
         None|Some("none")=>None,
         Some("memory")=>Some(nero_config::curated_memory::Target::Memory),
         Some("user")=>Some(nero_config::curated_memory::Target::User),
         _=>return conflict(),
     };
-    if memory_target.is_some()&&!(context.starts_with("scope:")||context.starts_with("scope-history:")){return conflict();}
+    let write_target=match memory_write.as_deref(){
+        None|Some("none")=>None,
+        Some("memory")=>Some(nero_config::curated_memory::Target::Memory),
+        Some("user")=>Some(nero_config::curated_memory::Target::User),
+        _=>return conflict(),
+    };
+    if (memory_target.is_some()||write_target.is_some())&&!(context.starts_with("scope:")||context.starts_with("scope-history:")){return conflict();}
+    if write_target.is_some()&&write_target==memory_target{return conflict();}
     let skill_id=skill_id.unwrap_or_default();
     if roster_selection.as_ref().is_some_and(|id|id.is_empty()||id!=&skill_id){return conflict();}
     if question.trim().is_empty()||question.len()>crate::native_chat::MAX_PROMPT_BYTES||context.len()>80{return conflict();}
@@ -130,7 +149,7 @@ async fn compose(State(state):State<HttpServerState>,Path(session):Path<String>,
             let (include_history,project_id)=if let Some(p)=context.strip_prefix("scope-history:"){(true,p)}else if let Some(p)=context.strip_prefix("scope:"){(false,p)}else{return conflict();};
             if project_id.is_empty()||project_id.len()>64||!project_id.as_bytes()[0].is_ascii_lowercase()
                 ||!project_id.bytes().all(|b|b.is_ascii_lowercase()||b.is_ascii_digit()||b==b'-'){return conflict();}
-            scoped_review(state,session,agent_id,project_id.into(),skill_id,question,include_history,memory_target,roster_selection,tabs,active).await
+            scoped_review(state,session,agent_id,project_id.into(),skill_id,question,include_history,memory_target,write_target,roster_selection,tabs,active).await
         }
         ("review",context) if skill_id.is_empty()&&context.starts_with("project:")=>{
             let project_id=&context["project:".len()..];
@@ -318,7 +337,7 @@ async fn history_decision(State(state):State<HttpServerState>,Path(session):Path
         Redirect::to(&href).into_response()
     }else{conflict()}
 }
-async fn scoped_review(state:HttpServerState,session:String,agent_id:String,project_id:String,skill_id:String,question:String,include_history:bool,memory_target:Option<nero_config::curated_memory::Target>,roster_selection:Option<String>,tabs:Option<String>,active:Option<i64>)->Response{
+async fn scoped_review(state:HttpServerState,session:String,agent_id:String,project_id:String,skill_id:String,question:String,include_history:bool,memory_target:Option<nero_config::curated_memory::Target>,write_target:Option<nero_config::curated_memory::Target>,roster_selection:Option<String>,tabs:Option<String>,active:Option<i64>)->Response{
     if !available(&state){return absent();}
     if !uuid_ok(&agent_id)||state.native_approvals.review(&state.nero_home,&session).is_some(){return conflict();}
     let Ok(href)=native_web::reviewed_agent_href(&state,&session,tabs,active)else{return conflict();};
@@ -326,7 +345,10 @@ async fn scoped_review(state:HttpServerState,session:String,agent_id:String,proj
     if !crate::native_mode_admission::agent_start_allowed(&state){return crate::native_mode_admission::conflict();}
     let Ok(mut slot)=state.native_reviewed_agent.lock()else{return conflict();};
     if slot.as_mut().is_some_and(|agent|roster_selection.as_ref().is_none_or(|id|id==&skill_id&&agent.selected_local_skill_current(&session,&agent_id,id))
-        &&agent.review_scoped(&session,&agent_id,&project_id,vec![skill_id],question,include_history,memory_target)){
+        &&match write_target{
+            Some(target)=>agent.review_scoped_with_memory_add(&session,&agent_id,&project_id,vec![skill_id],question,include_history,memory_target,target),
+            None=>agent.review_scoped(&session,&agent_id,&project_id,vec![skill_id],question,include_history,memory_target),
+        }){
         Redirect::to(&href).into_response()
     }else{conflict()}
 }
@@ -358,6 +380,25 @@ async fn scoped_tool_decision(State(state):State<HttpServerState>,Path(session):
     if slot.as_mut().is_some_and(|agent|agent.decide_scoped_tool(&session,&form.agent_id,&form.review_id,decision)){
         Redirect::to(&href).into_response()
     }else{conflict()}
+}
+async fn scoped_memory_write_decision(State(state):State<HttpServerState>,Path(session):Path<String>,Form(form):Form<DecisionForm>)->Response{
+    if !available(&state){return absent();}
+    if !uuid_ok(&form.agent_id)||!uuid_ok(&form.review_id){return conflict();}
+    let decision=match form.decision.as_str(){"approve_memory_add"=>ReviewDecision::Approve,"deny_memory_add"=>ReviewDecision::Deny,_=>return conflict()};
+    let Ok(href)=native_web::reviewed_agent_href(&state,&session,form.tabs,form.active)else{return conflict();};
+    let _admission=match crate::native_mode_admission::lock(&state){Ok(guard)=>guard,Err(response)=>return response};
+    if !crate::native_mode_admission::utc_idle(&state)||crate::native_model_setup_web::restart_required(&state){return crate::native_mode_admission::conflict();}
+    let Ok(mut slot)=state.native_reviewed_agent.lock()else{return conflict();};
+    if slot.as_mut().is_some_and(|agent|agent.decide_scoped_memory_write(&session,&form.agent_id,&form.review_id,decision)){Redirect::to(&href).into_response()}else{conflict()}
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReceiptAckForm{receipt_id:String,tabs:Option<String>,active:Option<i64>}
+async fn memory_receipt_ack(State(state):State<HttpServerState>,Path(session):Path<String>,Form(form):Form<ReceiptAckForm>)->Response{
+    if !uuid_ok(&form.receipt_id){return conflict();}
+    let Ok(href)=native_web::reviewed_agent_href(&state,&session,form.tabs,form.active)else{return conflict();};
+    let Ok(mut slot)=state.native_reviewed_agent.lock()else{return conflict();};
+    if slot.as_mut().is_some_and(|agent|agent.acknowledge_memory_receipt(&form.receipt_id)){Redirect::to(&href).into_response()}else{conflict()}
 }
 async fn decide(State(state):State<HttpServerState>,Path(session):Path<String>,Form(form):Form<DecisionForm>)->Response{
     if !available(&state){return absent();}

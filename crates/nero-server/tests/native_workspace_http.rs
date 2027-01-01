@@ -270,8 +270,8 @@ mod native_send {
             }
             return Json(json!({"model":"fixture-model","choices":[{"index":0,"finish_reason":"tool_calls","message":{"role":"assistant","content":null,"tool_calls":[{"id":"agent-call","type":"function","function":{"name":"project_summary","arguments":"{}"}}]}}]})).into_response();
         }
-        if mode==18{
-            assert_eq!(body["tools"].as_array().map(Vec::len),Some(2));
+        if matches!(mode,18|19|20|21){
+            assert_eq!(body["tools"].as_array().map(Vec::len),Some(if mode==18{2}else{3}));
             assert!(!headers.contains_key(header::AUTHORIZATION));
             let messages=body["messages"].as_array().unwrap();
             let calls=messages.iter().filter(|m|m["role"]=="tool").collect::<Vec<_>>();
@@ -303,7 +303,17 @@ mod native_send {
                     assert_eq!(calls[1]["tool_call_id"],"web-file");
                     let result:Value=serde_json::from_str(calls[1]["content"].as_str().unwrap()).unwrap();
                     assert_eq!(result["content"],SCOPED_WEB_SOURCE);
+                    if mode!=18{return emit("web-memory","memory",json!({"action":"add","target":"memory","content":WEB_WRITE_ENTRY}));}
                     return Json(json!({"model":"fixture-model","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"Scoped review: verify owner guard; tests not run."}}]})).into_response();
+                },
+                3 if mode!=18=>{
+                    assert_eq!(calls[2]["tool_call_id"],"web-memory");
+                    let result:Value=serde_json::from_str(calls[2]["content"].as_str().unwrap()).unwrap();
+                    assert_eq!(result,json!({"status":"saved","target":"memory"}));
+                    assert!(!body.to_string().contains(MEMORY_NOTES)&&!body.to_string().contains(USER_NOTES));
+                    if mode==20{return StatusCode::BAD_GATEWAY.into_response();}
+                    if mode==21{model.release.notified().await;}
+                    return Json(json!({"model":"fixture-model","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"Scoped review and note addition finished."}}]})).into_response();
                 },
                 _=>panic!("unexpected scoped call count"),
             }
@@ -1304,6 +1314,98 @@ mod native_send {
             assert_eq!(memory.reviewed_snapshot(Target::User).unwrap().body(),USER_NOTES);
         }
     }
+    const WEB_WRITE_ENTRY:&str="Use verified owner access evidence in future.";
+    async fn open_memory_write_web(f:&Fixture)->(String,String){
+        let ready=prepare_native_agent(f,"/native/chat/native-one",&[]).await;
+        let path="/native/chat/native-one/agent/compose";
+        let base=[("agent_id",ready.as_str()),("context","scope:agent-project"),("action","review"),("skill_id","review/advisory"),("question","Review owner guard and propose one note"),("memory_write","memory")];
+        let mut wrong=base.to_vec();wrong.push(("memory_context","memory"));
+        assert_eq!(body(&f.app,post_model(path,ORIGIN,&wrong)).await.0,StatusCode::CONFLICT);
+        assert_eq!(body(&f.app,post_model(path,ORIGIN,&base)).await.0,StatusCode::SEE_OTHER);
+        let(_,page)=body(&f.app,get("/native/chat/native-one")).await;
+        assert!(page.contains("One proposed addition only")&&!page.contains(MEMORY_NOTES)&&!page.contains(WEB_WRITE_ENTRY));
+        let token=agent_token(&page,"/native/chat/native-one/agent/scoped-decision","agent_id");
+        assert_eq!(f.model.count(),0);
+        start_scoped_web(f,&token).await;
+        let read="/native/chat/native-one/agent/scoped-tool-decision";
+        for marker in ["SCOPED_WEB_SKILL_BODY","SCOPED_WEB_SOURCE_BODY"]{
+            let tool=scoped_tool_page(f,marker).await;
+            let review_id=agent_token(&tool,read,"review_id");
+            assert_eq!(body(&f.app,post_model(read,ORIGIN,&[("agent_id",&token),("review_id",&review_id),("decision","approve_scoped_content")])).await.0,StatusCode::SEE_OTHER);
+        }
+        let write=wait_native_agent(f,"/native/chat/native-one","Review exact persistent note addition").await;
+        assert!(write.contains(WEB_WRITE_ENTRY)&&!write.contains(MEMORY_NOTES));
+        let review=agent_token(&write,"/native/chat/native-one/agent/scoped-memory-write-decision","review_id");
+        assert_eq!(f.model.count(),3);
+        (token,review)
+    }
+    #[tokio::test]
+    async fn scoped_memory_write_actual_http_receipt_and_partial_navigation(){
+        use nero_config::curated_memory::{CuratedMemory,Target};
+        for mode in [19,20,21]{
+            let(f,project)=reviewed_agent_listener().await;let _other=prepare_scoped_web_fixture(&f,&project);let _private=memory_context_fixture(&f);
+            f.model.mode.store(mode,Ordering::SeqCst);
+            let before=rows(&f,"native-one");
+            let memory=CuratedMemory::new(f.state.nero_home.clone());
+            let(token,review)=open_memory_write_web(&f).await;
+            assert_eq!(memory.reviewed_snapshot(Target::Memory).unwrap().body(),MEMORY_NOTES);
+            let fields=[("agent_id",token.as_str()),("review_id",review.as_str()),("decision","approve_memory_add")];
+            let path="/native/chat/native-one/agent/scoped-memory-write-decision";
+            assert_eq!(body(&f.app,post_model(path,Some("http://wrong.local"),&fields)).await.0,StatusCode::FORBIDDEN);
+            assert_eq!(body(&f.app,post_model("/native/chat/native-one/agent/scoped-tool-decision",ORIGIN,&fields)).await.0,StatusCode::CONFLICT);
+            assert_eq!(body(&f.app,post_model("/native/chat/native-two/agent/scoped-memory-write-decision",ORIGIN,&fields)).await.0,StatusCode::CONFLICT);
+            assert_eq!(body(&f.app,post_model(path,ORIGIN,&fields)).await.0,StatusCode::SEE_OTHER);
+            assert_eq!(body(&f.app,post_model(path,ORIGIN,&fields)).await.0,StatusCode::CONFLICT);
+            if mode==21{
+                let deadline=std::time::Instant::now()+Duration::from_secs(5);
+                while f.model.count()!=4{assert!(std::time::Instant::now()<deadline);tokio::time::sleep(Duration::from_millis(10)).await;}
+                let _=body(&f.app,get("/native/chat/native-two")).await;
+                f.model.release.notify_one();
+            }else{let _=wait_native_agent(&f,"/native/chat/native-one","Persistent note addition saved.").await;}
+            let page=wait_native_agent(&f,"/native/chat/native-two","Persistent note addition saved.").await;
+            assert_eq!(page.contains("Chat completion confirmed."),mode==19);
+            assert_eq!(page.contains("Chat completion not confirmed."),mode!=19);
+            assert!(!page.contains(WEB_WRITE_ENTRY)&&!page.contains(MEMORY_NOTES));
+            assert_eq!(memory.reviewed_snapshot(Target::User).unwrap().body(),USER_NOTES);
+            assert!(memory.reviewed_snapshot(Target::Memory).unwrap().body().contains(WEB_WRITE_ENTRY));
+            assert_eq!(f.model.count(),4);
+            let after=rows(&f,"native-one");
+            if mode==19{assert!(after.len()>before.len());assert!(after.iter().all(|r|r.2.as_deref().is_none_or(|s|!s.contains(WEB_WRITE_ENTRY))));}
+            else{assert_eq!(after,before);}
+            let ack="/native/chat/native-two/agent/memory-receipt-ack";
+            let receipt=agent_token(&page,ack,"receipt_id");
+            let fields=[("receipt_id",receipt.as_str())];
+            let ready=prepare_native_agent(&f,"/native/chat/native-one",&[]).await;
+            assert_eq!(body(&f.app,post_model("/native/chat/native-one/agent/compose",ORIGIN,&[("agent_id",&ready),("context","scope:agent-project"),("action","review"),("skill_id","review/advisory"),("question","A further addition"),("memory_write","memory")])).await.0,StatusCode::CONFLICT);
+            assert_eq!(body(&f.app,post_model(ack,Some("http://wrong.local"),&fields)).await.0,StatusCode::FORBIDDEN);
+            assert_eq!(body(&f.app,post_model(ack,ORIGIN,&fields)).await.0,StatusCode::SEE_OTHER);
+            assert_eq!(body(&f.app,post_model(ack,ORIGIN,&fields)).await.0,StatusCode::CONFLICT);
+            let(_,page)=body(&f.app,get("/native/chat/native-two")).await;
+            assert!(!page.contains("Persistent note operation receipt"));
+        }
+    }
+    #[tokio::test]
+    async fn scoped_memory_write_actual_http_deny_stale_and_cancel_no_publication(){
+        use nero_config::curated_memory::{CuratedMemory,Target,Edit};
+        for mode in 0..3{
+            let(f,project)=reviewed_agent_listener().await;let _other=prepare_scoped_web_fixture(&f,&project);let _private=memory_context_fixture(&f);
+            f.model.mode.store(19,Ordering::SeqCst);
+            let before=rows(&f,"native-one");let(token,review)=open_memory_write_web(&f).await;
+            let memory=CuratedMemory::new(f.state.nero_home.clone());
+            let path="/native/chat/native-one/agent/scoped-memory-write-decision";
+            match mode{
+                0=>assert_eq!(body(&f.app,post_model(path,ORIGIN,&[("agent_id",&token),("review_id",&review),("decision","deny_memory_add")])).await.0,StatusCode::SEE_OTHER),
+                1=>{memory.edit(Target::Memory,Edit::Add("Changed while proposed")).unwrap();assert_eq!(body(&f.app,post_model(path,ORIGIN,&[("agent_id",&token),("review_id",&review),("decision","approve_memory_add")])).await.0,StatusCode::CONFLICT);},
+                _=>{let _=body(&f.app,get("/native/chat/native-two")).await;},
+            }
+            let page=wait_native_agent(&f,"/native/chat/native-two","No persistent note addition was published.").await;
+            assert!(!page.contains(WEB_WRITE_ENTRY)&&page.contains("Chat completion not confirmed."));
+            assert!(!memory.reviewed_snapshot(Target::Memory).unwrap().body().contains(WEB_WRITE_ENTRY));
+            assert_eq!(f.model.count(),3);assert_eq!(rows(&f,"native-one"),before);
+            assert_eq!(body(&f.app,post_model(path,ORIGIN,&[("agent_id",&token),("review_id",&review),("decision","approve_memory_add")])).await.0,StatusCode::CONFLICT);
+        }
+    }
+
     #[tokio::test]
     async fn scoped_agent_actual_http_selected_memory_replacement_or_change_refuses_relay(){
         use nero_config::curated_memory::{CuratedMemory,Target,Edit};

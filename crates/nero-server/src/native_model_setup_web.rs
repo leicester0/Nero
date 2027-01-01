@@ -198,7 +198,7 @@ async fn save(State(state):State<HttpServerState>,Form(form):Form<SaveForm>)->Re
     if !available(&state){return absent();}
     if !token_ok(&form.model_save_token){return conflict();}
     let _admission=match crate::native_mode_admission::lock(&state){Ok(guard)=>guard,Err(response)=>return response};
-    if !crate::native_mode_admission::utc_idle(&state)||!crate::native_reviewed_agent_web::ordinary_allowed(&state){return conflict();}
+    if !crate::native_mode_admission::utc_idle(&state)||!crate::native_reviewed_agent_web::ordinary_allowed(&state)||!crate::native_reviewed_agent_web::no_pending_memory_receipt(&state){return conflict();}
     let Ok(mut flow)=state.native_model_setup.lock()else{return conflict();};
     if !flow.accepts(&form.model_save_token,&state,true){return conflict();}
     let Some(pending)=flow.pending.take()else{return conflict();};

@@ -61,6 +61,23 @@ ledger SHA-256 is
 This is an executed Rust-donor comparison, not equivalence to the newer
 pinned Python reference or a live-model performance result.
 
+A second executed unchanged donor fixture used the actual original
+read-only SkillViewHandler and ReadFileHandler, with exact synthetic
+arguments restricted by the standalone comparator. The donor and Nero
+each completed the same three-request sequence: prior visible conversation
+and question, one skill result, one project file result, and the final
+advisory answer. The synthetic skill and source file bytes remained
+unchanged. The donor automatically relayed both tool bodies and saved the
+raw results in SQLite, even with the approval configuration enabled on
+that service path; it also replaced earlier visible row identities. Nero
+requires distinct owner decisions for the scoped preparation and each
+exact body relay, omits raw tool payloads from the saved transcript, and
+retains prior visible rows. The raw synthetic donor tool ledger SHA-256 is
+b1a0086fa4af9522ec14c2a4836874b22eb75426f47cddb6a5cf0d45e90c6884.
+This is a bounded comparison of two real read-only handlers, not evidence
+of equivalent arbitrary terminal, write, worker or plugin behavior.
+
+
 ## Actual observed baseline at Nero 6cdd4ffe588a12d7d6dbc7f0dde935dc7ac12916
 
 | Surface | Turn | Expected non-system messages | Actual | Prior transcript replay | Conditional answer |

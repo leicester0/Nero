@@ -175,6 +175,7 @@ fn summary(state: &HttpServerState) -> ProfileSummary {
         reviewed_agent_available:false,
         reviewed_agent_view:None,
         local_skill_candidates:None,
+        memory_receipt:None,
         effective: None,
         rename: None,
         skill_compat: None,
@@ -371,6 +372,9 @@ fn render_chat_page_artifact(
     if let Some(crate::reviewed_agent_ui::AgentView::ScopedToolReview{id,review,..})=&agent_view{
         if !crate::native_reviewed_agent_web::scoped_tool_review_matches(state,&session_id,id,&review.id,&snapshot){agent_view=None;}
     }
+    if let Some(crate::reviewed_agent_ui::AgentView::ScopedMemoryWriteReview{id,review,..})=&agent_view{
+        if !crate::native_reviewed_agent_web::scoped_memory_write_review_matches(state,&session_id,id,&review.id,&snapshot){agent_view=None;}
+    }
     if let Some(crate::reviewed_agent_ui::AgentView::Saved{id,..})=&agent_view{
         if !crate::native_reviewed_agent_web::saved_matches(state,&session_id,id,&snapshot){
             agent_view=Some(crate::reviewed_agent_ui::AgentView::Failed{id:id.clone()});
@@ -408,6 +412,7 @@ fn render_chat_page_artifact(
     let mut data=summary(state);
     data.reviewed_agent_available=!show_settings&&review.is_none()&&crate::native_reviewed_agent_web::available(state);
     data.reviewed_agent_view=agent_view;
+    data.memory_receipt=crate::native_reviewed_agent_web::memory_receipt(state);
     if let Some(crate::reviewed_agent_ui::AgentView::Ready{id,..}|crate::reviewed_agent_ui::AgentView::Saved{id,..})=&data.reviewed_agent_view{
         data.local_skill_candidates=crate::native_reviewed_agent_web::local_skill_projection(state,&session_id,id,&snapshot);
     }
@@ -452,6 +457,12 @@ fn render_chat_page_artifact(
     }
     if let Some(crate::reviewed_agent_ui::AgentView::ScopedToolReview{id,review,..})=&data.reviewed_agent_view{
         if !crate::native_reviewed_agent_web::scoped_tool_review_matches(state,&session_id,id,&review.id,&snapshot){return Err(StatusCode::CONFLICT);}
+    }
+    if let Some(crate::reviewed_agent_ui::AgentView::ScopedMemoryWriteReview{id,review,..})=&data.reviewed_agent_view{
+        if !crate::native_reviewed_agent_web::scoped_memory_write_review_matches(state,&session_id,id,&review.id,&snapshot){return Err(StatusCode::CONFLICT);}
+    }
+    if let Some(expected)=&data.memory_receipt{
+        if crate::native_reviewed_agent_web::memory_receipt(state).as_ref()!=Some(expected){return Err(StatusCode::CONFLICT);}
     }
     Ok(Html(rendered))
 }
