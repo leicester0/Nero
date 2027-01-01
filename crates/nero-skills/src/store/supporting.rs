@@ -4,6 +4,8 @@ use rustix::fs::{self as rfs, AtFlags, FileType, Mode, OFlags};
 use sha2::{Digest, Sha256};
 use std::fs::File;
 use std::os::unix::fs::MetadataExt;
+#[cfg(any(target_os="linux",target_os="macos"))]
+pub mod reviewed_patch;
 
 // Same stable inode/operation as the private-file helper, but this
 // separate crate cannot access its crate-private ProfileLock. One immediate
@@ -168,7 +170,11 @@ fn directory_stamp(dir:&File)->Result<(u64,u64,i64,i64,i64,i64,u64),SkillError>{
 }
 #[cfg(any(target_os="linux",target_os="macos"))]
 fn strict_absence(root:&File,name:&str,device:u64,excluded:Option<(&str,&File)>)->Result<String,SkillError>{
-    struct Walk<'a>{name:&'a str,device:u64,entries:usize,dirs:usize,hash:Sha256}
+    strict_namespace(root,name,device,excluded,None)
+}
+#[cfg(any(target_os="linux",target_os="macos"))]
+fn strict_namespace(root:&File,name:&str,device:u64,excluded:Option<(&str,&File)>,selected_root:Option<(u64,u64)>)->Result<String,SkillError>{
+    struct Walk<'a>{selected_root:Option<(u64,u64)>,name:&'a str,device:u64,entries:usize,dirs:usize,hash:Sha256}
     impl Walk<'_>{
         fn scan(&mut self,dir:&File,id:&str,depth:usize,excluded:Option<(&str,&File)>)->Result<(),SkillError>{
             self.dirs+=1;
@@ -196,7 +202,16 @@ fn strict_absence(root:&File,name:&str,device:u64,excluded:Option<(&str,&File)>)
                 let row=row.map_err(|_|refusal())?;
                 let n=row.file_name().to_str().map_err(|_|refusal())?;
                 if n=="."||n==".."{continue;}
-                if n.eq_ignore_ascii_case(self.name){return Err(refusal());}
+                if n.eq_ignore_ascii_case(self.name){
+                    if depth!=0||n!=self.name{return Err(refusal());}
+                    let Some(expected)=self.selected_root else{return Err(refusal());};
+                    let child=child_dir(dir,n,self.device)?.ok_or_else(refusal)?;
+                    let m=child.metadata()?;
+                    if (m.dev(),m.ino())!=expected{return Err(refusal());}
+                    // The exact selected root skill is the sole permitted
+                    // name match. Never descend into supporting material.
+                    continue;
+                }
                 if n.starts_with('.'){
                     // Hidden names cannot resolve as portable skill paths.
                     // Do not traverse them, and refuse abandoned/foreign
@@ -244,7 +259,7 @@ fn strict_absence(root:&File,name:&str,device:u64,excluded:Option<(&str,&File)>)
             Ok(())
         }
     }
-    let mut walk=Walk{name,device,entries:0,dirs:0,hash:Sha256::new()};
+    let mut walk=Walk{selected_root,name,device,entries:0,dirs:0,hash:Sha256::new()};
     walk.hash.update(b"nero-strict-skill-namespace-v1");
     walk.scan(root,"",0,excluded)?;
     Ok(format!("sha256:{:x}",walk.hash.finalize()))
