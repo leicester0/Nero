@@ -168,6 +168,16 @@ impl ProjectTextReview {
     pub fn name(&self) -> &str { &self.name }
     pub fn bytes(&self) -> u64 { self.length }
 }
+/// In-memory one-shot local read result. Never serialize or log; rendering
+/// requires the caller's exact selected session and ongoing metadata check.
+pub struct ReviewedProjectText {
+    review: ProjectTextReview,
+    text: String,
+}
+impl ReviewedProjectText {
+    pub fn name(&self)->&str{self.review.name()}
+    pub fn text(&self)->&str{&self.text}
+}
 pub const MAX_PROJECT_TEXT_BYTES: u64 = 32 * 1024;
 
 /// Metadata names are intentionally conservative: hidden, control, bidi/format
@@ -571,6 +581,8 @@ impl ProjectStore {
     pub fn review_text(&self, _: ProjectInventory, _: &str) -> Result<ProjectTextReview, ProjectError> {
         Err(ProjectError::Unavailable)
     }
+    pub fn read_reviewed_artifact(&self, _: ProjectTextReview) -> Result<ReviewedProjectText,ProjectError>{Err(ProjectError::Unavailable)}
+    pub fn artifact_current(&self, _: &ReviewedProjectText)->bool{false}
     pub fn read_reviewed_text(&self, _: ProjectTextReview) -> Result<String, ProjectError> {
         Err(ProjectError::Unavailable)
     }

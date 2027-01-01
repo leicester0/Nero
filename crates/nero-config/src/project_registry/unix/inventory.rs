@@ -176,6 +176,9 @@ impl ProjectStore {
     /// before/after. Never follow symlinks, traverse subdirectories, open
     /// nonregular files, return partial/binary text, mutate, or call a provider.
     pub fn read_reviewed_text(&self, review: ProjectTextReview) -> Result<String, ProjectError> {
+        self.read_reviewed_artifact(review).map(|r|r.text)
+    }
+    pub fn read_reviewed_artifact(&self, review: ProjectTextReview) -> Result<ReviewedProjectText, ProjectError> {
         if review.reviewed_at.elapsed() > RESULT_TTL || review.length > MAX_PROJECT_TEXT_BYTES {
             return Err(ProjectError::Conflict);
         }
@@ -245,7 +248,27 @@ impl ProjectStore {
         if text.chars().any(|c| matches!(c, '\u{00ad}' | '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}')) {
             return Err(ProjectError::Invalid);
         }
-        Ok(text)
+        Ok(ReviewedProjectText{review,text})
+    }
+    /// Validate only existing reviewed metadata; never reread file contents
+    /// or enumerate new entries. The receipt expires with its inventory.
+    pub fn artifact_current(&self,artifact:&ReviewedProjectText)->bool{
+        let r=&artifact.review;
+        if r.reviewed_at.elapsed()>RESULT_TTL||self.inventory_entries(&r.inventory).is_err(){return false;}
+        let Some(expected)=r.inventory.entries.iter().position(|e|e.name==r.name&&e.kind==ProjectEntryKind::File)
+            .and_then(|i|r.inventory.identities.get(i))else{return false;};
+        let check=||->Result<bool,ProjectError>{
+            let dir=self.inventory_directory(&r.inventory.project)?;
+            let m=io(fs::statat(&dir,r.name.as_str(),fs::AtFlags::SYMLINK_NOFOLLOW))?;
+            #[allow(clippy::unnecessary_cast)]
+            Ok(m.st_dev as u64==expected.device&&m.st_ino as u64==expected.inode
+                &&m.st_uid==expected.owner&&m.st_mode as u32==expected.mode&&m.st_nlink==1
+                &&u64::try_from(m.st_size).ok()==Some(r.length)
+                &&(m.st_mtime as i64,m.st_mtime_nsec as i64)==r.modified
+                &&(m.st_ctime as i64,m.st_ctime_nsec as i64)==r.changed)
+        };
+        check().is_ok_and(|v|v)&&self.inventory_entries(&r.inventory).is_ok()
+            &&check().is_ok_and(|v|v)&&r.reviewed_at.elapsed()<=RESULT_TTL
     }
     /// Explicit view validation only: compare root and listed entry metadata, never
     /// re-enumerate or fetch contents. Caller must discard the snapshot on failure.

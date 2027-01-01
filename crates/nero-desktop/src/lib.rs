@@ -9,7 +9,7 @@ use eframe::egui::{
     self, Align, Color32, Context, Frame, Layout, Rect, RichText, ScrollArea, Ui, Vec2,
 };
 use nero_agent::approval_broker::{ApprovalBroker, ReviewDecision};
-use nero_agent::project_files::{FilesReview, ProjectFilesPanel};
+use nero_agent::project_files::{FilesReview, ProjectFilesPanel, FilesTextReview, FilesTextArtifact};
 use nero_config::local_model_setup::{self,LocalModelReview,LocalModelSaved};
 use nero_config::project_registry::{ProjectEntry, ProjectEntryKind, ProjectStatus, ProjectStore, ProjectSummary};
 use nero_server::native_settings::NativeSettings;
@@ -97,6 +97,13 @@ pub struct LayoutProof {
     pub review_pending: bool,
     pub files_review_pending: bool,
     pub files_entries_count: usize,
+    pub file_text_review_visible:bool,
+    pub file_text_approve:Option<Rect>,
+    pub file_text_choices:Vec<(String,Rect)>,
+    pub file_artifact_visible:bool,
+    pub file_artifact_blocks:usize,
+    pub file_artifact_close:Option<Rect>,
+    pub file_artifact_raw:Option<Rect>,
     pub tasks_count: usize,
     pub tasks_evidence_count: usize,
     pub tasks_evidence_recorded_count: usize,
@@ -272,6 +279,9 @@ pub struct Desktop {
     files_panel: Option<ProjectFilesPanel>,
     files_choices: Vec<ProjectSummary>,
     files_review: Option<FilesReview>,
+    file_text_review:Option<FilesTextReview>,
+    file_artifact:Option<FilesTextArtifact>,
+    file_artifact_raw:bool,
     files_entries: Vec<ProjectEntry>,
     files_until: Option<std::time::Instant>,
     files_notice: Option<String>,
@@ -350,6 +360,9 @@ impl Desktop {
             files_panel: None,
             files_choices: vec![],
             files_review: None,
+            file_text_review:None,
+            file_artifact:None,
+            file_artifact_raw:false,
             files_entries: vec![],
             files_until: None,
             files_notice: None,
@@ -603,6 +616,7 @@ impl Desktop {
     }
 
     fn clear_previews(&mut self) {
+        self.close_file_artifact();
         self.tabs = PreviewTabs::default();
         self.picker_open = false;
     }
@@ -1352,23 +1366,26 @@ impl Desktop {
         {
             return;
         }
+        self.close_file_artifact();
         self.tabs = self.tabs.add(id);
         self.picker_open = false;
     }
     fn remove_preview(&mut self, id: i64) {
+        self.close_file_artifact();
         self.tabs = self.tabs.close(id);
-        if self.tabs.open.is_empty() {
+        if self.tabs.open.is_empty()&&self.file_artifact.is_none() {
             self.picker_open = false;
         }
     }
     fn choose_preview(&mut self, id: i64) {
         if self.tabs.open.contains(&id) && self.messages.iter().any(|m| m.id == id && m.assistant) {
+            self.close_file_artifact();
             self.tabs.active = Some(id);
         }
     }
     fn tabs_valid(&mut self) {
         self.tabs = PreviewTabs::resolve(&self.messages, &self.tabs.open, self.tabs.active);
-        if self.tabs.open.is_empty() {
+        if self.tabs.open.is_empty()&&self.file_artifact.is_none() {
             self.picker_open = false;
         }
     }
@@ -1459,6 +1476,7 @@ impl Desktop {
         let mut activate = None;
         let mut close = None;
         let mut plus = false;
+        let mut close_file=false;
         ScrollArea::horizontal()
             .id_salt("artifact-tab-scroll")
             .show(ui, |ui| {
@@ -1468,7 +1486,7 @@ impl Desktop {
                         else {
                             continue;
                         };
-                        let is_active = self.tabs.active == Some(id);
+                        let is_active = self.file_artifact.is_none()&&self.tabs.active == Some(id);
                         let caption = title(&msg.text);
                         let chip = Frame::new()
                             .fill(if is_active { p.selection } else { p.panel })
@@ -1498,15 +1516,28 @@ impl Desktop {
                         self.last_layout.tab_rects.push(chip.response.rect);
                         self.last_layout.visible_tab_titles.push(caption);
                     }
+                    if let Some(file)=self.file_artifact.as_ref(){
+                        let caption=file.name().to_owned();
+                        let chip=Frame::new().fill(p.selection).corner_radius(egui::CornerRadius::same(9)).inner_margin(egui::Margin::same(3)).show(ui,|ui|{
+                            ui.horizontal(|ui|{
+                                let (rect,_)=ui.allocate_exact_size(egui::vec2(15.,15.),egui::Sense::hover());draw_icon(ui,rect,"document",p.muted);
+                                ui.label(RichText::new(clip_title(&caption,22)).strong()).on_hover_text(&caption);
+                                let close=outline_button(ui,"close",None,true,p).on_hover_text("Close reviewed file");
+                                self.last_layout.file_artifact_close=Some(close.rect);close_file=close.clicked();
+                            });
+                        });
+                        self.last_layout.tab_rects.push(chip.response.rect);self.last_layout.visible_tab_titles.push(caption);
+                    }
                     if ui
                         .button(RichText::new("+").size(23.))
-                        .on_hover_text("Add saved answer preview")
+                        .on_hover_text("Add preview")
                         .clicked()
                     {
                         plus = true;
                     }
                 })
             });
+        if close_file{self.close_file_artifact();}
         if let Some(id) = activate {
             self.choose_preview(id);
         }
@@ -1517,7 +1548,7 @@ impl Desktop {
             self.picker_open = !self.picker_open;
         }
         if self.picker_open {
-            let mut choice = None;
+            let mut choice = None;let mut local_file=false;
             Frame::new()
                 .fill(p.panel)
                 .stroke(egui::Stroke::new(1_f32, p.line))
@@ -1545,6 +1576,7 @@ impl Desktop {
                             }
                         }
                     }
+                    if ui.button("Review a local file").clicked(){local_file=true;}
                     if !found {
                         ui.label(
                             RichText::new("No other saved answers in this conversation.")
@@ -1555,9 +1587,35 @@ impl Desktop {
             if let Some(id) = choice {
                 self.open_preview(id);
             }
+            if local_file{self.picker_open=false;self.overlay_open=true;self.overlay_tab=OverlayTab::Files;self.choose_files();}
         }
         ui.separator();
-        if let Some(msg) = self
+        if let Some(file)=self.file_artifact.as_ref(){
+            self.last_layout.file_artifact_visible=true;
+            ui.heading(file.name());
+            let markdown=nero_server::artifact_markdown::markdown_name(file.name());
+            ui.label(RichText::new(if markdown{"Reviewed local Markdown · read only"}else{"Reviewed local text · read only"}).small().color(p.muted));
+            ui.label(RichText::new("Switching or closing requires a fresh review. No model or history.").small().color(p.muted));
+            if markdown{
+                let toggle=ui.checkbox(&mut self.file_artifact_raw,"Raw text");
+                self.last_layout.file_artifact_raw=Some(toggle.rect);
+            }
+            ScrollArea::vertical().id_salt("reviewed-file-body").show(ui,|ui|{
+                if markdown&&!self.file_artifact_raw{
+                    use nero_server::artifact_markdown::Block;
+                    let blocks=nero_server::artifact_markdown::blocks(file.text());self.last_layout.file_artifact_blocks=blocks.len();
+                    for block in blocks{
+                        match block{
+                            Block::Heading(level,text)=>{ui.add(egui::Label::new(RichText::new(text).strong().size(match level{1=>24.,2=>20.,3=>17.,_=>15.})).wrap().selectable(true));}
+                            Block::Paragraph(text)=>{ui.add(egui::Label::new(text).wrap().selectable(true));}
+                            Block::List{ordered,items}=>{for (i,item) in items.into_iter().enumerate(){ui.add(egui::Label::new(if ordered{format!("{}. {item}",i+1)}else{format!("• {item}")}).wrap().selectable(true));}}
+                            Block::Code(text)=>{Frame::new().fill(p.composer).inner_margin(egui::Margin::same(8)).show(ui,|ui|{ui.add(egui::Label::new(RichText::new(text).monospace()).wrap().selectable(true));});}
+                        }
+                        ui.add_space(5.);
+                    }
+                }else{ui.add(egui::Label::new(RichText::new(file.text()).monospace()).wrap().selectable(true));}
+            });
+        }else if let Some(msg) = self
             .messages
             .iter()
             .find(|m| Some(m.id) == self.tabs.active && m.assistant)
@@ -2166,6 +2224,7 @@ impl Desktop {
         self.files_panel = None;
         self.files_choices.clear();
         self.files_review = None;
+        self.file_text_review=None;
         self.files_entries.clear();
         self.files_until = None;
         self.files_notice = None;
@@ -2210,6 +2269,33 @@ impl Desktop {
             None => { self.clear_files(); self.files_notice = Some("Inventory expired or changed. Review again.".into()); }
         }
     }
+    fn prepare_file_text(&mut self,name:&str){
+        if !self.files_entries.iter().any(|e|e.name==name&&e.kind==ProjectEntryKind::File){return;}
+        self.file_text_review=None;
+        let review=self.files_panel.as_mut().and_then(|p|p.prepare_text(name).ok());
+        self.files_entries.clear();
+        match review{
+            Some(review)=>self.file_text_review=Some(review),
+            None=>{self.clear_files();self.files_notice=Some("File is not eligible for a reviewed local text read.".into());}
+        }
+    }
+    fn confirm_file_text(&mut self){
+        let Some(review)=self.file_text_review.take()else{return;};
+        if !self.overlay_open||self.overlay_tab!=OverlayTab::Files||self.files_until.is_none_or(|end|end<=std::time::Instant::now()){self.clear_files();return;}
+        let artifact=self.files_panel.as_mut().and_then(|p|p.confirm_text(review).ok());
+        self.clear_files();
+        if let Some(file)=artifact.filter(|file|self.store.as_ref().zip(self.selected.as_ref()).is_some_and(|(s,selected)|file.current(s.home(),&selected.id))){
+            self.close_file_artifact();self.file_artifact=Some(file);self.picker_open=false;
+        }else{self.files_notice=Some("File review changed or expired. No content displayed.".into());}
+    }
+    fn close_file_artifact(&mut self){self.file_artifact=None;self.file_artifact_raw=false;}
+    fn poll_file_artifact(&mut self,ctx:&Context){
+        if let Some(file)=&self.file_artifact{
+            if !self.store.as_ref().zip(self.selected.as_ref()).is_some_and(|(s,selected)|file.current(s.home(),&selected.id)){
+                self.close_file_artifact();self.notice=Some("Reviewed file changed or expired. Review it again.".into());
+            }else{ctx.request_repaint_after(Duration::from_secs(1));}
+        }
+    }
     fn files_ui(&mut self, ui: &mut Ui, p: Palette) {
         ui.heading("Project files");
         if self.files_until.is_some_and(|end| end <= std::time::Instant::now()) {
@@ -2219,7 +2305,17 @@ impl Desktop {
         if let Some(end) = self.files_until { ui.ctx().request_repaint_after(end.saturating_duration_since(std::time::Instant::now())); }
         self.last_layout.files_review_pending = self.files_review.is_some();
         self.last_layout.files_entries_count = self.files_entries.len();
-        if let Some(review) = &self.files_review {
+        if let Some(review)=&self.file_text_review{
+            self.last_layout.file_text_review_visible=true;
+            ui.label(RichText::new("Confirm exact local text read").strong());
+            ui.label(format!("Conversation: {}",self.selected.as_ref().map(|s|s.id.as_str()).unwrap_or("Unavailable")));
+            ui.label(format!("Project: {}",review.project_id()));ui.label(review.folder().to_string_lossy());
+            ui.label(format!("File: {}",review.name()));ui.label(format!("Bytes: {} (max 32768)",review.bytes()));
+            ui.label("One-use reviewed read. Nothing has been read yet. Content is local-only and expires with the review.");
+            let approve=ui.button("Approve this file read");self.last_layout.file_text_approve=Some(approve.rect);
+            if approve.clicked(){self.confirm_file_text();}
+            if ui.button("Cancel").clicked(){self.clear_files();}
+        }else if let Some(review) = &self.files_review {
             ui.label("Review this exact folder for this conversation:");
             ui.label(format!("Conversation: {}",review.session_id()));
             ui.label(format!("Project: {}",review.project_id()));
@@ -2230,13 +2326,19 @@ impl Desktop {
         } else if self.files_panel.is_some() && self.files_until.is_some() {
             ui.label(RichText::new("Reviewed names only · expires in 60 seconds").color(p.muted));
             if self.files_entries.is_empty() { ui.label("No safe entries found."); }
+            let mut read=None;
             for entry in &self.files_entries {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     let icon = match entry.kind {ProjectEntryKind::File=>"document",ProjectEntryKind::Directory=>"folder"};
                     let (rect,_) = ui.allocate_exact_size(egui::vec2(16.,16.),egui::Sense::hover()); draw_icon(ui,rect,icon,p.muted);
                     ui.label(&entry.name);
+                    if entry.kind==ProjectEntryKind::File{
+                        let button=ui.button("Review text");self.last_layout.file_text_choices.push((entry.name.clone(),button.rect));
+                        if button.clicked(){read=Some(entry.name.clone());}
+                    }
                 });
             }
+            if let Some(name)=read{self.prepare_file_text(&name);}
             if ui.button("Revalidate displayed metadata").clicked() { self.revalidate_files(); }
             if ui.button("Clear").clicked() { self.clear_files(); }
         } else {
@@ -2304,6 +2406,7 @@ impl Desktop {
         self.poll_utc(ctx);
         self.poll_reviewed_agent(ctx);
         self.poll_skill_compat(ctx);
+        self.poll_file_artifact(ctx);
         self.tabs_valid();
         self.last_layout = LayoutProof::default();
         let dark = self.dark.unwrap_or_else(|| ctx.style().visuals.dark_mode);
@@ -2365,7 +2468,7 @@ impl Desktop {
                 .rect
         };
         self.last_layout.sidebar = Some(r);
-        if !self.tabs.open.is_empty() && !self.show_settings {
+        if (!self.tabs.open.is_empty()||self.file_artifact.is_some()) && !self.show_settings {
             let dock = if width > 1100. {
                 egui::SidePanel::right("artifact-dock")
                     .resizable(false)
@@ -3079,6 +3182,43 @@ skills:
         app.select(&other);
         app.confirm_files();
         assert!(app.files_entries.is_empty() && app.files_review.is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn actual_reviewed_markdown_artifact_dock_raw_switch_close_and_stale(){
+        use std::os::unix::fs::PermissionsExt;
+        let temp=tempfile::tempdir().unwrap();let root=temp.path().canonicalize().unwrap();
+        let home=root.join("profile");let project=root.join("document-project");
+        std::fs::create_dir(&home).unwrap();std::fs::set_permissions(&home,std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::create_dir(&project).unwrap();let path=project.join("README.md");
+        let text="# Report\n\nLiteral <script>fixture</script> [link](https://invalid.example) ![image](https://invalid.example/a.png)\n\n- First\n- Second\n\n```html\n<img src=x>\n```";
+        std::fs::write(&path,text).unwrap();
+        let store=Store::new(home.clone());let id=store.create_empty().unwrap();let other=store.create_empty().unwrap();
+        let snap=nero_agent::session_scope::snapshot_http_session(&home,&id).unwrap();
+        nero_agent::session_scope::append_http_turn(&home,&id,&snap.identity,&snap.revision,"Question","Saved answer",None).unwrap();
+        let registry=ProjectStore::open(&home).unwrap();registry.register_reviewed(registry.review("project-k","Project K",&project).unwrap()).unwrap();
+        let mut app=Desktop::from_store(store);app.select(&id);let preview=app.messages.iter().find(|m|m.assistant).unwrap().id;app.open_preview(preview);
+        app.draft="Unsent fixture draft".into();let ctx=Context::default();
+        let frame=|app:&mut Desktop|ctx.run(egui::RawInput{screen_rect:Some(Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(1440.,900.))),..Default::default()},|ctx|app.paint(ctx));
+        let open=|app:&mut Desktop|{
+            app.overlay_open=true;app.overlay_tab=OverlayTab::Files;app.choose_files();app.prepare_files("project-k");app.confirm_files();
+            frame(app);assert!(app.last_layout.file_text_choices.iter().any(|(name,_)|name=="README.md"));
+            app.prepare_file_text("README.md");frame(app);assert!(app.last_layout.file_text_review_visible&&app.file_artifact.is_none());
+            app.confirm_file_text();frame(app);frame(app);assert!(app.last_layout.file_artifact_visible);
+        };
+        open(&mut app);assert_eq!(app.file_artifact.as_ref().unwrap().text(),text);
+        assert_eq!(app.last_layout.file_artifact_blocks,4);assert!(app.last_layout.visible_tab_titles.iter().any(|s|s=="README.md"));
+        assert!(app.last_layout.file_artifact_close.is_some()&&app.last_layout.file_artifact_raw.is_some());
+        assert!(app.last_layout.chat.unwrap().right()<=app.last_layout.dock.unwrap().left()+1.);
+        let dock=app.last_layout.dock.unwrap();let overlay=app.last_layout.overlay.unwrap();assert!(overlay.right()<=dock.left()+1.);
+        app.file_artifact_raw=true;frame(&mut app);assert!(app.last_layout.file_artifact_visible&&app.last_layout.file_artifact_blocks==0);
+        app.close_workspace();frame(&mut app);assert!(app.last_layout.file_artifact_visible&&app.last_layout.overlay.is_none());
+        assert_eq!(app.draft,"Unsent fixture draft");assert!(app.tabs.open.contains(&preview));
+        app.choose_preview(preview);frame(&mut app);assert!(!app.last_layout.file_artifact_visible&&app.file_artifact.is_none());
+        open(&mut app);app.close_file_artifact();frame(&mut app);assert!(!app.last_layout.file_artifact_visible);
+        open(&mut app);std::fs::write(&path,"# Changed").unwrap();frame(&mut app);assert!(app.file_artifact.is_none());
+        std::fs::write(&path,text).unwrap();open(&mut app);app.select(&other);frame(&mut app);assert!(app.file_artifact.is_none()&&!app.last_layout.file_artifact_visible);
     }
 
     #[cfg(unix)]

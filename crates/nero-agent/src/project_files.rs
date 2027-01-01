@@ -6,7 +6,7 @@
 use std::path::{Path, PathBuf};
 
 use nero_config::project_registry::{
-    ProjectEntry, ProjectError, ProjectInventory, ProjectInventoryReview, ProjectStore,
+    ProjectEntry, ProjectError, ProjectInventory, ProjectInventoryReview, ProjectStore, ProjectTextReview, ReviewedProjectText,
 };
 use rusqlite::{params, OptionalExtension};
 
@@ -84,6 +84,38 @@ impl FilesReview {
     }
     pub fn folder(&self) -> &Path {
         self.project.path()
+    }
+}
+/// Exact one-use read proposal from this panel's already approved inventory.
+pub struct FilesTextReview {
+    panel_id:uuid::Uuid,
+    owner_home:PathBuf,
+    selection_epoch:u64,
+    session_id:String,
+    session:SessionIdentity,
+    review:ProjectTextReview,
+}
+impl FilesTextReview {
+    pub fn name(&self)->&str{self.review.name()}
+    pub fn project_id(&self)->&str{self.review.project_id()}
+    pub fn folder(&self)->&Path{self.review.folder()}
+    pub fn bytes(&self)->u64{self.review.bytes()}
+}
+/// One transient dock artifact, independent of the metadata overlay. No
+/// persistence, model visibility, automatic reopen or content reread.
+pub struct FilesTextArtifact {
+    home:PathBuf,
+    session_id:String,
+    session:SessionIdentity,
+    content:ReviewedProjectText,
+}
+impl FilesTextArtifact {
+    pub fn name(&self)->&str{self.content.name()}
+    pub fn text(&self)->&str{self.content.text()}
+    pub fn current(&self,home:&Path,session:&str)->bool{
+        self.home==home&&self.session_id==session&&identity(home,session).is_ok_and(|i|i==self.session)
+            &&ProjectStore::open(home).is_ok_and(|store|store.artifact_current(&self.content))
+            &&identity(home,session).is_ok_and(|i|i==self.session)
     }
 }
 struct VisibleInventory {
@@ -179,6 +211,26 @@ impl ProjectFilesPanel {
             self.clear();
         }
         result
+    }
+    pub fn prepare_text(&mut self,name:&str)->Result<FilesTextReview,FilesError>{
+        let selected=self.selection.as_ref().ok_or(FilesError::InvalidSelection)?;
+        let visible=self.visible.take().ok_or(FilesError::Stale)?;
+        if identity(&self.home,&selected.session_id)?!=visible.session{return Err(FilesError::Stale);}
+        let review=ProjectStore::open(&self.home)?.review_text(visible.inventory,name)?;
+        if identity(&self.home,&selected.session_id)?!=visible.session{return Err(FilesError::Stale);}
+        Ok(FilesTextReview{panel_id:self.panel_id,owner_home:self.home.clone(),selection_epoch:self.selection_epoch,
+            session_id:selected.session_id.clone(),session:visible.session,review})
+    }
+    pub fn confirm_text(&mut self,review:FilesTextReview)->Result<FilesTextArtifact,FilesError>{
+        let selected=self.selection.as_ref().ok_or(FilesError::InvalidSelection)?;
+        if review.panel_id!=self.panel_id||review.owner_home!=self.home||review.selection_epoch!=self.selection_epoch
+            ||selected.session_id!=review.session_id||selected.project_id!=review.review.project_id()
+            ||identity(&self.home,&selected.session_id)?!=review.session{return Err(FilesError::Stale);}
+        let content=ProjectStore::open(&self.home)?.read_reviewed_artifact(review.review)?;
+        let artifact=FilesTextArtifact{home:self.home.clone(),session_id:review.session_id,session:review.session,content};
+        if !artifact.current(&self.home,&selected.session_id){return Err(FilesError::Stale);}
+        self.clear();
+        Ok(artifact)
     }
     /// Explicit host validation event, no directory enumeration. Returns only
     /// immediate entry metadata; callers must not cache it beyond this panel.

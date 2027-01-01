@@ -9,6 +9,7 @@
 
 pub mod dashboard;
 pub mod native_workspace;
+pub mod artifact_markdown;
 pub mod native_chat;
 pub mod desktop_utc;
 pub mod reviewed_agent_ui;

@@ -2,7 +2,7 @@
 //! raw HTML payloads, credentials, or filesystem reads. Only server-selected
 //! conversation records can enter a preview; caller-supplied IDs are not data.
 use nero_agent::approval_broker::ApprovalReview;
-use nero_config::project_registry::{ProjectEntry,ProjectEntryKind};
+use nero_config::project_registry::{ProjectEntry,ProjectEntryKind,ReviewedProjectText};
 use crate::native_tasks::TaskView;
 use crate::native_settings::NativeSettings;
 use crate::native_rename::RenameFormView;
@@ -396,7 +396,7 @@ fn files_card(session: &str,tabs:&PreviewTabs,view: Option<&FilesView>) -> Strin
     let action = |step:&str| format!("/native/chat/{}/files/{}",escape(session),step);
     let clear = escape(&tabs.href(session));
     if view.is_some() {
-        let _=write!(out,r#"<p><a href="/native/chat/{}/project-text">Open reviewed text file</a></p><p class="muted">Opens a separate read-only review. Unsent text is not saved.</p>"#,escape(session));
+        let _=write!(out,r#"<p><a href="{}">Open reviewed text file</a></p><p class="muted">Opens a separate read-only review; its result appears in the preview dock. Unsent text is not saved.</p>"#,escape(&tabs.href(session).replacen(&format!("/native/chat/{session}"),&format!("/native/chat/{session}/project-text"),1)));
     }
     match view {
         None => out.push_str("<p class=\"muted\">No reviewed project folder loaded.</p>"),
@@ -522,7 +522,7 @@ fn overlay(summary_data: &ProfileSummary,selected: &str,tabs:&PreviewTabs,files:
     out
 }
 
-fn tab_dock(session: &str, messages: &[VisibleMessage], tabs: &PreviewTabs) -> String {
+fn tab_dock(session: &str, messages: &[VisibleMessage], tabs: &PreviewTabs, artifact:Option<&ReviewedProjectText>) -> String {
     let mut out = String::from(
         r#"<aside class="artifact-dock" aria-label="Saved answer preview"><div class="artifact-tabs" role="group" aria-label="Open previews">"#,
     );
@@ -530,7 +530,7 @@ fn tab_dock(session: &str, messages: &[VisibleMessage], tabs: &PreviewTabs) -> S
         let Some(msg) = messages.iter().find(|m| m.id == *id && m.assistant) else {
             continue;
         };
-        let active = tabs.active == Some(*id);
+        let active = artifact.is_none()&&tabs.active == Some(*id);
         let select = PreviewTabs {
             open: tabs.open.clone(),
             active: Some(*id),
@@ -551,7 +551,11 @@ fn tab_dock(session: &str, messages: &[VisibleMessage], tabs: &PreviewTabs) -> S
             icon("close")
         );
     }
-    out.push_str(r#"<details class="artifact-add"><summary aria-label="Add saved answer preview" title="Add saved answer preview">+</summary><div class="artifact-picker"><strong>Saved answers</strong>"#);
+    if let Some(file)=artifact{
+        let label=escape(file.name());
+        let _=write!(out,r#"<div class="artifact-tab-pill is-active"><span class="artifact-tab" aria-current="page" title="{label}">{}<span>{label}</span></span><a class="artifact-close" href="{}" aria-label="Close {label}" title="Close reviewed file">{}</a></div>"#,icon("document"),escape(&tabs.href(session)),icon("close"));
+    }
+    out.push_str(r#"<details class="artifact-add"><summary aria-label="Add saved answer preview" title="Add preview">+</summary><div class="artifact-picker"><strong>Saved answers</strong>"#);
     let mut has_choices = false;
     for msg in messages
         .iter()
@@ -569,8 +573,16 @@ fn tab_dock(session: &str, messages: &[VisibleMessage], tabs: &PreviewTabs) -> S
     if !has_choices {
         out.push_str("<p>No other saved answers in this conversation.</p>");
     }
+    let _=write!(out,r#"<a href="{}">{}<span>Review a local file</span></a>"#,escape(&tabs.href(session).replacen(&format!("/native/chat/{session}"),&format!("/native/chat/{session}/project-text"),1)),icon("document"));
     out.push_str("</div></details></div>");
-    if let Some(msg) = messages
+    if let Some(file)=artifact{
+        let _=write!(out,r#"<h2>{}</h2><p class="muted">One-shot reviewed local {} snapshot · read only. This browser page does not live-update or hide previously displayed text on expiry. Closing, refreshing or switching tabs requires a new file review. No model or conversation history.</p>"#,escape(file.name()),if crate::artifact_markdown::markdown_name(file.name()){"Markdown"}else{"text"});
+        if crate::artifact_markdown::markdown_name(file.name()){
+            let _=write!(out,r#"<article class="artifact-markdown">{}</article><details class="artifact-raw"><summary>Raw text</summary><pre id="reviewed-project-text">{}</pre></details>"#,crate::artifact_markdown::html(file.text()),escape(file.text()));
+        }else{
+            let _=write!(out,r#"<pre id="reviewed-project-text" class="artifact-text">{}</pre>"#,escape(file.text()));
+        }
+    }else if let Some(msg) = messages
         .iter()
         .find(|m| Some(m.id) == tabs.active && m.assistant)
     {
@@ -654,6 +666,13 @@ pub(crate) fn render_chat_with_panels(
     sessions:&[Session],selected:&Session,messages:&[VisibleMessage],requested:&[i64],active:Option<i64>,
     data:&ProfileSummary,composer:Option<&ChatComposer>,review:Option<&ApprovalReview>,files:Option<&FilesView>,tasks:Option<&TaskView>,
 ) -> String {
+    render_chat_with_panels_artifact(sessions,selected,messages,requested,active,data,composer,review,files,tasks,None)
+}
+pub(crate) fn render_chat_with_panels_artifact(
+    sessions:&[Session],selected:&Session,messages:&[VisibleMessage],requested:&[i64],active:Option<i64>,
+    data:&ProfileSummary,composer:Option<&ChatComposer>,review:Option<&ApprovalReview>,files:Option<&FilesView>,tasks:Option<&TaskView>,
+    artifact:Option<&ReviewedProjectText>,
+)->String{
     assert!(valid_session_id(&selected.id));
     let tabs = PreviewTabs::resolve(messages, requested, active);
     let mut content = String::from(r#"<main id="main-content" class="chat-view">"#);
@@ -754,10 +773,10 @@ pub(crate) fn render_chat_with_panels(
         let _=write!(content,r#"<p class="composer-status"><a href="/native/settings/model" class="model-setup-link">{label}</a> <span>Opens Settings; unsent text is not saved.</span></p>"#);
     }
     content.push_str("</div></main>");
-    let dock = if tabs.open.is_empty() {
+    let dock = if tabs.open.is_empty()&&artifact.is_none() {
         None
     } else {
-        Some(tab_dock(&selected.id, messages, &tabs))
+        Some(tab_dock(&selected.id, messages, &tabs,artifact))
     };
     shell(sessions, NavigationPage::Conversation(&selected.id), &content, dock.as_deref())
 }

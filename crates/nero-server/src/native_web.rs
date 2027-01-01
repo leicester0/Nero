@@ -277,12 +277,12 @@ async fn create_chat(
 }
 
 #[derive(Deserialize, Default)]
-struct ChatQuery {
-    tabs: Option<String>,
-    active: Option<i64>,
+pub(crate) struct ChatQuery {
+    pub(crate) tabs: Option<String>,
+    pub(crate) active: Option<i64>,
 }
 
-fn requested_tabs(query: &ChatQuery) -> Result<Vec<i64>, StatusCode> {
+pub(crate) fn requested_tabs(query: &ChatQuery) -> Result<Vec<i64>, StatusCode> {
     let Some(raw) = query.tabs.as_deref() else {
         return Ok(vec![]);
     };
@@ -331,6 +331,21 @@ async fn chat_settings(State(state):State<HttpServerState>,Path(session_id):Path
 fn render_chat_page(
     state:&HttpServerState,session_id:String,requested:Vec<i64>,active:Option<i64>,files:Option<view::FilesView>,tasks:Option<native_tasks::TaskView>,show_settings:bool,skill:Option<native_skill_compat::SkillView>,
 ) -> Result<Html<String>, StatusCode> {
+    render_chat_page_artifact(state,session_id,requested,active,files,tasks,show_settings,skill,None)
+}
+pub(crate) fn render_reviewed_artifact(state:&HttpServerState,scope:&native_files::Scope,artifact:&nero_config::project_registry::ReviewedProjectText,deadline:std::time::Instant)->Result<Html<String>,StatusCode>{
+    let current=||std::time::Instant::now()<deadline&&scope.validate(state).is_ok()
+        &&nero_config::project_registry::ProjectStore::open(&state.nero_home).is_ok_and(|s|s.artifact_current(artifact))
+        &&scope.validate(state).is_ok()&&std::time::Instant::now()<deadline;
+    if !current(){return Err(StatusCode::CONFLICT);}
+    let result=render_chat_page_artifact(state,scope.session.clone(),scope.tabs.clone(),scope.active,None,None,false,None,Some(artifact))?;
+    if !current(){return Err(StatusCode::CONFLICT);}
+    Ok(result)
+}
+fn render_chat_page_artifact(
+    state:&HttpServerState,session_id:String,requested:Vec<i64>,active:Option<i64>,files:Option<view::FilesView>,tasks:Option<native_tasks::TaskView>,show_settings:bool,skill:Option<native_skill_compat::SkillView>,
+    artifact:Option<&nero_config::project_registry::ReviewedProjectText>,
+)->Result<Html<String>,StatusCode>{
     if !view::valid_session_id(&session_id) {
         return Err(StatusCode::BAD_REQUEST);
     }
@@ -388,7 +403,7 @@ fn render_chat_page(
         let current=snapshot_http_session(&state.nero_home,&session_id).map_err(scope_status)?;
         if current.identity!=snapshot.identity || current.revision!=snapshot.revision{return Err(StatusCode::CONFLICT);}
     }
-    Ok(Html(view::render_chat_with_panels(
+    Ok(Html(view::render_chat_with_panels_artifact(
         &sessions,
         &selected,
         &messages,
@@ -399,6 +414,7 @@ fn render_chat_page(
         review.as_ref(),
         Some(&files),
         Some(&tasks),
+        artifact,
     )))
 }
 

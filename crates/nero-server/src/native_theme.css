@@ -423,3 +423,10 @@ nav .disabled-nav{display:flex;align-items:center;gap:8px;padding:5px 8px;min-he
 .agent-skill-review dd{margin:0;overflow-wrap:anywhere}
 .agent-skill-review h4{margin:8px 0 4px}
 .agent-skill-literal{white-space:pre-wrap;overflow-wrap:anywhere;max-height:160px;overflow:auto;padding:8px;border:1px solid var(--line);border-radius:8px;user-select:text;font-family:monospace;font-size:12px}
+
+.artifact-markdown{overflow-wrap:anywhere;white-space:pre-wrap;font-size:14px;line-height:1.55}
+.artifact-markdown h1,.artifact-markdown h2,.artifact-markdown h3,.artifact-markdown h4,.artifact-markdown h5,.artifact-markdown h6{white-space:pre-wrap;margin:12px 0 6px;line-height:1.25}
+.artifact-markdown h1{font-size:24px}.artifact-markdown h2{font-size:20px}.artifact-markdown h3{font-size:17px}
+.artifact-markdown p,.artifact-markdown ul,.artifact-markdown ol{margin:8px 0}
+.markdown-code,.artifact-raw pre{overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;background:var(--field);border:1px solid var(--line);border-radius:8px;padding:10px;font-family:monospace}
+.artifact-raw{margin-top:12px}.artifact-raw summary{cursor:pointer;color:var(--muted)}

@@ -109,8 +109,9 @@ impl Fixture {
     async fn step(&self, token: &str) -> (StatusCode, String) {
         self.step_to(PAGE, token, ORIGIN).await
     }
-    async fn pending(&self, file: &str) -> String {
-        let (status, page) = self.request(PAGE, None, ORIGIN).await;
+    async fn pending(&self, file: &str) -> String {self.pending_at(file,PAGE).await}
+    async fn pending_at(&self,file:&str,page_url:&str)->String{
+        let (status, page) = self.request(page_url, None, ORIGIN).await;
         assert_eq!(status, StatusCode::OK);
         assert!(!page.contains(FIXTURE));
         let (status, review) = self.step(&token(&page, "Project K (project-k)")).await;
@@ -205,4 +206,32 @@ async fn wrong_origin_session_replay_navigation_stale_and_credential_refuse() {
         .unwrap()
         .messages
         .is_empty());
+}
+
+#[tokio::test]
+async fn reviewed_markdown_artifact_real_dock_preserves_answer_tab_and_closes_on_navigation(){
+    let f=Fixture::new().await;
+    let markdown="# Report\n\nLiteral <script>fixture</script> [link](https://invalid.example) ![image](https://invalid.example/a.png)\n\n- First\n- Second\n\n1. One\n2. Two\n\n```html\n<img src=x>\n```";
+    std::fs::write(f.project.join("README.md"),markdown).unwrap();
+    let snap=snapshot_http_session(&f.home,"native-one").unwrap();
+    nero_agent::session_scope::append_http_turn(&f.home,"native-one",&snap.identity,&snap.revision,"Question","Saved answer",None).unwrap();
+    let before=snapshot_http_session(&f.home,"native-one").unwrap();
+    let preview=before.messages.last().unwrap().id;
+    let url=format!("{PAGE}?tabs={preview}&active={preview}");
+    let t=f.pending_at("README.md",&url).await;
+    let(status,html)=f.step(&t).await;
+    assert_eq!(status,StatusCode::OK,"{html}");
+    assert!(html.contains("class=\"artifact-dock\"")&&html.contains("class=\"artifact-markdown\"")&&html.contains("<h1>Report</h1>")&&html.contains("<ul><li>First</li><li>Second</li></ul>")&&html.contains("<ol><li>One</li><li>Two</li></ol>"));
+    assert!(html.contains("Saved answer")&&html.contains("README.md")&&html.contains("Raw text")&&html.contains("Activity")&&html.contains("Customize"));
+    assert!(html.contains("One-shot reviewed local Markdown snapshot")&&html.contains("does not live-update or hide previously displayed text on expiry")&&html.contains("requires a new file review"));
+    assert!(html.contains("&lt;script&gt;fixture&lt;/script&gt;")&&html.contains("&lt;img src=x&gt;")&&html.contains("[link](https://invalid.example)")&&html.contains("![image](https://invalid.example/a.png)"));
+    assert!(!html.contains("<script>fixture")&&!html.contains("<img src=x>")&&!html.contains("href=\"https://invalid.example")&&!html.contains("src=\"https://invalid.example"));
+    assert_eq!(f.step(&t).await.0,StatusCode::CONFLICT);
+    let close=format!("/native/chat/native-one?tabs={preview}&active={preview}");
+    let(status,closed)=f.request(&close,None,ORIGIN).await;
+    assert_eq!(status,StatusCode::OK);assert!(closed.contains("Saved answer")&&!closed.contains("reviewed-project-text")&&!closed.contains("fixture&lt;/script&gt;"));
+    let new=f.pending_at("README.md",&url).await;
+    std::fs::write(f.project.join("README.md"),"# Changed").unwrap();
+    assert_eq!(f.step(&new).await.0,StatusCode::CONFLICT);
+    assert_eq!(snapshot_http_session(&f.home,"native-one").unwrap().revision,before.revision);
 }

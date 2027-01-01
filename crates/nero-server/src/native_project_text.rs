@@ -7,7 +7,7 @@ use crate::{
     HttpServerState,
 };
 use axum::{
-    extract::{Form, Path, State},
+    extract::{Form, Path, Query, State},
     http::StatusCode,
     response::{Html, IntoResponse, Response},
     routing::{get, post},
@@ -71,14 +71,15 @@ fn button(session: &str, id: &str, label: &str) -> String {
         escape(label)
     )
 }
-async fn page(State(state): State<HttpServerState>, Path(session): Path<String>) -> Response {
+async fn page(State(state): State<HttpServerState>, Path(session): Path<String>,Query(query):Query<crate::native_web::ChatQuery>) -> Response {
     if !valid_session_id(&session) {
         return unavailable();
     }
     crate::native_reviewed_agent_web::leave_view(&state);
     crate::native_utc_web::leave_view(&state);
     crate::native_web::clear_panels(&state);
-    let scope = match Scope::from_selected(&state, session.clone(), vec![], None) {
+    let Ok(tabs)=crate::native_web::requested_tabs(&query)else{return unavailable();};
+    let scope = match Scope::from_selected(&state, session.clone(), tabs, query.active) {
         Ok(s) => s,
         Err(_) => return unavailable(),
     };
@@ -203,20 +204,16 @@ async fn advance(
             if id != form.token {
                 return unavailable();
             }
-            let name = review.name().to_owned();
-            let text = match store.read_reviewed_text(review) {
-                Ok(s) => s,
-                Err(_) => return unavailable(),
+            let artifact=match store.read_reviewed_artifact(review){Ok(a)=>a,Err(_)=>return unavailable()};
+            if pending.deadline<=Instant::now()||pending.scope.validate(&state).is_err(){return unavailable();}
+            // No bytes are retained in listener state. The one-shot POST
+            // result renders the actual conversation/dock, and all later
+            // navigation closes this artifact until separately reviewed.
+            drop(flow);
+            return match crate::native_web::render_reviewed_artifact(&state,&pending.scope,&artifact,pending.deadline){
+                Ok(html)=>html.into_response(),Err(_)=>unavailable()
             };
-            (
-                None,
-                format!(
-                    r#"<h2>{}</h2><pre id="reviewed-project-text">{}</pre><p>Read only. Nothing sent to the model or saved to conversation.</p><a href="/native/chat/{}/project-text">Review another file</a>"#,
-                    escape(&name),
-                    escape(&text),
-                    escape(&session)
-                ),
-            )
+
         }
     };
     if pending.deadline <= Instant::now() || pending.scope.validate(&state).is_err() {
