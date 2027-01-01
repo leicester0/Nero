@@ -1,0 +1,22 @@
+{
+  "cards_checked": "Có",
+  "cards_choose": "Chọn",
+  "cards_date_placeholder": "DD.MM.YYYY",
+  "cards_expired": "Đã đóng trước khi có câu trả lời.",
+  "cards_open_file": "Mở {{name}}",
+  "cards_other": "Viết câu trả lời khác",
+  "cards_other_placeholder": "Viết câu trả lời của bạn",
+  "cards_refusal_words": "không hủy bỏ",
+  "cards_review": "Người kiểm tra: {{note}}",
+  "cards_reviewer": "Người kiểm tra",
+  "cards_save_file": "Tải {{name}}",
+  "cards_secret_given": "Đã nhập câu trả lời bí mật",
+  "cards_secret_pending": "Hãy viết câu trả lời vào ô bên dưới; nó không được lưu thành tin nhắn.",
+  "cards_send": "Gửi",
+  "cards_skip": "Bỏ qua",
+  "cards_skipped": "Đã bỏ qua.",
+  "cards_unchecked": "Không",
+  "cards_unknown": "Một thẻ mà ứng dụng này không thể hiển thị.",
+  "items_card_waits": "Hãy trả lời thẻ đang chờ trước; tin nhắn gửi bây giờ sẽ bị coi là câu trả lời cho thẻ đó.",
+  "items_open_link": "Mở"
+}

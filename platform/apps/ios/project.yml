@@ -1,0 +1,179 @@
+# Generate the Xcode project with `xcodegen` in this folder; the project itself is not kept in git.
+name: OrbPhone
+options:
+  bundleIdPrefix: com.openrustbot
+  # English is the language the code's words are written in; a language without a translation shows them.
+  developmentLanguage: en
+  deploymentTarget:
+    iOS: "18.0"
+# The extensions must carry the app's own version to be installed with it.
+settings:
+  base:
+    # The Apple team the app and its extensions are signed for.
+    DEVELOPMENT_TEAM: URU3Q835QP
+    MARKETING_VERSION: "0.84.0"
+    CURRENT_PROJECT_VERSION: "2027010101"
+packages:
+  OrbKit:
+    path: OrbKit
+targets:
+  OrbPhone:
+    type: application
+    platform: iOS
+    sources:
+      - App
+      # Intents both the app and the widgets' controls name.
+      - Shared
+      # The app icon: the Icon Composer file the other apps' icons are drawn from, so there is one source of it.
+      - path: ../../assets/icon/AppIcon.icon
+        type: file
+        buildPhase: resources
+      # The same icon in the other colours the person can pick, made from it by icons.py.
+      - path: Icons/AppIcon-night.icon
+        type: file
+        buildPhase: resources
+      - path: Icons/AppIcon-light.icon
+        type: file
+        buildPhase: resources
+      - path: Icons/AppIcon-ocean.icon
+        type: file
+        buildPhase: resources
+      - path: Icons/AppIcon-forest.icon
+        type: file
+        buildPhase: resources
+      - path: Icons/AppIcon-lavender.icon
+        type: file
+        buildPhase: resources
+      - path: Icons/AppIcon-graphite.icon
+        type: file
+        buildPhase: resources
+      # The logos of the connection catalog's services, the desktop's own, found by the service's id.
+      - path: ../../assets/connections
+        type: folder
+        buildPhase: resources
+      # The mark over the sign-in screens.
+      - path: ../../assets/icon/logo.png
+        type: file
+        buildPhase: resources
+    dependencies:
+      - package: OrbKit
+      - target: NoticeService
+      - target: TurnWidget
+      - target: ShareTarget
+      # The relay tunnel to a server of the openrustbot.com account, built from crates/phone-tunnel by `./tunnel.sh`.
+      - framework: Tunnel.xcframework
+        embed: false
+      - sdk: Security.framework
+      - sdk: SystemConfiguration.framework
+      - sdk: libresolv.tbd
+    # Automatic signing registers on the team only the capabilities named here, whatever the entitlements say.
+    attributes:
+      SystemCapabilities:
+        com.apple.ApplicationGroups.iOS: {enabled: 1}
+        com.apple.Push: {enabled: 1}
+    # Notices, and the app group whose Keychain the notification extension reads the seal key from.
+    entitlements:
+      path: App/OrbPhone.entitlements
+      properties:
+        aps-environment: development
+        com.apple.security.application-groups: [group.com.openrustbot.phone]
+    settings:
+      base:
+        SWIFT_VERSION: "6.0"
+        GENERATE_INFOPLIST_FILE: YES
+        # The `openrustbot://` links, the openrustbot.com website's among them; the generated keys below are added to it.
+        INFOPLIST_FILE: Info.plist
+        INFOPLIST_KEY_NSCameraUsageDescription: "The camera reads the QR code that connects this phone to your server."
+        INFOPLIST_KEY_NSMicrophoneUsageDescription: "The microphone records the voice notes you send your bots."
+        INFOPLIST_KEY_NSFaceIDUsageDescription: "Face ID locks OpenRustBot, when you turn that on, so only you read your chats."
+        # A server on the local network is often plain http.
+        INFOPLIST_KEY_NSLocalNetworkUsageDescription: "Your OpenRustBot server may be on this network."
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        # An iPad app must name all four orientations, or App Store Connect refuses the upload; these are the
+        # orientations the app took before they were named.
+        INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone: "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"
+        INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad: "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"
+        INFOPLIST_KEY_CFBundleDisplayName: OpenRustBot
+        INFOPLIST_KEY_NSSupportsLiveActivities: YES
+        INFOPLIST_KEY_ITSAppUsesNonExemptEncryption: NO
+        # Names the `.icon` file above.
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ASSETCATALOG_COMPILER_ALTERNATE_APPICON_NAMES: "AppIcon-night AppIcon-light AppIcon-ocean AppIcon-forest AppIcon-lavender AppIcon-graphite"
+        PRODUCT_BUNDLE_IDENTIFIER: com.openrustbot.phone
+        # The simulator build is signed to run locally: an unsigned app has no Keychain, where the pairing key is
+        # kept (-34018). A device build keeps the team's own signing.
+        "CODE_SIGN_IDENTITY[sdk=iphonesimulator*]": "-"
+  # Opens a notice's sealed words with the phone's key before the notice is shown.
+  NoticeService:
+    type: app-extension
+    platform: iOS
+    sources: [NoticeService]
+    dependencies:
+      - package: OrbKit
+    attributes:
+      SystemCapabilities:
+        com.apple.ApplicationGroups.iOS: {enabled: 1}
+    entitlements:
+      path: NoticeService/NoticeService.entitlements
+      properties:
+        com.apple.security.application-groups: [group.com.openrustbot.phone]
+    settings:
+      base:
+        SWIFT_VERSION: "6.0"
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_FILE: NoticeService/Info.plist
+        INFOPLIST_KEY_CFBundleDisplayName: OpenRustBot
+        PRODUCT_BUNDLE_IDENTIFIER: com.openrustbot.phone.notices
+        "CODE_SIGN_IDENTITY[sdk=iphonesimulator*]": "-"
+  # A chat's running work on the Lock Screen and in the Dynamic Island, the bots on the home and lock screens, and the
+  # control that opens a chat.
+  TurnWidget:
+    type: app-extension
+    platform: iOS
+    sources: [TurnWidget, Shared]
+    dependencies:
+      - package: OrbKit
+      - sdk: WidgetKit.framework
+      - sdk: SwiftUI.framework
+      - sdk: AppIntents.framework
+    attributes:
+      SystemCapabilities:
+        com.apple.ApplicationGroups.iOS: {enabled: 1}
+    # What the app and the notification extension leave in the group for the widgets to show.
+    entitlements:
+      path: TurnWidget/TurnWidget.entitlements
+      properties:
+        com.apple.security.application-groups: [group.com.openrustbot.phone]
+    settings:
+      base:
+        SWIFT_VERSION: "6.0"
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_FILE: TurnWidget/Info.plist
+        INFOPLIST_KEY_CFBundleDisplayName: OpenRustBot
+        PRODUCT_BUNDLE_IDENTIFIER: com.openrustbot.phone.turns
+        "CODE_SIGN_IDENTITY[sdk=iphonesimulator*]": "-"
+  # OpenRustBot in other apps' share sheet: what is shared goes to a bot's chat.
+  ShareTarget:
+    type: app-extension
+    platform: iOS
+    sources: [ShareTarget]
+    dependencies:
+      - package: OrbKit
+    attributes:
+      SystemCapabilities:
+        com.apple.ApplicationGroups.iOS: {enabled: 1}
+    # The bots the app lists for it, the shares that wait for the app, and the open server's key in the group's
+    # Keychain.
+    entitlements:
+      path: ShareTarget/ShareTarget.entitlements
+      properties:
+        com.apple.security.application-groups: [group.com.openrustbot.phone]
+    settings:
+      base:
+        SWIFT_VERSION: "6.0"
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_FILE: ShareTarget/Info.plist
+        INFOPLIST_KEY_CFBundleDisplayName: OpenRustBot
+        INFOPLIST_KEY_NSFaceIDUsageDescription: "Face ID locks OpenRustBot, when you turn that on, so only you read your chats."
+        PRODUCT_BUNDLE_IDENTIFIER: com.openrustbot.phone.share
+        "CODE_SIGN_IDENTITY[sdk=iphonesimulator*]": "-"

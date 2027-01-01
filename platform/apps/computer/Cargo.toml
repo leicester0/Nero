@@ -1,0 +1,24 @@
+[package]
+name = "nero-platform-computer"
+description = "The bots' computers on a server without Docker: one bubblewrap sandbox per bot, driven by the docker commands the OpenRustBot server already gives."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "nero-platform-computer"
+path = "src/main.rs"
+
+[dependencies]
+egress.workspace = true
+tokio = { workspace = true, features = ["io-std"] }
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

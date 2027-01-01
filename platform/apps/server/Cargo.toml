@@ -1,0 +1,39 @@
+[package]
+name = "nero-platform-server"
+description = "The OpenRustBot server binary."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "nero-platform-server"
+path = "src/main.rs"
+
+[dependencies]
+server.workspace = true
+engine.workspace = true
+tokio.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+clap.workspace = true
+mimalloc.workspace = true
+protocol.workspace = true
+runtimes.workspace = true
+relay.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.10"
+system-proxy.workspace = true
+# Finds the server that runs on a data folder and speaks to it, for the commands scripts use.
+client = { package = "nero-platform-client", path = "../../crates/client" }
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
+
+[dev-dependencies]
+axum.workspace = true
+ticket.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

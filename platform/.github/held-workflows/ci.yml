@@ -1,0 +1,122 @@
+name: CI
+
+# Lints and tests the server's workspace (the server, engine, protocol, relay, account service and the other crates)
+# on Linux, where servers run, for every push and pull request: until now nothing ran the tests before a change
+# reached main, and main is what a new installation pulls as `latest`.
+#
+# The desktop app is its own workspace with another toolchain and is not built here. Tests against real accounts,
+# relays and agents stay skipped, as they do without their environment variables.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions: {}
+
+# A newer push to a pull request makes its earlier run moot. On main each run is let finish: pushes come close together
+# there, and cancelling left no run to tell whether main passed.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  file-sizes:
+    name: file sizes
+    # The rule that a file past about 1000 lines of code gets no new work (CLAUDE.md), held by a check rather than by
+    # memory: a listed file may shrink, not grow, and no other file may pass the limit.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - run: python3 scripts/file_sizes.py
+      - run: python3 scripts/setting_names.py --check
+
+  # Beside the tests rather than before them: neither uses what the other builds, and the tests are the longer of the two.
+  clippy:
+    name: server (lint)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      CARGO_TERM_COLOR: always
+      # The same Rust the server image is built with (docker/Dockerfile).
+      RUST_VERSION: '1.96'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: System libraries
+        # OpenSSL's libcrypto for SQLCipher, which seals the server's database file.
+        run: sudo apt-get update && sudo apt-get install --yes --no-install-recommends libssl-dev pkg-config
+      - name: Rust
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal --component clippy
+          rustup default "$RUST_VERSION"
+      - name: Clippy
+        # The panic lints are `deny` in Cargo.toml, so one of them fails the job; other warnings are shown.
+        run: cargo clippy --workspace --all-targets --locked
+
+  server:
+    name: server (test)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    env:
+      CARGO_TERM_COLOR: always
+      # The same Rust the server image is built with (docker/Dockerfile).
+      RUST_VERSION: '1.96'
+      # Incremental files only help a machine that builds again, and they take disk the tests need (below).
+      CARGO_INCREMENTAL: '0'
+      NEXTEST_VERSION: '0.9.154'
+      NEXTEST_SHA256: 4168dffaa1d41dd9490c7027e4f59fe654d0a139cebcc96bf418d42c7c4b0e31
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Disk space
+        # The workspace's test binaries once filled the runner's disk until the linker crashed (a bus error in ld).
+        # They take about 50 GB. Taking away the runner's toolkits for other languages takes two minutes, so it is done
+        # only where the room is short.
+        run: |
+          df -h /
+          if [ "$(df --output=avail -BG / | tail -1 | tr -dc 0-9)" -lt 70 ]; then
+            sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+            df -h /
+          fi
+      - name: System libraries
+        # OpenSSL's libcrypto for SQLCipher, which seals the server's database file.
+        run: sudo apt-get update && sudo apt-get install --yes --no-install-recommends libssl-dev pkg-config
+      - name: User namespaces for the browser's sandbox
+        # The runner's Ubuntu refuses them to unprivileged programs through AppArmor, and Chrome stops without a
+        # sandbox. Lifted here rather than the sandbox turned off, so the browser tests drive it as a server does.
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: Rust
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          rustup default "$RUST_VERSION"
+      - name: Nextest
+        # Held to one release by its digest, as the actions are by their commit.
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/nextest.tar.gz" "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-${NEXTEST_VERSION}/cargo-nextest-${NEXTEST_VERSION}-x86_64-unknown-linux-gnu.tar.gz"
+          echo "$NEXTEST_SHA256  $RUNNER_TEMP/nextest.tar.gz" | sha256sum --check
+          tar -xzf "$RUNNER_TEMP/nextest.tar.gz" -C "$HOME/.cargo/bin" cargo-nextest
+      - name: Build the tests
+        run: cargo nextest run --workspace --locked --profile ci --no-run
+      - name: Tests
+        # The programs' tests side by side, all of them even after one failed (.config/nextest.toml).
+        run: cargo nextest run --workspace --locked --profile ci
+      - name: Doc tests
+        # Nextest does not run these. They run after a failed test too, so one run shows every failure.
+        if: ${{ !cancelled() }}
+        run: cargo test --workspace --doc --locked --no-fail-fast
+      - name: Disk left
+        if: ${{ !cancelled() }}
+        run: df -h /

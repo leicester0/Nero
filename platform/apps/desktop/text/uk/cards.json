@@ -1,0 +1,22 @@
+{
+  "cards_checked": "Так",
+  "cards_choose": "Вибрати",
+  "cards_date_placeholder": "ДД.ММ.РРРР",
+  "cards_expired": "Закрито до отримання відповіді.",
+  "cards_open_file": "Відкрити {{name}}",
+  "cards_other": "Написати іншу відповідь",
+  "cards_other_placeholder": "Напишіть відповідь",
+  "cards_refusal_words": "ні скасувати пропустити відхилити",
+  "cards_review": "Рецензент: {{note}}",
+  "cards_reviewer": "Рецензент",
+  "cards_save_file": "Завантажити {{name}}",
+  "cards_secret_given": "Секретну відповідь надано",
+  "cards_secret_pending": "Напишіть відповідь у полі нижче; вона не зберігається як повідомлення.",
+  "cards_send": "Надіслати",
+  "cards_skip": "Пропустити",
+  "cards_skipped": "Пропущено.",
+  "cards_unchecked": "Ні",
+  "cards_unknown": "Картка, яку цей застосунок не може показати.",
+  "items_card_waits": "Спочатку дайте відповідь на картку, що чекає; повідомлення зараз буде сприйнято як відповідь на неї.",
+  "items_open_link": "Відкрити"
+}

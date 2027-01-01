@@ -1,0 +1,23 @@
+{
+  "plan_meter_five_hour": "Вікно 5 годин",
+  "plan_meter_label": "План {{plan}}: використано {{percent}}% ({{window}})",
+  "plan_meter_month": "Щомісячно",
+  "plan_meter_none": "Ліміт вичерпано",
+  "plan_meter_resets": "Скидання {{time}}",
+  "plan_meter_seen": "Востаннє чули {{time}}",
+  "plan_meter_seven_day": "Тижневе",
+  "plan_meter_seven_day_opus": "Тижневе, Opus",
+  "plan_meter_seven_day_sonnet": "Тижневе, Sonnet",
+  "plan_meter_title": "План Claude",
+  "plan_meter_title_chatgpt": "План ChatGPT",
+  "plan_meter_title_gemini": "План Gemini",
+  "plan_meter_title_opencode_go": "План OpenCode Go",
+  "plan_meter_unknown": "Використання невідоме",
+  "plan_meter_unknown_label": "План {{plan}}: використання невідоме",
+  "plan_meter_unread_again": "Запит повторюється, коли ваші боти відповідають.",
+  "plan_meter_unread_busy": "Використання {{plan}} запитували надто часто.",
+  "plan_meter_unread_failed": "Не вдалося дізнатися, скільки плану використано. Причина є в журналі сервера.",
+  "plan_meter_unread_slow": "{{plan}} не повідомив використання вчасно.",
+  "plan_meter_unread_unreachable": "Не вдалося зв'язатися з {{plan}}.",
+  "plan_meter_used": "Використано {{percent}}%"
+}

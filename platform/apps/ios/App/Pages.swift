@@ -1,0 +1,188 @@
+import OrbKit
+import SwiftUI
+import UIKit
+
+/// A page reached from the list or a chat: its sections down a scroll, on the page's ground.
+struct Page<Content: View>: View {
+    let title: String
+    @ViewBuilder let content: Content
+
+    var body: some View {
+        ScrollViewReader { scroll in
+            ScrollView {
+                SectionStack { content }
+                    .padding(16)
+                    .padding(.bottom, 24)
+            }
+            .environment(\.pageScroll, scroll)
+        }
+        .background(Palette.background)
+        .pageBar(title)
+    }
+}
+
+extension EnvironmentValues {
+    /// The page's scroll, for a line that has to be seen wherever the page stands.
+    @Entry var pageScroll: ScrollViewProxy?
+}
+
+/// The page's sections down a column with a gap between them. A section that shows nothing yet, or never will for
+/// this person, takes no gap: it stays in the column so it can read what it shows, but leaves no hole.
+struct SectionStack: Layout {
+    var spacing: CGFloat = 20
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        var height: CGFloat = 0
+        var width: CGFloat = 0
+        var first = true
+        for view in subviews {
+            let size = view.sizeThatFits(ProposedViewSize(width: proposal.width, height: nil))
+            guard size.height > 0 else { continue }
+            if !first { height += spacing }
+            first = false
+            height += size.height
+            width = max(width, size.width)
+        }
+        return CGSize(width: proposal.width ?? width, height: height)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        var y = bounds.minY
+        var first = true
+        for view in subviews {
+            let size = view.sizeThatFits(ProposedViewSize(width: bounds.width, height: nil))
+            guard size.height > 0 else {
+                view.place(at: CGPoint(x: bounds.minX, y: y), proposal: .zero)
+                continue
+            }
+            if !first { y += spacing }
+            first = false
+            // Height stays open, as a scroll view leaves it: pinned to the measured height, a rounding short of it
+            // made a stack of wrapping text inside drop a line from one of them.
+            view.place(at: CGPoint(x: bounds.minX, y: y), anchor: .topLeading,
+                       proposal: ProposedViewSize(width: bounds.width, height: nil))
+            y += size.height
+        }
+    }
+}
+
+/// What the bot is, who it is shared with, and what it remembers about the person's work with it.
+struct BotPanel: View {
+    let bot: Bot
+    let store: ChatStore
+    let api: Api
+    let me: Person
+    let people: [PersonInfo]
+    let routines: [Routine]
+    let openChat: (String) -> Void
+    /// Opens the bot's editor; none hides the action.
+    var edit: (() -> Void)?
+    /// Opens a routine's editor, or with none a new routine's; none keeps the rows as they were, to read.
+    var openRoutine: ((String?) -> Void)?
+    /// Opens the bot's files, pictures and pages.
+    var openLibrary: (() -> Void)?
+    /// Opens the chat a note was learned in, at its message; none keeps the rows to read.
+    var openSource: ((NoteSource) -> Void)?
+
+    /// Whoever may chat and edit: the owner, or a person the bot is shared with at the edit level (the server has the
+    /// last word, and a team space's editors are told so when it refuses).
+    var mayEdit: Bool {
+        guard let owner = bot.owner, owner != me.id else { return true }
+        return bot.shares?.contains { ($0.person == nil || $0.person == me.id) && $0.level == .edit } ?? false
+    }
+
+    /// Routines are the owner's alone.
+    var ownsBot: Bool { bot.owner == nil || bot.owner == me.id }
+
+    var body: some View {
+        Page(title: bot.name) {
+            VStack(spacing: 10) {
+                BotAvatar(id: bot.id, name: bot.name, avatar: bot.avatar, color: bot.color, size: 80)
+                Text(bot.name).font(.system(size: 22, weight: .semibold)).foregroundStyle(Palette.foreground)
+                if let about = bot.description, !about.isEmpty {
+                    Text(about).font(.system(size: 16)).foregroundStyle(Palette.mutedText).multilineTextAlignment(.center)
+                }
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.top, 8)
+            PageSection {
+                PageRow(label: String(localized: "Engine"), value: bot.engine ?? "claude")
+                RowDivider()
+                PageRow(label: String(localized: "Model"), value: bot.model ?? String(localized: "Default"))
+                if let owner = bot.owner, owner != me.id {
+                    RowDivider()
+                    PageRow(label: String(localized: "Owner"), value: name(owner))
+                }
+            }
+            if let instructions = bot.instructions, !instructions.isEmpty {
+                PageSection(title: String(localized: "Instructions")) {
+                    Text(instructions)
+                        .font(.system(size: 16))
+                        .foregroundStyle(Palette.foreground)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(16)
+                }
+            }
+            if ownsBot, let openLibrary {
+                PageSection {
+                    PageRow(label: String(localized: "Library"), detail: String(localized: "Its files, pictures and pages in one place."), symbol: .folder, action: openLibrary)
+                }
+            }
+            if ownsBot { BotScreensSection(store: store, api: api, bot: bot) }
+            BotVaultRow(api: api, bot: bot)
+            if ownsBot { FallbacksRow(api: api, bot: bot) }
+            if ownsBot { DelegationRow(api: api, bot: bot) }
+            if ownsBot { ReviewsRow(api: api, bot: bot) }
+            if ownsBot { BotAdminRow(api: api, bot: bot) }
+            if ownsBot { BotServersSection(api: api, bot: bot) }
+            if ownsBot { BotWebhooksRow(api: api, bot: bot, routines: routines) }
+            if let shares = bot.shares, !shares.isEmpty {
+                PageSection(title: String(localized: "Shared with")) {
+                    ForEach(Array(shares.enumerated()), id: \.offset) { i, share in
+                        if i > 0 { RowDivider() }
+                        PageRow(label: share.person.map(name) ?? String(localized: "Everyone"),
+                                value: share.level == .edit ? String(localized: "Can chat and edit") : String(localized: "Can chat"))
+                    }
+                }
+            }
+            if bot.assistant == true, ownsBot {
+                WorkFinderPanel(routine: routines.first(where: \.isWork), api: api, openChat: openChat)
+            }
+            let made = routines.filter { !$0.isWork }
+            if !made.isEmpty || (ownsBot && openRoutine != nil) {
+                PageSection(title: String(localized: "Routines")) {
+                    ForEach(Array(made.enumerated()), id: \.element.id) { i, r in
+                        if i > 0 { RowDivider() }
+                        PageRow(label: r.name, value: r.enabled ? String(localized: "On") : String(localized: "Off"), detail: r.schedule.words,
+                                action: routineAction(r.id))
+                    }
+                    if ownsBot, let openRoutine {
+                        if !made.isEmpty { RowDivider() }
+                        PageRow(label: String(localized: "New routine"), symbol: .plus) { openRoutine(nil) }
+                    }
+                }
+            }
+            if ownsBot { BotSkillsSection(api: api, bot: bot) }
+            NotesSection(
+                api: api, bot: bot.id, title: String(localized: "Memory"),
+                footer: String(localized: "Notes are yours alone; people the bot is shared with cannot see them."),
+                none: String(localized: "No notes about your work with this bot."), openSource: openSource
+            )
+        }
+        .toolbar {
+            if mayEdit, let edit {
+                ToolbarItem(placement: .primaryAction) { Button("Edit") { edit() } }
+            }
+        }
+    }
+
+    /// What a routine's row does when pressed: open its editor, for the bot's owner.
+    func routineAction(_ id: String) -> (() -> Void)? {
+        guard ownsBot, let openRoutine else { return nil }
+        return { openRoutine(id) }
+    }
+
+    func name(_ person: String) -> String {
+        people.first { $0.id == person }?.name ?? String(localized: "Someone")
+    }
+}

@@ -1,0 +1,43 @@
+[package]
+name = "nero-platform-client"
+description = "The desktop app's link to a server: HTTP commands, the live feed and the chat store it fills."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "client"
+
+[dependencies]
+protocol.workspace = true
+egress.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+futures-util.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+# Spreads reconnect waits, so devices that lost a server together do not all ask again at the same moment.
+rand.workspace = true
+reqwest = { version = "0.13", default-features = false, features = ["json", "stream", "gzip"] }
+tokio-tungstenite = "0.28"
+# ZRLE, the encoding a computer's screen is sent in, is zlib-packed.
+flate2 = "1"
+# This computer's time zone by its IANA name, told with the way out it offers.
+jiff = "1"
+
+# Whether the local server's process runs, what it runs, and ending it, without a console window for each look.
+[target.'cfg(windows)'.dependencies]
+# Reading another process's command line (NtQueryInformationProcess) and listing every process, to find the browsers
+# a killed server left running.
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Threading", "Wdk_System_Threading", "Win32_System_Diagnostics_ToolHelp"] }
+
+[dev-dependencies]
+server.workspace = true
+engine.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,20 @@
+[build]
+# Each worktree builds into its own `target/`. A shared build folder mixed worktrees: Cargo names a workspace crate's
+# artifacts by its path inside the workspace, so the same crate in two worktrees landed on the same files and one
+# worktree ran another's code while Cargo called it fresh.
+#
+# No incremental state: it took more than half of every worktree's `target/` (about 16 of 28 GB), and with several
+# worktrees at once the disk filled. A rebuild after an edit is slower in exchange.
+incremental = false
+
+# On macOS, stripping the proc-macro libraries a release build loads (sqlx's among them) breaks them: `dlopen` fails
+# with "mis-aligned LINKEDIT string pool". Build scripts and proc-macros are only run during the build, so they keep
+# their symbols; the shipped binaries are stripped as before.
+[profile.release.build-override]
+strip = false
+
+# A build without optimizations keeps room on the stack for every tool in the function that picks one, so a call through
+# the server came within a hair of the 2 MB a test's thread has, and over it on CI's Linux. The optimized build that
+# ships takes far less and keeps its own threads' size.
+[env]
+RUST_MIN_STACK = "8388608"

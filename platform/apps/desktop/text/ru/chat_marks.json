@@ -1,0 +1,16 @@
+{
+  "chat_marks_a_bot": "бот",
+  "chat_marks_between": "{{from}} и {{to}}",
+  "chat_marks_close": "Закрыть чат",
+  "chat_marks_routine_created": "Рутина создана",
+  "chat_marks_routine_deleted": "Рутина удалена",
+  "chat_marks_routine_stopped": "Рутина выключена после повторяющихся сбоев",
+  "chat_marks_routine_updated": "Рутина обновлена",
+  "chat_marks_run_done": "Рутина выполнилась",
+  "chat_marks_run_going": "Рутина выполняется",
+  "chat_marks_messages.one": "{{count}} сообщение",
+  "chat_marks_messages.few": "{{count}} сообщения",
+  "chat_marks_messages.many": "{{count}} сообщений",
+  "chat_marks_messages.other": "{{count}} сообщения",
+  "chat_marks_open_exchange": "Открыть чат, где они общаются"
+}

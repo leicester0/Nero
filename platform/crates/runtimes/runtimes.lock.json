@@ -1,0 +1,175 @@
+{
+  "schema": 1,
+  "runtimes": {
+    "antigravity": {
+      "version": "1.5.4",
+      "blocked": [],
+      "artifacts": {
+        "darwin-arm64": {
+          "url": "https://github.com/google-antigravity/antigravity-cli/releases/download/1.5.4/agy_cli_mac_arm64.tar.gz",
+          "sha256": "196e677727a0542f040a92e4a192bef844bfb40bd56d8925ddfa389aaac65834",
+          "executable": "antigravity"
+        },
+        "darwin-x64": {
+          "url": "https://github.com/google-antigravity/antigravity-cli/releases/download/1.5.4/agy_cli_mac_x64.tar.gz",
+          "sha256": "214f8fbceacc0f79fa886501923c6a254ee0080343d3a829ea136e51f8b3e6d3",
+          "executable": "antigravity"
+        },
+        "linux-x64": {
+          "url": "https://github.com/google-antigravity/antigravity-cli/releases/download/1.5.4/agy_cli_linux_x64.tar.gz",
+          "sha256": "96cccfec6f205db8fa4016531bda1567827f1d056095238735af6b8b55a7f7d6",
+          "executable": "antigravity"
+        },
+        "linux-arm64": {
+          "url": "https://github.com/google-antigravity/antigravity-cli/releases/download/1.5.4/agy_cli_linux_arm64.tar.gz",
+          "sha256": "aa8870d1b93b646ed52fd0862752b3ec8c5e91afd22d943eb2a9a0b0671fd939",
+          "executable": "antigravity"
+        }
+      }
+    },
+    "claude": {
+      "version": "2.1.354",
+      "blocked": [],
+      "artifacts": {
+        "darwin-arm64": {
+          "url": "https://registry.npmjs.org/@anthropic-ai/claude-agent-sdk-darwin-arm64/-/claude-agent-sdk-darwin-arm64-0.3.354.tgz",
+          "sha512": "wk7N+gGWy1ffNljaoHDk6VVg+xypvHz9mzkL7xy23hv6Ihs3cGQOpxGV4Gy0lwUqhKaMtLRrIuTC6QtNHhVkCg==",
+          "root": "package",
+          "executable": "package/claude",
+          "package": {
+            "name": "@anthropic-ai/claude-agent-sdk-darwin-arm64",
+            "version": "0.3.354"
+          }
+        },
+        "darwin-x64": {
+          "url": "https://registry.npmjs.org/@anthropic-ai/claude-agent-sdk-darwin-x64/-/claude-agent-sdk-darwin-x64-0.3.354.tgz",
+          "sha512": "AnSG2VDpYaln3RvUsIUnSxd1iyqhGTw5qqrjRWZE+6Dr4crwUN1kWs257Ms3q18Rm5CZPUsLsvMiV/YdOaQROw==",
+          "root": "package",
+          "executable": "package/claude",
+          "package": {
+            "name": "@anthropic-ai/claude-agent-sdk-darwin-x64",
+            "version": "0.3.354"
+          }
+        },
+        "linux-x64": {
+          "url": "https://registry.npmjs.org/@anthropic-ai/claude-agent-sdk-linux-x64/-/claude-agent-sdk-linux-x64-0.3.354.tgz",
+          "sha512": "Dv0LNd5ZGu7gWVYJfYfEvtZjcem+LZMc729cNMt3HazWuWOXDqkyTQ/j87IGvnTmf1CCe8P6T8AN1CRTREClcA==",
+          "root": "package",
+          "executable": "package/claude",
+          "package": {
+            "name": "@anthropic-ai/claude-agent-sdk-linux-x64",
+            "version": "0.3.354"
+          }
+        },
+        "linux-arm64": {
+          "url": "https://registry.npmjs.org/@anthropic-ai/claude-agent-sdk-linux-arm64/-/claude-agent-sdk-linux-arm64-0.3.354.tgz",
+          "sha512": "Jf20shB1/oHkBsJxtcLTNuQuHt70Fs6qiOXZNt7AaEII2V6Yiws4s2ImpP6BeuAqSi6AGtMcVbdfAwKps3qjhQ==",
+          "root": "package",
+          "executable": "package/claude",
+          "package": {
+            "name": "@anthropic-ai/claude-agent-sdk-linux-arm64",
+            "version": "0.3.354"
+          }
+        }
+      }
+    },
+    "codex": {
+      "version": "0.174.0",
+      "blocked": [],
+      "artifacts": {
+        "darwin-arm64": {
+          "url": "https://github.com/openai/codex/releases/download/rust-v0.174.0/codex-package-aarch64-apple-darwin.tar.gz",
+          "sha256": "60613f4f92d319ffc3065b8c07bb1339069eaec7b8e29050c69aed1f59224ef5",
+          "executable": "bin/codex"
+        },
+        "darwin-x64": {
+          "url": "https://github.com/openai/codex/releases/download/rust-v0.174.0/codex-package-x86_64-apple-darwin.tar.gz",
+          "sha256": "e42d50f29bdc504ea98813f3057a03a56b806b1ad972a389b27bd86a528bfa2b",
+          "executable": "bin/codex"
+        },
+        "linux-x64": {
+          "url": "https://github.com/openai/codex/releases/download/rust-v0.174.0/codex-package-x86_64-unknown-linux-musl.tar.gz",
+          "sha256": "c354d08714521549f1b7f68de00c1eceab1672ef621f421e803ba056a7a51013",
+          "executable": "bin/codex"
+        },
+        "linux-arm64": {
+          "url": "https://github.com/openai/codex/releases/download/rust-v0.174.0/codex-package-aarch64-unknown-linux-musl.tar.gz",
+          "sha256": "9f1bb312a958178ac3e08a1cadb39a9f1a7eaa8db49de69108e53c4500a5e90a",
+          "executable": "bin/codex"
+        }
+      }
+    },
+    "codezal": {
+      "version": "2.11.2",
+      "blocked": [],
+      "artifacts": {
+        "darwin-arm64": {
+          "url": "https://registry.npmjs.org/@esmworks/codezal-darwin-arm64/-/codezal-darwin-arm64-2.11.2.tgz",
+          "sha512": "YaoGYFAYXgMVsJvCKB5Mzj83WdzI0QGf3Chm3hYxjCwXtgNi6EKuyi5nTHbz41VO8lMu+Rzs3lwaQbOV6+WW0g==",
+          "root": "package",
+          "executable": "package/bin/codezal",
+          "package": {
+            "name": "@esmworks/codezal-darwin-arm64",
+            "version": "2.11.2"
+          }
+        },
+        "darwin-x64": {
+          "url": "https://registry.npmjs.org/@esmworks/codezal-darwin-x64/-/codezal-darwin-x64-2.11.2.tgz",
+          "sha512": "fGL4ZoyKxHgd3LyGnN4zK+j8R8FJ4cnxMCL3hNHJmVLMpqb4Lq8e1W1YOXag5LVymrZV7pToSkDVLwJIExF2gQ==",
+          "root": "package",
+          "executable": "package/bin/codezal",
+          "package": {
+            "name": "@esmworks/codezal-darwin-x64",
+            "version": "2.11.2"
+          }
+        },
+        "linux-x64": {
+          "url": "https://registry.npmjs.org/@esmworks/codezal-linux-x64/-/codezal-linux-x64-2.11.2.tgz",
+          "sha512": "1Rax0/hL8sveFWVG0s1DACpNKyYCumpAuL77z31koWIIZrp6MILP5j1+nzQfl8W9Thdgg5Fk4f8QmacU3Q8Mcg==",
+          "root": "package",
+          "executable": "package/bin/codezal",
+          "package": {
+            "name": "@esmworks/codezal-linux-x64",
+            "version": "2.11.2"
+          }
+        },
+        "linux-arm64": {
+          "url": "https://registry.npmjs.org/@esmworks/codezal-linux-arm64/-/codezal-linux-arm64-2.11.2.tgz",
+          "sha512": "gOmttt42f1aDpk9TmnHWDePvvdH24w9CkdJJ0Uj/qg/ZRU8B/5FTAfSqnO8rOsd55qabBrnkhs7oriDVaJEqCg==",
+          "root": "package",
+          "executable": "package/bin/codezal",
+          "package": {
+            "name": "@esmworks/codezal-linux-arm64",
+            "version": "2.11.2"
+          }
+        }
+      }
+    },
+    "opencode": {
+      "version": "2.4.4",
+      "blocked": [],
+      "artifacts": {
+        "darwin-arm64": {
+          "url": "https://github.com/anomalyco/opencode/releases/download/v2.4.4/opencode-darwin-arm64.zip",
+          "sha256": "c625fe4af6a9351b80f11eecb3932a58484bd3c83dd71dfe4428fbe327317b7b",
+          "executable": "opencode"
+        },
+        "darwin-x64": {
+          "url": "https://github.com/anomalyco/opencode/releases/download/v2.4.4/opencode-darwin-x64.zip",
+          "sha256": "388128cce52ff78f4f28ec72a3d3e99b237c8c474b16bb7e406939d42035644b",
+          "executable": "opencode"
+        },
+        "linux-x64": {
+          "url": "https://github.com/anomalyco/opencode/releases/download/v2.4.4/opencode-linux-x64.tar.gz",
+          "sha256": "c70a43cb2fbbf9724aaba2c7fa47124f5af434f382083fab01508e08ed51c93c",
+          "executable": "opencode"
+        },
+        "linux-arm64": {
+          "url": "https://github.com/anomalyco/opencode/releases/download/v2.4.4/opencode-linux-arm64.tar.gz",
+          "sha256": "dabc62db332545a43a8fa176fefd99294527ddf44d882772a6a9b527430a2e9a",
+          "executable": "opencode"
+        }
+      }
+    }
+  }
+}

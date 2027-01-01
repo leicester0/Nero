@@ -1,0 +1,23 @@
+{
+  "plan_meter_five_hour": "Fenêtre de 5 heures",
+  "plan_meter_label": "Forfait {{plan}} : {{percent}} % utilisé ({{window}})",
+  "plan_meter_month": "Mensuel",
+  "plan_meter_none": "Limite atteinte",
+  "plan_meter_resets": "Réinitialisation {{time}}",
+  "plan_meter_seen": "Dernier signe de vie {{time}}",
+  "plan_meter_seven_day": "Hebdomadaire",
+  "plan_meter_seven_day_opus": "Hebdomadaire, Opus",
+  "plan_meter_seven_day_sonnet": "Hebdomadaire, Sonnet",
+  "plan_meter_title": "Forfait Claude",
+  "plan_meter_title_chatgpt": "Forfait ChatGPT",
+  "plan_meter_title_gemini": "Forfait Gemini",
+  "plan_meter_title_opencode_go": "Forfait OpenCode Go",
+  "plan_meter_unknown": "Utilisation inconnue",
+  "plan_meter_unknown_label": "Forfait {{plan}} : utilisation inconnue",
+  "plan_meter_unread_again": "Elle est redemandée quand vos bots répondent.",
+  "plan_meter_unread_busy": "L'utilisation de {{plan}} a été demandée trop souvent.",
+  "plan_meter_unread_failed": "L'utilisation du forfait n'a pas pu être lue. Le journal du serveur en donne la raison.",
+  "plan_meter_unread_slow": "{{plan}} n'a pas indiqué l'utilisation à temps.",
+  "plan_meter_unread_unreachable": "{{plan}} est injoignable.",
+  "plan_meter_used": "{{percent}} % utilisé"
+}

@@ -1,0 +1,116 @@
+#!/bin/sh
+# The browser of this computer: one Google Chrome, which the person and the bot share with its profile and sign-ins.
+# It runs with a DevTools port on the loopback, which the server reaches through orb-pipe; with an address, the address
+# opens in it (in a new tab when it already runs). Without one, it only makes sure the browser runs.
+url=${1:-}
+case "$url" in
+  ''|http://*|https://*|about:blank|file:///*) ;;
+  *) echo "orb-browser: only http, https and file addresses are opened" >&2; exit 2 ;;
+esac
+case "$url" in *'
+'*) exit 2 ;; esac
+
+up() { curl -fsS -m 2 http://127.0.0.1:9222/json/version >/dev/null 2>&1; }
+
+# ORB_PROFILE: the browser profile the bot is on, as the server names its folder (empty for the shared one). The server
+# gives it each time it reaches the browser; it is kept, so a start from the desktop's own launcher opens the same one.
+# A browser running on another profile is closed and started again on this one, so no page keeps the sign-ins of the
+# profile the bot left.
+chosen=/root/.config/orb-profile
+if [ "${ORB_PROFILE+set}" = set ]; then
+  key=$ORB_PROFILE
+  mkdir -p /root/.config && printf '%s' "$key" > "$chosen"
+else
+  key=$(cat "$chosen" 2>/dev/null || true)
+fi
+case "$key" in *[!A-Za-z0-9-]*) key= ;; esac
+running=/run/orb/chrome-profile
+
+if up; then
+  if [ "$(cat "$running" 2>/dev/null || true)" = "$key" ]; then
+    [ -n "$url" ] && curl -fsS -m 5 -X PUT "http://127.0.0.1:9222/json/new?$url" >/dev/null
+    exit 0
+  fi
+  pkill -TERM -x chrome 2>/dev/null || true
+  i=0
+  while up && [ "$i" -lt 50 ]; do i=$((i + 1)); sleep 0.1; done
+  pkill -KILL -x chrome 2>/dev/null || true
+  sleep 0.3
+fi
+
+profile=/root/.config/orb-chrome${key:+-$key}
+# Downloads: where the server asks the browser to keep the files the bot downloads.
+mkdir -p "$profile" /root/Downloads
+orb-chrome-prep "$profile"
+case "${LANG:-}" in
+  tr*) lang="--lang=tr --accept-lang=tr-TR,tr,en-US,en" ;;
+  *) lang="--lang=en-US --accept-lang=en-US,en" ;;
+esac
+# ORB_BROWSER_PROXY: where the computer service carries this browser's connections, through the owner's own computer
+# when they offer it (some sites refuse a data centre's address outright) and from the server otherwise. Used only when
+# it answers, so a proxy that is not there never leaves the browser without the web. WebRTC is kept to the proxy too,
+# or a page would still see the server's address over UDP.
+answers() { curl -s -m 1 -o /dev/null "telnet://127.0.0.1:$1" </dev/null 2>/dev/null || [ $? -eq 28 ]; }
+# ORB_EXIT_SOCKET: the same way out where the server drives Docker itself. The server gives this computer alone a
+# socket of its own, reached here from a port socat keeps open, and only while the server answers on it.
+if [ -z "${ORB_BROWSER_PROXY:-}" ] && [ -S "${ORB_EXIT_SOCKET:-}" ] && socat -u OPEN:/dev/null "UNIX-CONNECT:$ORB_EXIT_SOCKET" 2>/dev/null; then
+  if ! answers 1080; then
+    setsid socat TCP-LISTEN:1080,bind=127.0.0.1,fork,reuseaddr "UNIX-CONNECT:$ORB_EXIT_SOCKET" >/dev/null 2>&1 </dev/null &
+    for _ in 1 2 3 4 5 6 7 8 9 10; do answers 1080 && break; sleep 0.1; done
+  fi
+  ORB_BROWSER_PROXY=socks5://127.0.0.1:1080
+  # The server carries only the public web this way; addresses on the network, given as such, go from here as before.
+  bypass="--proxy-bypass-list=10.0.0.0/8;172.16.0.0/12;192.168.0.0/16;169.254.0.0/16;fc00::/7;fe80::/10"
+fi
+proxy=
+case "${ORB_BROWSER_PROXY:-}" in
+  socks5://127.0.0.1:*)
+    port=${ORB_BROWSER_PROXY##*:}
+    if answers "$port"; then
+      proxy="--proxy-server=$ORB_BROWSER_PROXY --force-webrtc-ip-handling-policy=disable_non_proxied_udp ${bypass:-}"
+    fi ;;
+esac
+# --no-sandbox: Chrome refuses to run as root otherwise, and this computer runs as root; the container is the bot's
+# sandbox. --enable-unsafe-swiftshader: there is no GPU, and without it pages (maps) get no WebGL at all. The crash
+# bubble flags keep the offer to restore pages away after the computer was stopped mid-browse.
+# --disable-blink-features=AutomationControlled: with the DevTools port in use Chrome reports navigator.webdriver = true,
+# which bot guards (Akamai, Cloudflare and the like) read as a program and answer by refusing the page.
+# --disable-features=TLSTrustAnchorIDs: keeps the TLS handshake Google Chrome's own should the browser here ever be a
+# Chromium build, which adds an extension no Chrome sends and the same guards refuse.
+# shellcheck disable=SC2086
+setsid google-chrome-stable --user-data-dir="$profile" --no-first-run --no-default-browser-check \
+  --remote-debugging-address=127.0.0.1 --remote-debugging-port=9222 \
+  --no-sandbox --disable-dev-shm-usage --enable-unsafe-swiftshader \
+  --disable-blink-features=AutomationControlled --disable-features=TLSTrustAnchorIDs \
+  --hide-crash-restore-bubble --disable-session-crashed-bubble --start-maximized $lang $proxy \
+  ${url:+"$url"} >>/run/orb/chrome.log 2>&1 </dev/null &
+
+mkdir -p /run/orb && printf '%s' "$key" > "$running"
+i=0
+until up; do
+  i=$((i + 1))
+  [ "$i" -gt 150 ] && { echo "the browser did not start" >&2; tail -n 20 /run/orb/chrome.log >&2; exit 1; }
+  sleep 0.1
+done
+
+# 1Password opens a welcome tab once it has installed itself, which on a new profile is some seconds after the browser
+# started; it then lies over the page the bot is working on. That one tab is closed when it comes, for two minutes after
+# a start; a 1Password page the person opens themselves is left alone.
+setsid python3 - >/dev/null 2>&1 <<'PY' &
+import json, time, urllib.request
+WELCOME = "chrome-extension://aeblfdkhhhdcdjpifhhbdiojplfjncoa/app/app.html#/page/welcome"
+end = time.time() + 120
+while time.time() < end:
+    try:
+        with urllib.request.urlopen("http://127.0.0.1:9222/json/list", timeout=2) as r:
+            tabs = json.load(r)
+        for t in tabs:
+            if t.get("type") == "page" and t.get("url", "").startswith(WELCOME):
+                urllib.request.urlopen("http://127.0.0.1:9222/json/close/" + t["id"], timeout=2).read()
+                raise SystemExit
+    except SystemExit:
+        raise
+    except Exception:
+        pass
+    time.sleep(1)
+PY

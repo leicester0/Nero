@@ -1,0 +1,22 @@
+{
+  "cards_checked": "Evet",
+  "cards_choose": "Seçin",
+  "cards_date_placeholder": "GG.AA.YYYY",
+  "cards_expired": "Cevap gelmeden kapandı.",
+  "cards_open_file": "{{name}} dosyasını aç",
+  "cards_other": "Başka bir cevap yaz",
+  "cards_other_placeholder": "Cevabınızı yazın",
+  "cards_refusal_words": "hayır iptal vazgeç reddet istemiyorum",
+  "cards_review": "Denetçi: {{note}}",
+  "cards_reviewer": "Denetçi",
+  "cards_save_file": "{{name}} dosyasını indir",
+  "cards_secret_given": "Gizli cevap verildi",
+  "cards_secret_pending": "Cevabı aşağıdaki alana yazın; mesaj olarak kaydedilmez.",
+  "cards_send": "Gönder",
+  "cards_skip": "Geç",
+  "cards_skipped": "Geçildi.",
+  "cards_unchecked": "Hayır",
+  "cards_unknown": "Bu uygulamanın gösteremediği bir kart.",
+  "items_card_waits": "Önce bekleyen kartı yanıtlayın; şimdi gönderilen bir mesaj onun yanıtı sayılır.",
+  "items_open_link": "Aç"
+}

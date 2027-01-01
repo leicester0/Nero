@@ -1,0 +1,69 @@
+[workspace]
+resolver = "3"
+members = ["crates/protocol", "crates/engine", "crates/server", "crates/platform-roster", "crates/client", "crates/ticket", "crates/runtimes", "crates/i18n", "crates/relay", "crates/phone-tunnel", "crates/egress", "crates/crashes", "crates/system-proxy", "apps/server", "apps/account", "apps/computer"]
+# The desktop app builds on its own: it needs a newer toolchain and a crates.io patch block that the server
+# must not inherit.
+exclude = ["apps/desktop"]
+
+[workspace.package]
+version = "0.84.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[workspace.dependencies]
+protocol = { package = "nero-platform-protocol", path = "crates/protocol" }
+engine = { package = "nero-platform-engine", path = "crates/engine" }
+server = { package = "nero-platform-server-core", path = "crates/server" }
+ticket = { package = "nero-platform-ticket", path = "crates/ticket" }
+runtimes = { package = "nero-platform-runtimes", path = "crates/runtimes" }
+i18n = { package = "nero-platform-i18n", path = "crates/i18n" }
+relay = { package = "nero-platform-relay", path = "crates/relay" }
+egress = { package = "nero-platform-egress", path = "crates/egress" }
+crashes = { package = "nero-platform-crashes", path = "crates/crashes" }
+system-proxy = { package = "nero-platform-system-proxy", path = "crates/system-proxy" }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+schemars = "1.2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "signal", "process", "io-util", "fs"] }
+axum = { version = "0.8", features = ["ws"] }
+futures-util = "0.3"
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite", "migrate", "macros"] }
+uuid = { version = "1", features = ["v4", "v7"] }
+rand = "0.9"
+anyhow = "1"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+clap = { version = "4", features = ["derive", "env"] }
+tempfile = "3"
+# The binaries' global allocator. Tokio moves tasks between worker threads, so memory is often freed on a thread other
+# than the one that allocated it; glibc's malloc serialises those frees on an arena lock, mimalloc frees them without
+# one. It also builds on every platform the binaries target.
+mimalloc = "0.1"
+
+# Line tables keep file and line numbers in panics and backtraces; full debug info made every test binary several times
+# larger, and a worktree's build folder grew to tens of gigabytes.
+[profile.dev]
+debug = "line-tables-only"
+
+# The backup's key derivation (scrypt, 128 MiB) takes minutes without optimisation; tests and debug builds use it.
+[profile.dev.package.scrypt]
+opt-level = 3
+[profile.dev.package.salsa20]
+opt-level = 3
+[profile.dev.package.sha2]
+opt-level = 3
+[profile.dev.package.pbkdf2]
+opt-level = 3
+
+[workspace.lints.clippy]
+# A panic ends the whole program, so production code handles the case instead: an `unwrap` or `expect` on a value that
+# turned out missing, a `panic!` or `todo!`, an index past the end. Tests may do all of these (clippy.toml), since a
+# panic there is a failed test. A lock held across an `.await` can stall every task waiting on it.
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+indexing_slicing = "deny"
+await_holding_lock = "deny"

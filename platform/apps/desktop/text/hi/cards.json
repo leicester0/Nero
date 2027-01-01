@@ -1,0 +1,22 @@
+{
+  "cards_checked": "हाँ",
+  "cards_choose": "चुनें",
+  "cards_date_placeholder": "DD.MM.YYYY",
+  "cards_expired": "जवाब आने से पहले बंद हो गया।",
+  "cards_open_file": "{{name}} खोलें",
+  "cards_other": "दूसरा जवाब लिखें",
+  "cards_other_placeholder": "अपना जवाब लिखें",
+  "cards_refusal_words": "नहीं रद्द छोड़ें अस्वीकार",
+  "cards_review": "समीक्षक: {{note}}",
+  "cards_reviewer": "समीक्षक",
+  "cards_save_file": "{{name}} डाउनलोड करें",
+  "cards_secret_given": "गुप्त जवाब दिया गया",
+  "cards_secret_pending": "जवाब नीचे के फ़ील्ड में लिखें; यह संदेश के रूप में सहेजा नहीं जाता।",
+  "cards_send": "भेजें",
+  "cards_skip": "छोड़ें",
+  "cards_skipped": "छोड़ दिया गया।",
+  "cards_unchecked": "नहीं",
+  "cards_unknown": "ऐसा कार्ड जिसे यह ऐप नहीं दिखा सकता।",
+  "items_card_waits": "पहले इंतज़ार कर रहे कार्ड का जवाब दें; अभी भेजा गया संदेश उसका जवाब माना जाएगा।",
+  "items_open_link": "खोलें"
+}

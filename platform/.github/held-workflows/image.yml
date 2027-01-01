@@ -1,0 +1,169 @@
+name: Image
+
+# Publishes the server image, and the image of the bots' computers (docker/computer.Dockerfile), to the GitHub
+# Container Registry, so a server set up with docker/install.sh pulls them in a minute instead of building the Rust
+# server for half an hour, which also fails on small machines with too little memory. Each image and architecture is
+# built on its own runner (amd64 and arm64, as cheap ARM servers are common), and each image's two are then joined
+# under one tag.
+#
+# The main branch becomes `latest`, the tag new installations pull, as long as there are no releases; a version
+# tag (v1.2.3) is published as 1.2.3, for `install.sh --version 1.2.3`.
+#
+# The computer image is also published flattened to one layer as nero-platform-computer-root
+# (docker/computer-root.Dockerfile), the desktop's file system that a server set up without Docker unpacks.
+#
+# After the first run, set the nero-platform-server, nero-platform-computer and nero-platform-computer-root packages to
+# public under the repository's Packages: servers pull them without signing in.
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+# Each job gets only the permissions it needs. Third-party actions are pinned to a commit, with the release it is
+# in next to it, so a moved tag cannot change what runs here.
+permissions: {}
+
+# A newer push to main still replaces a run that waits, but one that has started is let finish: pushes come close
+# together, and cancelling left `latest` behind main for as long as they kept coming.
+concurrency:
+  group: image-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: ${{ matrix.image }} (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        image: [server, computer]
+        arch: [amd64, arm64]
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+          - image: server
+            file: docker/Dockerfile
+          - image: computer
+            file: docker/computer.Dockerfile
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Image name
+        # Registry names must be lower case; the owner's name may not be.
+        run: echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/openrustbot-${{ matrix.image }}" >> "$GITHUB_ENV"
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Build and push by digest
+        id: build
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+        with:
+          context: .
+          file: ${{ matrix.file }}
+          platforms: linux/${{ matrix.arch }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.licenses=MIT
+          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=${{ matrix.image }}-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.image }}-${{ matrix.arch }}
+      - name: Keep the digest
+        run: |
+          mkdir -p digests
+          touch "digests/${DIGEST#sha256:}"
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: digests-${{ matrix.image }}-${{ matrix.arch }}
+          path: digests/*
+          retention-days: 1
+      # The desktop's file system as one layer, made from the computer image just pushed, so it is the same build.
+      - name: Flatten the computer image
+        id: root
+        if: ${{ matrix.image == 'computer' }}
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+        with:
+          context: docker
+          file: docker/computer-root.Dockerfile
+          platforms: linux/${{ matrix.arch }}
+          build-args: COMPUTER=${{ env.IMAGE }}@${{ steps.build.outputs.digest }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.licenses=MIT
+          outputs: type=image,name=${{ env.IMAGE }}-root,push-by-digest=true,name-canonical=true,push=true
+      - name: Keep the flattened digest
+        if: ${{ matrix.image == 'computer' }}
+        run: |
+          mkdir -p root-digests
+          touch "root-digests/${DIGEST#sha256:}"
+        env:
+          DIGEST: ${{ steps.root.outputs.digest }}
+      - if: ${{ matrix.image == 'computer' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: digests-computer-root-${{ matrix.arch }}
+          path: root-digests/*
+          retention-days: 1
+
+  publish:
+    name: Publish ${{ matrix.image }}
+    needs: build
+    # Run although the other image's build failed: each publishes only when both of its own architectures were built.
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        image: [server, computer, computer-root]
+    permissions:
+      packages: write
+    steps:
+      # Each image's own digests only: joined with another's, a tag would name both images. The pattern names the
+      # architecture, so the computer image's does not take the flattened one's.
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: digests-${{ matrix.image }}-{amd64,arm64}
+          path: digests
+          merge-multiple: true
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Join the architectures under the tags
+        working-directory: digests
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          NAME: ${{ matrix.image }}
+        run: |
+          image=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/openrustbot-$NAME
+          tags=(-t "$image:sha-${GITHUB_SHA::12}")
+          if [ "$REF_TYPE" = tag ]; then
+            tags+=(-t "$image:${REF_NAME#v}")
+          elif [ "$REF_NAME" = main ]; then
+            tags+=(-t "$image:latest")
+          fi
+          sources=()
+          for digest in *; do sources+=("$image@sha256:$digest"); done
+          if [ "${#sources[@]}" -ne 2 ]; then
+            echo "::error::$NAME was built for ${#sources[@]} of its 2 architectures; nothing is published"
+            exit 1
+          fi
+          docker buildx imagetools create "${tags[@]}" "${sources[@]}"
+          docker buildx imagetools inspect "$image:sha-${GITHUB_SHA::12}"

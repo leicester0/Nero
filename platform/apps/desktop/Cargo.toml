@@ -1,0 +1,153 @@
+[package]
+name = "nero-platform-desktop"
+description = "The OpenRustBot desktop app for macOS, Windows and Linux."
+version = "0.84.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+# Its own workspace: Rune needs a newer toolchain and the patch block below, which the server must not take.
+[workspace]
+
+[[bin]]
+name = "nero-platform-desktop"
+path = "src/main.rs"
+
+[dependencies]
+client = { package = "nero-platform-client", path = "../../crates/client" }
+# The bots' browsers reaching the web through this computer, and only the public web from here.
+egress = { package = "nero-platform-egress", path = "../../crates/egress" }
+# This app's own crashes, kept until the server it opens next has them.
+crashes = { package = "nero-platform-crashes", path = "../../crates/crashes" }
+# The proxy set for this computer, which some networks let the update check out through only.
+system-proxy = { package = "nero-platform-system-proxy", path = "../../crates/system-proxy", features = ["reqwest"] }
+# Servers with no address of their own, reached through the openrustbot.com relay, and the account that lets this
+# computer in.
+relay = { package = "nero-platform-relay", path = "../../crates/relay" }
+protocol = { package = "nero-platform-protocol", path = "../../crates/protocol" }
+# Tells the earlier Leaf Bot app's servers on the account from this app's by their ids' version.
+uuid = { version = "1", default-features = false, features = ["std"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "fs"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+anyhow = "1"
+qrcode = { version = "0.14", default-features = false }
+session-view = { git = "https://github.com/anomalyco/opencode-rune", rev = "015fd9139798e77a7f8a1de9cf5e7d4be256acb8" }
+opencode-kit = { git = "https://github.com/anomalyco/opencode-rune", rev = "015fd9139798e77a7f8a1de9cf5e7d4be256acb8" }
+opencode-i18n = { git = "https://github.com/anomalyco/opencode-rune", rev = "015fd9139798e77a7f8a1de9cf5e7d4be256acb8" }
+opencode-feature-find = { git = "https://github.com/anomalyco/opencode-rune", rev = "015fd9139798e77a7f8a1de9cf5e7d4be256acb8" }
+opencode-kernel = { git = "https://github.com/anomalyco/opencode-rune", rev = "015fd9139798e77a7f8a1de9cf5e7d4be256acb8" }
+rune = { git = "https://github.com/anomalyco/rune", rev = "d1bc8097ac0fc9231a1e20c6ba032f9107046232", default-features = false, features = ["accessibility", "dbus", "metal-backend", "svg", "x11", "native-file-dialog", "macos-media"] }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "d1bc8097ac0fc9231a1e20c6ba032f9107046232", features = ["markdown", "mermaid", "math"] }
+rune-knobs = { git = "https://github.com/anomalyco/rune", rev = "d1bc8097ac0fc9231a1e20c6ba032f9107046232" }
+rune-theme-opencode = { git = "https://github.com/anomalyco/rune", rev = "d1bc8097ac0fc9231a1e20c6ba032f9107046232" }
+# The app's own texts in every language it offers, with keys checked when it is built (`build.rs`, `src/text.rs`).
+rune-i18n = { git = "https://github.com/anomalyco/rune", rev = "d1bc8097ac0fc9231a1e20c6ba032f9107046232" }
+emojis = "0.9.1"
+# Reads the menu-bar icon, which the tray takes as raw pixels.
+png = "0.18"
+# Reads the person's own background picture and keeps it shrunk as JPEG; the same version Rune's images already build.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
+# Runs the security-key requests of the bots' computers on a key plugged into this machine (USB, CTAP); its pure-Rust
+# crypto keeps the app off a system crypto library.
+authenticator = { version = "0.5", default-features = false, features = ["crypto_rust"] }
+serde_cbor = "0.11"
+base64 = "0.22"
+sha2 = "0.10"
+# Takes the accents off names, so one typed without them is found; the server uses the same.
+unicode-normalization = "0.1"
+# Reads the escaped names of the files bots link in their replies (`%20` for a space).
+percent-encoding = "2"
+# Reads the app's own releases to update it, over the TLS the account and relay clients already use.
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
+# A Word document a bot sent, laid out into its pages and drawn here the way Word prints it, in pure Rust on every
+# system; Quick Look drew a table only as wide as its words. MIT or Apache-2.0 (THIRD_PARTY_NOTICES.md).
+wordcraft-doc = { git = "https://github.com/storytold/wordcraft", rev = "8edd3f0ab674fb7fdb51c5b3a73d3677ceaaa3cb" }
+wordcraft-docx = { git = "https://github.com/storytold/wordcraft", rev = "8edd3f0ab674fb7fdb51c5b3a73d3677ceaaa3cb" }
+wordcraft-layout = { git = "https://github.com/storytold/wordcraft", rev = "8edd3f0ab674fb7fdb51c5b3a73d3677ceaaa3cb" }
+wordcraft-render = { git = "https://github.com/storytold/wordcraft", rev = "8edd3f0ab674fb7fdb51c5b3a73d3677ceaaa3cb" }
+# A workbook a bot sent, read into its sheets with each cell's value through its own number format, for a grid drawn
+# here. MIT or Apache-2.0 (THIRD_PARTY_NOTICES.md).
+gridcraft-xlsx = { git = "https://github.com/storytold/gridcraft", rev = "2ab6feca1a7a72cbec44e4a25287d8593eb37cef" }
+gridcraft-model = { git = "https://github.com/storytold/gridcraft", rev = "2ab6feca1a7a72cbec44e4a25287d8593eb37cef" }
+gridcraft-numfmt = { git = "https://github.com/storytold/gridcraft", rev = "2ab6feca1a7a72cbec44e4a25287d8593eb37cef" }
+gridcraft-calc = { git = "https://github.com/storytold/gridcraft", rev = "2ab6feca1a7a72cbec44e4a25287d8593eb37cef" }
+gridcraft-core = { git = "https://github.com/storytold/gridcraft", rev = "2ab6feca1a7a72cbec44e4a25287d8593eb37cef" }
+# A PDF a bot sent, drawn here page by page as a Word document is, rather than in the system's own viewer.
+hayro = "0.10"
+
+# Our copy of session-view, so the reply card, the bubble and the composer can take this app's shapes.
+
+# Talks to the Chromium engine the bots' browser runs in on a Mac, and draws its pages in the window; our copy lets a
+# bot's tab open in its own context.
+[target.'cfg(target_os = "macos")'.dependencies]
+browser-pane = { path = "vendor/browser-pane", features = ["engine"] }
+objc2-core-text = { version = "0.3.2", default-features = false, features = ["std", "CTFont"] }
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFString", "CFCGTypes"] }
+# Gives the Dock the app's icon when it runs as a bare program, outside an app bundle.
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSApplication", "NSImage", "NSResponder", "NSView", "NSWindow", "NSAlert", "NSButton", "NSControl", "NSPanel", "NSWorkspace", "NSAccessibility", "objc2-core-foundation"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray", "NSData", "NSString", "NSURL", "NSURLRequest", "NSGeometry", "NSError", "NSBundle", "NSDictionary", "NSRange", "objc2-core-foundation"] }
+# Shows the bots' pages inside the window, with the engine Safari uses, instead of sending the person to a browser.
+objc2-web-kit = { version = "0.3.2", default-features = false, features = ["std", "objc2-app-kit", "objc2-core-foundation", "block2", "WKWebView", "WKWebViewConfiguration", "WKNavigationDelegate", "WKNavigationAction", "WKNavigation", "WKFrameInfo", "WKUIDelegate", "WKWindowFeatures"] }
+block2 = "0.6"
+# Reads the text of a scanned PDF's page, a picture of its letters, with the system's own text recognition.
+objc2-vision = { version = "0.3.2", default-features = false, features = ["std", "objc2-core-foundation", "VNRequest", "VNRequestHandler", "VNRecognizeTextRequest", "VNObservation", "VNTypes"] }
+# The computer's own notifications for a bot's answer or question, kept by the app's bundle.
+objc2-user-notifications = { version = "0.3.2", default-features = false, features = ["std", "block2", "UNUserNotificationCenter", "UNNotificationContent", "UNNotificationRequest", "UNNotificationResponse", "UNNotification", "UNNotificationSettings", "UNNotificationSound", "UNNotificationTrigger"] }
+
+# The computer's own notifications elsewhere: toasts on Windows, the desktop's notification service on Linux.
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+rune-notify = { git = "https://github.com/anomalyco/rune", rev = "d1bc8097ac0fc9231a1e20c6ba032f9107046232" }
+
+# authenticator's Windows code hands a std handle to winapi, which takes it only when winapi uses std's `c_void`.
+[target.'cfg(windows)'.dependencies]
+winapi = { version = "0.3", features = ["std"] }
+
+[build-dependencies]
+rune-i18n = { git = "https://github.com/anomalyco/rune", rev = "d1bc8097ac0fc9231a1e20c6ba032f9107046232", features = ["codegen"] }
+serde_json = "1"
+
+[patch."https://github.com/anomalyco/opencode-rune"]
+session-view = { path = "vendor/session-view" }
+
+# Rune's own forks of these crates; keep every rev equal to the `rune` rev.
+[patch.crates-io]
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "d1bc8097ac0fc9231a1e20c6ba032f9107046232" }
+winit = { git = "https://github.com/anomalyco/rune", rev = "d1bc8097ac0fc9231a1e20c6ba032f9107046232" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "d1bc8097ac0fc9231a1e20c6ba032f9107046232" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "d1bc8097ac0fc9231a1e20c6ba032f9107046232" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "d1bc8097ac0fc9231a1e20c6ba032f9107046232" }
+
+# Line tables keep file and line numbers in panics and backtraces; full debug info made every test binary several times
+# larger, and a worktree's build folder grew to tens of gigabytes.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+opt-level = 1
+[profile.dev.package.rune]
+opt-level = 3
+[profile.dev.package.rune-text]
+opt-level = 3
+[profile.dev.package.parley_engine]
+opt-level = 3
+# The bot's browser comes as a JPEG picture many times a second; unoptimised, opening one takes longer than that.
+[profile.dev.package.zune-jpeg]
+opt-level = 3
+[profile.dev.package.image]
+opt-level = 3
+
+[workspace.lints.clippy]
+# A panic ends the whole program, so production code handles the case instead: an `unwrap` or `expect` on a value that
+# turned out missing, a `panic!` or `todo!`, an index past the end. Tests may do all of these (clippy.toml), since a
+# panic there is a failed test. A lock held across an `.await` can stall every task waiting on it.
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+indexing_slicing = "deny"
+await_holding_lock = "deny"
+
+[lints]
+workspace = true

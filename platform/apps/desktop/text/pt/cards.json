@@ -1,0 +1,22 @@
+{
+  "cards_checked": "Sim",
+  "cards_choose": "Escolher",
+  "cards_date_placeholder": "DD.MM.AAAA",
+  "cards_expired": "Fechado antes de chegar uma resposta.",
+  "cards_open_file": "Abrir {{name}}",
+  "cards_other": "Escrever outra resposta",
+  "cards_other_placeholder": "Escreva sua resposta",
+  "cards_refusal_words": "não cancelar pular ignorar recusar",
+  "cards_review": "Revisor: {{note}}",
+  "cards_reviewer": "Revisor",
+  "cards_save_file": "Baixar {{name}}",
+  "cards_secret_given": "Resposta secreta fornecida",
+  "cards_secret_pending": "Escreva a resposta no campo abaixo; ela não é salva como mensagem.",
+  "cards_send": "Enviar",
+  "cards_skip": "Pular",
+  "cards_skipped": "Ignorado.",
+  "cards_unchecked": "Não",
+  "cards_unknown": "Um cartão que este app não consegue mostrar.",
+  "items_card_waits": "Responda primeiro ao cartão que está esperando; uma mensagem agora seria tomada como resposta dele.",
+  "items_open_link": "Abrir"
+}

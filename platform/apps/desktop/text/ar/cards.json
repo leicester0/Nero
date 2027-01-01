@@ -1,0 +1,22 @@
+{
+  "cards_checked": "نعم",
+  "cards_choose": "اختيار",
+  "cards_date_placeholder": "DD.MM.YYYY",
+  "cards_expired": "أُغلقت قبل وصول جواب.",
+  "cards_open_file": "فتح {{name}}",
+  "cards_other": "اكتب جوابًا آخر",
+  "cards_other_placeholder": "اكتب جوابك",
+  "cards_refusal_words": "لا إلغاء تخطي رفض",
+  "cards_review": "المراجع: {{note}}",
+  "cards_reviewer": "المراجع",
+  "cards_save_file": "تنزيل {{name}}",
+  "cards_secret_given": "أُعطي الجواب السري",
+  "cards_secret_pending": "اكتب الجواب في الحقل أدناه؛ ولا يُحفظ رسالةً.",
+  "cards_send": "إرسال",
+  "cards_skip": "تخطي",
+  "cards_skipped": "تُجوزت.",
+  "cards_unchecked": "لا",
+  "cards_unknown": "بطاقة لا يستطيع هذا التطبيق عرضها.",
+  "items_card_waits": "أجب أولًا عن البطاقة المنتظرة؛ فأي رسالة ترسلها الآن ستُعدّ جوابًا عنها.",
+  "items_open_link": "فتح"
+}

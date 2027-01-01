@@ -1,0 +1,22 @@
+{
+  "defaults_advisor": "Modelo consultor (outros provedores)",
+  "defaults_advisor_hint": "Bots de outros provedores ganham uma ferramenta que consulta este modelo quando travam, no máximo três vezes por turno, com a chave do dono do bot. Os tokens dele são cobrados pelas tarifas dele.",
+  "defaults_claude_advisor": "Modelo consultor (bots do Claude)",
+  "defaults_claude_advisor_hint": "Um bot do Claude em outra família de modelos pode consultar este modelo enquanto trabalha. Ele é cobrado pelas tarifas dele.",
+  "defaults_fallback": "Modelo reserva",
+  "defaults_fallback_hint": "Quando a conta ou o modelo de um bot não consegue responder (limite de uso, queda), esse turno roda neste modelo em vez de esperar, com a chave do dono do bot para o provedor. Desligado, o turno espera.",
+  "defaults_loading": "Carregando modelos…",
+  "defaults_new_bots": "Novos bots",
+  "defaults_new_bots_hint": "A IA com que começa um bot criado sem uma própria. Os bots que já existem mantêm a deles; o modelo de cada bot ainda pode ser mudado na página dele.",
+  "defaults_not_kept": "O servidor não guardou esta escolha; ele pode ser mais antigo que este app. Atualize o servidor e tente de novo.",
+  "defaults_off": "Desligado",
+  "defaults_pick_model": "Escolha um modelo",
+  "defaults_server_default": "Padrão do servidor",
+  "defaults_title": "Padrões",
+  "defaults_cache": "Cache de prompts",
+  "defaults_cache_hint": "Por quanto tempo um bot com uma chave de API da Anthropic mantém a conversa em cache depois de um turno. Uma hora custa o dobro do preço de entrada na gravação, em vez de um quarto a mais, e compensa quando as pessoas voltam a escrever após uma pausa de cinco minutos a uma hora; uma rotina sem nada previsto para breve mantém cinco minutos de qualquer forma.",
+  "defaults_cache_minutes": "5 minutos",
+  "defaults_cache_hour": "1 hora",
+  "defaults_limit": "Limite de contexto",
+  "defaults_limit_hint": "Uma conversa é resumida quando o contexto chega a este tamanho. Cada chamada paga pelo contexto inteiro, então um limite menor deixa cada turno mais barato, e um maior deixa o bot guardar mais da conversa palavra por palavra."
+}

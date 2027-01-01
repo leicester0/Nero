@@ -1,0 +1,22 @@
+{
+  "cards_checked": "Tak",
+  "cards_choose": "Wybierz",
+  "cards_date_placeholder": "DD.MM.RRRR",
+  "cards_expired": "Zamknięte, zanim nadeszła odpowiedź.",
+  "cards_open_file": "Otwórz {{name}}",
+  "cards_other": "Napisz inną odpowiedź",
+  "cards_other_placeholder": "Napisz odpowiedź",
+  "cards_refusal_words": "nie anuluj pomiń odrzuć",
+  "cards_review": "Recenzent: {{note}}",
+  "cards_reviewer": "Recenzent",
+  "cards_save_file": "Pobierz {{name}}",
+  "cards_secret_given": "Podano tajną odpowiedź",
+  "cards_secret_pending": "Wpisz odpowiedź w polu poniżej; nie jest zapisywana jako wiadomość.",
+  "cards_send": "Wyślij",
+  "cards_skip": "Pomiń",
+  "cards_skipped": "Pominięto.",
+  "cards_unchecked": "Nie",
+  "cards_unknown": "Karta, której ta aplikacja nie potrafi pokazać.",
+  "items_card_waits": "Najpierw odpowiedz na czekającą kartę; wiadomość wysłana teraz zostałaby uznana za odpowiedź na nią.",
+  "items_open_link": "Otwórz"
+}

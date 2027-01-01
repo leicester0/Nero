@@ -1,0 +1,16 @@
+[package]
+name = "nero-platform-i18n"
+description = "The texts the server sends people, in fifteen languages, with keys checked when it is built."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "i18n"
+
+[build-dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true
