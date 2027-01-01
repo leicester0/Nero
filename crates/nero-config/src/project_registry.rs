@@ -198,6 +198,8 @@ impl ReviewedProjectText {
     pub fn text(&self)->&str{&self.text}
 }
 pub const MAX_PROJECT_TEXT_BYTES: u64 = 32 * 1024;
+#[cfg(unix)]
+pub use unix::selected_files::{ProjectFileSelectionReview,ProjectFileSelection,SelectedProjectFileReview,ReviewedSelectedProjectText,SelectedProjectFileMetadata,MAX_SELECTED_PROJECT_FILE_BYTES,MAX_SELECTED_PROJECT_FILES_BYTES};
 
 /// Metadata names are intentionally conservative: hidden, control, bidi/format
 /// and separator-containing names cannot enter a UI or model context.
@@ -505,6 +507,63 @@ mod unix {
             if self.validate_project(&record.path)? != record.identity { return Err(ProjectError::Conflict); }
             Ok((record.path.clone(), record.identity))
         }
+        /// Private metadata proof of one exact registered project. Reads
+        /// only the bounded owner registry; never enumerates the project,
+        /// opens instruction/content files, or grants a worker capability.
+        /// Store the digest only in trusted private metadata and compare afresh
+        /// after restart. It is not an authorization token or public value.
+        pub fn selected_project_metadata_fingerprint(&self,id:&str)->Result<[u8;32],ProjectError>{
+            use sha2::{Digest,Sha256};
+            if !valid_id(id){return Err(ProjectError::Invalid);}
+            let stat=|meta:&std::fs::Metadata|{
+                (meta.dev(),meta.ino(),meta.uid(),meta.mode(),meta.nlink(),meta.len(),
+                    (meta.mtime(),meta.mtime_nsec()),(meta.ctime(),meta.ctime_nsec()))
+            };
+            let private_profile=||->Result<File,ProjectError>{
+                let dir=self.directory()?;
+                let meta=dir.metadata().map_err(|_|ProjectError::Unavailable)?;
+                // Persistent selected metadata is strictly owner-private,
+                // even if the broader registry permits read-only group access.
+                if meta.uid()!=rustix::process::geteuid().as_raw()
+                    ||meta.mode()&0o7077!=0||meta.mode()&0o700!=0o700{
+                    return Err(ProjectError::Unavailable);
+                }
+                Ok(dir)
+            };
+            let sample=||->Result<_,ProjectError>{
+                let dir=private_profile()?;
+                let mut file=open_regular(&dir,FILE,OFlags::RDONLY,self.profile.owner)?.ok_or(ProjectError::NotFound)?;
+                let before=stat(&file.metadata().map_err(|_|ProjectError::Unavailable)?);
+                let mut raw=Vec::new();
+                (&mut file).take(MAX_BYTES+1).read_to_end(&mut raw).map_err(|_|ProjectError::Unavailable)?;
+                if raw.len() as u64>MAX_BYTES{return Err(ProjectError::Unavailable);}
+                let parsed:Registry=serde_json::from_slice(&raw).map_err(|_|ProjectError::Unavailable)?;
+                // Reuse strict existing private registry validation rather
+                // than accepting a caller-supplied or unvalidated record.
+                if self.read(&dir)?!=parsed{return Err(ProjectError::Conflict);}
+                let record=parsed.projects.iter().find(|p|p.id==id).ok_or(ProjectError::NotFound)?;
+                if !super::safe_reviewed_conversation_text(id)||self.validate_project(&record.path)?!=record.identity{
+                    return Err(ProjectError::Conflict);
+                }
+                if stat(&file.metadata().map_err(|_|ProjectError::Unavailable)?)!=before{
+                    return Err(ProjectError::Conflict);
+                }
+                let latest=open_regular(&private_profile()?,FILE,OFlags::RDONLY,self.profile.owner)?.ok_or(ProjectError::Conflict)?;
+                if stat(&latest.metadata().map_err(|_|ProjectError::Unavailable)?)!=before
+                    ||self.validate_project(&record.path)?!=record.identity{return Err(ProjectError::Conflict);}
+                // Root mtime/ctime are not a project identity: ordinary file
+                // edits must not revoke a remembered project selection.
+                let encoded=serde_json::to_vec(&(&self.home,self.profile,id,record,before,Sha256::digest(raw).as_slice()))
+                    .map_err(|_|ProjectError::Unavailable)?;
+                let mut hash=Sha256::new();
+                hash.update(b"nero-selected-project-metadata-v1\0");
+                hash.update(encoded);
+                Ok(<[u8;32]>::from(hash.finalize()))
+            };
+            let proof=sample()?;
+            if sample()?!=proof{return Err(ProjectError::Conflict);}
+            Ok(proof)
+        }
         pub(super) fn worker_project_scope(
             &self, id: &str, worker: &Path,
         ) -> Result<(PathBuf, Identity, Identity), ProjectError> {
@@ -558,6 +617,7 @@ mod unix {
     }
     // Separate child module keeps registry persistence and worker verification unchanged.
     mod inventory;
+    pub(super) mod selected_files;
     fn conflict(a: &Record, b: &Record) -> bool {
         a.id == b.id
             || overlaps(&a.path, &b.path)
@@ -579,6 +639,7 @@ impl ProjectStore {
     pub fn list(&self) -> Result<Vec<ProjectSummary>, ProjectError> {
         Err(ProjectError::Unavailable)
     }
+    pub fn selected_project_metadata_fingerprint(&self,_:&str)->Result<[u8;32],ProjectError>{Err(ProjectError::Unavailable)}
     pub fn status(&self, _: &str) -> Result<ProjectSummary, ProjectError> {
         Err(ProjectError::Unavailable)
     }
@@ -645,6 +706,42 @@ mod tests {
             ProjectStore::open(&self.home).unwrap()
         }
     }
+    #[test]
+    fn selected_project_metadata_proof_reopens_without_project_content_and_rejects_replacement(){
+        let f=Fixture::new();
+        let store=f.store();
+        store.register_reviewed(store.review("project-k","Project K",&f.folder).unwrap()).unwrap();
+        // A project context path that would be refused by actual content
+        // review. The metadata proof never examines it.
+        fs::write(f.other.join("decoy"),b"foreign content").unwrap();
+        symlink(f.other.join("decoy"),f.folder.join("AGENTS.md")).unwrap();
+        let proof=store.selected_project_metadata_fingerprint("project-k").unwrap();
+        assert!(store.project_context("project-k").is_err());
+        fs::write(f.folder.join("new.txt"),b"ordinary content edit").unwrap();
+        assert_eq!(f.store().selected_project_metadata_fingerprint("project-k").unwrap(),proof);
+        for mode in [0o750,0o705,0o755]{
+            fs::set_permissions(&f.home,fs::Permissions::from_mode(mode)).unwrap();
+            // Both the earlier trusted store and a new store revalidate
+            // profile privacy; owner-only registry alone is insufficient.
+            assert!(store.selected_project_metadata_fingerprint("project-k").is_err());
+            assert!(f.store().selected_project_metadata_fingerprint("project-k").is_err());
+        }
+        fs::set_permissions(&f.home,fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(f.store().selected_project_metadata_fingerprint("project-k").unwrap(),proof);
+        assert!(ProjectStore::open(&f.sibling).unwrap().selected_project_metadata_fingerprint("project-k").is_err());
+        fs::copy(f.home.join(FILE),f.sibling.join(FILE)).unwrap();
+        assert!(ProjectStore::open(&f.sibling).unwrap().selected_project_metadata_fingerprint("project-k").is_err());
+        let same=f.home.join("same-registry");
+        fs::copy(f.home.join(FILE),&same).unwrap();
+        fs::rename(&same,f.home.join(FILE)).unwrap();
+        assert_ne!(f.store().selected_project_metadata_fingerprint("project-k").unwrap(),proof);
+        // Replacement at exactly the registered path is not that project.
+        fs::rename(&f.folder,f.other.join("prior-root")).unwrap();
+        fs::create_dir(&f.folder).unwrap();
+        fs::set_permissions(&f.folder,fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(f.store().selected_project_metadata_fingerprint("project-k").is_err());
+    }
+
     #[test]
     fn project_registry_review_and_reopen() {
         let f = Fixture::new();

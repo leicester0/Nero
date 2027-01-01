@@ -50,6 +50,24 @@ impl PortableSkillRoster {
         Err(refusal())
     }
 
+    /// Obtain a durable metadata fingerprint for an explicitly selected
+    /// candidate from this exact owner-reviewed roster. No body or supporting
+    /// text is read. The fingerprint is private store data, not a grant, and
+    /// must never be accepted from a caller/model or projected to a UI.
+    pub fn selected_metadata_fingerprint(
+        &self, home: &Path, policy: &SkillsSettings, id: &str,
+    ) -> Result<[u8;32],SkillError> {
+        if !self.candidate_ids_if_current(home,policy)?.iter().any(|candidate|candidate==id) {
+            return Err(refusal());
+        }
+        #[cfg(unix)] {
+            let proof=unix::selected_fingerprint(home,policy,id,Some(&self.snapshot))?;
+            self.candidate_ids_if_current(home,policy)?;
+            Ok(proof)
+        }
+        #[cfg(not(unix))] {Err(refusal())}
+    }
+
     /// Recheck against the same explicit host-selected profile and fresh policy
     /// each time IDs are presented or a selection is made. The IDs are only
     /// local metadata candidates; never automatically read/relay their bodies.
@@ -80,6 +98,22 @@ impl PortableSkillRoster {
     }
 }
 
+/// Revalidate previously reviewed selected metadata only. Unlike roster
+/// preparation this neither enumerates directories nor opens SKILL.md.
+/// A matching digest proves metadata continuity, not portable body safety.
+/// In particular catalog markers were excluded by the ORIGINAL roster;
+/// this recheck pins directory ctime so marker additions invalidate it.
+/// Only compare a digest from selected_metadata_fingerprint in a trusted
+/// private store. Never use this as a fresh selection or execution grant.
+pub fn selected_skill_metadata_current(
+    home:&Path, policy:&SkillsSettings, id:&str, expected:&[u8;32],
+)->bool {
+    #[cfg(unix)] {
+        unix::selected_fingerprint(home,policy,id,None).is_ok_and(|actual|&actual==expected)
+    }
+    #[cfg(not(unix))] {let _=(home,policy,id,expected);false}
+}
+
 #[cfg(unix)]
 mod unix {
     use super::*;
@@ -90,7 +124,7 @@ mod unix {
 
     // Capture physical identity as well as metadata change times, never atime.
     // A same-byte replacement and an in-place edit both invalidate the roster.
-    #[derive(Clone, PartialEq, Eq)]
+    #[derive(Clone, PartialEq, Eq, serde::Serialize)]
     pub(super) struct Stamp {
         dev: u64,
         ino: u64,
@@ -344,6 +378,72 @@ mod unix {
         walk.snapshot.candidates.sort_by(|a, b| a.0.cmp(&b.0));
         Ok(walk.snapshot)
     }
+    /// Exact path only: profile descriptor and selected ancestor metadata,
+    /// then a no-follow stat of the selected document. Never readdir or open
+    /// the document; proof is tied to the original roster candidate.
+    pub(super) fn selected_fingerprint(home:&Path,policy:&SkillsSettings,id:&str,
+        original:Option<&Snapshot>)->Result<[u8;32],SkillError>{
+        use sha2::{Digest,Sha256};
+        if !policy.policy_available || id.len()>256 || !safe_prompt_entry(id)
+            || !policy_allows(id,policy) || id.split('/').count()>MAX_DEPTH
+            || !id.split('/').all(allowed_dir) {return Err(refusal());}
+        let sample=|| ->Result<_,SkillError>{
+            let profile=open_profile(home)?;
+            let p=fd_stamp(&profile)?;
+            // No profile mtime/ctime/length: legitimate database and config
+            // operations must not alter identity of the directory itself.
+            let profile_identity=(p.dev,p.ino,p.uid,p.mode);
+            let mut names=Vec::new();
+            let mut dirs=Vec::new();
+            let mut parent=profile;
+            let mut qualified=String::new();
+            for (index,name) in std::iter::once("skills").chain(id.split('/')).enumerate(){
+                if index!=0{
+                    if !qualified.is_empty(){qualified.push('/');}
+                    qualified.push_str(name);
+                }
+                let meta=rfs::statat(&parent,name,AtFlags::SYMLINK_NOFOLLOW).map_err(|_|refusal())?;
+                if !private_dir(&meta,p.dev){return Err(refusal());}
+                let expected=stamp(&meta);
+                if let Some(snapshot)=original{
+                    if snapshot.profile.dev!=p.dev||snapshot.profile.ino!=p.ino
+                        ||snapshot.profile.uid!=p.uid||snapshot.profile.mode!=p.mode
+                        ||!snapshot.dirs.iter().any(|(path,s)|path==&qualified&&s==&expected){
+                        return Err(refusal());
+                    }
+                }
+                parent=child(&parent,name,&expected,p.dev)?;
+                names.push((qualified.clone(),expected.clone()));
+                dirs.push((parent.try_clone().map_err(|_|refusal())?,expected));
+            }
+            let stat=rfs::statat(&parent,"SKILL.md",AtFlags::SYMLINK_NOFOLLOW).map_err(|_|refusal())?;
+            if !file_candidate(&stat,p.dev){return Err(refusal());}
+            let document=stamp(&stat);
+            if original.is_some_and(|snapshot|!snapshot.candidates.iter().any(|(name,s)|name==id&&s==&document)){
+                return Err(refusal());
+            }
+            for (dir,expected) in dirs {
+                if fd_stamp(&dir)?!=expected{return Err(refusal());}
+            }
+            let re=fd_stamp(&open_profile(home)?)?;
+            if (re.dev,re.ino,re.uid,re.mode)!=profile_identity{return Err(refusal());}
+            if stamp(&rfs::statat(&parent,"SKILL.md",AtFlags::SYMLINK_NOFOLLOW).map_err(|_|refusal())?)!=document{
+                return Err(refusal());
+            }
+            Ok((profile_identity,names,document))
+        };
+        let stable=sample()?;
+        if sample()?!=stable{return Err(refusal());}
+        // Stable ordering of the policy map across new process/hash seeds.
+        let platform:std::collections::BTreeMap<_,_>=policy.platform_disabled.iter().collect();
+        let encoded=serde_json::to_vec(&(home,id,stable,&policy.enabled,&policy.disabled,platform))
+            .map_err(|_|refusal())?;
+        let mut hash=Sha256::new();
+        hash.update(b"nero-selected-portable-skill-metadata-v1\0");
+        hash.update(encoded);
+        Ok(hash.finalize().into())
+    }
+
     /// Revalidate only captured directory and stat identities. No readdir,
     /// no discovery or candidate expansion during a GET/paint/selection.
     /// Parent directory mtimes/ctimes detect additions, removals, renames;
@@ -446,6 +546,48 @@ mod tests {
                 .unwrap()
         }
     }
+    #[test]
+    fn selected_metadata_proof_reopens_without_reading_body_and_excludes_unselected_tree() {
+        let f=Fixture::new();
+        let policy=SkillsSettings::default();
+        let doc=f.skill("review/alpha",b"invalid UTF8 \xff");
+        let decoy=f.skill("sibling/beta",b"another candidate");
+        let roster=f.roster(&policy);
+        let proof=roster.selected_metadata_fingerprint(&f.home,&policy,"review/alpha").unwrap();
+        // Fresh private DB metadata and an unrelated leaf edit do not alter
+        // the selected directory chain or selected file.
+        fs::write(f.home.join("sessions.db"),b"synthetic DB").unwrap();
+        fs::write(decoy,b"unrelated changed").unwrap();
+        assert!(selected_skill_metadata_current(&f.home,&policy,"review/alpha",&proof));
+        assert!(crate::FileSkillStore::new(f.path("")).reviewed_prompt_at("review/alpha",&policy).is_err());
+        // Same-byte physical replacement, unlike a file-content hash, fails.
+        let replacement=doc.with_file_name("new");
+        private_file(&replacement,b"invalid UTF8 \xff");
+        fs::rename(replacement,&doc).unwrap();
+        assert!(!selected_skill_metadata_current(&f.home,&policy,"review/alpha",&proof));
+    }
+
+    #[test]
+    fn selected_metadata_proof_refuses_foreign_disabled_marked_changed_and_unsafe(){
+        let f=Fixture::new();
+        let other=Fixture::new();
+        let mut policy=SkillsSettings::default();
+        let doc=f.skill("review/alpha",b"only metadata");
+        other.skill("review/alpha",b"only metadata");
+        let proof=f.roster(&policy).selected_metadata_fingerprint(&f.home,&policy,"review/alpha").unwrap();
+        assert!(!selected_skill_metadata_current(&other.home,&policy,"review/alpha",&proof));
+        assert!(!selected_skill_metadata_current(&f.home,&policy,"review/../alpha",&proof));
+        policy.disabled.push("alpha".into());
+        assert!(!selected_skill_metadata_current(&f.home,&policy,"review/alpha",&proof));
+        policy.disabled.clear();
+        private_file(&doc.with_file_name(".vendor-provenance-v99"),b"managed");
+        assert!(!selected_skill_metadata_current(&f.home,&policy,"review/alpha",&proof));
+        assert!(f.roster(&policy).selected_metadata_fingerprint(&f.home,&policy,"review/alpha").is_err());
+        fs::remove_file(&doc).unwrap();
+        symlink(other.path("review/alpha/SKILL.md"),&doc).unwrap();
+        assert!(!selected_skill_metadata_current(&f.home,&policy,"review/alpha",&proof));
+    }
+
     #[test]
     fn metadata_candidates_are_not_body_or_header_validation_and_no_support_scan() {
         let f = Fixture::new();
