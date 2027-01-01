@@ -2,15 +2,17 @@
 //! web use the same controller so mode/intent/review/cancel semantics cannot
 //! drift. No provider, registry, credentials, prompt history or raw grant
 //! enters this presentation adapter.
-use crate::native_chat::reviewed_agent::{NativeReviewedAgentHost,ReviewedAgentStatus,ReviewedSkillIntent};
+use crate::native_chat::reviewed_agent::{NativeReviewedAgentHost,ReviewedAgentStatus,ReviewedSkillIntent,ReviewedProjectContextIntent};
 use nero_agent::approval_broker::{ApprovalReview,ReviewDecision};
 use std::{path::PathBuf,sync::Arc,time::{Duration,Instant}};
 
 pub const SKILL_DISCLOSURE:&str="Approval sends this exact question and reviewed skill body as advisory context, without saved chat history, to the shown local model. The endpoint may relay requests and the model may echo skill text into its saved answer. Project counts, if requested, still require a separate owner approval. No scripts, plugins, supporting files, additional tools, or work execution.";
+pub const PROJECT_CONTEXT_DISCLOSURE:&str="Approval sends this exact question and the reviewed project instruction body as advisory context, without saved chat history, to the shown local model. The endpoint may relay requests; the model may echo context into its saved answer. Project counts still require a separate owner approval. It does not grant file, command, skill, or additional tool access.";
 pub const DISCLOSURE:&str="Sends only this question and fixed instructions to the shown local model, not saved chat history. The model may request aggregate project counts once; only your separate approval allows reading and sending the counts. No project names, paths, file contents, other tools or work execution. A successful reviewed turn is saved in this conversation. The loopback service may relay requests elsewhere.";
 #[derive(Clone)]
 pub enum AgentView {
-    Ready { id:String,destination:String },
+    Ready { id:String,destination:String, project_ids:Vec<String> },
+    ProjectContextReview { review:Arc<ReviewedProjectContextIntent>, session:String, expires:Instant },
     SkillReview { review:Arc<ReviewedSkillIntent>, session:String, expires:Instant },
     Running { id:String,destination:String },
     Review { id:String,destination:String,review:ApprovalReview },
@@ -21,25 +23,31 @@ pub enum AgentView {
 }
 impl AgentView {
     pub fn active_id(&self)->Option<&str>{
-        match self{Self::Ready{id,..}|Self::Running{id,..}|Self::Review{id,..}|Self::Cancelling{id,..}|Self::Saved{id,..}|Self::Failed{id}=>Some(id),Self::SkillReview{review,..}=>Some(&review.id),Self::ClosingPrior=>None}
+        match self{Self::Ready{id,..}|Self::Running{id,..}|Self::Review{id,..}|Self::Cancelling{id,..}|Self::Saved{id,..}|Self::Failed{id}=>Some(id),Self::SkillReview{review,..}=>Some(&review.id),Self::ProjectContextReview{review,..}=>Some(&review.id),Self::ClosingPrior=>None}
     }
 }
 struct Chosen{session:String,id:String,destination:String}
-struct Ready{chosen:Chosen,expires:Instant,skill:Option<Arc<ReviewedSkillIntent>>}
+enum Attachment{Skill(Arc<ReviewedSkillIntent>),Project(Arc<ReviewedProjectContextIntent>)}
+struct Ready{chosen:Chosen,expires:Instant,attachment:Option<Attachment>}
 struct Running{chosen:Chosen,visible:bool}
 pub struct ReviewedAgentUi {
     host:NativeReviewedAgentHost,
+    home:PathBuf,
     ready:Option<Ready>,
     active:Option<Running>,
 }
 impl ReviewedAgentUi{
     pub fn open(home:PathBuf)->Option<Self>{
-        NativeReviewedAgentHost::open(home).ok().map(Self::new)
+        NativeReviewedAgentHost::open(home.clone()).ok().map(|host|Self::new(host,home))
     }
     pub fn for_listener(home:PathBuf,config:&nero_config::GatewayConfig)->Option<Self>{
-        NativeReviewedAgentHost::for_listener(home,config).ok().map(Self::new)
+        NativeReviewedAgentHost::for_listener(home.clone(),config).ok().map(|host|Self::new(host,home))
     }
-    fn new(host:NativeReviewedAgentHost)->Self{Self{host,ready:None,active:None}}
+    fn new(host:NativeReviewedAgentHost,home:PathBuf)->Self{Self{host,home,ready:None,active:None}}
+    fn project_ids(&self)->Vec<String>{
+        use nero_config::project_registry::{ProjectStatus,ProjectStore};
+        ProjectStore::open(&self.home).and_then(|store|store.list()).map(|rows|rows.into_iter().filter(|p|p.status==ProjectStatus::Ready).map(|p|p.id).collect()).unwrap_or_default()
+    }
     pub fn destination(&self)->Option<String>{self.host.destination()}
     pub fn has_mode(&self)->bool{
         self.ready.is_some()||self.active.is_some()
@@ -54,7 +62,7 @@ impl ReviewedAgentUi{
         match self.host.issue(session){
             Ok(intent)=>{
                 self.ready=Some(Ready{chosen:Chosen{session:session.into(),id:intent.id,destination:intent.destination},
-                    expires:Instant::now()+Duration::from_secs(60),skill:None});
+                    expires:Instant::now()+Duration::from_secs(60),attachment:None});
                 true
             }
             Err(_)=>false,
@@ -62,7 +70,7 @@ impl ReviewedAgentUi{
     }
     pub fn start(&mut self,session:&str,id:&str,question:String)->bool{
         if self.destination().is_none()||self.active.is_some(){return false;}
-        if !self.ready.as_ref().is_some_and(|r|r.chosen.session==session&&r.chosen.id==id&&r.expires>Instant::now()&&r.skill.is_none()){
+        if !self.ready.as_ref().is_some_and(|r|r.chosen.session==session&&r.chosen.id==id&&r.expires>Instant::now()&&r.attachment.is_none()){
             return false;
         }
         let Some(ready)=self.ready.take()else{return false;};
@@ -77,14 +85,14 @@ impl ReviewedAgentUi{
     /// selected skill intent. No dispatch; old ordinary token is consumed.
     pub fn review_skill(&mut self,session:&str,id:&str,skill_id:&str,question:String)->bool{
         if self.destination().is_none()||self.active.is_some()||!self.ready.as_ref().is_some_and(|r|
-            r.skill.is_none()&&r.chosen.session==session&&r.chosen.id==id&&r.expires>Instant::now()){return false;}
+            r.attachment.is_none()&&r.chosen.session==session&&r.chosen.id==id&&r.expires>Instant::now()){return false;}
         let Some(ready)=self.ready.take()else{return false;};
         self.host.cancel(session,id);
         match self.host.issue_skill(session,skill_id,question){
             Ok(review)=>{
                 // Retain only the selected projection, never raw grants.
                 let chosen=Chosen{session:session.into(),id:review.id.clone(),destination:format!("{} · {}",review.destination,review.route)};
-                self.ready=Some(Ready{chosen,skill:Some(Arc::new(review)),expires:Instant::now()+Duration::from_secs(60)});
+                self.ready=Some(Ready{chosen,attachment:Some(Attachment::Skill(Arc::new(review))),expires:Instant::now()+Duration::from_secs(60)});
                 true
             }
             Err(_)=>{drop(ready);self.host.leave_view();false}
@@ -92,17 +100,47 @@ impl ReviewedAgentUi{
     }
     pub fn decide_skill(&mut self,session:&str,id:&str,decision:ReviewDecision)->bool{
         if self.destination().is_none()||self.active.is_some()||!self.ready.as_ref().is_some_and(|r|
-            r.skill.is_some()&&r.chosen.session==session&&r.chosen.id==id&&r.expires>Instant::now()){return false;}
+            matches!(r.attachment,Some(Attachment::Skill(_)))&&r.chosen.session==session&&r.chosen.id==id&&r.expires>Instant::now()){return false;}
         let Some(ready)=self.ready.take()else{return false;};
         if self.host.decide_skill(session,id,decision).is_err(){self.host.cancel(session,id);return false;}
         if decision==ReviewDecision::Approve{self.active=Some(Running{chosen:ready.chosen,visible:true});}
         true
     }
     pub fn skill_review_current(&mut self,session:&str,id:&str,snapshot:Option<&nero_agent::session_scope::HttpSessionSnapshot>)->bool{
-        let matches=self.ready.as_ref().is_some_and(|r|r.skill.is_some()&&r.chosen.session==session&&r.chosen.id==id);
+        let matches=self.ready.as_ref().is_some_and(|r|matches!(r.attachment,Some(Attachment::Skill(_)))&&r.chosen.session==session&&r.chosen.id==id);
         if !matches{return false;}
         let current=self.host.skill_intent_current(session,id,snapshot)
             &&self.ready.as_ref().is_some_and(|r|r.expires>Instant::now());
+        if !current{self.ready=None;self.host.cancel(session,id);}
+        current
+    }
+    /// Convert only an exact ordinary Ready to one selected project context.
+    /// List contains only registered ready identifiers; no file enumeration.
+    pub fn review_project_context(&mut self,session:&str,id:&str,project_id:&str,question:String)->bool{
+        if self.destination().is_none()||self.active.is_some()||!self.ready.as_ref().is_some_and(|r|
+            r.attachment.is_none()&&r.chosen.session==session&&r.chosen.id==id&&r.expires>Instant::now())
+            ||!self.project_ids().iter().any(|p|p==project_id){return false;}
+        self.ready=None;self.host.cancel(session,id);
+        match self.host.issue_project_context(session,project_id,question){
+            Ok(review)=>{
+                let chosen=Chosen{session:session.into(),id:review.id.clone(),destination:format!("{} · {}",review.destination,review.route)};
+                self.ready=Some(Ready{chosen,attachment:Some(Attachment::Project(Arc::new(review))),expires:Instant::now()+Duration::from_secs(60)});
+                true
+            }
+            Err(_)=>{self.host.leave_view();false}
+        }
+    }
+    pub fn decide_project_context(&mut self,session:&str,id:&str,decision:ReviewDecision)->bool{
+        if self.destination().is_none()||self.active.is_some()||!self.ready.as_ref().is_some_and(|r|
+            matches!(r.attachment,Some(Attachment::Project(_)))&&r.chosen.session==session&&r.chosen.id==id&&r.expires>Instant::now()){return false;}
+        let Some(ready)=self.ready.take()else{return false;};
+        if self.host.decide_project_context(session,id,decision).is_err(){self.host.cancel(session,id);return false;}
+        if decision==ReviewDecision::Approve{self.active=Some(Running{chosen:ready.chosen,visible:true});}
+        true
+    }
+    pub fn project_context_review_current(&mut self,session:&str,id:&str,snapshot:Option<&nero_agent::session_scope::HttpSessionSnapshot>)->bool{
+        if !self.ready.as_ref().is_some_and(|r|matches!(r.attachment,Some(Attachment::Project(_)))&&r.chosen.session==session&&r.chosen.id==id){return false;}
+        let current=self.host.project_context_intent_current(session,id,snapshot)&&self.ready.as_ref().is_some_and(|r|r.expires>Instant::now());
         if !current{self.ready=None;self.host.cancel(session,id);}
         current
     }
@@ -162,12 +200,18 @@ impl ReviewedAgentUi{
         if self.ready.as_ref().is_some_and(|r|r.expires<=Instant::now()){
             self.ready=None;self.host.leave_view();
         }
-        if let Some(id)=self.ready.as_ref().filter(|r|r.skill.is_some()).map(|r|r.chosen.id.clone()){
+        if let Some(id)=self.ready.as_ref().filter(|r|matches!(r.attachment,Some(Attachment::Skill(_)))).map(|r|r.chosen.id.clone()){
             if !self.skill_review_current(session,&id,None){return None;}
         }
+        if let Some(id)=self.ready.as_ref().filter(|r|matches!(r.attachment,Some(Attachment::Project(_)))).map(|r|r.chosen.id.clone()){
+            if !self.project_context_review_current(session,&id,None){return None;}
+        }
         if let Some(r)=self.ready.as_ref(){
-            if let Some(review)=r.skill.as_ref(){return Some(AgentView::SkillReview{review:review.clone(),session:r.chosen.session.clone(),expires:r.expires});}
-            return Some(AgentView::Ready{id:r.chosen.id.clone(),destination:r.chosen.destination.clone()});
+            return Some(match r.attachment.as_ref(){
+                Some(Attachment::Skill(review))=>AgentView::SkillReview{review:review.clone(),session:r.chosen.session.clone(),expires:r.expires},
+                Some(Attachment::Project(review))=>AgentView::ProjectContextReview{review:review.clone(),session:r.chosen.session.clone(),expires:r.expires},
+                None=>AgentView::Ready{id:r.chosen.id.clone(),destination:r.chosen.destination.clone(),project_ids:self.project_ids()},
+            });
         }
         let active=self.active.as_ref()?;
         if !active.visible{

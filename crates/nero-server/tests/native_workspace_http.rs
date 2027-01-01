@@ -875,6 +875,95 @@ mod native_send {
             assert_eq!(rows(&f,"native-one"),before);assert_eq!(f.model.count(),0);
         }
     }
+    const PROJECT_CONTEXT:&str="Project advisory: check owner access and report unrun tests.";
+    const PROJECT_QUESTION:&str="Synthetic change: require owner or refuse";
+    fn project_context_fixture(f:&Fixture,project:&tempfile::TempDir)->tempfile::TempDir{
+        std::fs::write(project.path().join("AGENTS.md"),PROJECT_CONTEXT).unwrap();
+        let other=tempfile::tempdir().unwrap();
+        std::fs::write(other.path().join("AGENTS.md"),"PRIVATE_SIBLING_CONTEXT").unwrap();
+        let store=nero_config::project_registry::ProjectStore::open(&f.state.nero_home).unwrap();
+        store.register_reviewed(store.review("other-project","Other fixture",&other.path().canonicalize().unwrap()).unwrap()).unwrap();
+        other
+    }
+    async fn open_project_context_review(f:&Fixture)->String{
+        let ready=prepare_native_agent(f,"/native/chat/native-one",&[]).await;
+        let (_,page)=body(&f.app,get("/native/chat/native-one")).await;
+        assert!(page.contains("Use project context")&&page.contains("agent-project")&&page.contains("other-project"));
+        assert!(!page.contains(PROJECT_CONTEXT)&&!page.contains("PRIVATE_SIBLING_CONTEXT"));
+        let fields=[("agent_id",ready.as_str()),("project_id","agent-project"),("question",PROJECT_QUESTION)];
+        let path="/native/chat/native-one/agent/project-context-review";
+        assert_eq!(body(&f.app,post_model(path,Some("http://wrong.local"),&fields)).await.0,StatusCode::FORBIDDEN);
+        assert_eq!(body(&f.app,post_model(path,ORIGIN,&fields)).await.0,StatusCode::SEE_OTHER);
+        let(status,html)=body(&f.app,get("/native/chat/native-one")).await;
+        assert_eq!(status,StatusCode::OK);
+        assert!(html.contains("Review exact project context and question")&&html.contains(PROJECT_CONTEXT)&&html.contains(PROJECT_QUESTION)&&html.contains("AGENTS.md")&&html.contains("sha256:")&&html.contains("model may echo context")&&html.contains("custom:fixture-model"));
+        assert!(!html.contains("PRIVATE_SIBLING_CONTEXT")&&!html.contains("Full skill body")&&!html.contains("/native/chat/native-one/agent/start"));
+        assert_eq!(f.model.count(),0);
+        let token=agent_token(&html,"/native/chat/native-one/agent/project-context-decision","agent_id");
+        assert_ne!(token,ready);
+        assert_eq!(body(&f.app,post_model("/native/chat/native-one/agent/start",ORIGIN,&[("agent_id",&token),("question","wrong")])).await.0,StatusCode::CONFLICT);
+        assert_eq!(body(&f.app,post_model("/native/chat/native-one/agent/skill-decision",ORIGIN,&[("agent_id",&token),("decision","approve_skill_context")])).await.0,StatusCode::CONFLICT);
+        token
+    }
+    #[tokio::test]
+    async fn selected_project_context_actual_native_http_review_exact_advisory_and_no_sibling(){
+        let(f,project)=reviewed_agent_listener().await;let _other=project_context_fixture(&f,&project);
+        f.model.mode.store(17,Ordering::SeqCst);
+        let before=rows(&f,"native-one");let token=open_project_context_review(&f).await;
+        let path="/native/chat/native-one/agent/project-context-decision";
+        let fields=[("agent_id",token.as_str()),("decision","approve_project_context")];
+        assert_eq!(body(&f.app,post_model(path,Some("http://wrong.local"),&fields)).await.0,StatusCode::FORBIDDEN);
+        assert_eq!(body(&f.app,post_model(path,ORIGIN,&fields)).await.0,StatusCode::SEE_OTHER);
+        let saved=wait_native_agent(&f,"/native/chat/native-one","Agent reply saved to this conversation.").await;
+        assert!(!saved.contains("Full project context"));
+        assert_eq!(f.model.count(),1);
+        assert_eq!(body(&f.app,post_model(path,ORIGIN,&fields)).await.0,StatusCode::CONFLICT);
+        let after=rows(&f,"native-one");assert_eq!(after.len(),before.len()+2);assert_eq!(&after[..before.len()],before.as_slice());
+        assert_eq!(after[before.len()].2.as_deref(),Some(PROJECT_QUESTION));
+        let calls=f.model.requests.lock().unwrap();let sent=calls[0].1.to_string();
+        assert!(sent.contains(PROJECT_CONTEXT)&&sent.contains(PROJECT_QUESTION)&&sent.contains("Owner-reviewed project instruction file: AGENTS.md"));
+        assert!(!sent.contains("PRIVATE_SIBLING_CONTEXT")&&!sent.contains("PRIVATE_AGENT_PROJECT")&&!sent.contains(&project.path().display().to_string()));
+    }
+    #[tokio::test]
+    async fn selected_project_context_actual_native_http_aggregate_ask_still_separate(){
+        let(f,project)=reviewed_agent_listener().await;let _other=project_context_fixture(&f,&project);
+        let before=rows(&f,"native-one");let token=open_project_context_review(&f).await;
+        assert_eq!(body(&f.app,post_model("/native/chat/native-one/agent/project-context-decision",ORIGIN,&[("agent_id",&token),("decision","approve_project_context")])).await.0,StatusCode::SEE_OTHER);
+        let pending=wait_native_agent(&f,"/native/chat/native-one","Approve reading and sending project counts").await;
+        assert_eq!(f.model.count(),1);
+        assert_eq!(rows(&f,"native-one"),before);
+        assert!(!pending.contains("Full project context"));
+        let review_id=agent_token(&pending,"/native/chat/native-one/agent/decide","review_id");
+        assert_eq!(body(&f.app,post_model("/native/chat/native-one/agent/decide",ORIGIN,&[("agent_id",&token),("review_id",&review_id),("decision","approve_project_counts")])).await.0,StatusCode::SEE_OTHER);
+        let _saved=wait_native_agent(&f,"/native/chat/native-one","Agent reply saved to this conversation.").await;
+        assert_eq!(f.model.count(),2);
+        let calls=f.model.requests.lock().unwrap();
+        let first=calls[0].1["messages"].as_array().unwrap();let second=calls[1].1["messages"].as_array().unwrap();
+        assert_eq!(first.len(),3);assert_eq!(second.len(),5);assert_eq!(&second[..3],first.as_slice());
+        let counts:Value=serde_json::from_str(second[4]["content"].as_str().unwrap()).unwrap();
+        assert_eq!(counts,json!({"registered":2,"ready":2,"missing_or_changed":0}));
+    }
+    #[tokio::test]
+    async fn selected_project_context_actual_native_http_denial_stale_replacement_and_navigation(){
+        for kind in 0..5{
+            let(f,project)=reviewed_agent_listener().await;let _other=project_context_fixture(&f,&project);
+            f.model.mode.store(17,Ordering::SeqCst);
+            let token=open_project_context_review(&f).await;
+            let path="/native/chat/native-one/agent/project-context-decision";
+            match kind{
+                0=>{assert_eq!(body(&f.app,post_model(path,ORIGIN,&[("agent_id",&token),("decision","deny_project_context")])).await.0,StatusCode::SEE_OTHER);}
+                1=>{std::fs::write(project.path().join("AGENTS.md"),"Changed selected rule").unwrap();}
+                2=>{std::fs::write(project.path().join(".nero.md"),"Higher priority").unwrap();}
+                3=>{let home=&f.state.nero_home;nero_agent::session_scope::delete_http_session(home,"native-one").unwrap();nero_agent::session_scope::create_http_session(home,"native-one","Replacement",None).unwrap();}
+                _=>{let(_,html)=body(&f.app,get("/native/chat/native-two")).await;assert!(!html.contains(PROJECT_CONTEXT));}
+            }
+            let before=rows(&f,"native-one");
+            let(status,page)=body(&f.app,get("/native/chat/native-one")).await;assert_eq!(status,StatusCode::OK);
+            assert!(!page.contains("Full project context")&&!page.contains(PROJECT_CONTEXT)&&!page.contains(PROJECT_QUESTION)&&!page.contains(&token));
+            assert_eq!(body(&f.app,post_model(path,ORIGIN,&[("agent_id",&token),("decision","approve_project_context")])).await.0,StatusCode::CONFLICT);
+            assert_eq!(f.model.count(),0);assert_eq!(rows(&f,"native-one"),before);
+        }
+    }
     async fn both_native_modes(block_utc:bool)->(Fixture,tempfile::TempDir){
         let(mut f,project)=reviewed_agent_listener().await;
         let mut config=(*f.state.config).clone();

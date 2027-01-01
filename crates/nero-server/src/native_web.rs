@@ -355,6 +355,9 @@ fn render_chat_page_artifact(
     if let Some(crate::reviewed_agent_ui::AgentView::SkillReview{review,..})=&agent_view{
         if !crate::native_reviewed_agent_web::skill_review_matches(state,&session_id,&review.id,&snapshot){agent_view=None;}
     }
+    if let Some(crate::reviewed_agent_ui::AgentView::ProjectContextReview{review,..})=&agent_view{
+        if !crate::native_reviewed_agent_web::project_context_review_matches(state,&session_id,&review.id,&snapshot){agent_view=None;}
+    }
     if let Some(crate::reviewed_agent_ui::AgentView::Saved{id,..})=&agent_view{
         if !crate::native_reviewed_agent_web::saved_matches(state,&session_id,id,&snapshot){
             agent_view=Some(crate::reviewed_agent_ui::AgentView::Failed{id:id.clone()});
@@ -403,7 +406,7 @@ fn render_chat_page_artifact(
         let current=snapshot_http_session(&state.nero_home,&session_id).map_err(scope_status)?;
         if current.identity!=snapshot.identity || current.revision!=snapshot.revision{return Err(StatusCode::CONFLICT);}
     }
-    Ok(Html(view::render_chat_with_panels_artifact(
+    let rendered=view::render_chat_with_panels_artifact(
         &sessions,
         &selected,
         &messages,
@@ -415,7 +418,11 @@ fn render_chat_page_artifact(
         Some(&files),
         Some(&tasks),
         artifact,
-    )))
+    );
+    if let Some(crate::reviewed_agent_ui::AgentView::ProjectContextReview{review,..})=&data.reviewed_agent_view {
+        if !crate::native_reviewed_agent_web::project_context_review_matches(state,&session_id,&review.id,&snapshot){return Err(StatusCode::CONFLICT);}
+    }
+    Ok(Html(rendered))
 }
 
 #[derive(Deserialize)]

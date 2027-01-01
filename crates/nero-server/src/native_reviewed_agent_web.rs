@@ -12,6 +12,8 @@ pub(crate) fn router()->Router<HttpServerState>{
         .route("/native/chat/{session}/agent/start",post(start))
         .route("/native/chat/{session}/agent/skill-review",post(skill_review))
         .route("/native/chat/{session}/agent/skill-decision",post(skill_decision))
+        .route("/native/chat/{session}/agent/project-context-review",post(project_context_review))
+        .route("/native/chat/{session}/agent/project-context-decision",post(project_context_decision))
         .route("/native/chat/{session}/agent/decide",post(decide))
         .route("/native/chat/{session}/agent/exit",post(exit))
 }
@@ -36,6 +38,10 @@ pub(crate) fn chat_view(state:&HttpServerState,session:&str)->Option<AgentView>{
 pub(crate) fn skill_review_matches(state:&HttpServerState,session:&str,id:&str,snapshot:&nero_agent::session_scope::HttpSessionSnapshot)->bool{
     !crate::native_model_setup_web::restart_required(state)&&state.native_reviewed_agent.lock().is_ok_and(|mut slot|
         slot.as_mut().is_some_and(|agent|agent.skill_review_current(session,id,Some(snapshot))))
+}
+pub(crate) fn project_context_review_matches(state:&HttpServerState,session:&str,id:&str,snapshot:&nero_agent::session_scope::HttpSessionSnapshot)->bool{
+    !crate::native_model_setup_web::restart_required(state)&&state.native_reviewed_agent.lock().is_ok_and(|mut slot|
+        slot.as_mut().is_some_and(|agent|agent.project_context_review_current(session,id,Some(snapshot))))
 }
 pub(crate) fn saved_matches(state:&HttpServerState,session:&str,id:&str,snapshot:&nero_agent::session_scope::HttpSessionSnapshot)->bool{
     !crate::native_model_setup_web::restart_required(state)&&state.native_reviewed_agent.lock().is_ok_and(|mut slot|
@@ -107,6 +113,37 @@ async fn skill_decision(State(state):State<HttpServerState>,Path(session):Path<S
     }
     let Ok(mut slot)=state.native_reviewed_agent.lock()else{return conflict();};
     if slot.as_mut().is_some_and(|agent|agent.decide_skill(&session,&form.agent_id,decision)){
+        Redirect::to(&href).into_response()
+    }else{conflict()}
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProjectContextReviewForm{agent_id:String,project_id:String,question:String,tabs:Option<String>,active:Option<i64>}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProjectContextDecisionForm{agent_id:String,decision:String,tabs:Option<String>,active:Option<i64>}
+async fn project_context_review(State(state):State<HttpServerState>,Path(session):Path<String>,Form(form):Form<ProjectContextReviewForm>)->Response{
+    if !available(&state){return absent();}
+    if !uuid_ok(&form.agent_id)||state.native_approvals.review(&state.nero_home,&session).is_some(){return conflict();}
+    let Ok(href)=native_web::reviewed_agent_href(&state,&session,form.tabs,form.active)else{return conflict();};
+    let _admission=match crate::native_mode_admission::lock(&state){Ok(guard)=>guard,Err(response)=>return response};
+    if !crate::native_mode_admission::agent_start_allowed(&state){return crate::native_mode_admission::conflict();}
+    let Ok(mut slot)=state.native_reviewed_agent.lock()else{return conflict();};
+    if slot.as_mut().is_some_and(|agent|agent.review_project_context(&session,&form.agent_id,&form.project_id,form.question)){
+        Redirect::to(&href).into_response()
+    }else{conflict()}
+}
+async fn project_context_decision(State(state):State<HttpServerState>,Path(session):Path<String>,Form(form):Form<ProjectContextDecisionForm>)->Response{
+    if !available(&state){return absent();}
+    if !uuid_ok(&form.agent_id){return conflict();}
+    let decision=match form.decision.as_str(){"approve_project_context"=>ReviewDecision::Approve,"deny_project_context"=>ReviewDecision::Deny,_=>return conflict()};
+    let Ok(href)=native_web::reviewed_agent_href(&state,&session,form.tabs,form.active)else{return conflict();};
+    let _admission=match crate::native_mode_admission::lock(&state){Ok(guard)=>guard,Err(response)=>return response};
+    if decision==ReviewDecision::Approve&&(!crate::native_mode_admission::agent_start_allowed(&state)||state.native_approvals.review(&state.nero_home,&session).is_some()){
+        return crate::native_mode_admission::conflict();
+    }
+    let Ok(mut slot)=state.native_reviewed_agent.lock()else{return conflict();};
+    if slot.as_mut().is_some_and(|agent|agent.decide_project_context(&session,&form.agent_id,decision)){
         Redirect::to(&href).into_response()
     }else{conflict()}
 }
