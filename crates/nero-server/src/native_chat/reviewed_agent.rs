@@ -16,6 +16,7 @@ use nero_agent::{
     session_scope::{append_claimed_http_agent_result_with_receipt,CommittedHttpAgentResult},
     InterruptController,
 };
+use nero_config::local_model_setup::{AgentTimingMode,AgentTimingScope,capture_agent_timing_scope};
 use nero_core::{
     AgentError, FunctionCall, LlmProvider, LlmResponse, Message, MessageRole, StreamChunk,
     ToolCall, ToolSchema,
@@ -48,16 +49,20 @@ struct Guard {
     ticket: Ticket,
     claim: Claim,
     interrupt: InterruptController,
+    timing:Arc<AgentTimingScope>,
 }
 impl Guard {
     fn verify(&self) -> Result<HttpSessionSnapshot, ChatFailure> {
         if self.interrupt.is_interrupted() || Instant::now() >= self.ticket.expires {
             return Err(ChatFailure::conflict());
         }
-        self.context.stamp()?;
+        let stamp=self.context.stamp()?;
+        if !self.timing.still_current(&self.context.home)||self.context.stamp()?!=stamp{return Err(ChatFailure::reload_required());}
         local_provider_config(&self.context.config)?;
         self.claim.still_owned()?;
-        verify_snapshot(&self.ticket)
+        let snapshot=verify_snapshot(&self.ticket)?;
+        if !self.timing.still_current(&self.context.home)||self.context.stamp()?!=stamp{return Err(ChatFailure::conflict());}
+        Ok(snapshot)
     }
 }
 struct LoopbackProvider {
@@ -603,17 +608,23 @@ pub enum ReviewedAgentStatus {
 pub struct NativeReviewedAgentHost {
     context: NativeTextContext,
     state: Mutex<HostState>,
-    #[cfg(test)] held_slow_read_only:bool,
+    timing:Arc<AgentTimingScope>,
 }
 impl NativeReviewedAgentHost {
     #[cfg(unix)]
     pub fn open(home: PathBuf) -> Result<Self, ChatFailure> {
         let context = NativeTextContext::load_explicit_profile(home, false, true)?;
         local_provider_config(&context.config)?;
+        if context.config.home_dir.as_deref().is_some_and(|path|std::path::Path::new(path)!=context.home.as_path()){
+            return Err(ChatFailure::reload_required());
+        }
+        let stamp=context.stamp()?;
+        let timing=capture_agent_timing_scope(&context.home,&context.config).ok_or_else(ChatFailure::reload_required)?;
+        if context.stamp()?!=stamp||!timing.still_current(&context.home){return Err(ChatFailure::reload_required());}
         Ok(Self {
             context,
             state: Mutex::new(HostState::default()),
-            #[cfg(test)] held_slow_read_only:false,
+            timing:Arc::new(timing),
         })
     }
     #[cfg(not(unix))]
@@ -622,28 +633,37 @@ impl NativeReviewedAgentHost {
     }
     pub fn for_listener(home: PathBuf, loaded: &GatewayConfig) -> Result<Self, ChatFailure> {
         let host = Self::open(home)?;
-        let current = local_provider_config(&host.context.config)?;
-        let previous = local_provider_config(loaded)?;
-        if !current.same_destination(&previous) || host.context.config.approval != loaded.approval
-            ||host.context.config.native_conversation_default!=loaded.native_conversation_default
-            ||host.context.config.native_reviewed_history!=loaded.native_reviewed_history {
+        // The actual listener builder assigns its trusted selected home_dir.
+        // Only that explicit normalization is permitted; no unrelated
+        // provider, policy, history, timing or ambient config discrepancy.
+        let same_home=|path:Option<&str>|path.is_none_or(|path|std::path::Path::new(path)==host.context.home.as_path());
+        if !same_home(loaded.home_dir.as_deref())||!same_home(host.context.config.home_dir.as_deref()){
             return Err(ChatFailure::reload_required());
         }
-        host.context.stamp()?;
+        let mut normalized=loaded.clone();
+        normalized.home_dir=host.context.config.home_dir.clone();
+        if &normalized!=host.context.config.as_ref(){return Err(ChatFailure::reload_required());}
+        let current=local_provider_config(&host.context.config)?;
+        let previous=local_provider_config(loaded)?;
+        if !current.same_destination(&previous){return Err(ChatFailure::reload_required());}
+        host.checked_timing_stamp()?;
         Ok(host)
     }
-    /// Held fixture-only admission, pinned to the exact selected and
-    /// validated physical private config. No runtime setting/API/GUI route
-    /// exposes slow transport in this candidate.
-    #[cfg(test)]
-    fn open_held_slow_read_only(home:PathBuf,expected:&GatewayConfig)->Result<Self,ChatFailure>{
-        let mut host=Self::for_listener(home,expected)?;
-        if host.context.config.as_ref()!=expected{return Err(ChatFailure::reload_required());}
-        host.context.stamp()?;host.held_slow_read_only=true;Ok(host)
+    /// Exact loaded physical timing proof. No refresh, renewal or fallback.
+    fn checked_timing_stamp(&self)->Result<ProfileStamp,ChatFailure>{
+        let stamp=self.context.stamp()?;
+        if !self.timing.still_current(&self.context.home)||self.context.stamp()?!=stamp{return Err(ChatFailure::reload_required());}
+        Ok(stamp)
+    }
+    /// Safe metadata only; mutation scopes always retain Standard timing.
+    pub fn request_timing_mode(&self)->Option<AgentTimingMode>{
+        self.checked_timing_stamp().ok()?;
+        self.destination()?;
+        Some(self.timing.mode())
     }
     /// Current safe display only. No intent, session read or provider call.
     pub fn destination(&self) -> Option<String> {
-        self.context.stamp().ok()?;
+        self.checked_timing_stamp().ok()?;
         let selected=local_provider_config(&self.context.config).ok()?;
         if self.state.lock().ok()?.closed{return None;}
         Some(format!("{} · {}",selected.url.origin().ascii_serialization(),selected.route))
@@ -653,32 +673,32 @@ impl NativeReviewedAgentHost {
     pub(crate) fn roster_skill_policy(&self) -> Option<nero_config::SkillsSettings> {
         self.destination()?;
         let policy = self.context.config.skills.clone();
-        (policy.policy_available && self.context.stamp().is_ok()).then_some(policy)
+        (policy.policy_available && self.checked_timing_stamp().is_ok()).then_some(policy)
     }
     /// This held first slice is question-only. An explicit history review
     /// preference is not silently ignored; its default-submit path must be
     /// implemented separately before making it available.
     fn question_default_profile(&self)->Result<ProfileStamp,ChatFailure>{
         use nero_config::local_model_setup::{conversation_mode_status,history_mode_status,ConversationMode};
-        let stamp=self.context.stamp()?;
+        let stamp=self.checked_timing_stamp()?;
         if self.context.config.native_conversation_default.as_ref().is_none_or(|c|c.choice!=nero_config::config::ConversationChoice::AgentDefault)
             ||conversation_mode_status(&self.context.home)!=Some(ConversationMode::AgentDefault)
             // Some(false) alone conflates explicitly absent history with a
             // stale/mismatched reviewed preference. Never silently omit.
             ||self.context.config.native_reviewed_history.is_some()
             ||history_mode_status(&self.context.home)!=Some(false)
-            ||self.context.stamp()?!=stamp{return Err(ChatFailure::conflict());}
+            ||self.checked_timing_stamp()?!=stamp{return Err(ChatFailure::conflict());}
         local_provider_config(&self.context.config)?;
         Ok(stamp)
     }
     fn history_default_profile(&self)->Result<ProfileStamp,ChatFailure>{
         use nero_config::local_model_setup::{conversation_mode_status,history_mode_status,ConversationMode};
-        let stamp=self.context.stamp()?;
+        let stamp=self.checked_timing_stamp()?;
         if self.context.config.native_conversation_default.as_ref().is_none_or(|c|c.choice!=nero_config::config::ConversationChoice::AgentDefault)
             ||conversation_mode_status(&self.context.home)!=Some(ConversationMode::AgentDefault)
             ||self.context.config.native_reviewed_history.is_none()
             ||history_mode_status(&self.context.home)!=Some(true)
-            ||self.context.stamp()?!=stamp{return Err(ChatFailure::conflict());}
+            ||self.checked_timing_stamp()?!=stamp{return Err(ChatFailure::conflict());}
         local_provider_config(&self.context.config)?;
         Ok(stamp)
     }
@@ -805,14 +825,14 @@ impl NativeReviewedAgentHost {
     /// owner controller must carry this exact snapshot across any conversion
     /// to another typed review; checking only the public session ID is unsafe.
     pub fn ready_intent_current(&self,session:&str,id:&str,snapshot:&HttpSessionSnapshot)->bool{
-        if self.context.stamp().is_err(){return false;}
+        if self.checked_timing_stamp().is_err(){return false;}
         let Ok(state)=self.state.lock()else{return false;};
         if state.closed||state.active.is_some(){return false;}
         let Some(intent)=state.intent.as_ref().filter(|i|
             i.session==session&&i.id==id&&i.expires>Instant::now()&&i.attachment.is_none())else{return false;};
         let matched=|s:&HttpSessionSnapshot|s.identity==intent.identity&&s.revision==intent.revision;
         matched(snapshot)&&snapshot_http_session(&self.context.home,session).is_ok_and(|s|matched(&s))
-            &&self.context.stamp().is_ok()&&intent.expires>Instant::now()
+            &&self.checked_timing_stamp().is_ok()&&intent.expires>Instant::now()
     }
 
     /// Review the exact user-selected canonical skill and exact question.
@@ -824,7 +844,7 @@ impl NativeReviewedAgentHost {
         if !valid_text(&question, MAX_PROMPT_BYTES) {
             return Err(ChatFailure::bad("Enter a bounded non-empty question."));
         }
-        self.context.stamp()?;
+        self.checked_timing_stamp()?;
         let review = SelectedSkillReview::prepare(self.context.home.clone(), session.into(), skill_id)
             .map_err(|_| ChatFailure::unavailable())?;
         let mut projection = ReviewedSkillIntent {
@@ -846,7 +866,7 @@ impl NativeReviewedAgentHost {
         if !valid_text(&question,MAX_PROMPT_BYTES) {
             return Err(ChatFailure::bad("Enter a bounded non-empty question."));
         }
-        self.context.stamp()?;
+        self.checked_timing_stamp()?;
         let review=ProjectContextReview::prepare(self.context.home.clone(),session.into(),project_id,question)
             .map_err(|_|ChatFailure::unavailable())?;
         let mut projection=ReviewedProjectContextIntent {
@@ -867,7 +887,7 @@ impl NativeReviewedAgentHost {
     /// returned. Bind exact current render snapshot, reject changed project,
     /// higher-priority candidate, context bytes, session or configuration.
     pub fn project_context_intent_current(&self,session:&str,id:&str,snapshot:Option<&HttpSessionSnapshot>)->bool {
-        if self.context.stamp().is_err(){return false;}
+        if self.checked_timing_stamp().is_err(){return false;}
         let Ok(state)=self.state.lock()else{return false;};
         if state.closed||state.active.is_some(){return false;}
         let Some(intent)=state.intent.as_ref().filter(|i|i.session==session&&i.id==id&&i.expires>Instant::now())else{return false;};
@@ -875,13 +895,13 @@ impl NativeReviewedAgentHost {
         let matched=|s:&HttpSessionSnapshot|s.identity==intent.identity&&s.revision==intent.revision;
         if snapshot.is_some_and(|s|!matched(s)){return false;}
         review.still_current()&&snapshot_http_session(&self.context.home,session).is_ok_and(|s|matched(&s))
-            &&self.context.stamp().is_ok()&&intent.expires>Instant::now()
+            &&self.checked_timing_stamp().is_ok()&&intent.expires>Instant::now()
     }
 
     /// Exact separate owner decision, bound to the prepared question. Skill
     /// approvals cannot authorize this context and vice versa. Deny consumes.
     pub fn decide_project_context(&self,session:&str,id:&str,decision:ReviewDecision)->Result<(),ChatFailure>{
-        self.context.stamp()?;
+        self.checked_timing_stamp()?;
         let mut state=self.state.lock().map_err(|_|ChatFailure::unavailable())?;
         let mut intent=Self::take_intent(&mut state,session,id)?;
         let Some(IntentAttachment::Project(review))=intent.attachment.take()else{return Err(ChatFailure::conflict());};
@@ -898,7 +918,7 @@ impl NativeReviewedAgentHost {
     pub fn issue_memory_context(&self,session:&str,target:nero_config::curated_memory::Target,question:String)
         ->Result<ReviewedMemoryContextIntent,ChatFailure>{
         if !valid_text(&question,MAX_PROMPT_BYTES){return Err(ChatFailure::bad("Enter a bounded non-empty question."));}
-        self.context.stamp()?;
+        self.checked_timing_stamp()?;
         let review=MemoryContextReview::prepare(self.context.home.clone(),session.into(),target,question)
             .map_err(|_|ChatFailure::unavailable())?;
         let mut projection=ReviewedMemoryContextIntent{
@@ -915,7 +935,7 @@ impl NativeReviewedAgentHost {
     /// Read-only exact projection check. Call before and after rendering
     /// against the same selected conversation snapshot. No grant or body returned.
     pub fn memory_context_intent_current(&self,session:&str,id:&str,snapshot:Option<&HttpSessionSnapshot>)->bool{
-        if self.context.stamp().is_err(){return false;}
+        if self.checked_timing_stamp().is_err(){return false;}
         let Ok(state)=self.state.lock()else{return false;};
         if state.closed||state.active.is_some(){return false;}
         let Some(intent)=state.intent.as_ref().filter(|i|i.session==session&&i.id==id&&i.expires>Instant::now())else{return false;};
@@ -923,12 +943,12 @@ impl NativeReviewedAgentHost {
         let matched=|s:&HttpSessionSnapshot|s.identity==intent.identity&&s.revision==intent.revision;
         if snapshot.is_some_and(|s|!matched(s)){return false;}
         review.still_current()&&snapshot_http_session(&self.context.home,session).is_ok_and(|s|matched(&s))
-            &&self.context.stamp().is_ok()&&intent.expires>Instant::now()
+            &&self.checked_timing_stamp().is_ok()&&intent.expires>Instant::now()
     }
     /// Distinct exact one-use memory approval, no skill/project token or
     /// replacement question/target. Denial consumes the selected intent.
     pub fn decide_memory_context(&self,session:&str,id:&str,decision:ReviewDecision)->Result<(),ChatFailure>{
-        self.context.stamp()?;
+        self.checked_timing_stamp()?;
         let mut state=self.state.lock().map_err(|_|ChatFailure::unavailable())?;
         let mut intent=Self::take_intent(&mut state,session,id)?;
         let Some(IntentAttachment::Memory(review))=intent.attachment.take()else{return Err(ChatFailure::conflict());};
@@ -941,7 +961,7 @@ impl NativeReviewedAgentHost {
     /// owner decision. Existing historyless starts do not enable replay.
     pub fn issue_history(&self,session:&str,question:String)->Result<ReviewedHistoryIntent,ChatFailure>{
         if !valid_text(&question,MAX_PROMPT_BYTES){return Err(ChatFailure::bad("Enter a bounded non-empty question."));}
-        self.context.stamp()?;
+        self.checked_timing_stamp()?;
         let review=HistoryReview::prepare(self.context.home.clone(),session.into(),question)
             .map_err(|_|ChatFailure::unavailable())?;
         let mut projection=ReviewedHistoryIntent{
@@ -956,7 +976,7 @@ impl NativeReviewedAgentHost {
         Ok(projection)
     }
     pub fn history_intent_current(&self,session:&str,id:&str,snapshot:Option<&HttpSessionSnapshot>)->bool{
-        if self.context.stamp().is_err(){return false;}
+        if self.checked_timing_stamp().is_err(){return false;}
         let Ok(state)=self.state.lock()else{return false;};
         if state.closed||state.active.is_some(){return false;}
         let Some(intent)=state.intent.as_ref().filter(|i|i.session==session&&i.id==id&&i.expires>Instant::now())else{return false;};
@@ -964,10 +984,10 @@ impl NativeReviewedAgentHost {
         let matched=|s:&HttpSessionSnapshot|s.identity==intent.identity&&s.revision==intent.revision;
         if review.revision()!=intent.revision||snapshot.is_some_and(|s|!matched(s)||!review.matches_snapshot(s)){return false;}
         review.still_current()&&snapshot_http_session(&self.context.home,session).is_ok_and(|s|matched(&s)&&review.matches_snapshot(&s))
-            &&self.context.stamp().is_ok()&&intent.expires>Instant::now()
+            &&self.checked_timing_stamp().is_ok()&&intent.expires>Instant::now()
     }
     pub fn decide_history(&self,session:&str,id:&str,decision:ReviewDecision)->Result<(),ChatFailure>{
-        self.context.stamp()?;
+        self.checked_timing_stamp()?;
         let mut state=self.state.lock().map_err(|_|ChatFailure::unavailable())?;
         let mut intent=Self::take_intent(&mut state,session,id)?;
         let Some(IntentAttachment::History(review))=intent.attachment.take()else{return Err(ChatFailure::conflict());};
@@ -1003,7 +1023,7 @@ impl NativeReviewedAgentHost {
     }
     fn issue_scoped_inner(&self,session:&str,project:&str,skills:Vec<String>,question:String,include_history:bool,memory_target:Option<nero_config::curated_memory::Target>,write_target:Option<nero_config::curated_memory::Target>,create_skill:Option<String>,patch_skill:Option<String>)->Result<ReviewedScopedIntent,ChatFailure>{
         if !valid_text(&question,MAX_PROMPT_BYTES){return Err(ChatFailure::bad("Enter a bounded non-empty question."));}
-        self.context.stamp()?;
+        self.checked_timing_stamp()?;
         let review=match (create_skill,patch_skill){
             (None,Some(name)) if write_target.is_none()=>ScopedTurnReview::prepare_skill_patch(self.context.home.clone(),session.into(),project,skills,question,include_history,memory_target,name),
             (Some(name),None) if write_target.is_none()=>ScopedTurnReview::prepare_skill_create(self.context.home.clone(),session.into(),project,skills,question,include_history,memory_target,name),
@@ -1018,7 +1038,7 @@ impl NativeReviewedAgentHost {
         Ok(projection)
     }
     pub fn scoped_intent_current(&self,session:&str,id:&str,snapshot:Option<&HttpSessionSnapshot>)->bool{
-        if self.context.stamp().is_err(){return false;}
+        if self.checked_timing_stamp().is_err(){return false;}
         let Ok(state)=self.state.lock()else{return false;};
         if state.closed||state.active.is_some(){return false;}
         let Some(intent)=state.intent.as_ref().filter(|i|i.session==session&&i.id==id&&i.expires>Instant::now())else{return false;};
@@ -1026,7 +1046,7 @@ impl NativeReviewedAgentHost {
         let matched=|s:&HttpSessionSnapshot|s.identity==intent.identity&&s.revision==intent.revision;
         if review.revision()!=intent.revision||snapshot.is_some_and(|s|!matched(s)){return false;}
         review.still_current()&&snapshot_http_session(&self.context.home,session).is_ok_and(|s|matched(&s))
-            &&self.context.stamp().is_ok()&&intent.expires>Instant::now()
+            &&self.checked_timing_stamp().is_ok()&&intent.expires>Instant::now()
     }
     pub fn decide_scoped(&self,session:&str,id:&str,decision:ReviewDecision)->Result<(),ChatFailure>{
         self.decide_scoped_kind(session,id,decision,0)
@@ -1038,7 +1058,7 @@ impl NativeReviewedAgentHost {
         self.decide_scoped_kind(session,id,decision,2)
     }
     fn decide_scoped_kind(&self,session:&str,id:&str,decision:ReviewDecision,kind:u8)->Result<(),ChatFailure>{
-        self.context.stamp()?;
+        self.checked_timing_stamp()?;
         let mut state=self.state.lock().map_err(|_|ChatFailure::unavailable())?;
         if !state.intent.as_ref().is_some_and(|intent|intent.session==session&&intent.id==id
             &&matches!(intent.attachment.as_ref(),Some(IntentAttachment::Scoped(r)) if match kind{0=>r.create_skill().is_none()&&r.patch_skill().is_none(),1=>r.create_skill().is_some()&&r.patch_skill().is_none(),2=>r.patch_skill().is_some()&&r.create_skill().is_none(),_=>false})){
@@ -1055,13 +1075,13 @@ impl NativeReviewedAgentHost {
     /// Separate exact owner-only content review. Generic poll/decide cannot
     /// expose/approve it. Consumers must render body and destination literally.
     pub fn scoped_tool_review(&self,session:&str,id:&str)->Option<ScopedReadReview>{
-        self.context.stamp().ok()?;
+        self.checked_timing_stamp().ok()?;
         let state=self.state.lock().ok()?;
         let active=state.active.as_ref().filter(|a|a.session==session&&a.id==id&&a.worker.is_some())?;
         let scoped=active.scoped.as_ref()?;
         if !scoped.still_current(){active.cancel();return None;}
         let review=scoped.review()?;
-        self.context.stamp().ok()?;
+        self.checked_timing_stamp().ok()?;
         Some(review)
     }
     /// Exact selected-session projection recheck, not a new read or grant.
@@ -1070,41 +1090,41 @@ impl NativeReviewedAgentHost {
         let Ok(state)=self.state.lock()else{return false;};
         let Some(active)=state.active.as_ref().filter(|a|a.session==session&&a.id==id&&a.worker.is_some())else{return false;};
         let Some(scoped)=active.scoped.as_ref()else{return false;};
-        if self.context.stamp().is_err()||!scoped.still_current(){active.cancel();return false;}
-        scoped.review_matches(review_id,snapshot)&&self.context.stamp().is_ok()
+        if self.checked_timing_stamp().is_err()||!scoped.still_current(){active.cancel();return false;}
+        scoped.review_matches(review_id,snapshot)&&self.checked_timing_stamp().is_ok()
     }
     pub fn decide_scoped_tool(&self,session:&str,id:&str,review_id:&str,decision:ReviewDecision)->bool{
         let Ok(state)=self.state.lock()else{return false;};
         let Some(active)=state.active.as_ref().filter(|a|a.session==session&&a.id==id&&a.worker.is_some())else{return false;};
-        if self.context.stamp().is_err(){active.cancel();return false;}
+        if self.checked_timing_stamp().is_err(){active.cancel();return false;}
         if active.commit.lock().map_or(true,|c|c.cancelled||c.committed){return false;}
         active.scoped.as_ref().is_some_and(|s|s.decide(review_id,decision))
     }
     /// Held separate write review/decision. A read approval can never
     /// approve this mutation. No raw candidate is persisted by the host.
     pub fn scoped_memory_write_review(&self,session:&str,id:&str)->Option<ScopedMemoryWriteReview>{
-        self.context.stamp().ok()?;
+        self.checked_timing_stamp().ok()?;
         let state=self.state.lock().ok()?;
         let active=state.active.as_ref().filter(|a|a.session==session&&a.id==id&&a.worker.is_some())?;
         let scoped=active.scoped.as_ref()?;
         if !scoped.still_current(){active.cancel();return None;}
         let review=scoped.memory_write_review()?;
-        self.context.stamp().ok()?;
+        self.checked_timing_stamp().ok()?;
         Some(review)
     }
     pub fn scoped_memory_write_review_current(&self,session:&str,id:&str,review_id:&str,snapshot:Option<&HttpSessionSnapshot>)->bool{
         let Ok(state)=self.state.lock()else{return false;};
         let Some(active)=state.active.as_ref().filter(|a|a.session==session&&a.id==id&&a.worker.is_some())else{return false;};
         let Some(scoped)=active.scoped.as_ref()else{return false;};
-        if self.context.stamp().is_err()||!scoped.still_current(){active.cancel();return false;}
-        let current=scoped.memory_write_review_matches(review_id,snapshot)&&self.context.stamp().is_ok();
-        if !current&&(self.context.stamp().is_err()||!scoped.still_current()){active.cancel();}
+        if self.checked_timing_stamp().is_err()||!scoped.still_current(){active.cancel();return false;}
+        let current=scoped.memory_write_review_matches(review_id,snapshot)&&self.checked_timing_stamp().is_ok();
+        if !current&&(self.checked_timing_stamp().is_err()||!scoped.still_current()){active.cancel();}
         current
     }
     pub fn decide_scoped_memory_write(&self,session:&str,id:&str,review_id:&str,decision:ReviewDecision)->bool{
         let Ok(state)=self.state.lock()else{return false;};
         let Some(active)=state.active.as_ref().filter(|a|a.session==session&&a.id==id&&a.worker.is_some())else{return false;};
-        if self.context.stamp().is_err(){active.cancel();return false;}
+        if self.checked_timing_stamp().is_err(){active.cancel();return false;}
         if active.commit.lock().map_or(true,|c|c.cancelled||c.committed||c.memory.is_some()||c.memory_attempt!=WriteAttempt::NotAttempted){return false;}
         let Some(scoped)=active.scoped.as_ref()else{return false;};
         // A stale artifact must wake the waiting broker. A wrong/old review
@@ -1119,28 +1139,28 @@ impl NativeReviewedAgentHost {
     /// Separate held skill proposal projection, never the generic/read or
     /// memory approval. The body is literal and kept off the saved ledger.
     pub fn scoped_skill_create_review(&self,session:&str,id:&str)->Option<ScopedSkillCreateReview>{
-        self.context.stamp().ok()?;
+        self.checked_timing_stamp().ok()?;
         let state=self.state.lock().ok()?;
         let active=state.active.as_ref().filter(|a|a.session==session&&a.id==id&&a.worker.is_some()&&a.create_skill.is_some())?;
         let scoped=active.scoped.as_ref()?;
         if !scoped.still_current(){active.cancel();return None;}
         let review=scoped.skill_create_review()?;
-        self.context.stamp().ok()?;
+        self.checked_timing_stamp().ok()?;
         Some(review)
     }
     pub fn scoped_skill_create_review_current(&self,session:&str,id:&str,review_id:&str,snapshot:Option<&HttpSessionSnapshot>)->bool{
         let Ok(state)=self.state.lock()else{return false;};
         let Some(active)=state.active.as_ref().filter(|a|a.session==session&&a.id==id&&a.worker.is_some()&&a.create_skill.is_some())else{return false;};
         let Some(scoped)=active.scoped.as_ref()else{return false;};
-        if self.context.stamp().is_err()||!scoped.still_current(){active.cancel();return false;}
-        let current=scoped.skill_create_review_matches(review_id,snapshot)&&self.context.stamp().is_ok();
-        if !current&&(self.context.stamp().is_err()||!scoped.still_current()){active.cancel();}
+        if self.checked_timing_stamp().is_err()||!scoped.still_current(){active.cancel();return false;}
+        let current=scoped.skill_create_review_matches(review_id,snapshot)&&self.checked_timing_stamp().is_ok();
+        if !current&&(self.checked_timing_stamp().is_err()||!scoped.still_current()){active.cancel();}
         current
     }
     pub fn decide_scoped_skill_create(&self,session:&str,id:&str,review_id:&str,decision:ReviewDecision)->bool{
         let Ok(state)=self.state.lock()else{return false;};
         let Some(active)=state.active.as_ref().filter(|a|a.session==session&&a.id==id&&a.worker.is_some()&&a.create_skill.is_some())else{return false;};
-        if self.context.stamp().is_err(){active.cancel();return false;}
+        if self.checked_timing_stamp().is_err(){active.cancel();return false;}
         if active.commit.lock().map_or(true,|c|c.cancelled||c.committed||c.skill.is_some()||c.skill_attempt!=WriteAttempt::NotAttempted){return false;}
         let Some(scoped)=active.scoped.as_ref()else{return false;};
         if !scoped.still_current(){active.cancel();return false;}
@@ -1154,29 +1174,29 @@ impl NativeReviewedAgentHost {
         let state=self.state.lock().ok()?;
         let active=state.active.as_ref().filter(|a|a.session==session&&a.id==id&&a.worker.is_some()&&a.patch_skill.is_some())?;
         let scoped=active.scoped.as_ref()?;
-        if self.context.stamp().is_err()||!scoped.still_current(){active.cancel();return None;}
+        if self.checked_timing_stamp().is_err()||!scoped.still_current(){active.cancel();return None;}
         let review=scoped.skill_patch_review();
-        if self.context.stamp().is_err()||!scoped.still_current(){active.cancel();return None;}
+        if self.checked_timing_stamp().is_err()||!scoped.still_current(){active.cancel();return None;}
         review
     }
     pub fn scoped_skill_patch_review_current(&self,session:&str,id:&str,review_id:&str,snapshot:Option<&HttpSessionSnapshot>)->bool{
         let Ok(state)=self.state.lock()else{return false;};
         let Some(active)=state.active.as_ref().filter(|a|a.session==session&&a.id==id&&a.worker.is_some()&&a.patch_skill.is_some())else{return false;};
         let Some(scoped)=active.scoped.as_ref()else{return false;};
-        if self.context.stamp().is_err()||!scoped.still_current(){active.cancel();return false;}
-        let current=scoped.skill_patch_review_matches(review_id,snapshot)&&self.context.stamp().is_ok();
-        if !current&&(self.context.stamp().is_err()||!scoped.still_current()){active.cancel();}
+        if self.checked_timing_stamp().is_err()||!scoped.still_current(){active.cancel();return false;}
+        let current=scoped.skill_patch_review_matches(review_id,snapshot)&&self.checked_timing_stamp().is_ok();
+        if !current&&(self.checked_timing_stamp().is_err()||!scoped.still_current()){active.cancel();}
         current
     }
     pub fn decide_scoped_skill_patch(&self,session:&str,id:&str,review_id:&str,decision:ReviewDecision)->bool{
         let Ok(state)=self.state.lock()else{return false;};
         let Some(active)=state.active.as_ref().filter(|a|a.session==session&&a.id==id&&a.worker.is_some()&&a.patch_skill.is_some())else{return false;};
-        if self.context.stamp().is_err(){active.cancel();return false;}
+        if self.checked_timing_stamp().is_err(){active.cancel();return false;}
         if active.commit.lock().map_or(true,|c|c.cancelled||c.committed||c.skill.is_some()||c.skill_attempt!=WriteAttempt::NotAttempted){return false;}
         let Some(scoped)=active.scoped.as_ref()else{return false;};
         if !scoped.still_current(){active.cancel();return false;}
         if !scoped.skill_patch_review_matches(review_id,None){
-            if self.context.stamp().is_err()||!scoped.still_current(){active.cancel();}
+            if self.checked_timing_stamp().is_err()||!scoped.still_current(){active.cancel();}
             return false;
         }
         scoped.decide_skill_patch(review_id,decision)
@@ -1214,7 +1234,7 @@ impl NativeReviewedAgentHost {
         active.terminal_memory_receipt(&self.context.home)
     }
     fn issue_inner(&self, session: &str, attachment: Option<IntentAttachment>) -> Result<ReviewedIntent, ChatFailure> {
-        self.context.stamp()?;
+        self.checked_timing_stamp()?;
         let config = local_provider_config(&self.context.config)?;
         let snapshot = snapshot_http_session(&self.context.home, session).map_err(scope_error)?;
         let mut state = self.state.lock().map_err(|_| ChatFailure::unavailable())?;
@@ -1251,7 +1271,7 @@ impl NativeReviewedAgentHost {
         if !valid_text(&question, MAX_PROMPT_BYTES) {
             return Err(ChatFailure::bad("Enter a bounded non-empty question."));
         }
-        self.context.stamp()?;
+        self.checked_timing_stamp()?;
         let mut state = self.state.lock().map_err(|_| ChatFailure::unavailable())?;
         let intent = Self::take_intent(&mut state, session, id)?;
         // Ordinary start cannot implicitly approve selected skill material.
@@ -1263,7 +1283,7 @@ impl NativeReviewedAgentHost {
     /// caller may bind it to the conversation snapshot that will be rendered.
     /// No new intent, claim, approval, model request or content is returned.
     pub fn skill_intent_current(&self,session:&str,id:&str,snapshot:Option<&HttpSessionSnapshot>)->bool{
-        if self.context.stamp().is_err(){return false;}
+        if self.checked_timing_stamp().is_err(){return false;}
         let Ok(state)=self.state.lock()else{return false;};
         if state.closed||state.active.is_some(){return false;}
         let Some(intent)=state.intent.as_ref().filter(|i|i.session==session&&i.id==id&&i.expires>Instant::now())else{return false;};
@@ -1272,13 +1292,13 @@ impl NativeReviewedAgentHost {
         if snapshot.is_some_and(|s|!matched(s)){return false;}
         skill.review.still_current()
             &&snapshot_http_session(&self.context.home,session).is_ok_and(|s|matched(&s))
-            &&self.context.stamp().is_ok()&&intent.expires>Instant::now()
+            &&self.checked_timing_stamp().is_ok()&&intent.expires>Instant::now()
     }
     /// Separate owner decision; exact session and intent, no supplied replacement
     /// question, skill bytes, provider, or tool authority. Denial consumes.
     pub fn decide_skill(&self, session: &str, id: &str, decision: ReviewDecision)
         -> Result<(), ChatFailure> {
-        self.context.stamp()?;
+        self.checked_timing_stamp()?;
         let mut state = self.state.lock().map_err(|_| ChatFailure::unavailable())?;
         let mut intent = Self::take_intent(&mut state, session, id)?;
         let Some(IntentAttachment::Skill(skill)) = intent.attachment.take() else {return Err(ChatFailure::conflict());};
@@ -1298,7 +1318,7 @@ impl NativeReviewedAgentHost {
 
     fn start_intent(&self, state: &mut HostState, intent: Intent, question: String,
         attachment: Option<ApprovedAttachment>) -> Result<(), ChatFailure> {
-        let profile = self.context.stamp()?;
+        let profile = self.checked_timing_stamp()?;
         let origin_profile=profile.clone();
         let write_target=match attachment.as_ref(){Some(ApprovedAttachment::Scoped(grant))=>grant.write_target(),_=>None};
         let create_skill=match attachment.as_ref(){Some(ApprovedAttachment::Scoped(grant))=>grant.create_skill().map(str::to_owned),_=>None};
@@ -1317,12 +1337,11 @@ impl NativeReviewedAgentHost {
             expires: Instant::now() + WORKER_TTL,
         };
         verify_snapshot(&ticket)?;
-        // Fixed test-only slow allowance; ordinary and every mutation retain
-        // their legacy cap. Same 80s worker / 90s durable claim.
-        #[cfg(test)]
-        let slow=self.held_slow_read_only&&write_target.is_none()&&create_skill.is_none()&&patch_skill.is_none();
-        #[cfg(not(test))]
-        let slow=false;
+        // Only the currently reviewed persisted read-only timing mode may
+        // opt into longer requests. Every mutation remains legacy5. Same
+        // 80s worker / 90s durable claim; no model-driven selection.
+        let slow=self.timing.mode()==AgentTimingMode::ReadOnlySlow
+            &&write_target.is_none()&&create_skill.is_none()&&patch_skill.is_none();
         let turn_deadline=ticket.expires;
         let request_budget=if slow{ReviewedRequestBudget::held_read_only(turn_deadline).ok_or_else(ChatFailure::conflict)?}
             else{ReviewedRequestBudget::default()};
@@ -1334,6 +1353,7 @@ impl NativeReviewedAgentHost {
             ticket,
             claim,
             interrupt: interrupt.clone(),
+            timing:self.timing.clone(),
         });
         let broker = Arc::new(if slow{ApprovalBroker::bounded_by_turn(turn_deadline)}else{ApprovalBroker::default()});
         let commit=Arc::new(Mutex::new(CommitState{cancelled:false,committed:false,memory:None,memory_attempt:WriteAttempt::NotAttempted,skill:None,skill_attempt:WriteAttempt::NotAttempted}));
@@ -1503,7 +1523,7 @@ impl NativeReviewedAgentHost {
             .ok_or_else(ChatFailure::conflict)?;
         active.reap();
         if active.result.as_ref().is_some_and(|result|result.as_ref().is_ok_and(|receipt|
-            self.context.stamp().is_err()||!receipt.still_current(&self.context.home,session))){
+            self.checked_timing_stamp().is_err()||!receipt.still_current(&self.context.home,session))){
             // Stale success must never reappear on a replaced/deleted or
             // subsequently changed conversation, even with the same ID.
             active.result=Some(Err(ChatFailure::conflict()));
@@ -1514,7 +1534,7 @@ impl NativeReviewedAgentHost {
                 Err(e) => ReviewedAgentStatus::Failed(*e),
             });
         }
-        if self.context.stamp().is_err() {
+        if self.checked_timing_stamp().is_err() {
             active.cancel();
         }
         if active
@@ -1537,7 +1557,7 @@ impl NativeReviewedAgentHost {
         let Ok(mut state)=self.state.lock()else{return false;};
         let Some(active)=state.active.as_mut().filter(|a|a.session==session&&a.id==id)else{return false;};
         let valid=active.result.as_ref().is_some_and(|r|r.as_ref().is_ok_and(|receipt|
-            self.context.stamp().is_ok()&&receipt.matches_snapshot(session,snapshot)));
+            self.checked_timing_stamp().is_ok()&&receipt.matches_snapshot(session,snapshot)));
         if !valid&&active.result.as_ref().is_some_and(|r|r.is_ok()){
             active.result=Some(Err(ChatFailure::conflict()));
         }
@@ -1560,7 +1580,7 @@ impl NativeReviewedAgentHost {
         else {
             return false;
         };
-        if self.context.stamp().is_err() {
+        if self.checked_timing_stamp().is_err() {
             active.cancel();
             return false;
         }
@@ -2211,7 +2231,19 @@ Review the supplied diff. Distinguish observed findings from unrun tests.";
         }
         fn calls(&self)->usize{self.state.requests.lock().unwrap().len()}
         fn open_slow(&self)->NativeReviewedAgentHost{
-            NativeReviewedAgentHost::open_held_slow_read_only(self.fixture.home.clone(),&self.fixture.config).unwrap_or_else(|_|panic!("held exact config"))
+            use nero_config::local_model_setup::{review_agent_timing,save,AgentTimingChoice,agent_timing_status};
+            let home=&self.fixture.home;
+            assert_eq!(agent_timing_status(home),Some(AgentTimingMode::Standard));
+            let old:GatewayConfig=serde_yaml::from_slice(&std::fs::read(home.join("config.yaml")).unwrap()).unwrap();
+            let old_host=NativeReviewedAgentHost::for_listener(home.clone(),&old).unwrap_or_else(|_|panic!("valid standard host"));
+            assert_eq!(old_host.request_timing_mode(),Some(AgentTimingMode::Standard));
+            let review=review_agent_timing(home,AgentTimingChoice::ReadOnlySlow).unwrap();
+            assert!(review.still_current(home));assert_eq!(self.calls(),0);
+            let saved=save(home,review).unwrap();assert!(saved.still_current(home));assert_eq!(self.calls(),0);
+            assert!(old_host.request_timing_mode().is_none());assert!(NativeReviewedAgentHost::for_listener(home.clone(),&old).is_err());
+            let loaded:GatewayConfig=serde_yaml::from_slice(&std::fs::read(home.join("config.yaml")).unwrap()).unwrap();
+            let host=NativeReviewedAgentHost::for_listener(home.clone(),&loaded).unwrap_or_else(|_|panic!("reviewed fresh timing host"));
+            assert_eq!(host.request_timing_mode(),Some(AgentTimingMode::ReadOnlySlow));host
         }
         fn claim_count(&self)->i64{
             let(conn,_)=open_existing_http_db(&self.fixture.home,false).unwrap();
@@ -2234,7 +2266,7 @@ Review the supplied diff. Distinguish observed findings from unrun tests.";
         }
     }
     #[tokio::test(flavor="multi_thread",worker_threads=2)]
-    async fn held_slow_aggregate_two_delayed_requests_real_approval_and_no_legacy_retry(){
+    async fn active_reviewed_timing_aggregate_two_delayed_requests_real_approval_and_no_legacy_retry(){
         let f=HeldDelayFixture::new(HeldDelayMode::Aggregate).await;
         let home=&f.fixture.home;
         let snap=snapshot_http_session(home,"owned").unwrap();
@@ -2249,7 +2281,7 @@ Review the supplied diff. Distinguish observed findings from unrun tests.";
         nero_agent::session_scope::append_http_agent_result(home,"owned",&snap,"Earlier question.",&[Message::user("Earlier question."),Message::assistant("Earlier answer.")],"fixture").unwrap();
         let before=f.rows();
         let mut foreign=f.fixture.config.clone();foreign.model=Some("fixture:wrong-model".into());
-        assert!(NativeReviewedAgentHost::open_held_slow_read_only(home.clone(),&foreign).is_err());
+        assert!(NativeReviewedAgentHost::for_listener(home.clone(),&foreign).is_err());
         let host=f.open_slow();let issued=host.issue("owned").unwrap_or_else(|_|panic!("issue"));
         assert_eq!(f.calls(),0);
         let start=Instant::now();
@@ -2275,7 +2307,7 @@ Review the supplied diff. Distinguish observed findings from unrun tests.";
         assert!(host.start("owned",&issued.id,"duplicate".into()).is_err());assert_eq!(f.calls(),2);
     }
     #[tokio::test(flavor="multi_thread",worker_threads=2)]
-    async fn held_slow_scoped_read_only_each_delayed_tool_and_final_require_exact_reviews(){
+    async fn active_reviewed_timing_scoped_read_only_each_delayed_tool_and_final_require_exact_reviews(){
         let f=HeldDelayFixture::new(HeldDelayMode::Scoped).await;prepare_scoped_fixture(&f.fixture);
         let host=f.open_slow();let intent=scoped_begin(&host,"Slow scoped review fixture",false);
         assert_eq!(f.calls(),0);assert!(host.decide_scoped("owned",&intent.id,ReviewDecision::Approve).is_ok());
@@ -2295,7 +2327,7 @@ Review the supplied diff. Distinguish observed findings from unrun tests.";
         assert!(rows.iter().all(|r|r.2.as_deref().is_none_or(|s|!s.contains("SCOPED_SKILL_BODY")&&!s.contains("SCOPED_SOURCE_BODY"))));
     }
     #[tokio::test(flavor="multi_thread",worker_threads=2)]
-    async fn held_slow_selection_never_extends_mutation_schema(){
+    async fn active_reviewed_timing_never_extends_mutation_schema(){
         let f=HeldDelayFixture::new(HeldDelayMode::Mutation).await;prepare_scoped_fixture(&f.fixture);
         let host=f.open_slow();let intent=host.issue_scoped_with_skill_create("owned","project-k",vec!["review/advisory".into()],
             "Slow mutation must remain standard".into(),false,None,CREATE_NAME.into()).ok().expect("exact mutation scope");
@@ -2308,7 +2340,7 @@ Review the supplied diff. Distinguish observed findings from unrun tests.";
         assert!(receipt.publication==SkillTerminalPublication::NotPublished&&!receipt.chat_saved);
     }
     #[tokio::test(flavor="multi_thread",worker_threads=2)]
-    async fn held_slow_cancel_before_headers_and_incomplete_body_joins_promptly_without_save(){
+    async fn active_reviewed_timing_cancel_before_headers_and_incomplete_body_joins_promptly_without_save(){
         for mode in [HeldDelayMode::StallHeaders,HeldDelayMode::StallBody]{
             let f=HeldDelayFixture::new(mode).await;
             let host=f.open_slow();let id=f.fixture.begin(&host);
@@ -2323,6 +2355,68 @@ Review the supplied diff. Distinguish observed findings from unrun tests.";
             assert_eq!(f.rows(),before);assert_eq!(f.claim_count(),0);assert_eq!(f.calls(),1);
             assert!(host.issue("owned").is_ok(),"joined claim releases for a new explicit intent");
         }
+    }
+    #[tokio::test(flavor="multi_thread",worker_threads=2)]
+    async fn active_reviewed_timing_fresh_listener_exact_loaded_config_and_stale_preference_refuse(){
+        use nero_config::local_model_setup::{review_agent_timing,save,AgentTimingChoice};
+        let f=HeldDelayFixture::new(HeldDelayMode::Aggregate).await;let home=&f.fixture.home;
+        // Persist an actual explicit private home before reviewing timing;
+        // real listener's trusted normalization must not break admission.
+        let mut cfg=f.fixture.config.clone();cfg.home_dir=Some(home.to_string_lossy().into());
+        nero_config::private_file::write_private_file(&home.join("config.yaml"),serde_yaml::to_string(&cfg).unwrap().as_bytes()).unwrap();
+        enable_default(home);
+        save(home,review_agent_timing(home,AgentTimingChoice::ReadOnlySlow).unwrap()).unwrap();
+        let raw=std::fs::read(home.join("config.yaml")).unwrap();
+        let loaded:GatewayConfig=serde_yaml::from_slice(&raw).unwrap();
+        let state=crate::HttpServerState::build_for_listener(loaded.clone()).await.unwrap();
+        let snap=snapshot_http_session(home,"owned").unwrap();
+        {
+            let mut slot=state.native_reviewed_agent.lock().unwrap();
+            assert!(slot.as_mut().unwrap().conversation_default_composer("owned",&snap).is_some());
+        }
+        assert_eq!(f.calls(),0);
+        let mut wrong=loaded.clone();wrong.max_turns=wrong.max_turns.saturating_add(1);
+        assert!(NativeReviewedAgentHost::for_listener(home.clone(),&wrong).is_err());
+        let mut wrong=loaded.clone();wrong.model=Some("fixture:wrong-model".into());
+        assert!(NativeReviewedAgentHost::for_listener(home.clone(),&wrong).is_err());
+        let host=NativeReviewedAgentHost::for_listener(home.clone(),&loaded).unwrap_or_else(|_|panic!("current timing"));
+        assert_eq!(host.request_timing_mode(),Some(AgentTimingMode::ReadOnlySlow));
+        let old=host.conversation_default_composer("owned",&snap).unwrap();
+        // Exact same bytes on a different private inode invalidate existing
+        // loaded host/ticket; a fresh explicit host may load persisted values.
+        nero_config::private_file::write_private_file(&home.join("config.yaml"),&raw).unwrap();
+        assert!(host.request_timing_mode().is_none());
+        assert!(host.start_default_question("owned",&old.ticket,"Never dispatch stale ticket".into()).is_err());
+        assert!(NativeReviewedAgentHost::for_listener(home.clone(),&loaded).is_ok());
+        for alteration in ["unknown","route","null","malformed"]{
+            let mut value:serde_yaml::Value=serde_yaml::from_slice(&raw).unwrap();
+            match alteration{
+                "unknown"=>value["synthetic_unknown_changed"]=true.into(),
+                "route"=>value["model"]="fixture:wrong-model".into(),
+                "null"=>value["native_reviewed_timing"]=serde_yaml::Value::Null,
+                _=>value["native_reviewed_timing"]["choice"]="arbitrary-timeout".into(),
+            }
+            nero_config::private_file::write_private_file(&home.join("config.yaml"),serde_yaml::to_string(&value).unwrap().as_bytes()).unwrap();
+            assert!(NativeReviewedAgentHost::open(home.clone()).is_err(),"stale {alteration} must not select standard");
+        }
+        // Copy a valid persisted config to another physical profile: fail.
+        let foreign=Fixture::new().await;
+        nero_config::private_file::write_private_file(&foreign.home.join("config.yaml"),&raw).unwrap();
+        assert!(NativeReviewedAgentHost::open(foreign.home.clone()).is_err());
+        assert_eq!(f.calls(),0);assert!(f.rows().is_empty());
+    }
+    #[tokio::test(flavor="multi_thread",worker_threads=2)]
+    async fn active_reviewed_timing_changed_private_config_during_partial_response_never_commits(){
+        let f=HeldDelayFixture::new(HeldDelayMode::StallBody).await;
+        let host=f.open_slow();let id=f.fixture.begin(&host);
+        tokio::time::timeout(Duration::from_secs(5),f.state.partial.notified()).await.unwrap();
+        let raw=std::fs::read(f.fixture.home.join("config.yaml")).unwrap();
+        nero_config::private_file::write_private_file(&f.fixture.home.join("config.yaml"),&raw).unwrap();
+        assert!(host.request_timing_mode().is_none());
+        // Ordinary polling observes stale physical scope and cancels the
+        // exact worker; do not wait for the longer inference allowance.
+        assert!(matches!(held_delayed_finish(&host,&id,Duration::from_secs(5)).await,ReviewedAgentStatus::Failed(_)));
+        assert!(f.rows().is_empty());assert_eq!(f.calls(),1);assert_eq!(f.claim_count(),0);
     }
     fn enable_default(home:&Path){
         use nero_config::local_model_setup::{review_conversation_default,save,ConversationChoice};

@@ -2332,6 +2332,67 @@ mod native_send {
     }
 
     #[tokio::test]
+    async fn actual_listener_agent_timing_settings_exact_review_save_stale_clear_and_restart(){
+        use nero_config::local_model_setup::{agent_timing_status,AgentTimingMode};
+        let(mut f,_project)=reviewed_agent_listener().await;
+        select_default_web(&mut f,"agent_default").await;
+        let path=f.state.nero_home.join("config.yaml");
+        let before=std::fs::read(&path).unwrap();let before_rows=rows(&f,"native-one");
+        let (_,chat)=body(&f.app,get("/native/chat/native-one")).await;
+        assert!(!chat.contains("name=\"timing_choice\"")&&!chat.contains("name=\"timing_intent\""));
+        let old_ticket=model_token(&chat,"default_ticket");
+        let(status,page)=body(&f.app,get("/native/settings/model")).await;
+        assert_eq!(status,StatusCode::OK);assert!(page.contains("Reviewed Agent response timing")&&page.contains("Saved preference: Standard")&&page.contains("Review Read-only slower"));
+        assert!(!page.contains("value=\"standard\""));
+        let token=model_token(&page,"timing_intent");
+        let review_path="/native/settings/model/timing-review";
+        let fields=[("timing_intent",token.as_str()),("timing_choice","read_only_slow")];
+        assert_eq!(body(&f.app,post_model(review_path,None,&fields)).await.0,StatusCode::FORBIDDEN);
+        assert_eq!(body(&f.app,post_model(review_path,Some("http://wrong.local"),&fields)).await.0,StatusCode::FORBIDDEN);
+        assert_eq!(body(&f.app,post_model(review_path,ORIGIN,&[("timing_intent",&token),("timing_choice","unsupported")])).await.0,StatusCode::CONFLICT);
+        let(status,review)=body(&f.app,post_model(review_path,ORIGIN,&fields)).await;
+        assert_eq!(status,StatusCode::OK,"{review}");
+        assert!(review.contains("Review exact Agent response timing")&&review.contains("fixture-model")&&review.contains("http://127.0.0.1:")&&review.contains("30 seconds")&&review.contains("80 seconds")&&review.contains("5 seconds per request"));
+        assert!(!review.contains("synthetic-not-a-secret"));assert_eq!(std::fs::read(&path).unwrap(),before);assert_eq!(f.model.count(),0);
+        let save=model_token(&review,"model_save_token");
+        assert_eq!(body(&f.app,post_model("/native/settings/model/save",Some("http://wrong.local"),&[("model_save_token",&save)])).await.0,StatusCode::FORBIDDEN);
+        let(status,receipt)=body(&f.app,post_model("/native/settings/model/save",ORIGIN,&[("model_save_token",&save)])).await;
+        assert_eq!(status,StatusCode::OK,"{receipt}");assert!(receipt.contains("Agent response timing saved")&&receipt.contains("Restart the local Nero server"));
+        assert_eq!(body(&f.app,post_model("/native/settings/model/save",ORIGIN,&[("model_save_token",&save)])).await.0,StatusCode::CONFLICT);
+        assert_eq!(agent_timing_status(&f.state.nero_home),Some(AgentTimingMode::ReadOnlySlow));
+        let bytes=std::fs::read(&path).unwrap();let mut value:serde_yaml::Value=serde_yaml::from_slice(&bytes).unwrap();
+        let preference=value.as_mapping_mut().unwrap().remove(&serde_yaml::Value::String("native_reviewed_timing".into())).unwrap();
+        assert_eq!(value,serde_yaml::from_slice::<serde_yaml::Value>(&before).unwrap());assert!(preference.is_mapping());
+        let(_,blocked)=body(&f.app,get("/native/chat/native-one")).await;assert!(!blocked.contains("name=\"default_ticket\""));
+        assert_eq!(body(&f.app,post_model("/native/chat/native-one/agent/default-send",ORIGIN,&[("default_ticket",&old_ticket),("text","stale timing")])).await.0,StatusCode::CONFLICT);
+        assert_eq!(f.model.count(),0);
+        let state=HttpServerState::build_for_listener(serde_yaml::from_slice(&bytes).unwrap()).await.unwrap();f.app=nero_server::router(state.clone());f.state=state;
+        let(_,fresh)=body(&f.app,get("/native/chat/native-one")).await;assert!(fresh.contains("name=\"default_ticket\"")&&!fresh.contains("name=\"timing_choice\""));
+        let(_,page)=body(&f.app,get("/native/settings/model")).await;assert!(page.contains("Saved preference: Read-only slower")&&page.contains("Review Standard (clear slower preference)"));
+        // Stale config binding and exact physical CAS refusal. An unchanged
+        // byte replacement after review must not save or dispatch.
+        let token=model_token(&page,"timing_intent");
+        let(status,review)=body(&f.app,post_model(review_path,ORIGIN,&[("timing_intent",&token),("timing_choice","standard")])).await;
+        assert_eq!(status,StatusCode::OK);let save=model_token(&review,"model_save_token");
+        nero_config::private_file::write_private_file(&path,&bytes).unwrap();
+        assert_eq!(body(&f.app,post_model("/native/settings/model/save",ORIGIN,&[("model_save_token",&save)])).await.0,StatusCode::CONFLICT);
+        assert_eq!(std::fs::read(&path).unwrap(),bytes);
+        let mut stale:serde_yaml::Value=serde_yaml::from_slice(&bytes).unwrap();stale["native_reviewed_timing"]=serde_yaml::Value::Null;
+        let stale_bytes=serde_yaml::to_string(&stale).unwrap().into_bytes();
+        nero_config::private_file::write_private_file(&path,&stale_bytes).unwrap();
+        assert_eq!(agent_timing_status(&f.state.nero_home),Some(AgentTimingMode::ReviewRequired));
+        let(_,page)=body(&f.app,get("/native/settings/model")).await;assert!(page.contains("Needs review (stale)")&&page.contains("Review Standard (clear slower preference)"));
+        let token=model_token(&page,"timing_intent");
+        let(status,review)=body(&f.app,post_model(review_path,ORIGIN,&[("timing_intent",&token),("timing_choice","standard")])).await;
+        assert_eq!(status,StatusCode::OK,"{review}");assert!(review.contains("Clear the reviewed slower preference"));
+        let save=model_token(&review,"model_save_token");assert_eq!(std::fs::read(&path).unwrap(),stale_bytes);
+        let(status,receipt)=body(&f.app,post_model("/native/settings/model/save",ORIGIN,&[("model_save_token",&save)])).await;
+        assert_eq!(status,StatusCode::OK,"{receipt}");assert_eq!(agent_timing_status(&f.state.nero_home),Some(AgentTimingMode::Standard));
+        let final_bytes=std::fs::read(&path).unwrap();assert_eq!(serde_yaml::from_slice::<serde_yaml::Value>(&final_bytes).unwrap(),serde_yaml::from_slice::<serde_yaml::Value>(&before).unwrap());
+        assert_eq!(f.model.count(),0);assert_eq!(rows(&f,"native-one"),before_rows);
+    }
+
+    #[tokio::test]
     async fn actual_listener_model_settings_reviewed_save_requires_restart_then_keyless_local_send(){
         let programmatic=setup().await;
         let(status,settings)=body(&programmatic.app,get("/native/settings")).await;

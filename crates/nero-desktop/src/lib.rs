@@ -10,7 +10,7 @@ use eframe::egui::{
 };
 use nero_agent::approval_broker::{ApprovalBroker, ReviewDecision};
 use nero_agent::project_files::{FilesReview, ProjectFilesPanel, FilesTextReview, FilesTextArtifact};
-use nero_config::local_model_setup::{self,ConfiguredModelSelection,LocalModelReview,LocalModelSaved,ConversationMode};
+use nero_config::local_model_setup::{self,ConfiguredModelSelection,LocalModelReview,LocalModelSaved,ConversationMode,AgentTimingMode,AgentTimingChoice};
 use nero_config::config::ConversationChoice;
 use nero_server::native_chat::reviewed_agent::DefaultAgentComposer;
 use nero_config::project_registry::{ProjectEntry, ProjectEntryKind, ProjectStatus, ProjectStore, ProjectSummary};
@@ -130,6 +130,10 @@ pub struct LayoutProof {
     pub agent_mode_button:Option<Rect>,
     pub default_agent_context_review:Option<Rect>,
     pub conversation_mode_choices:Vec<(ConversationChoice,Rect)>,
+    pub timing_setting_choices:Vec<(AgentTimingChoice,Rect)>,
+    pub timing_setting_status:Option<AgentTimingMode>,
+    pub timing_setting_review_visible:bool,
+    pub timing_setting_cancel:Option<Rect>,
     pub default_agent_composer:bool,
     pub agent_start_button:Option<Rect>,
     pub agent_context_picker:Option<Rect>,
@@ -1100,10 +1104,32 @@ impl Desktop {
             Err(err)=>self.model_notice=Some(err.message()),
         }
     }
+    fn review_timing_setting(&mut self,choice:AgentTimingChoice){
+        self.model_review=None;self.configured_review_scope=None;self.model_notice=None;
+        if !self.may_edit_model()||self.memory_write_blocked()||self.model_reload_required||self.skill_receipt_blocked(){return;}
+        let Some(store)=self.store.as_ref()else{return;};
+        match local_model_setup::review_agent_timing(store.home(),choice){
+            Ok(review)=>self.model_review=Some((self.profile_generation,self.view_generation,review)),
+            Err(err)=>self.model_notice=Some(err.message()),
+        }
+    }
+    /// Timing is a private configuration review, not a model declaration.
+    /// Recheck physical selected config identity and TTL before/after paint
+    /// and before save. The final CAS independently checks it again.
+    fn discard_stale_timing_review(&mut self)->bool{
+        let stale=self.model_review.as_ref().is_some_and(|(profile,view,review)|review.timing_choice().is_some()
+            &&(*profile!=self.profile_generation||*view!=self.view_generation||!self.show_settings
+                ||self.store.as_ref().is_none_or(|store|!review.still_current(store.home()))));
+        if stale{
+            self.model_review=None;self.configured_review_scope=None;
+            self.model_notice=Some("The selected profile or timing configuration changed. Review again; your draft is kept.");
+        }
+        stale
+    }
     fn save_local_model(&mut self){
         if self.skill_receipt_blocked(){self.model_notice=Some("Acknowledge the pending skill result in its original private profile before saving settings.");return;}
         if self.memory_write_blocked(){self.model_notice=Some("Acknowledge the pending memory result in its original private profile before saving settings.");return;}
-        if self.discard_stale_configured_review(){return;}
+        if self.discard_stale_configured_review()||self.discard_stale_timing_review(){return;}
         let Some((profile,view,review))=self.model_review.take()else{return;};
         let configured_scope=self.configured_review_scope.take();
         if !self.may_edit_model()||profile!=self.profile_generation||view!=self.view_generation{return;}
@@ -1135,6 +1161,7 @@ impl Desktop {
         let agent_change=review.agent_enabled().is_some();
         let conversation_change=review.conversation_choice().is_some();
         let history_change=review.history_enabled().is_some();
+        let timing_change=review.timing_choice().is_some();
         let Some(result)=self.skill_receipts.admit_idle(||local_model_setup::save(store.home(),review))else{
             self.model_notice=Some("A pending skill result blocks saving settings.");return;
         };
@@ -1149,7 +1176,7 @@ impl Desktop {
         self.settings_summary=None;self.model_reload_required=true;self.model_saved=None;
         self.agent_setting_status=setting_status;self.history_setting_status=history_status;self.conversation_setting_status=conversation_status;
         match result{
-            Ok(saved)=>{self.model_saved=Some(saved);self.model_notice=Some(if conversation_change{"Conversation preference saved. Reload to use it; no message has been sent."}else if history_change{"History preference saved. Reload to use it; no message has been sent."}else if agent_change{"Agent setting saved. Reload to use it; no message has been sent."}else{"Local model settings saved. Reload to use them; no message has been sent."});}
+            Ok(saved)=>{self.model_saved=Some(saved);self.model_notice=Some(if timing_change{"Agent timing preference saved. Reload to use it; no message has been sent."}else if conversation_change{"Conversation preference saved. Reload to use it; no message has been sent."}else if history_change{"History preference saved. Reload to use it; no message has been sent."}else if agent_change{"Agent setting saved. Reload to use it; no message has been sent."}else{"Local model settings saved. Reload to use them; no message has been sent."});}
             Err(err)=>self.model_notice=Some(err.message()),
         }
     }
@@ -3566,7 +3593,7 @@ impl Desktop {
         ui.heading("Local model");
         ui.label("Configure an installed Ollama model for this profile. No connection or message is sent during setup.");
         ui.label(RichText::new("Use the exact on-device model tag. Known cloud tags are refused; Nero cannot verify whether a loopback service relays requests elsewhere.").small().color(p.muted));
-        self.discard_stale_configured_review();
+        self.discard_stale_configured_review();self.discard_stale_timing_review();
         if self.model_review.as_ref().is_some_and(|(_,_,r)|r.expires()<=std::time::Instant::now()){
             self.model_review=None;self.configured_review_scope=None;self.model_notice=Some(local_model_setup::SetupError::Expired.message());
         }
@@ -3577,7 +3604,15 @@ impl Desktop {
             ui.label(format!("Model: {}",review.model()));
             ui.label(format!("Default route: {}",review.route()));
             ui.label(format!("Endpoint: {}",review.endpoint()));
-            if let Some(choice)=review.conversation_choice(){
+            if let Some(choice)=review.timing_choice(){
+                self.last_layout.timing_setting_review_visible=true;
+                ui.label(RichText::new(match choice{AgentTimingChoice::Standard=>"Standard Agent timing",AgentTimingChoice::ReadOnlySlow=>"Reviewed read-only slower allowance"}).strong());
+                ui.label(match choice{
+                    AgentTimingChoice::Standard=>"Clears the optional reviewed slower preference. Standard Agent requests allow up to 5 seconds per request.",
+                    AgentTimingChoice::ReadOnlySlow=>"Read-only reviewed Agent turns may wait up to 30 seconds per request and 80 seconds for the whole turn. Mutation-capable turns stay at the standard 5 seconds per request.",
+                });
+                ui.label("Timing changes no permissions, model route, tool approvals, history or note/skill policy. It does not make the model faster. Binds the saved choice to this exact private profile and local configuration. Other config values are preserved; no model request is made. Reload to use the choice; other running clients may need restart.");
+            }else if let Some(choice)=review.conversation_choice(){
                 ui.label(RichText::new(match choice{ConversationChoice::AgentDefault=>"Agent default (recommended)",ConversationChoice::ChatOnly=>"Chat only"}).strong());
                 ui.label(match choice{ConversationChoice::AgentDefault=>"After explicit reload, Send runs the reviewed local agent for this question when history is off. If reviewed history is enabled, each Send opens an exact review of the prior visible history and question; nothing is sent until approved. Notes, skills and files require separate reviews. Tool disclosures require separate approval. Replies are saved. Local service may relay requests.",ConversationChoice::ChatOnly=>"After reload, Send uses text-only chat, including up to 50 recent visible messages (48 KiB prior context). Agent and reviewed history are disabled. Local service may relay requests."});
                 ui.label("Binds the choice to the exact private profile and model route shown above. No model request is made. Other config values remain; other running clients may need restart.");
@@ -3593,15 +3628,17 @@ impl Desktop {
             }else{
                 ui.label("Changes this profile's default model and clears the reviewed history preference after reload. An explicit conversation preference for a different route must be reviewed again before sending. Other config values are preserved; YAML comments and formatting may change. No key is used by this route. Other running clients may need restart.");
             }
-            let save_label=if review.conversation_choice().is_some(){"Save reviewed conversation preference"}else if review.history_enabled().is_some(){"Save reviewed history setting"}else if review.agent_enabled().is_some(){"Save reviewed Agent setting"}else{"Save reviewed model"};
+            let timing_review=review.timing_choice().is_some();
+            let save_label=if timing_review{"Save reviewed Agent timing"}else if review.conversation_choice().is_some(){"Save reviewed conversation preference"}else if review.history_enabled().is_some(){"Save reviewed history setting"}else if review.agent_enabled().is_some(){"Save reviewed Agent setting"}else{"Save reviewed model"};
             let mut save_clicked=false;let mut cancel_clicked=false;
             ui.horizontal_wrapped(|ui|{
                 let save=ui.add_enabled(!memory_blocked&&self.may_edit_model(),egui::Button::new(save_label));
                 self.last_layout.model_save_button=Some(save.rect);save_clicked=save.clicked();
-                cancel_clicked=ui.button("Cancel").clicked();
+                let cancel=ui.button("Cancel");cancel_clicked=cancel.clicked();
+                if timing_review{self.last_layout.timing_setting_cancel=Some(cancel.rect);}
             });
-            if self.discard_stale_configured_review(){
-                self.last_layout.model_review_visible=false;self.last_layout.model_save_button=None;ui.ctx().request_repaint();
+            if self.discard_stale_configured_review()||self.discard_stale_timing_review(){
+                self.last_layout.model_review_visible=false;self.last_layout.model_save_button=None;self.last_layout.timing_setting_review_visible=false;self.last_layout.timing_setting_cancel=None;ui.ctx().request_repaint();
             }else if save_clicked{self.save_local_model();}
             else if cancel_clicked{self.model_review=None;self.configured_review_scope=None;}
         }else{
@@ -3654,6 +3691,33 @@ impl Desktop {
                 if control.clicked(){self.review_history_setting(if stale{false}else{!enabled});}
                 if stale&&ui.add_enabled(!memory_blocked&&self.may_edit_model(),egui::Button::new("Review: Re-enable history for this destination")).clicked(){self.review_history_setting(true);}
             }
+        }
+        if self.model_review.is_none(){
+            // Status is a fresh bounded owner-private read, never an
+            // inference from old Settings state or a provider probe.
+            let timing=self.store.as_ref().and_then(|store|local_model_setup::agent_timing_status(store.home()));
+            self.last_layout.timing_setting_status=timing;
+            ui.separator();ui.heading("Agent timing");
+            ui.label(match timing{
+                Some(AgentTimingMode::Standard)=>"Saved preference: Standard (5 seconds per request)",
+                Some(AgentTimingMode::ReadOnlySlow)=>"Saved preference: Reviewed read-only slower allowance",
+                Some(AgentTimingMode::ReviewRequired)=>"Saved timing preference changed. Review again or explicitly clear it before read-only Agent use.",
+                None=>"Timing preference unavailable or malformed. No slower allowance is inferred.",
+            });
+            ui.label("Reviewed read-only turns may allow up to 30 seconds per request and 80 seconds total. Mutation-capable turns remain at 5 seconds per request. Timing does not change tool permissions.");
+            let eligible=self.store.as_ref().is_some_and(|store|local_model_setup::agent_mode_status(store.home()).is_some());
+            let agent_mode=self.store.as_ref().and_then(|store|local_model_setup::conversation_mode_status(store.home()));
+            let enabled=eligible&&timing.is_some()&&!memory_blocked&&self.may_edit_model()&&!self.model_reload_required;
+            if timing.is_some()&&eligible{
+                for (choice,allowed,label) in [
+                    (AgentTimingChoice::Standard,timing!=Some(AgentTimingMode::Standard),"Review Standard timing / clear saved preference"),
+                    (AgentTimingChoice::ReadOnlySlow,timing!=Some(AgentTimingMode::ReadOnlySlow)&&matches!(agent_mode,Some(ConversationMode::AgentDefault|ConversationMode::OnDemand)),"Review read-only slower allowance"),
+                ]{
+                    let button=ui.add_enabled(enabled&&allowed,egui::Button::new(label));
+                    self.last_layout.timing_setting_choices.push((choice,button.rect));
+                    if button.clicked(){self.review_timing_setting(choice);}
+                }
+            }else{ui.label("An eligible selected private local configuration is required before timing can be reviewed.");}
         }
         if self.model_reload_required{
             let reload=ui.add_enabled(!memory_blocked&&self.may_edit_model()&&self.model_saved.is_some(),egui::Button::new("Reload saved settings"));
@@ -6455,6 +6519,20 @@ mod native_desktop_text_tests {
             assert!(app.agent_view.is_none()&&!app.can_send()&&!app.may_edit_model());
             assert!(!app.acknowledge_skill_receipt(&receipt.id)&&app.skill_receipts.projection(home.path()).is_none());
             assert!(!app.acknowledge_skill_patch_receipt("wrong-id"));
+            if scenario=="save"{
+                // Even after worker join the unacknowledged typed skill
+                // outcome blocks timing review/save in actual Settings.
+                let config_path=home.path().join("config.yaml");let config=std::fs::read(&config_path).unwrap();
+                app.open_settings();paint(&mut app,&ctx,vec![]);paint(&mut app,&ctx,vec![]);
+                assert!(app.last_layout.skill_patch_receipt_visible&&!app.may_edit_model());
+                app.review_timing_setting(AgentTimingChoice::ReadOnlySlow);assert!(app.model_review.is_none());
+                // A manually retained old exact review cannot bypass the
+                // owner inbox gate at the actual save/reload methods.
+                let review=local_model_setup::review_agent_timing(home.path(),AgentTimingChoice::ReadOnlySlow).unwrap();
+                app.model_review=Some((app.profile_generation,app.view_generation,review));app.save_local_model();
+                assert_eq!(std::fs::read(&config_path).unwrap(),config);assert_eq!(ep.count(),calls);
+                app.model_review=None;
+            }
             if scenario=="save-profile-switch"{
                 let foreign=home_for_foreign_skill_fixture(&ep);
                 app.set_store(Store::new(foreign.path().to_path_buf()));app.select("native-one");paint(&mut app,&ctx,vec![]);
@@ -7395,6 +7473,106 @@ mod native_desktop_text_tests {
                 assert!(!app.model_reload_required&&app.model_saved.is_none());
             }
         }
+    }
+
+    fn timing_config_fixture(ep:&Endpoint)->(tempfile::TempDir,tempfile::TempDir){
+        let(home,project)=reviewed_agent_home(ep);
+        let path=home.path().join("config.yaml");
+        let mut raw=std::fs::read_to_string(&path).unwrap();raw.push_str("\nlocal_fixture_extension:\n  opaque: keep-this-value\n");
+        nero_config::private_file::write_private_file(&path,raw.as_bytes()).unwrap();
+        local_model_setup::save(home.path(),local_model_setup::review_conversation_default(home.path(),ConversationChoice::AgentDefault).unwrap()).unwrap();
+        (home,project)
+    }
+    fn timing_other_yaml(home:&tempfile::TempDir)->Vec<String>{
+        // The fixture was already emitted by the normalized reviewed
+        // config writer. Remove only this known top-level timing block;
+        // compare every other serialized line, including unknown fields.
+        let raw=std::fs::read_to_string(home.path().join("config.yaml")).unwrap();
+        let mut in_timing=false;let mut kept=Vec::new();
+        for line in raw.lines(){
+            if line.starts_with("native_reviewed_timing:"){in_timing=true;continue;}
+            if in_timing&&line.starts_with(' '){continue;}
+            in_timing=false;kept.push(line.to_owned());
+        }
+        kept
+    }
+    fn timing_click_choice(app:&mut Desktop,ctx:&Context,choice:AgentTimingChoice,size:egui::Vec2){
+        paint_at(app,ctx,size,vec![]);paint_at(app,ctx,size,vec![]);
+        let control=app.last_layout.timing_setting_choices.iter().find(|(candidate,_)|*candidate==choice).unwrap().1;
+        assert!(Rect::from_min_size(egui::Pos2::ZERO,size).contains_rect(control),"timing setting control must be reachable");
+        click_at(app,ctx,size,control);paint_at(app,ctx,size,vec![]);
+        assert!(app.last_layout.timing_setting_review_visible&&app.model_review.as_ref().is_some_and(|(_,_,review)|review.timing_choice()==Some(choice)));
+    }
+    #[test]
+    fn agent_timing_actual_desktop_review_cancel_save_reload_and_clear(){
+        let ep=Endpoint::new(Mode::SkillAdvisory);let(home,_project)=timing_config_fixture(&ep);
+        let path=home.path().join("config.yaml");let before=rows(&home,"native-one");let initial=std::fs::read(&path).unwrap();let unrelated=timing_other_yaml(&home);
+        let mut app=Desktop::from_store(Store::new(home.path().to_path_buf()));app.select("native-one");
+        app.draft="Retained timing setting draft".into();
+        let ctx=Context::default();let size=egui::vec2(1440.,1200.);
+        app.open_settings();timing_click_choice(&mut app,&ctx,AgentTimingChoice::ReadOnlySlow,size);
+        assert_eq!(std::fs::read(&path).unwrap(),initial);assert_eq!(ep.count(),0);
+        let cancel=app.last_layout.timing_setting_cancel.unwrap();click_at(&mut app,&ctx,size,cancel);paint_at(&mut app,&ctx,size,vec![]);
+        assert!(app.model_review.is_none()&&!app.model_reload_required);
+        assert_eq!(std::fs::read(&path).unwrap(),initial);
+        timing_click_choice(&mut app,&ctx,AgentTimingChoice::ReadOnlySlow,size);
+        let save=app.last_layout.model_save_button.unwrap();click_at(&mut app,&ctx,size,save);paint_at(&mut app,&ctx,size,vec![]);
+        assert!(app.model_reload_required&&app.model_saved.is_some()&&app.default_composer.is_none()&&app.composer.is_none());
+        assert_eq!(local_model_setup::agent_timing_status(home.path()),Some(AgentTimingMode::ReadOnlySlow));
+        assert_eq!(timing_other_yaml(&home),unrelated);assert_eq!(ep.count(),0);
+        app.refresh();paint_at(&mut app,&ctx,size,vec![]);paint_at(&mut app,&ctx,size,vec![]);
+        assert!(app.model_reload_required&&!app.can_send(),"refresh must not silently reload");
+        let reload=app.last_layout.model_reload_button.unwrap();click_at(&mut app,&ctx,size,reload);paint_at(&mut app,&ctx,size,vec![]);
+        assert!(!app.model_reload_required&&!app.show_settings&&app.draft=="Retained timing setting draft");
+        assert!(app.reviewed_agent.as_ref().is_some_and(|host|host.destination().is_some())&&app.default_composer.is_some()&&app.can_send(),"explicit reload restores exact reviewed Agent composer");
+        assert!(app.last_layout.agent_mode_button.is_none()&&app.last_layout.timing_setting_choices.is_empty());
+        assert_eq!(ep.count(),0);
+        // Explicit Standard clears only timing metadata after review/save/reload.
+        app.open_settings();timing_click_choice(&mut app,&ctx,AgentTimingChoice::Standard,size);
+        let save=app.last_layout.model_save_button.unwrap();click_at(&mut app,&ctx,size,save);paint_at(&mut app,&ctx,size,vec![]);
+        assert!(app.model_reload_required);
+        assert_eq!(local_model_setup::agent_timing_status(home.path()),Some(AgentTimingMode::Standard));assert_eq!(timing_other_yaml(&home),unrelated);
+        let reload=app.last_layout.model_reload_button.unwrap();click_at(&mut app,&ctx,size,reload);paint_at(&mut app,&ctx,size,vec![]);
+        assert!(!app.model_reload_required&&app.draft=="Retained timing setting draft");
+        assert!(app.reviewed_agent.as_ref().is_some_and(|host|host.destination().is_some())&&app.default_composer.is_some()&&app.can_send(),"explicit reload restores exact reviewed Agent composer");
+        assert_eq!(ep.count(),0);assert_eq!(rows(&home,"native-one"),before);
+    }
+
+    #[test]
+    fn agent_timing_actual_desktop_stale_review_and_explicit_stale_clear_fail_closed(){
+        let ep=Endpoint::new(Mode::SkillAdvisory);let(home,_project)=timing_config_fixture(&ep);
+        let path=home.path().join("config.yaml");
+        let mut app=Desktop::from_store(Store::new(home.path().to_path_buf()));app.select("native-one");app.draft="Keep timing draft".into();
+        let ctx=Context::default();let size=egui::vec2(1440.,1200.);app.open_settings();
+        for paint_first in [true,false]{
+            timing_click_choice(&mut app,&ctx,AgentTimingChoice::ReadOnlySlow,size);
+            let raw=std::fs::read(&path).unwrap();nero_config::private_file::write_private_file(&path,&raw).unwrap(); // same byte replacement
+            if paint_first{paint_at(&mut app,&ctx,size,vec![]);}else{app.save_local_model();paint_at(&mut app,&ctx,size,vec![]);}
+            assert!(app.model_review.is_none()&&!app.last_layout.timing_setting_review_visible&&app.model_saved.is_none());
+            assert_eq!(std::fs::read(&path).unwrap(),raw);assert_eq!(ep.count(),0);
+        }
+        // Create a valid saved slow preference, then change an unrelated
+        // config property. It is ReviewRequired rather than Standard.
+        local_model_setup::save(home.path(),local_model_setup::review_agent_timing(home.path(),AgentTimingChoice::ReadOnlySlow).unwrap()).unwrap();
+        let existing=std::fs::read_to_string(&path).unwrap();
+        let changed=existing.replace("keep-this-value","new-owner-value");assert_ne!(changed,existing);
+        nero_config::private_file::write_private_file(&path,changed.as_bytes()).unwrap();
+        paint_at(&mut app,&ctx,size,vec![]);assert_eq!(app.last_layout.timing_setting_status,Some(AgentTimingMode::ReviewRequired));
+        let unrelated=timing_other_yaml(&home);
+        timing_click_choice(&mut app,&ctx,AgentTimingChoice::Standard,size);
+        let save=app.last_layout.model_save_button.unwrap();click_at(&mut app,&ctx,size,save);paint_at(&mut app,&ctx,size,vec![]);
+        assert!(app.model_reload_required);assert_eq!(local_model_setup::agent_timing_status(home.path()),Some(AgentTimingMode::Standard));assert_eq!(timing_other_yaml(&home),unrelated);
+        let reload=app.last_layout.model_reload_button.unwrap();click_at(&mut app,&ctx,size,reload);paint_at(&mut app,&ctx,size,vec![]);
+        assert!(!app.model_reload_required&&app.draft=="Keep timing draft");
+        assert!(app.reviewed_agent.as_ref().is_some_and(|host|host.destination().is_some())&&app.default_composer.is_some()&&app.can_send(),"explicit reload restores exact reviewed Agent composer");
+        // Invalid timing metadata is not silently converted to Standard.
+        let malformed=std::fs::read_to_string(&path).unwrap()+"\nnative_reviewed_timing: not-a-reviewed-preference\n";
+        nero_config::private_file::write_private_file(&path,malformed.as_bytes()).unwrap();
+        let raw=std::fs::read(&path).unwrap();
+        app.open_settings();paint_at(&mut app,&ctx,size,vec![]);
+        assert!(app.last_layout.timing_setting_status.is_none()&&app.last_layout.timing_setting_choices.is_empty());
+        app.review_timing_setting(AgentTimingChoice::Standard);assert!(app.model_review.is_none());
+        app.save_local_model();assert_eq!(std::fs::read(&path).unwrap(),raw);assert_eq!(ep.count(),0);
     }
 
     #[test]

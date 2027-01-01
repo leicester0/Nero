@@ -311,7 +311,7 @@ pub fn conversation_mode_status(home:&Path)->Option<ConversationMode>{
 /// broad generic tool runtime. Existing truly absent private config is
 /// supported only for pre-choice disabled-agent legacy profiles.
 pub fn legacy_generic_dispatch_allowed(home:&Path,loaded:&crate::GatewayConfig)->bool{
-    if loaded.native_conversation_default.is_some(){return false;}
+    if loaded.native_conversation_default.is_some()||loaded.native_reviewed_timing.is_some(){return false;}
     #[cfg(unix)]{
         match crate::private_file::read_reviewed_profile_config(home){
             Ok((Some(raw),_))=>{
@@ -319,7 +319,8 @@ pub fn legacy_generic_dispatch_allowed(home:&Path,loaded:&crate::GatewayConfig)-
                 // Missing is legacy; even a present null/unknown choice is
                 // not proof of a genuinely absent reviewed preference.
                 let Some(map)=value.as_mapping()else{return false;};
-                if map.contains_key(&serde_yaml::Value::String("native_conversation_default".into())){return false;}
+                if map.contains_key(&serde_yaml::Value::String("native_conversation_default".into()))
+                    ||map.contains_key(&serde_yaml::Value::String("native_reviewed_timing".into())){return false;}
                 let Ok(current)=serde_yaml::from_value::<crate::GatewayConfig>(value)else{return false;};
                 crate::validate_config(&current).is_ok()&&current.native_conversation_default.is_none()
                     &&current.native_reviewed_agent==loaded.native_reviewed_agent
@@ -450,6 +451,46 @@ pub fn loaded_agent_timing_status(home:&Path,loaded:&crate::GatewayConfig)->Opti
     }
     #[cfg(not(unix))]{let _=(home,loaded);None}
 }
+/// Opaque exact loaded timing proof for the selected native host. Retains
+/// neither raw config nor credentials. The physical file revision includes
+/// bytes, inode and owner-root identity, so even a same-byte replacement
+/// invalidates this running host (not just a pending settings review).
+/// No provider or model request authority, serialization or renewal.
+pub struct AgentTimingScope {
+    home:PathBuf,
+    mode:AgentTimingMode,
+    #[cfg(unix)]
+    revision:crate::private_file::ProfileConfigRevision,
+}
+impl AgentTimingScope{
+    pub fn mode(&self)->AgentTimingMode{self.mode}
+    pub fn still_current(&self,home:&Path)->bool{
+        if home!=self.home{return false;}
+        #[cfg(unix)]{
+            crate::private_file::read_reviewed_profile_config(home).is_ok_and(|(_,revision)|revision==self.revision)
+        }
+        #[cfg(not(unix))]{false}
+    }
+}
+/// Capture only a valid standard or read-only slow private timing selection
+/// matching the exact loaded config. Malformed, stale and unavailable must
+/// never create a standard fallback or a timing scope.
+pub fn capture_agent_timing_scope(home:&Path,loaded:&crate::GatewayConfig)->Option<AgentTimingScope>{
+    #[cfg(unix)]{
+        let(raw,revision)=crate::private_file::read_reviewed_profile_config(home).ok()?;
+        let raw=raw.as_deref()?;
+        let value:serde_yaml::Value=serde_yaml::from_slice(raw).ok()?;
+        let config:crate::GatewayConfig=serde_yaml::from_slice(raw).ok()?;
+        crate::validate_config(&config).ok()?;
+        if &config!=loaded{return None;}
+        let mode=timing_mode(&config,&value,home,&revision)?;
+        if mode==AgentTimingMode::ReviewRequired{return None;}
+        let scope=AgentTimingScope{home:home.into(),mode,revision};
+        scope.still_current(home).then_some(scope)
+    }
+    #[cfg(not(unix))]{let _=(home,loaded);None}
+}
+
 #[cfg(unix)]
 fn build_timing(raw:Option<&[u8]>,home:&Path,revision:&crate::private_file::ProfileConfigRevision,choice:AgentTimingChoice)
     ->Result<(Vec<u8>,crate::reviewed_local::ReviewedLocalDestination,AgentTimingMode),SetupError>{
@@ -774,9 +815,10 @@ mod tests{
         assert_eq!(std::fs::read(&path).unwrap(),before);
         let saved=save(&home,reviewed).unwrap();assert!(saved.still_current(&home));
         assert_eq!(agent_timing_status(&home),Some(AgentTimingMode::ReadOnlySlow));
-        assert_eq!(loaded_agent_timing_status(&home,&old),None);
+        assert_eq!(loaded_agent_timing_status(&home,&old),None);assert!(capture_agent_timing_scope(&home,&old).is_none());
         let raw=std::fs::read(&path).unwrap();let loaded:crate::GatewayConfig=serde_yaml::from_slice(&raw).unwrap();
         assert_eq!(loaded_agent_timing_status(&home,&loaded),Some(AgentTimingMode::ReadOnlySlow));
+        let scope=capture_agent_timing_scope(&home,&loaded).unwrap();assert_eq!(scope.mode(),AgentTimingMode::ReadOnlySlow);assert!(scope.still_current(&home));
         let typed=loaded.native_reviewed_timing.as_ref().unwrap();
         assert_eq!(typed.choice,AgentTimingChoice::ReadOnlySlow);
         assert!(typed.profile_binding.starts_with("sha256:")&&typed.config_binding.starts_with("sha256:"));
@@ -788,7 +830,7 @@ mod tests{
         assert!(matches!(review_agent_timing(&home,AgentTimingChoice::ReadOnlySlow),Err(SetupError::Changed)));
         let clear=review_agent_timing(&home,AgentTimingChoice::Standard).unwrap();
         assert_eq!(clear.timing_choice(),Some(AgentTimingChoice::Standard));assert!(clear.still_current(&home));
-        save(&home,clear).unwrap();assert!(!saved.still_current(&home));
+        save(&home,clear).unwrap();assert!(!saved.still_current(&home));assert!(!scope.still_current(&home));
         assert_eq!(value(&home),after);assert_eq!(agent_timing_status(&home),Some(AgentTimingMode::Standard));
         assert!(loaded_agent_timing_status(&home,&loaded).is_none());
     }
@@ -827,6 +869,20 @@ mod tests{
         assert_eq!(agent_timing_status(&home),Some(AgentTimingMode::ReadOnlySlow));
     }
     #[test]
+    fn explicit_timing_never_admits_legacy_generic_agent_fallback(){
+        let temp=private();let home=temp.path().canonicalize().unwrap();
+        write(&home,CONVERSATION_CONFIG);
+        save(&home,review_agent_mode(&home,true).unwrap()).unwrap();
+        let before:crate::GatewayConfig=serde_yaml::from_value(value(&home)).unwrap();
+        assert!(legacy_generic_dispatch_allowed(&home,&before));
+        save(&home,review_agent_timing(&home,AgentTimingChoice::ReadOnlySlow).unwrap()).unwrap();
+        let after:crate::GatewayConfig=serde_yaml::from_value(value(&home)).unwrap();
+        assert!(!legacy_generic_dispatch_allowed(&home,&before));
+        assert!(!legacy_generic_dispatch_allowed(&home,&after));
+        let mut stale=value(&home);stale[TIMING_KEY]=serde_yaml::Value::Null;put_value(&home,&stale);
+        assert!(!legacy_generic_dispatch_allowed(&home,&before));
+    }
+    #[test]
     fn reviewed_timing_private_cas_rejects_same_bytes_inode_swap_foreign_save_and_expiry(){
         let temp=private();let home=temp.path().canonicalize().unwrap();timing_fixture(&home);
         let foreign=private();let foreign=foreign.path().canonicalize().unwrap();timing_fixture(&foreign);
@@ -842,7 +898,8 @@ mod tests{
         expired.expires=Instant::now()-Duration::from_secs(1);
         assert!(matches!(save(&home,expired),Err(SetupError::Expired)));assert_eq!(std::fs::read(&path).unwrap(),raw);
         let saved=save(&home,review_agent_timing(&home,AgentTimingChoice::ReadOnlySlow).unwrap()).unwrap();
-        let exact=std::fs::read(&path).unwrap();write(&home,&exact);
+        let exact=std::fs::read(&path).unwrap();let exact_loaded=serde_yaml::from_slice(&exact).unwrap();
+        let timing_scope=capture_agent_timing_scope(&home,&exact_loaded).unwrap();write(&home,&exact);assert!(!timing_scope.still_current(&home));
         assert!(!saved.still_current(&home),"same-value replacement revokes the exact pending reload receipt");
         std::fs::set_permissions(&path,std::fs::Permissions::from_mode(0o644)).unwrap();
         assert_eq!(agent_timing_status(&home),None);assert!(matches!(review_agent_timing(&home,AgentTimingChoice::Standard),Err(SetupError::Unavailable)));

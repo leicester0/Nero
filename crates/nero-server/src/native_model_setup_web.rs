@@ -18,7 +18,7 @@ use axum::{
 use nero_agent::session_scope::{open_existing_http_db,snapshot_http_session,HttpSessionSnapshot,SessionDbIdentity};
 use nero_config::local_model_setup::{self,ConfiguredModelCandidate,ConfiguredModelSelection,LocalModelReview,SetupError};
 use serde::Deserialize;
-use nero_config::{config::ConversationChoice,local_model_setup::ConversationMode};
+use nero_config::{config::{ConversationChoice,AgentTimingChoice},local_model_setup::{ConversationMode,AgentTimingMode}};
 use std::time::{Duration,Instant};
 
 const TTL:Duration=Duration::from_secs(120);
@@ -96,6 +96,7 @@ pub(crate) fn router()->Router<HttpServerState>{
         .route("/native/settings/model/agent-review",post(review_agent))
         .route("/native/settings/model/conversation-review",post(review_conversation))
         .route("/native/settings/model/history-review",post(review_history))
+        .route("/native/settings/model/timing-review",post(review_timing))
         .route("/native/settings/model/save",post(save))
 }
 fn absent()->Response{(StatusCode::NOT_FOUND,"Local model setup requires the selected local server.").into_response()}
@@ -240,11 +241,29 @@ async fn page(State(state):State<HttpServerState>)->Response{
         let (action,label)=if enabled||stale{("disable","Disable reviewed conversation history")}else{("enable","Enable reviewed conversation history")};
         content.push_str(&format!(r#"<section class="card model-setup-card"><h2>Conversation history</h2><p>Saved preference: {}. Agent chat can continue prior visible conversation using an exact review before every send. This applies only to the configured local model and endpoint; it does not authorize sending history or tools. {} </p><form method="post" action="/native/settings/model/history-review"><input type="hidden" name="history_intent" value="{}"><button name="history_action" value="{}" type="submit">Review: {}</button></form></section>"#,if stale{"Needs review (stale)"}else if enabled{"Enabled"}else{"Disabled"},if saved_mode==Some(ConversationMode::AgentDefault){"With Agent default, Send opens the exact history and question for separate approval when history is enabled. A stale preference blocks sending until explicitly reviewed."}else{"Choose no prior conversation for a question-only turn."},escape(&id),action,label));
     }
+    write_agent_timing_settings(&mut content,&id,local_model_setup::agent_timing_status(&state.nero_home),
+        local_model_setup::agent_mode_status(&state.nero_home).is_some(),saved_mode);
     let Ok(mut flow)=state.native_model_setup.lock()else{return conflict();};
     if flow.selected_db.as_ref()!=Some(&scope.db)||Scope::current(&state).is_none_or(|s|s!=scope){return conflict();}
     flow.pending=Some(Pending{id,expires:Instant::now()+TTL,scope,phase:Phase::Intent,selected:None});
     drop(flow);
     frame(&state,&content)
+}
+fn write_agent_timing_settings(content:&mut String,id:&str,status:Option<AgentTimingMode>,eligible:bool,mode:Option<ConversationMode>){
+    let label=match status{Some(AgentTimingMode::Standard)=>"Standard",Some(AgentTimingMode::ReadOnlySlow)=>"Read-only slower",Some(AgentTimingMode::ReviewRequired)=>"Needs review (stale)",None=>"Unavailable"};
+    content.push_str(&format!(r#"<section class="card model-setup-card"><h2>Reviewed Agent response timing</h2><p>Saved preference: {}.</p><p>Standard: 5 seconds per model request. Read-only slower: up to 30 seconds per reviewed read-only model request and 80 seconds for the whole read-only turn. Write-capable Agent turns and mutations retain Standard 5-second request limits. This changes waiting limits only, not tools, provider routing, permissions, history, or automatic approval. The local service may relay requests. Changes require separate review, save and local server restart.</p>"#,escape(label)));
+    let clear=eligible&&matches!(status,Some(AgentTimingMode::ReadOnlySlow|AgentTimingMode::ReviewRequired));
+    let slow=eligible&&matches!(mode,Some(ConversationMode::AgentDefault|ConversationMode::OnDemand))&&matches!(status,Some(AgentTimingMode::Standard|AgentTimingMode::ReviewRequired));
+    if status==Some(AgentTimingMode::ReviewRequired){content.push_str("<p>The current reviewed timing preference is stale. Reviewed read-only Agent timing is unavailable until explicitly reviewed or cleared. It will not silently fall back.</p>");}
+    if clear||slow{
+        content.push_str(&format!(r#"<form method="post" action="/native/settings/model/timing-review"><input type="hidden" name="timing_intent" value="{}">"#,escape(id)));
+        if clear{content.push_str(r#"<button type="submit" name="timing_choice" value="standard">Review Standard (clear slower preference)</button>"#);}
+        if slow{content.push_str(r#"<button type="submit" name="timing_choice" value="read_only_slow">Review Read-only slower</button>"#);}
+        content.push_str("</form>");
+    }else if status!=Some(AgentTimingMode::Standard)||!eligible{
+        content.push_str("<p>No eligible timing review is available for this selected private configuration.</p>");
+    }
+    content.push_str("</section>");
 }
 fn write_conversation_settings(content:&mut String,id:&str,saved_label:&str,eligible:bool,saved_mode:Option<ConversationMode>){
     content.push_str(&format!(r#"<section class="card model-setup-card"><h2>Default conversation</h2><p>Saved preference: {}.</p><p>Agent default (recommended) uses the same ordinary composer with the selected local model. With history disabled it sends this exact question only; with valid reviewed history enabled, Send opens the exact prior visible conversation and question, and no model request occurs until separate approval. A separate approval is required for aggregate project counts. The endpoint may relay requests. Chat only sends the question and bounded prior visible text, without tools. Neither choice takes effect until separately reviewed, saved, and the server restarted.</p>"#,escape(saved_label)));
@@ -343,6 +362,37 @@ async fn review_history(State(state):State<HttpServerState>,Form(form):Form<Hist
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct TimingReviewForm{timing_intent:String,timing_choice:String}
+async fn review_timing(State(state):State<HttpServerState>,Form(form):Form<TimingReviewForm>)->Response{
+    if !available(&state){return absent();}
+    let _review=match crate::native_mode_admission::reserve_non_skill_dispatch(&state){Ok(lease)=>lease,Err(response)=>return response};
+    if !token_ok(&form.timing_intent){return conflict();}
+    let choice=match form.timing_choice.as_str(){"standard"=>AgentTimingChoice::Standard,"read_only_slow"=>AgentTimingChoice::ReadOnlySlow,_=>return conflict()};
+    let Ok(mut flow)=state.native_model_setup.lock()else{return conflict();};
+    if !flow.accepts(&form.timing_intent,&state,false){return conflict();}
+    let Some(pending)=flow.pending.take()else{return conflict();};
+    let reviewed=match local_model_setup::review_agent_timing(&state.nero_home,choice){Ok(r)=>r,Err(err)=>return error(err)};
+    if pending.expires<=Instant::now()||Scope::current(&state).is_none_or(|s|s!=pending.scope)||!reviewed.still_current(&state.nero_home){return conflict();}
+    let id=uuid::Uuid::new_v4().to_string();
+    let detail=match choice{
+        AgentTimingChoice::Standard=>"Clear the reviewed slower preference and restore Standard waits: 5 seconds per model request.",
+        AgentTimingChoice::ReadOnlySlow=>"Permit up to 30 seconds per reviewed read-only model request and 80 seconds for the whole read-only turn. Write-capable turns and mutations retain Standard waits: 5 seconds per request.",
+    };
+    let content=format!(r#"<section class="card model-setup-card"><h2>Review exact Agent response timing</h2><dl><dt>Model</dt><dd>{}</dd><dt>Default route</dt><dd>{}</dd><dt>Endpoint</dt><dd>{}</dd></dl><p>{} This changes waiting limits only, not tools, routing, history, permissions or automatic approval. No model request or tool has run. The local service may relay requests. Save only if you approve this exact profile and destination. Restart the local Nero server before using the change.</p><form method="post" action="/native/settings/model/save"><input type="hidden" name="model_save_token" value="{}"><button type="submit">Save reviewed Agent timing</button></form><p><a href="/native/settings/model">Cancel</a></p></section>"#,escape(reviewed.model()),escape(&reviewed.route()),escape(&reviewed.endpoint()),detail,escape(&id));
+    let expires=pending.expires.min(reviewed.expires());
+    flow.pending=Some(Pending{id:id.clone(),expires,scope:pending.scope,phase:Phase::Save(reviewed),selected:pending.selected});
+    drop(flow);
+    // Revalidate exact physical scope and typed candidate after rendering.
+    let response=frame(&state,&content);
+    let Ok(mut flow)=state.native_model_setup.lock()else{return conflict();};
+    if !flow.accepts(&id,&state,true)||!flow.pending.as_ref().is_some_and(|p|matches!(&p.phase,Phase::Save(r) if r.timing_choice()==Some(choice)&&r.still_current(&state.nero_home))){
+        if flow.pending.as_ref().is_some_and(|p|p.id==id){flow.pending=None;}
+        return conflict();
+    }
+    response
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct SaveForm{model_save_token:String}
 async fn save(State(state):State<HttpServerState>,Form(form):Form<SaveForm>)->Response{
     if !available(&state){return absent();}
@@ -379,6 +429,7 @@ async fn save(State(state):State<HttpServerState>,Form(form):Form<SaveForm>)->Re
     let agent_setting=reviewed.agent_enabled().is_some();
     let history_setting=reviewed.history_enabled().is_some();
     let conversation_setting=reviewed.conversation_choice().is_some();
+    let timing_setting=reviewed.timing_choice().is_some();
     let result=local_model_setup::save(&state.nero_home,reviewed);
     drop(tx); // no DB mutations were made
     drop(conn);
@@ -387,6 +438,7 @@ async fn save(State(state):State<HttpServerState>,Form(form):Form<SaveForm>)->Re
     state.native_approvals.cancel_all();
     native_web::clear_panels(&state);
     match result{
+        Ok(saved) if timing_setting&&saved.still_current(&state.nero_home)=>frame(&state,r#"<section class="card model-setup-card"><h2>Agent response timing saved</h2><p>No message has been sent. Restart the local Nero server using its existing launcher. Refreshing alone does not reload settings. Model sending remains disabled until restart. Waiting limits do not grant tool or mutation permissions.</p><p><a href="/native/settings">Return to Settings</a></p></section>"#),
         Ok(saved) if conversation_setting&&saved.still_current(&state.nero_home)=>frame(&state,r#"<section class="card model-setup-card"><h2>Conversation default saved</h2><p>No message has been sent. Restart the local Nero server using its existing launcher. Refreshing alone does not reload settings. Model sending remains disabled until restart.</p><p><a href="/native/settings">Return to Settings</a></p></section>"#),
         Ok(saved) if history_setting&&saved.still_current(&state.nero_home)=>frame(&state,r#"<section class="card model-setup-card"><h2>History preference saved</h2><p>No message has been sent. Restart the local Nero server using its existing launcher. Refreshing alone does not reload settings. Model sending remains disabled until restart. Each history transfer requires a separate owner review.</p><p><a href="/native/settings">Return to Settings</a></p></section>"#),
         Ok(saved) if agent_setting&&saved.still_current(&state.nero_home)=>frame(&state,r#"<section class="card model-setup-card"><h2>Agent setting saved</h2><p>No message has been sent. Restart the local Nero server using its existing launcher, then reopen the browser. Refreshing alone does not reload settings. Native and legacy model sending remains disabled until restart. Other running clients may also need a restart.</p><p><a href="/native/settings">Return to Settings</a></p></section>"#),
