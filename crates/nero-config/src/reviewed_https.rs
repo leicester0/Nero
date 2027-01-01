@@ -237,3 +237,12 @@ mod tests {
 mod credentials;
 #[cfg(unix)]
 pub use credentials::{HeldCredentialError, HeldCredentialReview, HeldCredentialScope};
+
+mod catalog;
+pub(crate) use catalog::held_catalog_valid;
+pub use catalog::NativeHttpsCatalog;
+#[cfg(unix)]
+pub use catalog::{
+    remote_catalog, review_remote_change, save_remote_change_if, RemoteCatalogReview,
+    RemoteCatalogSaved, RemoteCatalogSelection, RemoteChange, RemoteProviderView, RemoteSetupError,
+};

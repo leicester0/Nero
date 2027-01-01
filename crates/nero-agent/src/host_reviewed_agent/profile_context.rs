@@ -9,6 +9,9 @@ use nero_core::{AgentError,LlmProvider,Message};
 use nero_skills::ProfileSkillIndex;
 use std::{path::PathBuf,sync::Arc,time::{Duration,Instant}};
 
+// Held building block, deliberately unconnected to active schemas/routes.
+mod skill_view;
+
 struct Selected{
     scope:Scope,files:ProfilePromptFiles,index:ProfileSkillIndex,
     route:String,model:String,destination:String,question:String,approval:nero_config::ApprovalConfig,
@@ -307,6 +310,97 @@ mod tests{
         use nero_config::local_model_setup::{review_conversation_default,save};
         use nero_config::config::ConversationChoice;
         save(home,review_conversation_default(home,ConversationChoice::AgentDefault).unwrap()).unwrap();
+    }
+    #[test]
+    fn held_profile_skill_view_exact_candidate_literal_broker_and_single_relay(){
+        use crate::{approval_broker::{ApprovalBroker,ReviewDecision},approval_policy::ApprovalRequest};
+        use super::skill_view::ProfileSkillView;
+        use std::sync::atomic::AtomicBool;
+        const BODY:&str="# Fixture review\nReview the fixture diff and report only observed findings.";
+        for mode in ["approve","deny","cancel","same-byte","after-decision","foreign-snapshot","claim-stale","wrong-call","wrong-route","wrong-name","duplicate","unsafe"]{
+            let f=Fixture::new();enable_default(&f.home);
+            let skill=f.home.join("skills/selected-guide/SKILL.md");
+            let body=if mode=="unsafe"{"postgres://fixture:syntheticSecret@localhost/example"}else{BODY};
+            let doc=format!("---\nname: selected-guide\nversion: v1\n---\n{body}");
+            private(&skill,&doc);
+            let review=ProfileContextPolicyReview::prepare_enable(f.home.clone()).unwrap();
+            assert!(review.prompt().unwrap().contains("selected-guide"));assert!(!review.prompt().unwrap().contains(body));
+            assert_eq!(review.save(||true),ProfilePolicySaveOutcome::SavedCurrent);
+            let review=f.review("Review synthetic diff",false);
+            let p=provider(&review,false,None);
+            let context=review.approve_for_persisted_policy().unwrap();
+            let mut call=ToolCall{id:"fixture-skill-1".into(),function:FunctionCall{name:"skill_view".into(),arguments:"{\"name\":\"selected-guide\"}".into()}};
+            if mode=="wrong-name"{call.function.arguments="{\"name\":\"foreign-guide\"}".into();}
+            if mode=="duplicate"{call.function.arguments="{\"name\":\"selected-guide\",\"name\":\"selected-guide\"}".into();}
+            let route_provider=if mode=="wrong-route"{
+                Arc::new(Provider{calls:AtomicUsize::new(0),expected:vec![],question:"Review synthetic diff".into(),
+                    route:"wrong-route".into(),endpoint:p.endpoint.clone(),tool:false,change:None})
+            }else{p.clone()};
+            let broker=Arc::new(ApprovalBroker::default());
+            let claim=Arc::new(AtomicBool::new(true));let current=claim.clone();
+            let view=ProfileSkillView::from_call(&context,route_provider.as_ref(),&call,broker.clone(),InterruptController::new(),
+                Arc::new(move||current.load(Ordering::Acquire)));
+            if ["wrong-route","wrong-name","duplicate"].contains(&mode){
+                assert!(view.is_none());assert_eq!(p.calls.load(Ordering::SeqCst),0);continue;
+            }
+            // Metadata capture does not inspect the unsafe body; it remains
+            // a candidate, not a verified skill, until exact literal read.
+            let view=view.unwrap();
+            let request=ApprovalRequest::new("owned".into(),if mode=="wrong-call"{"wrong".into()}else{call.id.clone()},
+                "skill_view".into(),json!({"name":"selected-guide"}));
+            if ["unsafe","wrong-call"].contains(&mode){
+                assert!(view.authorize(&request).is_none());
+                assert!(broker.scoped_review(&f.home,"owned").is_none());
+                assert_eq!(p.calls.load(Ordering::SeqCst),0);continue;
+            }
+            let snapshot=snapshot_http_session(&f.home,"owned").unwrap();
+            std::thread::scope(|scope|{
+                let join=scope.spawn(||view.authorize(&request));
+                let until=Instant::now()+Duration::from_secs(2);
+                let shown=loop{
+                    if let Some(r)=view.review(&snapshot){break r;}
+                    if Instant::now()>=until{view.cancel();panic!("held literal review unavailable in {mode}");}
+                    std::thread::sleep(Duration::from_millis(5));
+                };
+                assert_eq!(shown.body,BODY);assert_eq!(shown.name,"selected-guide");assert_eq!(shown.destination,context.0.destination);
+                assert!(broker.review(&f.home,"owned").is_none());
+                assert!(!broker.decide(&f.home,"owned",&shown.id,ReviewDecision::Approve));
+                assert!(!view.decide(&snapshot,&uuid::Uuid::new_v4().to_string(),ReviewDecision::Approve));
+                assert!(broker.scoped_review(&f.other,"owned").is_none());
+                assert_eq!(p.calls.load(Ordering::SeqCst),0);
+                // A minted arbitrary grant does not substitute for the
+                // actual scoped broker owner decision.
+                let fake=ApprovalGrant::for_request(&request);
+                assert!(view.take_result(&request,&fake).is_none());
+                match mode{
+                    "cancel"=>view.cancel(),
+                    "same-byte"=>{private(&skill,&doc);assert!(view.review(&snapshot).is_none());assert!(!view.decide(&snapshot,&shown.id,ReviewDecision::Approve));},
+                    "claim-stale"=>{claim.store(false,Ordering::Release);assert!(view.review(&snapshot).is_none());assert!(!view.decide(&snapshot,&shown.id,ReviewDecision::Approve));},
+                    "foreign-snapshot"=>{
+                        let other=snapshot_http_session(&f.other,"owned").unwrap();
+                        assert!(view.review(&other).is_none());assert!(!view.decide(&other,&shown.id,ReviewDecision::Approve));view.cancel();
+                    },
+                    "deny"=>assert!(view.decide(&snapshot,&shown.id,ReviewDecision::Deny)),
+                    _=>assert!(view.decide(&snapshot,&shown.id,ReviewDecision::Approve)),
+                }
+                let approved=join.join().unwrap();
+                if ["approve","after-decision"].contains(&mode){
+                    let grant=approved.unwrap();
+                    let wrong=ApprovalRequest::new("owned".into(),call.id.clone(),"skill_view".into(),json!({"name":"selected-guide"}));
+                    assert!(view.take_result(&wrong,&grant).is_none()); // exact nonce
+                    assert!(!view.decide(&snapshot,&shown.id,ReviewDecision::Approve));
+                    if mode=="after-decision"{private(&skill,&doc);assert!(view.take_result(&request,&grant).is_none());}
+                    else{
+                        let value:Value=serde_json::from_str(&view.take_result(&request,&grant).unwrap()).unwrap();
+                        assert_eq!(value["content"],BODY);
+                        assert!(view.completed_sources_current());
+                        assert!(view.take_result(&request,&grant).is_none());
+                        private(&skill,&doc);assert!(!view.completed_sources_current());
+                    }
+                }else{assert!(approved.is_none());}
+            });
+            assert!(view.authorize(&request).is_none());assert_eq!(p.calls.load(Ordering::SeqCst),0);
+        }
     }
     #[test]
     fn held_profile_policy_own_config_write_and_sqlite_commit_keep_exact_source_binding(){

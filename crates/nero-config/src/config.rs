@@ -113,6 +113,9 @@ pub struct GatewayConfig {
     /// Owner-reviewed managed local model catalog, not an authorization.
     #[serde(default,skip_serializing_if="Option::is_none")]
     pub native_provider_catalog:Option<crate::provider_model_setup::NativeProviderCatalog>,
+    /// Held inactive HTTPS metadata only; never an executable provider.
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub native_https_provider_catalog:Option<crate::reviewed_https::NativeHttpsCatalog>,
 
     /// Optional per-turn smart model routing (cheap-vs-strong).
     #[serde(default)]
@@ -218,6 +221,7 @@ impl Default for GatewayConfig {
             browser: ToolCapabilityConfig::default(),
             llm_providers: HashMap::new(),
             native_provider_catalog:None,
+            native_https_provider_catalog:None,
             smart_model_routing: SmartModelRoutingConfig::default(),
             proxy: None,
             approval: ApprovalConfig::default(),

@@ -628,7 +628,7 @@ pub(crate) fn safe_configured_label(value:&str,model:bool)->bool{
 /// selected private config; never retain or project them. This conservative
 /// bounded screen is not a general secret classifier.
 #[cfg(unix)]
-fn credentials_in_config<'a>(value:&'a serde_yaml::Value,sensitive:bool,out:&mut Vec<&'a str>,budget:&mut usize)->Result<(),SetupError>{
+pub(crate) fn credentials_in_config<'a>(value:&'a serde_yaml::Value,sensitive:bool,out:&mut Vec<&'a str>,budget:&mut usize)->Result<(),SetupError>{
     use serde_yaml::Value;
     *budget=budget.checked_sub(1).ok_or(SetupError::Incompatible)?;
     match value{

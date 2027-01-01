@@ -383,7 +383,7 @@ fn ensure_safe_picker(raw: &[u8], config: &GatewayConfig) -> Result<(), Provider
 /// minimal managed entry. Unknown values are preserved and may prevent
 /// removal when they mention the alias/route. Never project raw matches.
 #[cfg(unix)]
-fn referenced(value: &Value, id: &str, model: Option<&str>) -> Result<bool, ProviderSetupError> {
+pub(crate) fn referenced(value: &Value, id: &str, model: Option<&str>) -> Result<bool, ProviderSetupError> {
     let mut root = value
         .as_mapping()
         .ok_or(ProviderSetupError::Incompatible)?
