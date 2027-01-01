@@ -186,6 +186,7 @@ fn icon(name: &str) -> String {
         ],
         "close" => &["6,6 18,18", "6,18 18,6"],
         "send" => &["12,20 12,4", "5,11 12,4 19,11"],
+        "chevron" => &["7,10 12,15 17,10"],
         _ => &[],
     };
     let mut out = String::from(
@@ -641,8 +642,30 @@ impl ResponseMode {
 /// Server-issued one-use text-send ticket and user-facing configured destination.
 pub struct ChatComposer {
     pub ticket: String,
+    /// Exact model from the same validated immutable provider as the ticket.
+    pub model: String,
     pub destination: String,
     pub response_mode: ResponseMode,
+}
+
+impl ChatComposer {
+    /// Exact selected model name for both native composers. No catalog,
+    /// credential, runtime provider probe or mutable model preference.
+    pub fn model_label(&self)->Option<&str>{
+        (!self.model.is_empty()).then_some(self.model.as_str())
+    }
+}
+/// The pill is intentionally a link only when the existing reviewed model
+/// settings route is available. Otherwise it is a static model label; no
+/// fake chevron/action or arbitrary model selection is offered.
+fn composer_model_pill(model:Option<&str>,setup_available:bool,restart_required:bool)->String{
+    let label=model.unwrap_or(if restart_required{"Model needs reload"}else if setup_available{"Configure model"}else{"Model not connected"});
+    if setup_available{
+        let action=if model.is_some(){format!("Configured model: {label}. Open reviewed model settings.")}else{"Open reviewed model settings".into()};
+        format!(r#"<a class="composer-model-pill model-setup-link" href="/native/settings/model" aria-label="{}" aria-describedby="native-model-draft-warning" title="{}"><span>{}</span>{}</a>"#,escape(&action),escape(&action),escape(label),icon("chevron"))
+    }else{
+        format!(r#"<span class="composer-model-pill" title="{}"> <span>{}</span></span>"#,escape(label),escape(label))
+    }
 }
 
 pub fn render_chat(
@@ -763,7 +786,7 @@ pub(crate) fn render_chat_with_panels_artifact(
     } else if let Some(composer) = composer.filter(|_| review.is_none()) {
         let _ = write!(
             content,
-            r#"<form class="chat-composer" method="post" action="/native/chat/{}/send"><input type="hidden" name="ticket" value="{}">"#,
+            r#"<form class="chat-composer text-composer" method="post" action="/native/chat/{}/send"><input type="hidden" name="ticket" value="{}">"#,
             escape(&selected.id),
             escape(&composer.ticket)
         );
@@ -786,20 +809,24 @@ pub(crate) fn render_chat_with_panels_artifact(
                 );
             }
         }
-        content.push_str(r#"<label for="native-message">Message Nero</label><textarea id="native-message" name="text" required maxlength="8192" aria-describedby="native-destination native-sharing" placeholder="Message Nero"></textarea><button type="submit" aria-label="Send text message">"#);
+        content.push_str(r#"<label for="native-message">Message Nero</label><textarea id="native-message" name="text" required maxlength="8192" aria-describedby="native-destination native-sharing" placeholder="Message Nero"></textarea><div class="text-composer-actions">"#);
+        content.push_str(&composer_model_pill(composer.model_label(),data.model_setup_available,data.model_restart_required));
+        content.push_str(r#"<button type="submit" aria-label="Send text message">"#);
         content.push_str(&icon("send"));
         let _ = write!(
             content,
-            r#"<span>Send</span></button></form><p class="composer-status" id="native-destination">Text-only mode · <strong>{}</strong></p><details class="composer-details"><summary><span id="native-sharing">Shares this message and up to 50 recent messages.</span> <span class="details-label">Details</span></summary><p>Sending shares this message and up to 50 recent visible text messages (48 KiB prior context) with this configured model. Tools, files, browser, memory and system prompts are not connected to this mode.</p>"#,
+            r#"<span>Send</span></button></div></form><p class="composer-status" id="native-destination">Text-only mode · <strong>{}</strong></p><details class="composer-details"><summary><span id="native-sharing">Shares this message and up to 50 recent messages.</span> <span class="details-label">Details</span></summary><p>Sending shares this message and up to 50 recent visible text messages (48 KiB prior context) with this configured model. Tools, files, browser, memory and system prompts are not connected to this mode.</p>"#,
             escape(&composer.destination)
         );
         let _=write!(content,r#"<p class="composer-note response-mode">{}</p></details>"#,escape(composer.response_mode.label()));
     } else if review.is_some() {
         content.push_str(r#"<p class="composer-note">Resolve the pending review before sending another text message.</p>"#);
     } else {
-        content.push_str(r#"<div class="chat-composer"><label for="unavailable-composer">Message Nero</label><textarea id="unavailable-composer" disabled placeholder="Connect a model to send messages"></textarea><button disabled aria-label="Send (not connected)">"#);
+        content.push_str(r#"<div class="chat-composer text-composer"><label for="unavailable-composer">Message Nero</label><textarea id="unavailable-composer" disabled placeholder="Connect a model to send messages"></textarea><div class="text-composer-actions">"#);
+        content.push_str(&composer_model_pill(None,data.model_setup_available,data.model_restart_required));
+        content.push_str(r#"<button disabled aria-label="Send (not connected)">"#);
         content.push_str(&icon("send"));
-        content.push_str(r#"<span>Send</span></button></div><details class="composer-details"><summary>Model not connected · Read-only chat <span class="details-label">Details</span></summary><p>Read-only restoration mode. Configure an explicit supported OpenAI-compatible provider and model in a private profile (directory 0700, sensitive files 0600) to enable text sending. Tool execution remains disabled.</p></details>"#);
+        content.push_str(r#"<span>Send</span></button></div></div><details class="composer-details"><summary>Model not connected · Read-only chat <span class="details-label">Details</span></summary><p>Read-only restoration mode. Configure an explicit supported OpenAI-compatible provider and model in a private profile (directory 0700, sensitive files 0600) to enable text sending. Tool execution remains disabled.</p></details>"#);
     }
     if data.reviewed_agent_available&&data.reviewed_agent_view.is_none()&&review.is_none(){
         let _=write!(content,r#"<form method="post" action="/native/chat/{}/agent/prepare" class="agent-mode-selector">{}<button type="submit">Agent mode</button><span>Reviewed local agent with limited scoped tools.</span></form>"#,escape(&selected.id),agent_preview_fields(&tabs));
@@ -808,8 +835,13 @@ pub(crate) fn render_chat_with_panels_artifact(
         content.push_str(r#"<p class="composer-status" role="status">Restart the local Nero server to use saved model settings. Native sending is disabled until restart.</p>"#);
     }
     if data.model_setup_available&&data.reviewed_agent_view.is_none() {
-        let label=if composer.is_some(){"Change model"}else{"Configure model"};
-        let _=write!(content,r#"<p class="composer-status"><a href="/native/settings/model" class="model-setup-link">{label}</a> <span>Opens Settings; unsent text is not saved.</span></p>"#);
+        if review.is_some(){
+            // Pending review has no ordinary composer. Preserve the existing
+            // admitted model-settings link and its navigation disclosure.
+            content.push_str(r#"<p class="composer-status"><a href="/native/settings/model" class="model-setup-link">Configure model</a> <span>Opens Settings; unsent text is not saved.</span></p>"#);
+        }else{
+            content.push_str(r#"<p class="composer-status" id="native-model-draft-warning">Model pill opens Settings; unsent text is not saved.</p>"#);
+        }
     }
     content.push_str("</div></main>");
     let dock = if tabs.open.is_empty()&&artifact.is_none() {
@@ -1164,6 +1196,7 @@ mod tests {
         };
         let composer = ChatComposer {
             ticket: "synthetic-ticket".into(),
+            model: "<configured model>".into(),
             destination: "http://127.0.0.1:9000 · <configured model>".into(),
             response_mode: ResponseMode::Streamed,
         };
@@ -1188,6 +1221,31 @@ mod tests {
         assert!(!html.contains(ResponseMode::Single.label()));
     }
     #[test]
+    fn actual_model_pill_is_exact_and_only_links_to_existing_setup_when_admitted(){
+        let messages=fixture();let session=Session{id:"session-1".into(),title:"Fixture".into()};
+        let composer=ChatComposer{ticket:"synthetic-ticket".into(),model:"<configured model>".into(),destination:"http://127.0.0.1:9000 · custom:<configured model>".into(),response_mode:ResponseMode::Single};
+        assert_eq!(composer.model_label(),Some("<configured model>"));
+        let render=|data:&ProfileSummary,composer:Option<&ChatComposer>|render_chat_with_composer(&[session.clone()],&session,&messages,&[],None,data,composer);
+        let passive=render(&ProfileSummary::default(),Some(&composer));
+        let body=passive.split_once("</style></head>").unwrap().1;
+        assert!(body.contains(r#"<span class="composer-model-pill" title="&lt;configured model&gt;">"#));
+        assert!(!body.contains(r#"class="composer-model-pill model-setup-link""#)&&!body.contains("<configured model>"));
+        let mut admitted=ProfileSummary::default();admitted.model_setup_available=true;
+        let linked=render(&admitted,Some(&composer));let body=linked.split_once("</style></head>").unwrap().1;
+        let actions=body.split_once(r#"<div class="text-composer-actions">"#).unwrap().1.split_once("</div>").unwrap().0;
+        assert!(actions.starts_with(r#"<a class="composer-model-pill model-setup-link" href="/native/settings/model""#));
+        assert!(actions.contains("Configured model: &lt;configured model&gt;")&&actions.contains("&lt;configured model&gt;</span>"));
+        assert!(actions.contains(r#"aria-describedby="native-model-draft-warning""#));
+        assert!(actions.contains(r#"<button type="submit" aria-label="Send text message">"#));
+        assert!(!actions.contains("name=\"model\"")&&!actions.contains("<select")&&!actions.contains("onclick"));
+        assert!(body.contains("Model pill opens Settings; unsent text is not saved.")&&body.contains("Text-only mode · <strong>http://127.0.0.1:9000 · custom:&lt;configured model&gt;</strong>"));
+        assert_eq!(body.matches("/native/settings/model").count(),1);
+        let disabled=render(&admitted,None);let body=disabled.split_once("</style></head>").unwrap().1;
+        assert!(body.contains("Configure model")&&body.contains(r#"<button disabled aria-label="Send (not connected)">"#)&&!body.contains("/native/chat/session-1/send"));
+        admitted.model_restart_required=true;let restart=render(&admitted,None);
+        assert!(restart.contains("Model needs reload")&&restart.contains("Restart the local Nero server to use saved model settings.")&&!restart.contains("/native/chat/session-1/send"));
+    }
+    #[test]
     fn review_controls_render_only_safe_projection_and_preserve_dock() {
         let session = Session {
             id: "session-1".into(),
@@ -1202,6 +1260,7 @@ mod tests {
         };
         let composer = ChatComposer {
             ticket: "synthetic-ticket".into(),
+            model: "fixture".into(),
             destination: "Local fixture".into(),
             response_mode: ResponseMode::Single,
         };

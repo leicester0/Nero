@@ -798,6 +798,37 @@ mod native_send {
         f.app=nero_server::router(state.clone());f.state=state;
         f
     }
+    #[tokio::test]
+    async fn native_text_composer_actual_model_pill_preserves_reviewed_settings_and_send(){
+        let f=listener_fixture().await;let query="/native/chat/native-one";
+        let before=rows(&f,"native-one");let config_before=std::fs::read(f.state.nero_home.join("config.yaml")).unwrap();
+        let(status,page)=body(&f.app,get(query)).await;assert_eq!(status,StatusCode::OK);
+        let markup=page.split_once("</style></head>").unwrap().1;
+        let actions=markup.split_once(r#"<div class="text-composer-actions">"#).unwrap().1.split_once("</div>").unwrap().0;
+        assert!(actions.starts_with(r#"<a class="composer-model-pill model-setup-link" href="/native/settings/model""#));
+        assert!(actions.contains("Configured model: local-fixture.")&&actions.contains(">local-fixture</span>"));
+        assert!(actions.contains(r#"<button type="submit" aria-label="Send text message">"#));
+        assert!(!actions.contains("<select")&&!actions.contains("name=\"model\"")&&!markup.contains("synthetic-not-a-secret"));
+        assert!(markup.contains("custom:local-fixture")&&markup.contains("unsent text is not saved")&&markup.contains("Shares this message and up to 50 recent messages."));
+        // The actual pill href enters the existing reviewed setup GET only;
+        // visiting it does not save a model, send text, or change session rows.
+        let(status,settings)=body(&f.app,get("/native/settings/model")).await;assert_eq!(status,StatusCode::OK);
+        assert!(!model_token(&settings,"model_intent").is_empty());
+        assert_eq!(std::fs::read(f.state.nero_home.join("config.yaml")).unwrap(),config_before);
+        assert_eq!(rows(&f,"native-one"),before);assert_eq!(f.model.count(),0);
+        let token=ticket(&f,"native-one").await;
+        assert_eq!(body(&f.app,post_text("native-one",&token,ORIGIN,"ordinary text with configured model")).await.0,StatusCode::SEE_OTHER);
+        assert_eq!(rows(&f,"native-one").len(),before.len()+2);
+        assert_eq!(f.model.count(),1);assert_eq!(f.model.requests.lock().unwrap()[0].1["model"],"local-fixture");
+        // Actual reviewed Agent mode keeps its existing separate composer;
+        // ordinary clickable pill never appears inside a tool/approval flow.
+        let (agent_fixture,_project)=reviewed_agent_listener().await;
+        let _ready=prepare_native_agent(&agent_fixture,query,&[]).await;
+        let(_,agent)=body(&agent_fixture.app,get(query)).await;
+        let markup=agent.split_once("</style></head>").unwrap().1;
+        assert!(markup.contains("compact-agent-composer")&&!markup.contains("text-composer-actions")&&!markup.contains(r#"class="composer-model-pill""#));
+        assert_eq!(agent_fixture.model.count(),0);
+    }
     async fn review_model(f:&Fixture,model:&str,port:&str)->String{
         let(status,page)=body(&f.app,get("/native/settings/model")).await;
         assert_eq!(status,StatusCode::OK);

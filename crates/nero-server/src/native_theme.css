@@ -549,3 +549,20 @@ nav .disabled-nav{display:flex;align-items:center;gap:8px;padding:5px 8px;min-he
  .chat-shell>.chat-view{min-height:calc(100vh - var(--workspace-header-height) - 36px);padding-inline:12px}
  .chat-shell>.artifact-dock{position:relative;min-height:0;max-height:none;border-inline-start:0;padding-inline:10px}
 }
+
+/* Ordinary text composer: exact configured-model pill + actual round send.
+   Existing reviewed Agent composer retains its separate action/review UI. */
+:root{--composer-model-pill:#e8e8e9;--composer-model-text:#303033;--composer-model-hover:#dcdce0}
+@media(prefers-color-scheme:dark){:root{--composer-model-pill:#363636;--composer-model-text:#f1f1f1;--composer-model-hover:#454545}}
+.chat-view .chat-composer.text-composer{display:flex;flex-direction:column;align-items:stretch;padding:10px 12px 9px;gap:6px;border-radius:24px}
+.chat-view .text-composer textarea{min-height:58px;max-height:180px;padding:7px 3px;width:100%;margin:0}
+.text-composer-actions{display:flex;align-items:center;justify-content:flex-end;width:100%;min-width:0;gap:6px}
+.composer-model-pill{display:inline-flex;align-items:center;gap:4px;flex:0 1 auto;min-width:0;max-width:132px;height:28px;padding:0 9px;border:0;border-radius:999px;background:var(--composer-model-pill);color:var(--composer-model-text);font-size:12px;font-weight:500;line-height:1.2;white-space:nowrap;text-decoration:none}
+.composer-model-pill>span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.composer-model-pill>.workspace-icon{width:14px;height:14px;flex:0 0 14px;color:inherit}
+a.composer-model-pill:hover{background:var(--composer-model-hover);color:var(--composer-model-text);text-decoration:none}
+.composer-model-pill:focus-visible,.text-composer-actions>button:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.chat-view .text-composer-actions>button{width:28px;height:28px;flex:0 0 28px;padding:5px;margin:0;align-self:center;border-radius:50%;display:grid;place-items:center}
+.text-composer-actions>button>.workspace-icon{width:16px;height:16px}
+.chat-view .text-composer-actions>button:disabled{opacity:.55;cursor:not-allowed}
+@media(max-width:760px){.chat-view .chat-composer.text-composer{padding:8px 10px}.chat-view .text-composer textarea{min-height:50px}}

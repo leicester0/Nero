@@ -102,6 +102,79 @@ impl Drop for ImportStage<'_> {
         let _ = rfs::unlinkat(self.parent, self.name.as_str(), AtFlags::REMOVEDIR);
     }
 }
+/// Internal held-storage outcome. The installed public import API remains
+/// Result<(), SkillError> and must never report success after an ambiguous
+/// rename or durability/identity check failure. No retry or rollback grant.
+#[cfg(any(target_os="linux",target_os="macos"))]
+pub(super) enum TextImportPublication{
+    NotPublished(SkillError),
+    PublishedUncertain,
+    Saved,
+}
+#[cfg(any(target_os="linux",target_os="macos"))]
+impl TextImportPublication{
+    fn into_legacy_result(self)->Result<(),SkillError>{
+        match self{
+            Self::NotPublished(e)=>Err(e),
+            Self::PublishedUncertain=>Err(SkillError::GuardViolation("Skill publication could not be confirmed; inspect the selected profile before any further import".into())),
+            Self::Saved=>Ok(()),
+        }
+    }
+}
+
+#[cfg(any(target_os="linux",target_os="macos"))]
+fn exact_import_names(dir:&File,expected:&[&str])->Result<(),SkillError>{
+    let mut rows=rfs::Dir::read_from(dir).map_err(|_|refusal())?;
+    let mut known=std::collections::HashSet::new();
+    while let Some(row)=rows.read(){
+        let row=row.map_err(|_|refusal())?;
+        let name=row.file_name().to_str().map_err(|_|refusal())?;
+        if name=="."||name==".."{continue;}
+        if !expected.contains(&name)||!known.insert(name.to_owned())||known.len()>expected.len(){return Err(refusal());}
+    }
+    if known.len()!=expected.len(){return Err(refusal());}
+    Ok(())
+}
+
+#[cfg(any(target_os="linux",target_os="macos"))]
+#[allow(clippy::unnecessary_cast)]
+fn exact_import_file(dir:&File,name:&str,device:u64,identity:(u64,u64),bytes:&[u8])->Result<(),SkillError>{
+    let matches=|s:&rustix::fs::Stat|
+        FileType::from_raw_mode(s.st_mode)==FileType::RegularFile&&s.st_nlink==1&&s.st_uid==rustix::process::geteuid().as_raw()
+        &&s.st_mode&0o7777==0o600&&(s.st_dev as u64,s.st_ino as u64)==identity;
+    let before=rfs::statat(dir,name,AtFlags::SYMLINK_NOFOLLOW).map_err(|_|refusal())?;
+    if !matches(&before)||read_text(dir,name,device)?!=bytes{return Err(refusal());}
+    let after=rfs::statat(dir,name,AtFlags::SYMLINK_NOFOLLOW).map_err(|_|refusal())?;
+    if !matches(&after)||before.st_size!=after.st_size||before.st_mtime!=after.st_mtime||
+        before.st_mtime_nsec!=after.st_mtime_nsec||before.st_ctime!=after.st_ctime||before.st_ctime_nsec!=after.st_ctime_nsec{return Err(refusal());}
+    Ok(())
+}
+
+#[cfg(any(target_os="linux",target_os="macos"))]
+fn exact_import_stage(stage:&ImportStage<'_>,check:&File,raw:&str,refs:&[(String,String)])->Result<(),SkillError>{
+    let m=check.metadata()?;
+    let original=stage.dir.metadata()?;
+    if (m.dev(),m.ino())!=(original.dev(),original.ino())||m.mode()&0o7777!=0o700{return Err(refusal());}
+    exact_import_file(check,"SKILL.md",stage.device,stage.document.ok_or_else(refusal)?,raw.as_bytes())?;
+    if let Some(original_refs)=&stage.references{
+        let fresh_refs=child_dir(check,"references",stage.device)?.ok_or_else(refusal)?;
+        let a=original_refs.metadata()?;let b=fresh_refs.metadata()?;
+        if (a.dev(),a.ino())!=(b.dev(),b.ino())||b.mode()&0o7777!=0o700{return Err(refusal());}
+        let mut expected=Vec::with_capacity(refs.len());
+        for (path,text) in refs{
+            let name=path.strip_prefix("references/").ok_or_else(refusal)?;
+            let identity=stage.files.iter().find(|(n,_)|n==name).map(|(_,id)|*id).ok_or_else(refusal)?;
+            exact_import_file(&fresh_refs,name,stage.device,identity,text.as_bytes())?;
+            expected.push(name);
+        }
+        exact_import_names(&fresh_refs,&expected)?;
+        exact_import_names(check,&["SKILL.md","references"])?;
+    }else{
+        if !refs.is_empty()||!stage.files.is_empty(){return Err(refusal());}
+        exact_import_names(check,&["SKILL.md"])?;
+    }
+    Ok(())
+}
 pub(super) fn read_text(parent: &File, name: &str, device: u64) -> Result<Vec<u8>, SkillError> {
     let before = rfs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW).map_err(|_| refusal())?;
     if FileType::from_raw_mode(before.st_mode) != FileType::RegularFile || before.st_nlink != 1 {
@@ -293,7 +366,15 @@ impl FileSkillStore {
     }
     #[cfg(any(target_os="linux",target_os="macos"))]
     pub(super) async fn publish_text_import(&self,skill:&Skill,raw:&str,snapshot:&str)->Result<(),SkillError>{
-        self.publish_import(skill,raw,&[],snapshot,|_|Ok(()),std::future::ready(())).await
+        self.publish_text_import_guarded(skill,raw,snapshot,||true).await.into_legacy_result()
+    }
+    /// Held internal primitive for a future explicit host-reviewed skill
+    /// create. Caller supplies a trusted synchronous current-authority
+    /// predicate, checked again immediately before no-clobber publication.
+    /// No generic model or public API may supply this predicate.
+    #[cfg(any(target_os="linux",target_os="macos"))]
+    pub(super) async fn publish_text_import_guarded(&self,skill:&Skill,raw:&str,snapshot:&str,current:impl Fn()->bool+Send+Sync)->TextImportPublication{
+        self.publish_import_guarded(skill,raw,&[],snapshot,|_|Ok(()),std::future::ready(()),current,|parent|parent.sync_all().map_err(Into::into)).await
     }
     #[cfg(any(target_os="linux",target_os="macos"))]
     pub(super) async fn publish_bundle_import(&self,skill:&Skill,raw:&str,refs:&[(String,String)],snapshot:&str)->Result<(),SkillError>{
@@ -306,8 +387,22 @@ impl FileSkillStore {
         after_reference:impl Fn(usize)->Result<(),SkillError>+Send+Sync,
         before_publish:impl std::future::Future<Output=()>+Send,
     )->Result<(),SkillError>{
+        self.publish_import_guarded(skill,raw,refs,snapshot,after_reference,before_publish,||true,|parent|parent.sync_all().map_err(Into::into)).await.into_legacy_result()
+    }
+    #[cfg(any(target_os="linux",target_os="macos"))]
+    #[allow(clippy::too_many_arguments)]
+    async fn publish_import_guarded(
+        &self,skill:&Skill,raw:&str,refs:&[(String,String)],snapshot:&str,
+        after_reference:impl Fn(usize)->Result<(),SkillError>+Send+Sync,
+        before_publish:impl std::future::Future<Output=()>+Send,
+        current:impl Fn()->bool+Send+Sync,
+        sync_parent:impl FnOnce(&File)->Result<(),SkillError>+Send,
+    )->TextImportPublication{
         use std::io::Write;
-        let (_,root,parent,device,proof)=self.import_destination(skill,raw,refs).await?;
+        let mut may_have_published=false;
+        let result:Result<(),SkillError>=async{
+        if !current(){return Err(refusal());}
+        let (relative,root,parent,device,proof)=self.import_destination(skill,raw,refs).await?;
         if proof!=snapshot{return Err(refusal());}
         let a=root.metadata()?;let b=parent.metadata()?;
         // Serialize cooperating imports across categories. The distinct
@@ -331,7 +426,6 @@ impl FileSkillStore {
         rfs::mkdirat(&parent,temp.as_str(),Mode::RUSR|Mode::WUSR|Mode::XUSR).map_err(|_|refusal())?;
         let stage=child_dir(&parent,&temp,device)?.ok_or_else(refusal)?;
         let mut stage=ImportStage{parent:&parent,name:temp.clone(),device,dir:stage,document:None,references:None,files:Vec::new(),published:false};
-        let staged_identity=stage.dir.metadata()?;
         {
             let mut file=File::from(rfs::openat(&stage.dir,"SKILL.md",
                 OFlags::WRONLY|OFlags::CREATE|OFlags::EXCL|OFlags::NOFOLLOW|OFlags::CLOEXEC,
@@ -368,46 +462,37 @@ impl FileSkillStore {
             let c=fresh_root.metadata()?;let d=fresh_parent.metadata()?;
             if (a.dev(),a.ino(),b.dev(),b.ino())!=(c.dev(),c.ino(),d.dev(),d.ino()){return Err(refusal());}
             let check=child_dir(&fresh_parent,&temp,device)?.ok_or_else(refusal)?;
-            let m=check.metadata()?;
-            if (m.dev(),m.ino())!=(staged_identity.dev(),staged_identity.ino()) ||
-                read_text(&check,"SKILL.md",device)?!=raw.as_bytes(){return Err(refusal());}
-            if let Some(original_refs)=&stage.references{
-                let fresh_refs=child_dir(&check,"references",device)?.ok_or_else(refusal)?;
-                let a=original_refs.metadata()?;let b=fresh_refs.metadata()?;
-                if (a.dev(),a.ino())!=(b.dev(),b.ino()){return Err(refusal());}
-                for (path,text) in refs{
-                    let name=path.strip_prefix("references/").ok_or_else(refusal)?;
-                    if read_text(&fresh_refs,name,device)?!=text.as_bytes(){return Err(refusal());}
-                }
-                // Inspect ONLY our newly staged directory metadata to ensure
-                // publication contains exactly the reviewed file set.
-                let mut rows=rfs::Dir::read_from(&fresh_refs).map_err(|_|refusal())?;
-                let mut known=0;
-                while let Some(row)=rows.read(){
-                    let row=row.map_err(|_|refusal())?;
-                    let name=row.file_name().to_str().map_err(|_|refusal())?;
-                    if name=="."||name==".."{continue;}
-                    if !refs.iter().any(|(p,_)|p.strip_prefix("references/")==Some(name)){return Err(refusal());}
-                    known+=1;
-                    if known>refs.len(){return Err(refusal());}
-                }
-                if known!=refs.len(){return Err(refusal());}
-                let mut rows=rfs::Dir::read_from(&check).map_err(|_|refusal())?;
-                let mut known=0;
-                while let Some(row)=rows.read(){
-                    let row=row.map_err(|_|refusal())?;
-                    let name=row.file_name().to_str().map_err(|_|refusal())?;
-                    if name=="."||name==".."{continue;}
-                    if !matches!(name,"SKILL.md"|"references"){return Err(refusal());}
-                    known+=1;
-                    if known>2{return Err(refusal());}
-                }
-                if known!=2{return Err(refusal());}
+            exact_import_stage(&stage,&check,raw,refs)?;
+            // Last trusted owner check after temporary fsync, final physical
+            // CAS and exact entry-set verification. No await or other
+            // application action between this predicate and publication.
+            if !current(){return Err(refusal());}
+            may_have_published=true;
+            match rfs::renameat_with(&parent,temp.as_str(),&parent,skill.name.as_str(),rfs::RenameFlags::NOREPLACE){
+                Ok(())=>stage.published=true,
+                Err(rustix::io::Errno::EXIST)=>{may_have_published=false;return Err(refusal());},
+                // Preserve uncertainty for an unexpected filesystem error
+                // after attempting publication. Drop only cleans exact
+                // known-owned still-temporary entries, never final target.
+                Err(_)=>return Err(refusal()),
             }
-            rfs::renameat_with(&parent,temp.as_str(),&parent,skill.name.as_str(),rfs::RenameFlags::NOREPLACE).map_err(|_|refusal())?;
-            stage.published=true;
-            parent.sync_all()?;
+            sync_parent(&parent)?;
+            // After observed publication, verify exact physical current
+            // root/parent and document again. No rollback on any failure.
+            self.private_review_root()?;
+            let final_root=File::from(self.open_relative_directory(Path::new(""),false)?);
+            let final_parent=File::from(self.open_relative_directory(relative.parent().ok_or_else(refusal)?,false)?);
+            let c=final_root.metadata()?;let d=final_parent.metadata()?;
+            if (a.dev(),a.ino(),b.dev(),b.ino())!=(c.dev(),c.ino(),d.dev(),d.ino()){return Err(refusal());}
+            let published=child_dir(&final_parent,skill.name.as_str(),device)?.ok_or_else(refusal)?;
+            exact_import_stage(&stage,&published,raw,refs)?;
             Ok(())
+        }
+        }.await;
+        match result{
+            Ok(())=>TextImportPublication::Saved,
+            Err(_) if may_have_published=>TextImportPublication::PublishedUncertain,
+            Err(e)=>TextImportPublication::NotPublished(e),
         }
     }
 
@@ -982,6 +1067,120 @@ mod bundle_stage_tests{
             // Remove only this test's published fixture to exercise the other variant.
             std::fs::remove_dir_all(root.join("example")).unwrap();
         }
+    }
+
+    const SINGLE_RAW:&str="---\nname: example\ndescription: Local text guide.\n---\n# Guide\n- Reviewed step.";
+    fn private_fixture()->(tempfile::TempDir,PathBuf,FileSkillStore,Skill){
+        use std::os::unix::fs::PermissionsExt;
+        let tmp=tempfile::tempdir().unwrap();
+        std::fs::set_permissions(tmp.path(),std::fs::Permissions::from_mode(0o700)).unwrap();
+        let root=tmp.path().canonicalize().unwrap().join("skills");
+        nero_config::private_file::ensure_private_directory(&root).unwrap();
+        let store=FileSkillStore::new(root.clone());
+        let skill=crate::text_import::candidate("example",SINGLE_RAW).unwrap();
+        (tmp,root,store,skill)
+    }
+    fn pending_dirs(root:&Path)->Vec<PathBuf>{
+        std::fs::read_dir(root).unwrap().filter_map(|e|{
+            let p=e.unwrap().path();
+            p.file_name().unwrap().to_string_lossy().starts_with(".text-import-").then_some(p)
+        }).collect()
+    }
+
+    #[tokio::test]
+    async fn guarded_text_import_final_owner_refusal_does_not_publish(){
+        use std::sync::atomic::{AtomicUsize,Ordering};
+        let (_tmp,root,store,skill)=private_fixture();
+        let proof=store.review_import_destination(&skill,SINGLE_RAW).await.unwrap();
+        assert!(!root.join("example").exists());
+        assert!(matches!(store.publish_text_import_guarded(&skill,SINGLE_RAW,&proof,||false).await,TextImportPublication::NotPublished(_)));
+        assert!(!root.join(".text-import.lock").exists());
+        let calls=AtomicUsize::new(0);
+        // An initially current owner loses authority at the actual final
+        // publication boundary, after stage fsync and final exact checks.
+        let result=store.publish_text_import_guarded(&skill,SINGLE_RAW,&proof,||calls.fetch_add(1,Ordering::SeqCst)==0).await;
+        assert!(matches!(result,TextImportPublication::NotPublished(_)));
+        assert_eq!(calls.load(Ordering::SeqCst),2);
+        assert!(!root.join("example").exists());
+        assert!(pending_dirs(&root).is_empty());
+        let proof=store.review_import_destination(&skill,SINGLE_RAW).await.unwrap();
+        assert!(matches!(store.publish_text_import_guarded(&skill,SINGLE_RAW,&proof,||true).await,TextImportPublication::Saved));
+        assert_eq!(std::fs::read(root.join("example/SKILL.md")).unwrap(),SINGLE_RAW.as_bytes());
+        assert!(matches!(store.publish_text_import_guarded(&skill,SINGLE_RAW,&proof,||true).await,TextImportPublication::NotPublished(_)));
+    }
+
+    #[tokio::test]
+    async fn single_text_import_refuses_extra_symlink_or_same_byte_replacement_and_preserves_foreign(){
+        use std::os::unix::fs::symlink;
+        for mode in 0..3{
+            let (_tmp,root,store,skill)=private_fixture();
+            let proof=store.review_import_destination(&skill,SINGLE_RAW).await.unwrap();
+            let outside=root.join("owner-sentinel.txt");
+            nero_config::private_file::write_private_file(&outside,b"owner sentinel").unwrap();
+            // Re-review after authoring unrelated fixture metadata.
+            assert!(!proof.is_empty());
+            let proof=store.review_import_destination(&skill,SINGLE_RAW).await.unwrap();
+            let result=store.publish_import_guarded(&skill,SINGLE_RAW,&[],&proof,|_|Ok(()),async{
+                let stages=pending_dirs(&root);assert_eq!(stages.len(),1);
+                let stage=&stages[0];
+                match mode{
+                    0=>nero_config::private_file::write_private_file(&stage.join("unexpected"),b"unknown content").unwrap(),
+                    1=>symlink(&outside,stage.join("unexpected")).unwrap(),
+                    _=>{
+                        std::fs::rename(stage.join("SKILL.md"),stage.join("owner-kept-original")).unwrap();
+                        nero_config::private_file::write_private_file(&stage.join("SKILL.md"),SINGLE_RAW.as_bytes()).unwrap();
+                    }
+                }
+            },||true,|p|p.sync_all().map_err(Into::into)).await;
+            assert!(matches!(result,TextImportPublication::NotPublished(_)));
+            assert!(!root.join("example").exists());
+            let staged=pending_dirs(&root);assert_eq!(staged.len(),1,"unknown fixture content quarantined");
+            assert_eq!(std::fs::read(&outside).unwrap(),b"owner sentinel");
+            match mode{
+                0=>assert_eq!(std::fs::read(staged[0].join("unexpected")).unwrap(),b"unknown content"),
+                1=>assert!(std::fs::symlink_metadata(staged[0].join("unexpected")).unwrap().file_type().is_symlink()),
+                _=>{
+                    assert_eq!(std::fs::read(staged[0].join("owner-kept-original")).unwrap(),SINGLE_RAW.as_bytes());
+                    assert_eq!(std::fs::read(staged[0].join("SKILL.md")).unwrap(),SINGLE_RAW.as_bytes());
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn guarded_text_import_prepublication_collision_is_not_published(){
+        let (_tmp,root,store,skill)=private_fixture();
+        let proof=store.review_import_destination(&skill,SINGLE_RAW).await.unwrap();
+        let result=store.publish_import_guarded(&skill,SINGLE_RAW,&[],&proof,|_|Ok(()),async{
+            // Even an empty destination is foreign; do not adopt/replace it.
+            nero_config::private_file::ensure_private_directory(&root.join("example")).unwrap();
+        },||true,|p|p.sync_all().map_err(Into::into)).await;
+        assert!(matches!(result,TextImportPublication::NotPublished(_)));
+        assert!(root.join("example").is_dir()&&!root.join("example/SKILL.md").exists());
+        assert!(pending_dirs(&root).is_empty());
+    }
+
+    #[tokio::test]
+    async fn guarded_text_import_observed_rename_then_sync_or_identity_failure_is_uncertain(){
+        for replace in [false,true]{
+            let (_tmp,root,store,skill)=private_fixture();
+            let proof=store.review_import_destination(&skill,SINGLE_RAW).await.unwrap();
+            let result=store.publish_import_guarded(&skill,SINGLE_RAW,&[],&proof,|_|Ok(()),std::future::ready(()),||true,|p|{
+                let path=root.join("example/SKILL.md");
+                // This seam is after actual NOREPLACE rename; prove final
+                // file already exists, then fail durability or replace.
+                assert_eq!(std::fs::read(&path).unwrap(),SINGLE_RAW.as_bytes());
+                if !replace{return Err(refusal());}
+                std::fs::rename(&path,root.join("kept-original.md")).unwrap();
+                nero_config::private_file::write_private_file(&path,SINGLE_RAW.as_bytes()).unwrap();
+                p.sync_all().map_err(Into::into)
+            }).await;
+            assert!(matches!(result,TextImportPublication::PublishedUncertain));
+            assert_eq!(std::fs::read(root.join("example/SKILL.md")).unwrap(),SINGLE_RAW.as_bytes());
+            assert!(pending_dirs(&root).is_empty());
+            assert!(store.review_import_destination(&skill,SINGLE_RAW).await.is_err());
+        }
+        assert!(TextImportPublication::PublishedUncertain.into_legacy_result().is_err());
     }
 
     #[tokio::test]

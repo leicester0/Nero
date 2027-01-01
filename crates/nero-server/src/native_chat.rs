@@ -529,6 +529,7 @@ pub fn composer(
     // Show destination origin + selected model; never raw key/config or query.
     Some(ChatComposer {
         ticket: token,
+        model: provider.model.clone(),
         response_mode: if provider.stream { ResponseMode::Streamed } else { ResponseMode::Single },
         destination: format!(
             "{} · {}",

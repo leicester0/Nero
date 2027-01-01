@@ -113,6 +113,9 @@ pub struct LayoutProof {
     pub composer_enabled: bool,
     pub conversation_column: Option<Rect>,
     pub composer_rect: Option<Rect>,
+    pub composer_editor:Option<Rect>,
+    pub composer_model_pill:Option<Rect>,
+    pub composer_model_label:Option<String>,
     pub composer_details: Option<Rect>,
     pub agent_mode_button:Option<Rect>,
     pub agent_start_button:Option<Rect>,
@@ -384,6 +387,7 @@ pub struct Desktop {
     pending: Option<PendingTurn>,
     chat_at_bottom:bool,
     chat_offset:f32,
+    text_composer_height:f32,
     chat_bottom_offset:f32,
     jump_latest:bool,
     utc_pilot: Option<Arc<DesktopUtcPilot>>,
@@ -475,6 +479,7 @@ impl Desktop {
             pending: None,
             chat_at_bottom:true,
             chat_offset:0.,
+            text_composer_height:72.,
             chat_bottom_offset:0.,
             jump_latest:false,
             utc_pilot: None,
@@ -2649,7 +2654,7 @@ impl Desktop {
             .max_height((available - if matches!(self.agent_view,Some(AgentView::SkillReview{..}|AgentView::ProjectContextReview{..}|AgentView::MemoryContextReview{..}|AgentView::HistoryReview{..}|AgentView::ScopedScopeReview{..}|AgentView::ScopedToolReview{..}|AgentView::ScopedMemoryWriteReview{..})){360.}else if matches!(self.agent_view,Some(AgentView::Ready{..}|AgentView::Saved{..})){
                 let base=if matches!(self.agent_context,AgentContextChoice::ScopedProject{..}){if self.scoped_roster_open{342.}else{316.}}else if matches!(self.agent_context,AgentContextChoice::Skill(_)){232.}else if self.agent_context.none(){182.}else{208.};
                 base+if ui.available_width()<420.{42.}else{0.}
-            }else if self.agent_view.is_some(){220.}else if self.agent_eligible(){138.}else{108.}).max(if matches!(self.agent_view,Some(AgentView::Ready{..}|AgentView::Saved{..})){8.}else{50.}))
+            }else if self.agent_view.is_some(){220.}else{(if self.agent_eligible(){138.}else{108.})+(self.text_composer_height.max(72.)-56.)}).max(if matches!(self.agent_view,Some(AgentView::Ready{..}|AgentView::Saved{..})){8.}else{50.}))
             .auto_shrink([false, false]);
         // scroll_to_cursor aligns the next widget with the clip edge, which
         // can leave a small trailing layout margin and never re-enter sticky
@@ -2745,43 +2750,55 @@ impl Desktop {
         self.last_layout.composer_enabled = editor_enabled;
         self.last_layout.sending = pending;
         let mut clicked = false;
+        let mut configure_clicked=false;
+        // The model label comes from the same already-validated composer
+        // projection as the exact send ticket, never a guessed route or fresh
+        // profile read. A label click opens the existing reviewed settings.
+        let model_label=self.composer.as_ref().and_then(|c|c.model_label()).map(str::to_owned)
+            .unwrap_or_else(||if pending{"Sending…".into()}else if self.model_reload_required{"Model needs reload".into()}else{"Configure model".into()});
+        let model_enabled=self.store.is_some()&&!pending&&self.utc_turn.is_none()&&review.is_none();
         let composer_frame=Frame::new()
             .fill(p.composer)
             .corner_radius(egui::CornerRadius::same(25))
             .inner_margin(egui::Margin::same(8))
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    let hint = if pending {
-                        "Text request in progress…"
-                    } else if destination.is_some() {
-                        "Message Nero"
-                    } else {
-                        "Connect a model to send messages"
-                    };
-                    // TextEdit's desired_width is the INNER text width.
-                    // Its margin, the real send control and inter-widget
-                    // spacing also occupy the parent column. Budget all
-                    // three so egui cannot expand the panel across the dock.
-                    let edit_margin=egui::Margin::symmetric(4,2);
-                    let edit_width=(ui.available_width()-SEND_DIAMETER-ui.spacing().item_spacing.x-edit_margin.sum().x).max(24.);
-                    ui.add_enabled(
-                        editor_enabled,
-                        egui::TextEdit::multiline(&mut self.draft)
-                            .frame(false)
-                            .margin(edit_margin)
-                            .desired_rows(2)
-                            .char_limit(MAX_PROMPT_BYTES)
-                            .hint_text(hint)
-                            .desired_width(edit_width),
-                    );
-                    let send = send_button(ui,self.can_send(),p).on_hover_text("Send text message");
-                    self.last_layout.send_button = Some(send.rect);
-                    clicked = send.clicked();
+                let hint=if pending{"Text request in progress…"}else if destination.is_some(){"Message Nero"}else{"Connect a model to send messages"};
+                let margin=egui::Margin::symmetric(6,2);
+                let editor_width=(ui.available_width()-margin.sum().x).max(24.);
+                let editor=ScrollArea::vertical().id_salt(("ordinary-editor",self.profile_generation,self.view_generation))
+                    .max_height(100.).auto_shrink([false,true]).show(ui,|ui|{
+                        ui.add_enabled(editor_enabled,egui::TextEdit::multiline(&mut self.draft)
+                            .frame(false).margin(margin).desired_rows(1)
+                            .char_limit(MAX_PROMPT_BYTES).hint_text(hint).desired_width(editor_width))
+                    });
+                // egui returns the pre-shrink scroll viewport in inner_rect;
+                // end() sizes a vertical auto-shrink area to min(content,
+                // viewport). Record that actual occupied editor rect, not
+                // the unused 100pt maximum over the action row.
+                let editor_rect=Rect::from_min_size(editor.inner_rect.min,egui::vec2(
+                    editor.inner_rect.width(),editor.inner_rect.height().min(editor.content_size.y)));
+                self.last_layout.composer_editor=Some(editor_rect);
+                ui.horizontal(|ui|{
+                    ui.with_layout(Layout::right_to_left(Align::Center),|ui|{
+                        let send=send_button_sized(ui,self.can_send(),p,TEXT_SEND_DIAMETER).on_hover_text("Send text message");
+                        self.last_layout.send_button=Some(send.rect);clicked=send.clicked();
+                        let pill=model_pill(ui,&model_label,model_enabled,p);
+                        self.last_layout.composer_model_pill=Some(pill.rect);
+                        self.last_layout.composer_model_label=Some(model_label.clone());
+                        self.last_layout.configure_model=Some(pill.rect);
+                        configure_clicked=pill.clicked();
+                    });
                 });
             });
         self.last_layout.composer_rect=Some(composer_frame.response.rect);
+        let measured=composer_frame.response.rect.height();
+        if (measured-self.text_composer_height).abs()>0.5{
+            self.text_composer_height=measured;ui.ctx().request_repaint();
+        }
         if clicked {
             self.start_send(ui.ctx());
+        }else if configure_clicked{
+            self.open_settings();
         }
         if pending {
             ui.label(RichText::new(if local_pending{"Waiting for the configured model…"}else{"Waiting for the previous conversation’s request to finish…"}).size(11.).color(p.muted));
@@ -2802,9 +2819,6 @@ impl Desktop {
                     if let Some(mode)=response_mode{ui.label(mode.label());}
                 });
                 self.last_layout.composer_details=Some(details.response.rect);
-                let configure=ui.add_enabled(self.pending.is_none()&&self.utc_turn.is_none(),egui::Button::new("Change model").small());
-                self.last_layout.configure_model=Some(configure.rect);
-                if configure.clicked(){self.open_settings();}
             });
             if let Some(mode)=response_mode{self.last_layout.response_mode=Some(mode);}
             if self.draft.len() > MAX_PROMPT_BYTES {ui.label("Message exceeds 8 KiB.");}
@@ -2819,9 +2833,6 @@ impl Desktop {
                 if self.model_reload_required&&self.model_saved.is_some(){
                     let reload=ui.add_enabled(self.memory_receipts.is_empty()&&self.agent_ordinary_allowed(),egui::Button::new("Reload model"));self.last_layout.model_reload_button=Some(reload.rect);
                     if reload.clicked(){self.reload_local_model();}
-                }else{
-                    let configure=ui.button("Configure model");self.last_layout.configure_model=Some(configure.rect);
-                    if configure.clicked(){self.open_settings();}
                 }
             });
             if let Some(notice)=self.model_notice{ui.label(RichText::new(notice).small().color(p.muted));}
@@ -2830,7 +2841,7 @@ impl Desktop {
             ui.horizontal_wrapped(|ui|{
                 let mode=ui.button("Agent mode");self.last_layout.agent_mode_button=Some(mode.rect);
                 if mode.clicked(){self.prepare_agent();}
-                ui.label(RichText::new("Reviewed local project counts only.").small().color(p.muted));
+                ui.label(RichText::new("Selected local context requires review.").small().color(p.muted));
             });
         }
         if let Some(message) = &self.background_notice {
@@ -3585,17 +3596,48 @@ fn outline_button(
     .inner
 }
 const SEND_DIAMETER:f32=34.;
+const TEXT_SEND_DIAMETER:f32=28.;
 fn send_button(ui:&mut Ui,enabled:bool,p:Palette)->egui::Response{
+    send_button_sized(ui,enabled,p,SEND_DIAMETER)
+}
+fn send_button_sized(ui:&mut Ui,enabled:bool,p:Palette,diameter:f32)->egui::Response{
     ui.add_enabled_ui(enabled,|ui|{
-        let (rect,response)=ui.allocate_exact_size(Vec2::splat(SEND_DIAMETER),egui::Sense::click());
+        let (rect,response)=ui.allocate_exact_size(Vec2::splat(diameter),egui::Sense::click());
         let fill=if enabled{p.text}else{p.selection};
-        ui.painter().circle_filled(rect.center(),SEND_DIAMETER*0.5,fill);
+        ui.painter().circle_filled(rect.center(),diameter*0.5,fill);
         let glyph=if enabled{p.canvas}else{p.muted};
-        draw_icon(ui,Rect::from_center_size(rect.center(),Vec2::splat(19.)),"send",glyph);
-        if response.has_focus(){ui.painter().circle_stroke(rect.center(),18.,egui::Stroke::new(1.5_f32,p.muted));}
+        draw_icon(ui,Rect::from_center_size(rect.center(),Vec2::splat(diameter*0.56)),"send",glyph);
+        if response.has_focus(){ui.painter().circle_stroke(rect.center(),diameter*0.5+1.,egui::Stroke::new(1.5_f32,p.muted));}
         response.widget_info(||egui::WidgetInfo::labeled(egui::WidgetType::Button,enabled,"Send text message"));
         response
     }).inner
+}
+fn model_pill(ui:&mut Ui,label:&str,enabled:bool,p:Palette)->egui::Response{
+    let available=ui.available_width().max(24.);
+    let width=ui.fonts(|f|f.layout_no_wrap(label.to_owned(),egui::FontId::proportional(12.),p.text).size().x+32.)
+        .clamp(70.,132.).min(available);
+    let response=ui.add_enabled_ui(enabled,|ui|{
+        let (rect,response)=ui.allocate_exact_size(egui::vec2(width,TEXT_SEND_DIAMETER),egui::Sense::click());
+        let fill=if enabled&&response.hovered(){p.line}else{p.selection};
+        ui.painter().rect_filled(rect,14.,fill);
+        ui.painter().rect_stroke(rect,14.,egui::Stroke::new(1_f32,if response.has_focus(){p.text}else{p.line}),egui::StrokeKind::Inside);
+        let color=if enabled{p.text}else{p.muted};
+        let text_width=(rect.width()-if enabled{28.}else{14.}).max(1.);
+        let mut job=egui::text::LayoutJob::simple(label.to_owned(),egui::FontId::proportional(12.),color,text_width);
+        job.wrap.max_rows=1;job.wrap.break_anywhere=true;
+        let galley=ui.painter().layout_job(job);
+        let pos=egui::pos2(rect.left()+7.,rect.center().y-galley.size().y*0.5);
+        ui.painter().with_clip_rect(rect.shrink(3.)).galley(pos,galley,color);
+        if enabled{
+            let center=egui::pos2(rect.right()-12.,rect.center().y);
+            let stroke=egui::Stroke::new(1.4_f32,p.muted);
+            ui.painter().line_segment([center+egui::vec2(-3.,-1.5),center+egui::vec2(0.,1.5)],stroke);
+            ui.painter().line_segment([center+egui::vec2(0.,1.5),center+egui::vec2(3.,-1.5)],stroke);
+        }
+        response.widget_info(||egui::WidgetInfo::labeled(egui::WidgetType::Button,enabled,format!("Model settings: {label}")));
+        response
+    }).inner;
+    response.on_hover_text(if enabled{format!("{label} · Open reviewed model settings")}else{label.to_owned()})
 }
 fn draw_icon(ui: &Ui, rect: Rect, name: &str, color: Color32) {
     let paths: &[&[(f32, f32)]] = match name {
@@ -5705,6 +5747,63 @@ mod native_desktop_text_tests {
             paint(&mut app,&ctx,vec![]);assert!(!app.model_reload_required&&app.last_layout.composer_enabled);
             assert_eq!(app.last_layout.agent_mode_button.is_some(),enabled);assert_eq!(ep.count(),0);
         }
+    }
+
+    #[test]
+    fn actual_compact_model_pill_uses_configured_model_and_existing_settings(){
+        let ep=Endpoint::new(Mode::Blocked);let home=home(&ep,"real composer pill");
+        let before=rows(&home,"native-one");let config=std::fs::read(home.path().join("config.yaml")).unwrap();
+        let mut app=Desktop::from_store(Store::new(home.path().to_path_buf()));app.select("native-one");
+        let ctx=Context::default();app.dark=Some(true);
+        fn check(app:&Desktop){
+            let proof=&app.last_layout;let frame=proof.composer_rect.unwrap();let editor=proof.composer_editor.unwrap();
+            let model=proof.composer_model_pill.unwrap();let send=proof.send_button.unwrap();let chat=proof.chat.unwrap();
+            eprintln!("geometry chat={chat:?} frame={frame:?} editor={editor:?} model={model:?} send={send:?}");
+            assert!(frame.contains_rect(model)&&frame.contains_rect(send)&&frame.contains_rect(editor));
+            assert!(chat.contains_rect(frame),"composer outside available chat {chat:?} {frame:?}");
+            assert!((send.width()-28.).abs()<=1.&&(send.height()-28.).abs()<=1.);
+            assert!((model.height()-28.).abs()<=1.&&model.width()<=133.);
+            assert!(model.right()<=send.left()+1.&&(model.center().y-send.center().y).abs()<=1.);
+            assert!(send.right()>=frame.right()-12.&&editor.bottom()<=model.top()+1.);
+            assert!(editor.height()<=101.,"bounded scrolling editor {editor:?}");
+            assert_eq!(proof.configure_model,Some(model));
+        }
+        app.draft="Keep this unsent draft".into();
+        for _ in 0..2{paint(&mut app,&ctx,vec![]);}
+        check(&app);assert_eq!(app.last_layout.composer_model_label.as_deref(),Some("local-desktop"));
+        assert_eq!(ep.count(),0);assert_eq!(rows(&home,"native-one"),before);
+        let pill=app.last_layout.composer_model_pill.unwrap();click(&mut app,&ctx,pill);
+        assert!(app.show_settings&&app.model_review.is_none());
+        assert_eq!(app.drafts.get("native-one").map(String::as_str),Some("Keep this unsent draft"));
+        assert_eq!(std::fs::read(home.path().join("config.yaml")).unwrap(),config);assert_eq!(ep.count(),0);
+        app.select("native-one");assert_eq!(app.draft,"Keep this unsent draft");
+        for _ in 0..2{paint(&mut app,&ctx,vec![]);}
+        let send=app.last_layout.send_button.unwrap();click(&mut app,&ctx,send);
+        assert!(app.pending.is_some());paint(&mut app,&ctx,vec![]);
+        assert_eq!(app.last_layout.composer_model_label.as_deref(),Some("Sending…"));
+        assert!(!app.can_send());check(&app);
+        let pill=app.last_layout.composer_model_pill.unwrap();click(&mut app,&ctx,pill);
+        assert!(!app.show_settings&&app.pending.is_some(),"no model navigation during a pending request");
+        let send=app.last_layout.send_button.unwrap();click(&mut app,&ctx,send);
+        let until=Instant::now()+Duration::from_secs(5);
+        while ep.count()==0&&Instant::now()<until{paint(&mut app,&ctx,vec![]);thread::sleep(Duration::from_millis(10));}
+        assert_eq!(ep.count(),1);ep.finish();await_turn(&mut app,&ctx);
+        assert_eq!(rows(&home,"native-one").len(),before.len()+2);assert_eq!(ep.count(),1);
+        assert_eq!(app.last_layout.composer_model_label.as_deref(),Some("local-desktop"));
+        // Narrow and long draft still keep both bottom-right controls
+        // accessible, and the editor remains scroll bounded.
+        app.draft="A long line of synthetic text to wrap in the compact editor. ".repeat(100);
+        for width in [1280.,765.,375.]{
+            for _ in 0..2{
+                let output=ctx.run(egui::RawInput{screen_rect:Some(Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(width,900.))),..Default::default()},|c|app.paint(c));
+                assert!(!output.shapes.is_empty());
+            }
+            check(&app);
+        }
+        assert_eq!(ep.count(),1);assert_eq!(std::fs::read(home.path().join("config.yaml")).unwrap(),config);
+        // No loaded composer does not masquerade as a configured model.
+        app.composer=None;paint(&mut app,&ctx,vec![]);
+        assert_eq!(app.last_layout.composer_model_label.as_deref(),Some("Configure model"));assert!(!app.can_send());
     }
 
     #[test]
