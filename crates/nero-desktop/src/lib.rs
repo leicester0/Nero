@@ -13,6 +13,7 @@ use nero_agent::project_files::{FilesReview, ProjectFilesPanel};
 use nero_config::local_model_setup::{self,LocalModelReview,LocalModelSaved};
 use nero_config::project_registry::{ProjectEntry, ProjectEntryKind, ProjectStatus, ProjectStore, ProjectSummary};
 use nero_server::native_settings::NativeSettings;
+use nero_server::reviewed_agent_ui::{ReviewedAgentUi,AgentView,DISCLOSURE};
 use nero_server::desktop_utc::{DesktopUtcDecision,DesktopUtcOutcome,DesktopUtcPilot,DesktopUtcReview,DesktopUtcReplyReadDecision,DesktopUtcForwardReview,DesktopUtcForwardDecision,DesktopUtcReplyOutcome};
 use nero_server::native_skill_compat::{DescriptionReport,DescriptionSelection,SkillSelection,SkillReport,SkillReview};
 use nero_server::native_rename::{self,RenameReview,MAX_TITLE_CHARS};
@@ -59,6 +60,13 @@ pub struct LayoutProof {
     pub conversation_column: Option<Rect>,
     pub composer_rect: Option<Rect>,
     pub composer_details: Option<Rect>,
+    pub agent_mode_button:Option<Rect>,
+    pub agent_start_button:Option<Rect>,
+    pub agent_approve_button:Option<Rect>,
+    pub agent_deny_button:Option<Rect>,
+    pub agent_exit_button:Option<Rect>,
+    pub agent_review_pending:bool,
+    pub agent_saved:bool,
     pub configure_model: Option<Rect>,
     pub model_review_button: Option<Rect>,
     pub model_save_button: Option<Rect>,
@@ -227,6 +235,10 @@ pub struct Desktop {
     notice: Option<String>,
     background_notice: Option<String>,
     text_context: Option<NativeTextContext>,
+    reviewed_agent:Option<ReviewedAgentUi>,
+    retired_agents:Vec<ReviewedAgentUi>,
+    agent_view:Option<AgentView>,
+    agent_sent_draft:Option<String>,
     model_name:String,
     model_port:String,
     model_review:Option<(u64,u64,LocalModelReview)>,
@@ -299,6 +311,10 @@ impl Desktop {
             notice: None,
             background_notice: None,
             text_context: None,
+            reviewed_agent:None,
+            retired_agents:vec![],
+            agent_view:None,
+            agent_sent_draft:None,
             model_name:String::new(),
             model_port:local_model_setup::DEFAULT_OLLAMA_PORT.to_string(),
             model_review:None,
@@ -336,6 +352,7 @@ impl Desktop {
     /// this profile's visible conversation or draft.
     pub fn set_store(&mut self, store: Store) {
         self.clear_model_review();
+        self.close_reviewed_agent_profile();
         self.model_saved=None;self.model_reload_required=false;
         self.close_utc_profile();
         self.clear_skill_compat();
@@ -375,6 +392,7 @@ impl Desktop {
         }
     }
     fn leave_view(&mut self) {
+        self.leave_reviewed_agent_view();
         self.clear_model_review();
         self.leave_utc_view();
         self.clear_skill_compat();
@@ -404,6 +422,8 @@ impl Desktop {
         let previous = self.selected.as_ref().map(|s| s.id.clone());
         self.leave_view();
         self.text_context = if self.model_reload_required{None}else{store.text_context()};
+        self.close_reviewed_agent_profile();
+        self.reviewed_agent=if self.model_reload_required{None}else{ReviewedAgentUi::open(store.home().to_path_buf())};
         self.close_utc_profile();
         self.utc_pilot=if self.model_reload_required{None}else{DesktopUtcPilot::open(store.home().to_path_buf()).ok()};
         self.clear_previews();
@@ -432,7 +452,7 @@ impl Desktop {
         self.rename_review=None;self.rename_draft.clear();self.rename_notice=None;self.rename_focus=false;
     }
     fn can_rename(&self)->bool{
-        self.pending.is_none()&&self.utc_turn.is_none()&&!self.show_settings&&!self.search_open&&self.store.as_ref().zip(self.selected.as_ref()).is_some_and(|(store,session)|
+        self.pending.is_none()&&self.utc_turn.is_none()&&self.agent_ordinary_allowed()&&!self.show_settings&&!self.search_open&&self.store.as_ref().zip(self.selected.as_ref()).is_some_and(|(store,session)|
             self.approvals.review(store.home(),&session.id).is_none())
     }
     fn open_rename(&mut self){
@@ -627,7 +647,7 @@ impl Desktop {
         self.model_review=None;self.model_name.clear();self.model_port=local_model_setup::DEFAULT_OLLAMA_PORT.to_string();self.model_notice=None;
     }
     fn may_edit_model(&self)->bool{
-        self.show_settings&&self.store.is_some()&&self.pending.is_none()&&self.utc_turn.is_none()
+        self.show_settings&&self.store.is_some()&&self.pending.is_none()&&self.utc_turn.is_none()&&self.agent_ordinary_allowed()
     }
     fn review_local_model(&mut self){
         self.model_review=None;self.model_notice=None;
@@ -646,7 +666,7 @@ impl Desktop {
         let result=local_model_setup::save(store.home(),review);
         // A write or stale/uncertain write attempt invalidates the old loaded
         // context. No ordinary refresh, new chat or navigation auto-loads it.
-        self.text_context=None;self.composer=None;self.close_utc_profile();
+        self.text_context=None;self.composer=None;self.close_utc_profile();self.close_reviewed_agent_profile();
         self.approvals.cancel_all();self.clear_rename();self.clear_skill_compat();self.clear_tasks();self.clear_files();
         self.settings_summary=None;self.model_reload_required=true;self.model_saved=None;
         match result{
@@ -655,7 +675,7 @@ impl Desktop {
         }
     }
     fn reload_local_model(&mut self){
-        if self.pending.is_some()||self.utc_turn.is_some()||!self.model_reload_required{return;}
+        if self.pending.is_some()||self.utc_turn.is_some()||!self.agent_ordinary_allowed()||!self.model_reload_required{return;}
         let Some(store)=self.store.clone()else{return;};
         let Some(saved)=self.model_saved.as_ref()else{
             self.model_notice=Some("Review and save the selected local model again before reloading.");return;
@@ -665,6 +685,7 @@ impl Desktop {
         }
         let context=store.text_context();
         let pilot=DesktopUtcPilot::open(store.home().to_path_buf()).ok();
+        let agent=ReviewedAgentUi::open(store.home().to_path_buf());
         if !saved.still_current(store.home()){
             self.model_saved=None;self.model_notice=Some("Saved config changed. Review it again before reloading.");return;
         }
@@ -673,10 +694,157 @@ impl Desktop {
         };
         let selected=self.selected.as_ref().map(|s|s.id.clone());
         self.leave_view();self.close_utc_profile();
-        self.text_context=Some(context);self.utc_pilot=pilot;
+        self.text_context=Some(context);self.utc_pilot=pilot;self.reviewed_agent=agent;
         self.model_reload_required=false;self.model_saved=None;self.show_settings=false;self.overlay_open=false;
         if let Some(id)=selected{self.load_view(&id,false);}
         self.notice=Some("Local model reloaded. Send a message when ready.".into());
+    }
+
+    fn agent_ordinary_allowed(&self)->bool{
+        self.retired_agents.is_empty()&&self.reviewed_agent.as_ref().is_none_or(|a|!a.has_mode())
+    }
+    fn leave_reviewed_agent_view(&mut self){
+        if let Some(agent)=self.reviewed_agent.as_mut(){agent.leave_view();}
+        self.agent_view=None;self.agent_sent_draft=None;
+    }
+    fn close_reviewed_agent_profile(&mut self){
+        self.leave_reviewed_agent_view();
+        if let Some(mut agent)=self.reviewed_agent.take(){
+            agent.shutdown();
+            if agent.busy(){self.retired_agents.push(agent);}
+        }
+    }
+    fn agent_eligible(&self)->bool{
+        self.agent_ordinary_allowed()&&!self.model_reload_required&&self.pending.is_none()&&self.utc_turn.is_none()
+            &&!self.show_settings&&!self.search_open&&self.rename_review.is_none()
+            &&self.reviewed_agent.as_ref().is_some_and(|a|a.destination().is_some())
+            &&self.store.as_ref().zip(self.selected.as_ref()).is_some_and(|(store,selected)|
+                self.approvals.review(store.home(),&selected.id).is_none())
+    }
+    fn prepare_agent(&mut self){
+        if !self.agent_eligible(){return;}
+        let Some(session)=self.selected.as_ref().map(|s|s.id.clone())else{return;};
+        self.leave_utc_view();
+        if self.reviewed_agent.as_mut().is_some_and(|a|a.prepare(&session)){
+            self.agent_view=self.reviewed_agent.as_mut().and_then(|a|a.view(&session));
+        }else{self.notice=Some("Reviewed Agent mode unavailable. Reload the selected profile before retrying.".into());}
+    }
+    fn start_agent(&mut self,id:&str){
+        if self.pending.is_some()||self.utc_turn.is_some()||!self.retired_agents.is_empty()||self.model_reload_required
+            ||self.show_settings||self.search_open||self.draft.trim().is_empty()||self.draft.len()>MAX_PROMPT_BYTES{return;}
+        let Some(session)=self.selected.as_ref().map(|s|s.id.clone())else{return;};
+        if self.reviewed_agent.as_mut().is_some_and(|a|a.start(&session,id,self.draft.clone())){
+            self.agent_sent_draft=Some(std::mem::take(&mut self.draft));
+            self.agent_view=self.reviewed_agent.as_mut().and_then(|a|a.view(&session));
+        }else{
+            self.notice=Some("Agent question was not accepted. Select Agent mode again.".into());
+            self.agent_view=self.reviewed_agent.as_mut().and_then(|a|a.view(&session));
+        }
+    }
+    fn decide_agent(&mut self,id:&str,review_id:&str,decision:ReviewDecision){
+        if let Some(session)=self.selected.as_ref().map(|s|s.id.clone()){
+            if !self.reviewed_agent.as_mut().is_some_and(|a|a.decide(&session,id,review_id,decision)){
+                self.notice=Some("Agent review expired or changed. No new approval was accepted.".into());
+            }
+        }
+    }
+    fn exit_agent(&mut self,id:&str){
+        let Some(session)=self.selected.as_ref().map(|s|s.id.clone())else{return;};
+        if self.reviewed_agent.as_mut().is_some_and(|a|a.cancel(&session,id)){
+            if self.agent_sent_draft.take().is_some(){
+                self.notice=Some("Agent closed. The local model may have received your question or approved counts; inspect the conversation before retrying.".into());
+            }
+            self.agent_view=self.reviewed_agent.as_mut().and_then(|a|a.view(&session));
+        }
+    }
+    fn poll_reviewed_agent(&mut self,ctx:&Context){
+        self.retired_agents.retain_mut(|agent|agent.busy());
+        let previous=self.agent_view.take();
+        if self.show_settings||self.search_open||self.selected.is_none(){
+            if let Some(agent)=self.reviewed_agent.as_mut(){agent.leave_view();agent.busy();}
+            self.agent_sent_draft=None;
+        }else{
+            let session=self.selected.as_ref().unwrap().id.clone();
+            self.agent_view=self.reviewed_agent.as_mut().and_then(|a|a.view(&session));
+            if let Some(AgentView::Saved{id,..})=self.agent_view.clone(){
+                if !matches!(previous,Some(AgentView::Saved{..})){
+                    // Reload only the exact committed snapshot, not an
+                    // independently replaced session at the same ID.
+                    let loaded=self.store.as_ref().and_then(|s|s.load_snapshot(&session).ok());
+                    match loaded{
+                        Some((selected,messages,snapshot)) if self.reviewed_agent.as_mut().is_some_and(|a|a.saved_matches(&session,&id,&snapshot))=>{
+                            self.composer=self.text_context.as_ref().and_then(|ctx|native_chat::composer(ctx,&session,&snapshot));
+                            self.selected=Some(selected);self.messages=messages;self.tabs_valid();
+                            self.agent_sent_draft=None;
+                        }
+                        _=>{
+                            self.agent_view=Some(AgentView::Failed{id});
+                            self.agent_sent_draft=None;
+                            self.composer=None;
+                            self.notice=Some("Agent result no longer matches the selected conversation. Refresh and inspect before retrying.".into());
+                        }
+                    }
+                }
+            }else if matches!(self.agent_view,Some(AgentView::Failed{..}))&&!matches!(previous,Some(AgentView::Failed{..})){
+                if let Some(sent)=self.agent_sent_draft.take(){self.draft=sent;}
+            }
+        }
+        if !self.retired_agents.is_empty()||self.reviewed_agent.as_mut().is_some_and(|a|a.busy()){
+            ctx.request_repaint_after(Duration::from_millis(100));
+            if self.agent_view.is_none()&&!self.show_settings&&!self.search_open{self.agent_view=Some(AgentView::ClosingPrior);}
+        }
+    }
+    fn reviewed_agent_composer_ui(&mut self,ui:&mut Ui,p:Palette,view:AgentView){
+        ui.horizontal_wrapped(|ui|{ui.label(RichText::new("Agent mode").strong());ui.label(RichText::new("Reviewed local agent").small().color(p.muted));});
+        match &view{
+            AgentView::Ready{id,destination}=>{
+                ui.label(RichText::new(format!("Model: {destination}")).small().color(p.muted));
+                ui.label(RichText::new(DISCLOSURE).small().color(p.muted));
+                let mut clicked=false;
+                let frame=Frame::new().fill(p.composer).corner_radius(egui::CornerRadius::same(25)).inner_margin(egui::Margin::same(8)).show(ui,|ui|{
+                    ui.horizontal(|ui|{
+                        let margin=egui::Margin::symmetric(4,2);
+                        let width=(ui.available_width()-SEND_DIAMETER-ui.spacing().item_spacing.x-margin.sum().x).max(24.);
+                        ui.add(egui::TextEdit::multiline(&mut self.draft).frame(false).margin(margin).desired_rows(2)
+                            .char_limit(MAX_PROMPT_BYTES).hint_text("Message Nero").desired_width(width));
+                        let enabled=!self.draft.trim().is_empty()&&self.draft.len()<=MAX_PROMPT_BYTES;
+                        let button=send_button(ui,enabled,p).on_hover_text("Start reviewed agent question");
+                        button.widget_info(||egui::WidgetInfo::labeled(egui::WidgetType::Button,enabled,"Start reviewed agent question"));
+                        self.last_layout.agent_start_button=Some(button.rect);clicked=button.clicked();
+                    });
+                });
+                self.last_layout.composer_rect=Some(frame.response.rect);
+                if clicked{self.start_agent(id);}
+            }
+            AgentView::Running{destination,..}=>{
+                ui.label("Agent is working on the submitted question.");
+                ui.label(RichText::new(format!("Model: {destination}")).small().color(p.muted));
+            }
+            AgentView::Review{id,destination,review}=>{
+                self.last_layout.agent_review_pending=true;
+                Frame::new().fill(p.panel).stroke(egui::Stroke::new(1_f32,p.line)).corner_radius(egui::CornerRadius::same(14)).inner_margin(egui::Margin::same(10)).show(ui,|ui|{
+                    ui.label(RichText::new(review.tool).strong());ui.label(review.scope);
+                    ui.label(RichText::new(format!("Destination: {destination}")).small().color(p.muted));
+                    let mut decision=None;
+                    ui.horizontal_wrapped(|ui|{
+                        let approve=ui.add_enabled(review.may_approve,egui::Button::new("Approve reading and sending project counts"));
+                        self.last_layout.agent_approve_button=Some(approve.rect);
+                        if approve.clicked(){decision=Some(ReviewDecision::Approve);}
+                        let deny=ui.button("Deny");self.last_layout.agent_deny_button=Some(deny.rect);
+                        if deny.clicked(){decision=Some(ReviewDecision::Deny);}
+                    });
+                    if let Some(decision)=decision{self.decide_agent(id,&review.id,decision);}
+                });
+            }
+            AgentView::Cancelling{..}|AgentView::ClosingPrior=>{ui.label("Closing the previous agent turn. Wait for it to finish before sending another message.");}
+            AgentView::Saved{..}=>{self.last_layout.agent_saved=true;ui.label("Agent reply saved to this conversation.");}
+            AgentView::Failed{..}=>{ui.label("Agent did not report a completed save. Inspect the conversation before retrying. The local model may have received the question or approved counts.");}
+        }
+        if let Some(id)=view.active_id(){
+            let label=if matches!(view,AgentView::Running{..}|AgentView::Review{..}|AgentView::Cancelling{..}){"Cancel agent and return to text"}else{"Return to text mode"};
+            let exit=ui.button(label);self.last_layout.agent_exit_button=Some(exit.rect);
+            if exit.clicked(){self.exit_agent(id);}
+        }
     }
 
     fn leave_utc_view(&mut self) {
@@ -698,7 +866,7 @@ impl Desktop {
         }
     }
     fn can_start_utc(&self)->bool {
-        self.utc_pilot.as_ref().is_some_and(|pilot|pilot.available())&&self.utc_turn.is_none()&&self.pending.is_none()
+        self.utc_pilot.as_ref().is_some_and(|pilot|pilot.available())&&self.utc_turn.is_none()&&self.pending.is_none()&&self.agent_ordinary_allowed()
             &&self.composer.is_some()&&!self.show_settings&&!self.search_open&&self.rename_review.is_none()
             &&self.store.as_ref().zip(self.selected.as_ref()).is_some_and(|(store,session)|
                 self.approvals.review(store.home(),&session.id).is_none())
@@ -926,6 +1094,7 @@ impl Desktop {
         review.is_none()
             && self.pending.is_none()
             && self.utc_turn.is_none()
+            && self.agent_ordinary_allowed()
             && self.composer.is_some()
             && self.selected.is_some()
             && !self.show_settings
@@ -1428,10 +1597,10 @@ impl Desktop {
         } else {
         ScrollArea::vertical()
             .id_salt("chat-messages")
-            .max_height((available - 108.).max(50.))
+            .max_height((available - if self.agent_view.is_some(){220.}else if self.agent_eligible(){138.}else{108.}).max(50.))
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                self.utc_pilot_ui(ui,p);
+                if self.agent_view.is_none(){self.utc_pilot_ui(ui,p);}
                 if self.messages.is_empty() {
                     if self.utc_pilot.is_none(){ui.add_space((available*0.32).clamp(24.,240.));}
                     ui.vertical_centered(|ui| {
@@ -1475,6 +1644,10 @@ impl Desktop {
         }
         if let Some(id) = preview {
             self.open_preview(id);
+        }
+        if let Some(view)=self.agent_view.clone(){
+            self.reviewed_agent_composer_ui(ui,p,view);
+            return;
         }
         let destination = self.composer.as_ref().map(|c| c.destination.clone());
         let response_mode = self.composer.as_ref().map(|c|c.response_mode);
@@ -1563,6 +1736,13 @@ impl Desktop {
                 }
             });
             if let Some(notice)=self.model_notice{ui.label(RichText::new(notice).small().color(p.muted));}
+        }
+        if self.agent_eligible(){
+            ui.horizontal_wrapped(|ui|{
+                let mode=ui.button("Agent mode");self.last_layout.agent_mode_button=Some(mode.rect);
+                if mode.clicked(){self.prepare_agent();}
+                ui.label(RichText::new("Reviewed local project counts only.").small().color(p.muted));
+            });
         }
         if let Some(message) = &self.background_notice {
             ui.label(RichText::new(message).size(11.).color(p.muted));
@@ -1992,6 +2172,7 @@ impl Desktop {
         self.poll_send(ctx);
         self.refresh_utc_availability();
         self.poll_utc(ctx);
+        self.poll_reviewed_agent(ctx);
         self.poll_skill_compat(ctx);
         self.tabs_valid();
         self.last_layout = LayoutProof::default();
@@ -2099,6 +2280,9 @@ impl Desktop {
 }
 impl Drop for Desktop {
     fn drop(&mut self) {
+        self.close_reviewed_agent_profile();
+        // Dropping retired hosts cancels/joins any unfinished owned worker.
+        self.retired_agents.clear();
         self.close_utc_profile();
         if let Some(mut turn)=self.utc_turn.take(){turn.cancel();turn.worker.join();}
         self.clear_skill_compat();
@@ -2888,6 +3072,7 @@ mod native_desktop_text_tests {
         UtcBlocked,
         UtcReply,
         UtcReplyBlocked,
+        ReviewedAgent,
     }
 
     struct Endpoint {
@@ -2930,6 +3115,7 @@ mod native_desktop_text_tests {
                             };
                             model_headers.lock().unwrap().push(header);
                             let is_forward=value.get("messages").and_then(Value::as_array).is_some_and(|v|v.len()==3);
+                            let agent_followup=value.get("messages").and_then(Value::as_array).is_some_and(|v|v.len()==4);
                             model_requests.lock().unwrap().push(value);
                             if matches!(mode, Mode::Blocked|Mode::UtcBlocked) || (matches!(mode,Mode::UtcReplyBlocked)&&is_forward) {
                                 let (ready, cv) = &*model_release;
@@ -2942,6 +3128,12 @@ mod native_desktop_text_tests {
                             }
                             let (status, body) = if matches!(mode, Mode::Failure) {
                                 ("502 Bad Gateway", "SYNTHETIC_PRIVATE_PROVIDER_FAILURE")
+                            } else if matches!(mode,Mode::ReviewedAgent){
+                                if agent_followup {
+                                    ("200 OK",r#"{"model":"fixture-model","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"One ready project."}}]}"#)
+                                }else{
+                                    ("200 OK",r#"{"model":"fixture-model","choices":[{"index":0,"finish_reason":"tool_calls","message":{"role":"assistant","content":null,"tool_calls":[{"id":"agent-call","type":"function","function":{"name":"project_summary","arguments":"{}"}}]}}]}"#)
+                                }
                             } else if matches!(mode,Mode::UtcReply|Mode::UtcReplyBlocked)&&is_forward{
                                 ("200 OK",r#"{"choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"Synthetic <b>literal</b> [link](https://invalid.example)"}}]}"#)
                             } else if matches!(mode,Mode::UtcProposal|Mode::UtcBlocked|Mode::UtcReply|Mode::UtcReplyBlocked){
@@ -3154,6 +3346,97 @@ mod native_desktop_text_tests {
         assert!(app.utc_turn.is_none(),"UTC worker must be completed and joined");
         paint(app,ctx,vec![]);
     }
+    fn reviewed_agent_home(ep:&Endpoint)->(tempfile::TempDir,tempfile::TempDir){
+        let home=home(ep,"ordinary saved context");
+        let project=tempfile::tempdir().unwrap();
+        let path=project.path().canonicalize().unwrap();
+        let store=nero_config::project_registry::ProjectStore::open(home.path()).unwrap();
+        store.register_reviewed(store.review("agent-project","PRIVATE_AGENT_PROJECT",&path).unwrap()).unwrap();
+        let config=format!("model: 'fixture:fixture-model'\nnative_reviewed_agent: true\nllm_providers:\n  fixture:\n    base_url: 'http://{}/v1'\n",ep.addr);
+        nero_config::private_file::write_private_file(&home.path().join("config.yaml"),config.as_bytes()).unwrap();
+        (home,project)
+    }
+    fn wait_agent_review(app:&mut Desktop,ctx:&Context){
+        let deadline=Instant::now()+Duration::from_secs(7);
+        while !app.last_layout.agent_review_pending&&Instant::now()<deadline{
+            paint(app,ctx,vec![]);thread::sleep(Duration::from_millis(10));
+        }
+        assert!(app.last_layout.agent_review_pending);
+    }
+    fn wait_agent_close(app:&mut Desktop,ctx:&Context){
+        let deadline=Instant::now()+Duration::from_secs(7);
+        while !app.agent_ordinary_allowed()&&Instant::now()<deadline{
+            paint(app,ctx,vec![]);thread::sleep(Duration::from_millis(10));
+        }
+        assert!(app.agent_ordinary_allowed(),"old reviewed host must be joined");
+    }
+    #[test]
+    fn reviewed_agent_actual_desktop_mode_review_persist_and_independent_panels(){
+        let ep=Endpoint::new(Mode::ReviewedAgent);
+        let(home,_project)=reviewed_agent_home(&ep);
+        let before=rows(&home,"native-one");
+        let mut app=Desktop::from_store(Store::new(home.path().to_path_buf()));app.select("native-one");
+        let preview=app.messages.iter().find(|m|m.assistant).unwrap().id;
+        app.open_preview(preview);app.draft="How many ready projects?".into();
+        let ctx=Context::default();paint(&mut app,&ctx,vec![]);paint(&mut app,&ctx,vec![]);
+        assert_eq!(ep.count(),0);assert!(app.can_send());
+        let mode=app.last_layout.agent_mode_button.unwrap();click(&mut app,&ctx,mode);paint(&mut app,&ctx,vec![]);
+        assert!(app.last_layout.agent_start_button.is_some()&&!app.can_send()&&!app.can_rename());
+        assert_eq!(ep.count(),0);
+        let start=app.last_layout.agent_start_button.unwrap();click(&mut app,&ctx,start);
+        wait_agent_review(&mut app,&ctx);assert_eq!(ep.count(),1);assert_eq!(rows(&home,"native-one"),before);
+        app.overlay_open=true;paint(&mut app,&ctx,vec![]);
+        let chat=app.last_layout.chat.unwrap();let dock=app.last_layout.dock.unwrap();let overlay=app.last_layout.overlay.unwrap();
+        assert!(chat.right()<=dock.left()+1.&&overlay.intersects(chat)&&overlay.right()<=dock.left()+1.);
+        assert_eq!(app.tabs.active,Some(preview));
+        app.close_workspace();paint(&mut app,&ctx,vec![]);
+        let approve=app.last_layout.agent_approve_button.unwrap();click(&mut app,&ctx,approve);
+        let deadline=Instant::now()+Duration::from_secs(7);
+        while !app.last_layout.agent_saved&&Instant::now()<deadline{paint(&mut app,&ctx,vec![]);thread::sleep(Duration::from_millis(10));}
+        assert!(app.last_layout.agent_saved,"actual AgentLoop must report committed result");
+        assert_eq!(ep.count(),2);assert_eq!(app.tabs.active,Some(preview));
+        let persisted=rows(&home,"native-one");assert_eq!(&persisted[..before.len()],before.as_slice());
+        assert_eq!(persisted.len(),before.len()+4);assert_eq!(persisted.last().unwrap().2.as_deref(),Some("One ready project."));
+        let calls=ep.requests.lock().unwrap();
+        assert_eq!(calls[0]["messages"].as_array().unwrap().len(),2);assert_eq!(calls[0]["messages"][1]["content"],"How many ready projects?");
+        assert_eq!(calls[0]["tools"][0]["function"]["name"],"project_summary");
+        assert_eq!(calls[1]["messages"].as_array().unwrap().len(),4);
+        assert_eq!(serde_json::from_str::<Value>(calls[1]["messages"][3]["content"].as_str().unwrap()).unwrap(),serde_json::json!({"registered":1,"ready":1,"missing_or_changed":0}));
+        assert!(!calls[1].to_string().contains("PRIVATE_AGENT_PROJECT")&&!calls[1].to_string().contains("ordinary saved context"));
+        drop(calls);
+        assert!(ep.headers.lock().unwrap().iter().all(|h|!h.to_ascii_lowercase().contains("authorization:")));
+        let exit=app.last_layout.agent_exit_button.unwrap();click(&mut app,&ctx,exit);paint(&mut app,&ctx,vec![]);
+        assert!(app.agent_ordinary_allowed()&&app.last_layout.composer_enabled&&app.last_layout.agent_mode_button.is_some());
+    }
+    #[test]
+    fn reviewed_agent_actual_desktop_deny_switch_and_default_off(){
+        let off=Endpoint::new(Mode::Success);let off_home=home(&off,"default off");
+        let mut app=Desktop::from_store(Store::new(off_home.path().to_path_buf()));app.select("native-one");
+        let ctx=Context::default();paint(&mut app,&ctx,vec![]);assert!(app.last_layout.agent_mode_button.is_none());
+        for action in ["deny","switch","profile"]{
+            let ep=Endpoint::new(Mode::ReviewedAgent);
+            let(home,_project)=reviewed_agent_home(&ep);let before=rows(&home,"native-one");
+            let mut app=Desktop::from_store(Store::new(home.path().to_path_buf()));app.select("native-one");
+            let ctx=Context::default();app.draft="Review counts".into();paint(&mut app,&ctx,vec![]);paint(&mut app,&ctx,vec![]);
+            let mode=app.last_layout.agent_mode_button.unwrap();click(&mut app,&ctx,mode);paint(&mut app,&ctx,vec![]);
+            let start=app.last_layout.agent_start_button.unwrap();click(&mut app,&ctx,start);wait_agent_review(&mut app,&ctx);
+            assert_eq!(ep.count(),1);
+            if action=="deny"{
+                let deny=app.last_layout.agent_deny_button.unwrap();click(&mut app,&ctx,deny);
+                let deadline=Instant::now()+Duration::from_secs(7);
+                while !matches!(app.agent_view,Some(AgentView::Failed{..}))&&Instant::now()<deadline{
+                    paint(&mut app,&ctx,vec![]);thread::sleep(Duration::from_millis(10));
+                }
+                assert!(matches!(app.agent_view,Some(AgentView::Failed{..})));
+                let exit=app.last_layout.agent_exit_button.unwrap();click(&mut app,&ctx,exit);
+            }else if action=="switch"{app.select("native-two");}
+            else{app.set_store(Store::new(off_home.path().to_path_buf()));}
+            wait_agent_close(&mut app,&ctx);
+            assert_eq!(rows(&home,"native-one"),before);assert_eq!(ep.count(),1);
+            assert!(!app.last_layout.agent_review_pending&&!app.last_layout.agent_saved);
+        }
+    }
+
     #[test]
     fn local_model_setup_actual_review_save_reload_and_explicit_chat_send(){
         let ep=Endpoint::new(Mode::Success);let home=home(&ep,"local model setup fixture");

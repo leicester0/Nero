@@ -33,6 +33,9 @@ pub(crate) const APPROVED_SYSTEM_PROMPT: &str =
 const MAX_QUESTION: usize = 8 * 1024;
 const MAX_REPLY: usize = 16 * 1024;
 const TOOL: &str = "project_summary";
+mod selected_skill;
+pub use selected_skill::{ApprovedSkillContext, SelectedSkillReview};
+
 const REFUSED: &str = "Reviewed local agent turn was not accepted.";
 fn refused() -> AgentError {
     AgentError::LlmApi(REFUSED.into())
@@ -69,6 +72,7 @@ struct ScopedProvider {
     interrupt: InterruptController,
     schema: ToolSchema,
     question: String,
+    selected_skill: Option<Arc<ApprovedSkillContext>>,
 }
 #[async_trait::async_trait]
 impl LlmProvider for ScopedProvider {
@@ -83,6 +87,10 @@ impl LlmProvider for ScopedProvider {
     ) -> Result<LlmResponse, AgentError> {
         if self.interrupt.is_interrupted()
             || !self.scope.current()
+            || self
+                .selected_skill
+                .as_ref()
+                .is_some_and(|skill| !skill.matches(&self.scope, &self.model, self.inner.as_ref()))
             || model != Some(self.model.as_str())
             || extra.is_some()
             || max_tokens != Some(1024)
@@ -91,34 +99,40 @@ impl LlmProvider for ScopedProvider {
             return Err(refused());
         }
         let attempt = self.calls.fetch_add(1, Ordering::AcqRel);
-        // No hidden system/context/history. The first call contains only
-        // fixed host instructions and the explicit owner question. The
-        // second may contain only that exact assistant call and actual read.
-        let head = messages.len() >= 2
+        // Fixed system instructions and the explicit owner question. A
+        // separately approved skill may add exactly one user-level advisory
+        // context message; never inject it as system authority or persist it.
+        let question_index = if self.selected_skill.is_some() { 2 } else { 1 };
+        let head = messages.len() > question_index
             && messages[0].role == MessageRole::System
             && messages[0].content.as_deref() == Some(APPROVED_SYSTEM_PROMPT)
-            && messages[1].role == MessageRole::User
-            && messages[1].content.as_deref() == Some(self.question.as_str());
+            && messages[question_index].role == MessageRole::User
+            && messages[question_index].content.as_deref() == Some(self.question.as_str())
+            && self.selected_skill.as_ref().is_none_or(|skill| {
+                messages[1].role == MessageRole::User
+                    && messages[1].content.as_deref() == Some(skill.context_message().as_str())
+            });
         if !head {
             return Err(refused());
         }
         match attempt {
-            0 if messages.len() == 2 => (),
-            1 if messages.len() == 4
-                && messages[2].role == MessageRole::Assistant
-                && messages[3].role == MessageRole::Tool =>
+            0 if messages.len() == question_index + 1 => (),
+            1 if messages.len() == question_index + 3
+                && messages[question_index + 1].role == MessageRole::Assistant
+                && messages[question_index + 2].role == MessageRole::Tool =>
             {
                 let read = self.read.lock().map_err(|_| refused())?;
                 let actual = read.as_deref().ok_or_else(refused)?;
-                let call = messages[2]
+                let call = messages[question_index + 1]
                     .tool_calls
                     .as_ref()
                     .and_then(|c| if c.len() == 1 { c.first() } else { None })
                     .ok_or_else(refused)?;
                 if call.function.name != TOOL
                     || call.function.arguments.trim() != "{}"
-                    || messages[3].tool_call_id.as_deref() != Some(call.id.as_str())
-                    || messages[3].content.as_deref() != Some(actual)
+                    || messages[question_index + 2].tool_call_id.as_deref()
+                        != Some(call.id.as_str())
+                    || messages[question_index + 2].content.as_deref() != Some(actual)
                 {
                     return Err(refused());
                 }
@@ -139,6 +153,10 @@ impl LlmProvider for ScopedProvider {
         };
         if self.interrupt.is_interrupted()
             || !self.scope.current()
+            || self
+                .selected_skill
+                .as_ref()
+                .is_some_and(|skill| !skill.matches(&self.scope, &self.model, self.inner.as_ref()))
             || response.message.role != MessageRole::Assistant
             || response.message.reasoning_content.is_some()
         {
@@ -230,11 +248,35 @@ impl ReviewedProjectAgent {
     /// Draft result only; outer host must retain a single-turn claim,
     /// revalidate selected provider and atomically persist the exact turn.
     pub async fn run(self, question: String) -> Result<AgentResult, AgentError> {
+        self.run_inner(question, None).await
+    }
+    /// Trusted host only. Consume the owner-reviewed skill context for this
+    /// exact selected session/model and trusted transport route/endpoint. The
+    /// model may echo the reviewed skill body in its reply (which may be
+    /// persisted by the outer host). Existing ordinary mode is unchanged.
+    pub async fn run_with_reviewed_skill(
+        self,
+        question: String,
+        skill: ApprovedSkillContext,
+    ) -> Result<AgentResult, AgentError> {
+        if !skill.matches(&self.scope, &self.model, self.provider.as_ref()) {
+            return Err(refused());
+        }
+        self.run_inner(question, Some(Arc::new(skill))).await
+    }
+    async fn run_inner(
+        self,
+        question: String,
+        selected_skill: Option<Arc<ApprovedSkillContext>>,
+    ) -> Result<AgentResult, AgentError> {
         if question.trim().is_empty()
             || question.len() > MAX_QUESTION
             || question.contains('\0')
             || self.interrupt.is_interrupted()
             || !self.scope.current()
+            || selected_skill
+                .as_ref()
+                .is_some_and(|skill| !skill.current())
         {
             return Err(refused());
         }
@@ -249,13 +291,15 @@ impl ReviewedProjectAgent {
             interrupt: self.interrupt.clone(),
             schema: schema.clone(),
             question: question.clone(),
+            selected_skill: selected_skill.clone(),
         });
         let scope = self.scope.clone();
+        let tool_skill = selected_skill.clone();
         let interrupt = self.interrupt.clone();
         let mut registry = ToolRegistry::new();
         registry.register(TOOL,schema,Arc::new(move |args|{
             let err=||ToolError::ExecutionFailed("Reviewed project counts unavailable.".into());
-            if args!=json!({})||interrupt.is_interrupted()||!scope.current(){return Err(err());}
+            if args!=json!({})||interrupt.is_interrupted()||!scope.current()||tool_skill.as_ref().is_some_and(|skill|!skill.current()){return Err(err());}
             let mut seen=captured.lock().map_err(|_|err())?;
             if seen.is_some(){return Err(err());}
             // Existing persistent native registry, explicitly bound to the
@@ -263,7 +307,7 @@ impl ReviewedProjectAgent {
             let projects=ProjectStore::open(&scope.home).and_then(|s|s.list()).map_err(|_|err())?;
             let ready=projects.iter().filter(|p|p.status==ProjectStatus::Ready).count();
             let text=json!({"registered":projects.len(),"ready":ready,"missing_or_changed":projects.len()-ready}).to_string();
-            if !scope.current()||interrupt.is_interrupted(){return Err(err());}
+            if !scope.current()||interrupt.is_interrupted()||tool_skill.as_ref().is_some_and(|skill|!skill.current()){return Err(err());}
             *seen=Some(text.clone());
             Ok(text)
         }));
@@ -298,11 +342,19 @@ impl ReviewedProjectAgent {
             AgentLoop::with_interrupt(cfg, Arc::new(registry), provider, self.interrupt.clone())
                 .with_host_reviewed_read()
                 .with_approval_callback(self.callback);
-        let result = agent.run(vec![Message::user(&question)], None).await?;
+        let mut messages = Vec::new();
+        if let Some(skill) = selected_skill.as_ref() {
+            messages.push(Message::user(skill.context_message()));
+        }
+        messages.push(Message::user(&question));
+        let result = agent.run(messages, None).await?;
         if !result.finished_naturally
             || result.interrupted
             || self.interrupt.is_interrupted()
             || !self.scope.current()
+            || selected_skill
+                .as_ref()
+                .is_some_and(|skill| !skill.current())
         {
             return Err(refused());
         }

@@ -129,6 +129,33 @@ impl SessionPersistence {
     }
 
     /// Persist a session's messages to SQLite.
+    /// The unscoped local service must never adopt a native HTTP session ID.
+    pub(crate) fn ensure_non_http_session(&self, session_id:&str)->Result<(),AgentError>{
+        self.ensure_db()?;
+        let conn=rusqlite::Connection::open(&self.db_path)
+            .map_err(|_|AgentError::Io("Session storage unavailable".into()))?;
+        let is_http:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1 AND platform=?2)",
+            rusqlite::params![session_id,crate::session_scope::HTTP_PLATFORM],|r|r.get(0))
+            .map_err(|_|AgentError::Io("Session storage unavailable".into()))?;
+        if is_http{return Err(crate::session_scope::ScopeError::Conflict.into());}
+        Ok(())
+    }
+
+    /// On supported native Unix profiles reserve potentially HTTP-addressable
+    /// local IDs atomically before actual dispatch, not by creating an empty
+    /// sessions row. Non-HTTP-only IDs and other platforms retain their
+    /// original local namespace behavior.
+    pub(crate) fn reserve_non_http_turn(&self,session_id:&str)->Result<Option<crate::session_scope::LegacyHttpTurnClaim>,AgentError>{
+        self.ensure_non_http_session(session_id)?;
+        #[cfg(unix)]
+        if crate::session_scope::valid_http_session_id(session_id){
+            let home=self.db_path.parent().ok_or(crate::session_scope::ScopeError::Unavailable)?
+                .canonicalize().map_err(|_|crate::session_scope::ScopeError::Unavailable)?;
+            return Ok(Some(crate::session_scope::LegacyHttpTurnClaim::acquire_non_http(&home,session_id)?));
+        }
+        Ok(None)
+    }
+
     pub fn persist_session(
         &self,
         session_id: &str,
@@ -138,15 +165,50 @@ impl SessionPersistence {
         title: Option<&str>,
         system_prompt: Option<&str>,
     ) -> Result<(), AgentError> {
-        self.ensure_db()?;
+        self.persist_session_inner(session_id,messages,model,platform,title,system_prompt,None)
+    }
 
-        let conn = rusqlite::Connection::open(&self.db_path)
-            .map_err(|e| AgentError::Io(format!("Failed to open sessions db: {e}")))?;
+    pub(crate) fn persist_claimed_non_http_session(&self,session_id:&str,messages:&[Message],model:&str,claim:&crate::session_scope::LegacyHttpTurnClaim)->Result<(),AgentError>{
+        let home=self.db_path.parent().ok_or(crate::session_scope::ScopeError::Unavailable)?
+            .canonicalize().map_err(|_|crate::session_scope::ScopeError::Unavailable)?;
+        if home!=claim.home(){return Err(crate::session_scope::ScopeError::Conflict.into());}
+        self.persist_session_inner(session_id,messages,Some(model),Some("local"),None,None,Some(claim))
+    }
+
+    fn persist_session_inner(
+        &self,session_id:&str,messages:&[Message],model:Option<&str>,platform:Option<&str>,
+        title:Option<&str>,system_prompt:Option<&str>,claim:Option<&crate::session_scope::LegacyHttpTurnClaim>,
+    )->Result<(),AgentError>{
+        // An admitted reservation already established the exact existing DB;
+        // do not reinitialize it or fall back to a generic path open.
+        let mut conn=if let Some(claim)=claim{
+            claim.open_non_http_connection(session_id,true)?
+        }else{
+            self.ensure_db()?;
+            rusqlite::Connection::open(&self.db_path)
+                .map_err(|e| AgentError::Io(format!("Failed to open sessions db: {e}")))?
+        };
 
         let now = Utc::now().to_rfc3339();
 
+        // Protect the native HTTP generation and the exact active claim
+        // from a generic whole-history replacement. Explicit fixture/import
+        // writes to an idle HTTP row remain possible, but an unscoped local
+        // caller cannot silently adopt it or overwrite an active turn.
+        let tx=conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|_|AgentError::Io("Session storage unavailable".into()))?;
+        let is_http:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1 AND platform=?2)",
+            rusqlite::params![session_id,crate::session_scope::HTTP_PLATFORM],|r|r.get(0))
+            .map_err(|_|AgentError::Io("Session storage unavailable".into()))?;
+        if is_http && platform!=Some(crate::session_scope::HTTP_PLATFORM){
+            return Err(crate::session_scope::ScopeError::Conflict.into());
+        }
+        if let Some(claim)=claim{
+            if is_http || platform==Some(crate::session_scope::HTTP_PLATFORM){return Err(crate::session_scope::ScopeError::Conflict.into());}
+            claim.verify_non_http_connection(&tx,session_id)?;
+        }else{crate::session_scope::refuse_active_native_turn(&tx,session_id)?;}
         // Upsert session record
-        conn.execute(
+        tx.execute(
             "INSERT INTO sessions (id, model, platform, created_at, updated_at, title, message_count, system_prompt)
              VALUES (?1, ?2, ?3, ?4, ?4, ?5, ?6, ?7)
              ON CONFLICT(id) DO UPDATE SET
@@ -167,7 +229,9 @@ impl SessionPersistence {
         .map_err(|e| AgentError::Io(format!("Failed to upsert session: {e}")))?;
 
         // Batch insert messages
-        self.flush_messages_to_session_db(&conn, session_id, messages)?;
+        self.flush_messages_to_session_db(&tx, session_id, messages)?;
+        if let Some(claim)=claim{claim.verify_non_http_connection(&tx,session_id)?;}
+        tx.commit().map_err(|_|AgentError::Io("Session storage unavailable".into()))?;
 
         Ok(())
     }
@@ -332,6 +396,23 @@ impl SessionPersistence {
         let conn = rusqlite::Connection::open(&self.db_path)
             .map_err(|e| AgentError::Io(format!("Failed to open sessions db: {e}")))?;
 
+        Self::load_session_from(&conn,session_id)
+    }
+
+    pub(crate) fn load_claimed_non_http_session(&self,session_id:&str,claim:&crate::session_scope::LegacyHttpTurnClaim)->Result<Vec<Message>,AgentError>{
+        let home=self.db_path.parent().ok_or(crate::session_scope::ScopeError::Unavailable)?
+            .canonicalize().map_err(|_|crate::session_scope::ScopeError::Unavailable)?;
+        if home!=claim.home(){return Err(crate::session_scope::ScopeError::Conflict.into());}
+        let mut conn=claim.open_non_http_connection(session_id,false)?;
+        let tx=conn.transaction().map_err(|_|crate::session_scope::ScopeError::Unavailable)?;
+        claim.verify_non_http_connection(&tx,session_id)?;
+        let messages=Self::load_session_from(&tx,session_id)?;
+        claim.verify_non_http_connection(&tx,session_id)?;
+        tx.commit().map_err(|_|crate::session_scope::ScopeError::Unavailable)?;
+        Ok(messages)
+    }
+
+    fn load_session_from(conn:&rusqlite::Connection,session_id:&str)->Result<Vec<Message>,AgentError>{
         let mut stmt = conn
             .prepare(
                 "SELECT role, content, tool_call_id, tool_calls
@@ -380,6 +461,53 @@ impl SessionPersistence {
 mod tests {
     use super::*;
     use nero_core::Message;
+
+    #[cfg(unix)]
+    #[test]
+    fn copied_database_cannot_reuse_claim_for_local_read_or_commit() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp=tempfile::tempdir().unwrap();
+        let home=tmp.path().canonicalize().unwrap();
+        std::fs::set_permissions(&home,std::fs::Permissions::from_mode(0o700)).unwrap();
+        let sp=SessionPersistence::new(&home);
+        sp.persist_session("local-owned",&[Message::user("original fixture")],None,Some("local"),None,None).unwrap();
+        let claim=sp.reserve_non_http_turn("local-owned").unwrap().unwrap();
+        assert_eq!(sp.load_claimed_non_http_session("local-owned",&claim).unwrap()[0].content.as_deref(),Some("original fixture"));
+        assert!(sp.load_claimed_non_http_session("other",&claim).is_err());
+        // Make an actual consistent SQLite copy, including the exact
+        // non-expiring claim row; a token-only check would accept this DB.
+        let path=home.join("sessions.db");
+        let copied=home.join("copied.db");
+        let original=home.join("original.db");
+        {
+            let conn=rusqlite::Connection::open(&path).unwrap();
+            conn.execute("VACUUM INTO ?1",rusqlite::params![copied.to_str().unwrap()]).unwrap();
+        }
+        // Open original descriptor first, then replace selected path after
+        // the initial ownership check. A final same-transaction check must
+        // reject even when the original descriptor still has valid rows.
+        let mut opened=claim.open_non_http_connection("local-owned",false).unwrap();
+        let tx=opened.transaction().unwrap();
+        claim.verify_non_http_connection(&tx,"local-owned").unwrap();
+        std::fs::rename(&path,&original).unwrap();
+        std::fs::rename(&copied,&path).unwrap();
+        assert!(claim.verify_non_http_connection(&tx,"local-owned").is_err());
+        drop(tx);drop(opened);
+        let replacement=rusqlite::Connection::open(&path).unwrap();
+        let copied_id:String=replacement.query_row("SELECT claim_id FROM nero_native_turn_claims WHERE session_id='local-owned'",[],|r|r.get(0)).unwrap();
+        assert_eq!(copied_id,claim.id());
+        drop(replacement);
+        assert!(sp.load_claimed_non_http_session("local-owned",&claim).is_err());
+        assert!(sp.persist_claimed_non_http_session("local-owned",&[Message::user("must not write")],"fixture",&claim).is_err());
+        drop(claim);
+        for db in [&path,&original]{
+            let conn=rusqlite::Connection::open(db).unwrap();
+            let contents:String=conn.query_row("SELECT content FROM messages WHERE session_id='local-owned'",[],|r|r.get(0)).unwrap();
+            assert_eq!(contents,"original fixture");
+            let retained_id:String=conn.query_row("SELECT claim_id FROM nero_native_turn_claims WHERE session_id='local-owned'",[],|r|r.get(0)).unwrap();
+            assert_eq!(retained_id,copied_id,"foreign path replacement must not release a copied claim");
+        }
+    }
 
     #[test]
     fn test_persist_and_load_session() {

@@ -22,7 +22,7 @@ pub(crate) fn router()->Router<HttpServerState>{
         .route("/native/chat/{session_id}/utc/reply/cancel",post(cancel))
 }
 pub(crate) fn available(state:&HttpServerState)->bool {
-    state.native_utc.as_ref().zip(state.native_text.as_ref().ok())
+    crate::native_mode_admission::utc_allowed(state)&&state.native_utc.as_ref().zip(state.native_text.as_ref().ok())
         .is_some_and(|(manager,context)|manager.reply_available(context))
 }
 fn parts(state:&HttpServerState)->Result<(&Arc<UtcPilotManager>,&NativeTextContext),Response>{
@@ -70,10 +70,13 @@ fn outcome_page(session:&str,outcome:ReplyOutcome)->Html<String>{
     frame(session,&format!(r#"{content}<p><a href="/native/chat/{}/utc/reply">Request another UTC reply proposal</a></p>"#,escape(session)))
 }
 async fn page(State(state):State<HttpServerState>,Path(session):Path<String>)->Response{
-    crate::native_model_setup_web::leave_view(&state);
-    crate::native_project_text::leave_view(&state);
     let (manager,context)=match parts(&state){Ok(parts)=>parts,Err(r)=>return r};
     if !valid_session_id(&session){return invalid();}
+    let _admission=match crate::native_mode_admission::lock(&state){Ok(guard)=>guard,Err(response)=>return response};
+    crate::native_reviewed_agent_web::leave_view(&state);
+    if !crate::native_mode_admission::utc_allowed(&state){return crate::native_mode_admission::conflict();}
+    crate::native_model_setup_web::leave_view(&state);
+    crate::native_project_text::leave_view(&state);
     let clock=manager.review_reply_clock(context,&session);
     let forward=manager.review_forward(context,&session);
     if nero_agent::session_scope::snapshot_http_session(&state.nero_home,&session).is_err(){
@@ -94,7 +97,12 @@ struct StartForm{start_id:String}
 async fn start(State(state):State<HttpServerState>,Path(session):Path<String>,Form(form):Form<StartForm>)->Response{
     let(manager,context)=match parts(&state){Ok(parts)=>parts,Err(r)=>return r};
     if !valid_session_id(&session)||!token_ok(&form.start_id){return invalid();}
-    match manager.start_reply(context,&session,&form.start_id).await{Ok(review)=>clock_page(&session,&review).into_response(),Err(e)=>failed(e,false)}
+    let reserved={
+        let _admission=match crate::native_mode_admission::lock(&state){Ok(guard)=>guard,Err(response)=>return response};
+        if !crate::native_mode_admission::utc_allowed(&state){return crate::native_mode_admission::conflict();}
+        match manager.reserve_start_reply(context,&session,&form.start_id){Ok(r)=>r,Err(e)=>return failed(e,false)}
+    };
+    match manager.complete_start(reserved).await{Ok(review)=>clock_page(&session,&review).into_response(),Err(e)=>failed(e,false)}
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -103,6 +111,8 @@ async fn capture(State(state):State<HttpServerState>,Path(session):Path<String>,
     let(manager,context)=match parts(&state){Ok(parts)=>parts,Err(r)=>return r};
     if !valid_session_id(&session)||!token_ok(&form.review_id){return invalid();}
     let decision=match form.decision.as_str(){"capture_for_optional_reply"=>ReplyReadDecision::CaptureForOptionalReply,"deny"=>ReplyReadDecision::Deny,_=>return invalid()};
+    let _admission=match crate::native_mode_admission::lock(&state){Ok(guard)=>guard,Err(response)=>return response};
+    if !crate::native_mode_admission::utc_allowed(&state){return crate::native_mode_admission::conflict();}
     match manager.capture_reply_clock(context,&session,&form.review_id,decision){
         Ok(ReplyCaptureOutcome::Captured(review))=>forward_page(&session,&review).into_response(),
         Ok(ReplyCaptureOutcome::Denied)=>frame(&session,"<h2>UTC read denied</h2><p>No clock result was forwarded or history saved.</p>").into_response(),
@@ -116,7 +126,12 @@ async fn forward(State(state):State<HttpServerState>,Path(session):Path<String>,
     let(manager,context)=match parts(&state){Ok(parts)=>parts,Err(r)=>return r};
     if !valid_session_id(&session)||!token_ok(&form.forward_id){return invalid();}
     let decision=match form.decision.as_str(){"approve_forward"=>ForwardDecision::ApproveForward,"deny"=>ForwardDecision::Deny,_=>return invalid()};
-    match manager.forward_reply(context,&session,&form.forward_id,decision).await{
+    let reserved={
+        let _admission=match crate::native_mode_admission::lock(&state){Ok(guard)=>guard,Err(response)=>return response};
+        if !crate::native_mode_admission::utc_allowed(&state){return crate::native_mode_admission::conflict();}
+        match manager.reserve_forward(context,&session,&form.forward_id,decision){Ok(r)=>r,Err(e)=>return failed(e,false)}
+    };
+    match manager.complete_forward(reserved).await{
         Ok(outcome)=>outcome_page(&session,outcome).into_response(),
         Err(e)=>failed(e,true)
     }

@@ -8,7 +8,7 @@ use futures::stream::BoxStream;
 use nero_agent::{
     approval_broker::{ApprovalBroker, ApprovalReview, ReviewDecision},
     host_reviewed_agent::ReviewedProjectAgent,
-    session_scope::append_claimed_http_agent_result,
+    session_scope::{append_claimed_http_agent_result_with_receipt,CommittedHttpAgentResult},
     InterruptController,
 };
 use nero_core::{
@@ -26,29 +26,12 @@ fn rejected() -> AgentError {
 pub(super) fn local_provider_config(
     config: &GatewayConfig,
 ) -> Result<TextProvider<'_>, ChatFailure> {
-    if !config.native_reviewed_agent {
-        return Err(ChatFailure::unavailable());
-    }
+    let bound = nero_config::reviewed_local::reviewed_local_destination(config)
+        .ok_or_else(ChatFailure::unavailable)?;
     let selected = provider(config).ok_or_else(ChatFailure::unavailable)?;
-    let port = selected
-        .url
-        .port()
-        .filter(|p| *p != 0)
-        .ok_or_else(ChatFailure::unavailable)?;
-    let (name, _) = selected
-        .route
-        .split_once(':')
-        .ok_or_else(ChatFailure::unavailable)?;
-    let base = config
-        .llm_providers
-        .get(name)
-        .and_then(|p| p.base_url.as_deref())
-        .ok_or_else(ChatFailure::unavailable)?;
-    let expected = format!("http://127.0.0.1:{port}/v1");
-    if (base != expected && base != format!("{expected}/"))
-        || selected.url.as_str() != format!("{expected}/chat/completions")
-        || selected.stream
-        || selected.key_spec.is_some()
+    if selected.route != bound.route || selected.model != bound.model
+        || selected.url.as_str() != bound.endpoint
+        || selected.stream || selected.key_spec.is_some()
     {
         return Err(ChatFailure::unavailable());
     }
@@ -77,6 +60,12 @@ struct LoopbackProvider {
 }
 #[async_trait::async_trait]
 impl LlmProvider for LoopbackProvider {
+    fn reviewed_local_destination(&self) -> Option<(String, String)> {
+        self.guard.verify().ok()?;
+        let selected = local_provider_config(&self.guard.context.config).ok()?;
+        Some((selected.route, selected.url.to_string()))
+    }
+
     async fn chat_completion(
         &self,
         messages: &[Message],
@@ -277,8 +266,8 @@ struct Active {
     interrupt: InterruptController,
     broker: Arc<ApprovalBroker>,
     commit: Arc<Mutex<CommitState>>,
-    worker: Option<std::thread::JoinHandle<Result<usize, ChatFailure>>>,
-    result: Option<Result<usize, ChatFailure>>,
+    worker: Option<std::thread::JoinHandle<Result<CommittedHttpAgentResult, ChatFailure>>>,
+    result: Option<Result<CommittedHttpAgentResult, ChatFailure>>,
 }
 impl Active {
     fn cancel(&self) -> bool {
@@ -349,6 +338,13 @@ impl NativeReviewedAgentHost {
         }
         host.context.stamp()?;
         Ok(host)
+    }
+    /// Current safe display only. No intent, session read or provider call.
+    pub fn destination(&self) -> Option<String> {
+        self.context.stamp().ok()?;
+        let selected=local_provider_config(&self.context.config).ok()?;
+        if self.state.lock().ok()?.closed{return None;}
+        Some(format!("{} · {}",selected.url.origin().ascii_serialization(),selected.route))
     }
     pub fn issue(&self, session: &str) -> Result<ReviewedIntent, ChatFailure> {
         self.context.stamp()?;
@@ -461,7 +457,7 @@ impl NativeReviewedAgentHost {
                     return Err(ChatFailure::conflict());
                 }
                 guard.verify()?;
-                let count = append_claimed_http_agent_result(
+                let receipt = append_claimed_http_agent_result_with_receipt(
                     &guard.ticket.home,
                     &guard.ticket.session,
                     &snapshot,
@@ -472,7 +468,7 @@ impl NativeReviewedAgentHost {
                 )
                 .map_err(scope_error)?;
                 commit.committed = true;
-                Ok(count)
+                Ok(receipt)
             })
             .map_err(|_| ChatFailure::unavailable())?;
         state.active = Some(Active {
@@ -494,9 +490,15 @@ impl NativeReviewedAgentHost {
             .filter(|a| a.session == session && a.id == id)
             .ok_or_else(ChatFailure::conflict)?;
         active.reap();
+        if active.result.as_ref().is_some_and(|result|result.as_ref().is_ok_and(|receipt|
+            self.context.stamp().is_err()||!receipt.still_current(&self.context.home,session))){
+            // Stale success must never reappear on a replaced/deleted or
+            // subsequently changed conversation, even with the same ID.
+            active.result=Some(Err(ChatFailure::conflict()));
+        }
         if let Some(result) = &active.result {
             return Ok(match result {
-                Ok(n) => ReviewedAgentStatus::Saved { message_count: *n },
+                Ok(receipt) => ReviewedAgentStatus::Saved { message_count: receipt.message_count() },
                 Err(e) => ReviewedAgentStatus::Failed(*e),
             });
         }
@@ -516,6 +518,18 @@ impl NativeReviewedAgentHost {
             .review(&self.context.home, session)
             .map(ReviewedAgentStatus::Review)
             .unwrap_or(ReviewedAgentStatus::Running))
+    }
+    /// Bind a Saved projection to the exact snapshot the UI will render,
+    /// rather than a potentially earlier poll. No receipt bytes are exposed.
+    pub fn saved_matches(&self,session:&str,id:&str,snapshot:&HttpSessionSnapshot)->bool{
+        let Ok(mut state)=self.state.lock()else{return false;};
+        let Some(active)=state.active.as_mut().filter(|a|a.session==session&&a.id==id)else{return false;};
+        let valid=active.result.as_ref().is_some_and(|r|r.as_ref().is_ok_and(|receipt|
+            self.context.stamp().is_ok()&&receipt.matches_snapshot(session,snapshot)));
+        if !valid&&active.result.as_ref().is_some_and(|r|r.is_ok()){
+            active.result=Some(Err(ChatFailure::conflict()));
+        }
+        valid
     }
     pub fn decide(
         &self,
@@ -606,7 +620,7 @@ impl Drop for NativeReviewedAgentHost {
 mod tests {
     use super::*;
     use axum::{extract::State as AxumState, http::HeaderMap, routing::post, Json, Router};
-    use nero_agent::session_scope::{create_http_session, initialize_http_db};
+    use nero_agent::session_scope::{create_http_session, initialize_http_db,append_claimed_http_agent_result};
     use nero_config::project_registry::ProjectStore;
     use std::os::unix::fs::PermissionsExt;
 
@@ -824,6 +838,20 @@ mod tests {
                 .len(),
             4
         );
+    }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn terminal_saved_receipt_is_not_reused_for_replaced_session() {
+        let f=Fixture::new().await;
+        let host=f.open();
+        let id=f.begin(&host);
+        let r=review(&host,&id).await;
+        assert!(host.decide("owned",&id,&r.id,ReviewDecision::Approve));
+        assert!(matches!(finish(&host,&id).await,ReviewedAgentStatus::Saved{message_count:4}));
+        nero_agent::session_scope::delete_http_session(&f.home,"owned").unwrap();
+        nero_agent::session_scope::create_http_session(&f.home,"owned","Recreated",None).unwrap();
+        assert!(matches!(host.poll("owned",&id).unwrap_or_else(|_|panic!("poll")),ReviewedAgentStatus::Failed(_)));
+        assert!(snapshot_http_session(&f.home,"owned").unwrap().messages.is_empty());
+        assert_eq!(f.calls(),2);
     }
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn deny_cancel_stale_profile_or_session_never_forward_or_save() {

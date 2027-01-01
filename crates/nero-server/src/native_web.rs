@@ -48,6 +48,7 @@ pub fn router() -> Router<HttpServerState> {
         .merge(crate::native_utc_reply_web::router())
         .merge(crate::native_project_text::router())
         .merge(crate::native_model_setup_web::router())
+        .merge(crate::native_reviewed_agent_web::router())
         .layer(DefaultBodyLimit::max(32 * 1024))
         .layer(middleware::from_fn(local_guard))
 }
@@ -171,6 +172,8 @@ fn summary(state: &HttpServerState) -> ProfileSummary {
         utc_reply_available: false,
         model_setup_available:crate::native_model_setup_web::available(state),
         model_restart_required:crate::native_model_setup_web::restart_required(state),
+        reviewed_agent_available:false,
+        reviewed_agent_view:None,
         effective: None,
         rename: None,
         skill_compat: None,
@@ -193,6 +196,7 @@ pub(crate) fn clear_panels(state:&HttpServerState) {
     if let Ok(mut flow)=state.native_rename.lock(){flow.clear();}
 }
 async fn overview(State(state): State<HttpServerState>) -> Result<Html<String>, StatusCode> {
+    crate::native_reviewed_agent_web::leave_view(&state);
     crate::native_utc_web::leave_view(&state);
     clear_panels(&state);
     let sessions = sessions(&db(&state)?, None)?;
@@ -200,6 +204,7 @@ async fn overview(State(state): State<HttpServerState>) -> Result<Html<String>, 
 }
 
 async fn settings(State(state): State<HttpServerState>) -> Result<Html<String>, StatusCode> {
+    crate::native_reviewed_agent_web::leave_view(&state);
     crate::native_utc_web::leave_view(&state);
     clear_panels(&state);
     render_settings_page(&state,None)
@@ -226,6 +231,7 @@ async fn search(
     State(state): State<HttpServerState>,
     Query(query): Query<SearchQuery>,
 ) -> Result<Html<String>, StatusCode> {
+    crate::native_reviewed_agent_web::leave_view(&state);
     crate::native_utc_web::leave_view(&state);
     clear_panels(&state);
     let requested=!query.q.is_empty();
@@ -241,6 +247,7 @@ async fn search(
 }
 
 async fn new_chat(State(state): State<HttpServerState>) -> Result<Html<String>, StatusCode> {
+    crate::native_reviewed_agent_web::leave_view(&state);
     crate::native_utc_web::leave_view(&state);
     clear_panels(&state);
     let sessions = sessions(&db(&state)?, None)?;
@@ -256,6 +263,7 @@ async fn create_chat(
     State(state): State<HttpServerState>,
     Form(form): Form<NewChat>,
 ) -> Result<Redirect, StatusCode> {
+    crate::native_reviewed_agent_web::leave_view(&state);
     crate::native_utc_web::leave_view(&state);
     clear_panels(&state);
     let title = form.title.trim();
@@ -298,6 +306,12 @@ fn requested_tabs(query: &ChatQuery) -> Result<Vec<i64>, StatusCode> {
     Ok(out)
 }
 
+pub(crate) fn reviewed_agent_href(state:&HttpServerState,session:&str,tabs:Option<String>,active:Option<i64>)->Result<String,StatusCode>{
+    if !view::valid_session_id(session){return Err(StatusCode::BAD_REQUEST);}
+    let requested=requested_tabs(&ChatQuery{tabs,active})?;
+    let snapshot=snapshot_http_session(&state.nero_home,session).map_err(scope_status)?;
+    Ok(view::PreviewTabs::resolve(&native_chat::visible(&snapshot),&requested,active).href(session))
+}
 async fn chat(
     State(state): State<HttpServerState>,
     Path(session_id): Path<String>,
@@ -320,7 +334,14 @@ fn render_chat_page(
     if !view::valid_session_id(&session_id) {
         return Err(StatusCode::BAD_REQUEST);
     }
+    if show_settings{crate::native_reviewed_agent_web::leave_view(state);}
+    let mut agent_view=crate::native_reviewed_agent_web::chat_view(state,&session_id);
     let snapshot = snapshot_http_session(&state.nero_home, &session_id).map_err(scope_status)?;
+    if let Some(crate::reviewed_agent_ui::AgentView::Saved{id,..})=&agent_view{
+        if !crate::native_reviewed_agent_web::saved_matches(state,&session_id,id,&snapshot){
+            agent_view=Some(crate::reviewed_agent_ui::AgentView::Failed{id:id.clone()});
+        }
+    }
     let (conn, identity) = open_existing_http_db(&state.nero_home, false).map_err(scope_status)?;
     if identity != snapshot.identity {
         return Err(StatusCode::CONFLICT);
@@ -343,7 +364,7 @@ fn render_chat_page(
         sessions.insert(0,selected.clone());sessions.truncate(100);
     }
     let messages = native_chat::visible(&snapshot);
-    let composer = if crate::native_model_setup_web::restart_required(state) {None}else{
+    let composer = if agent_view.is_some()||crate::native_model_setup_web::restart_required(state) {None}else{
         state.native_text.as_ref().ok()
             .and_then(|context| native_chat::composer(context, &session_id, &snapshot))
     };
@@ -351,11 +372,13 @@ fn render_chat_page(
     let files = match files { Some(view)=>view, None=>state.native_files.lock().map_err(|_|StatusCode::SERVICE_UNAVAILABLE)?.begin(native_files::Scope::from_selected(state,session_id.clone(),requested.clone(),active).map_err(|_|StatusCode::CONFLICT)?), };
     let tasks=match tasks { Some(view)=>view,None=>state.native_tasks.lock().map_err(|_|StatusCode::SERVICE_UNAVAILABLE)?.begin(&state.nero_home,&session_id,requested.clone(),active).map_err(|_|StatusCode::CONFLICT)? };
     let mut data=summary(state);
+    data.reviewed_agent_available=!show_settings&&review.is_none()&&crate::native_reviewed_agent_web::available(state);
+    data.reviewed_agent_view=agent_view;
     // Only a strict, currently admitted listener context exposes the separate
     // owner pilot link. GET rendering neither issues an intent nor calls a model.
     data.utc_pilot_available=!show_settings && crate::native_utc_web::available(state);
     data.utc_reply_available=!show_settings && crate::native_utc_reply_web::available(state);
-    if review.is_none(){data.rename=Some(state.native_rename.lock().map_err(|_|StatusCode::SERVICE_UNAVAILABLE)?.begin(&state.nero_home,&session_id,&snapshot).map_err(scope_status)?);}else if let Ok(mut flow)=state.native_rename.lock(){flow.clear();}
+    if review.is_none()&&data.reviewed_agent_view.is_none(){data.rename=Some(state.native_rename.lock().map_err(|_|StatusCode::SERVICE_UNAVAILABLE)?.begin(&state.nero_home,&session_id,&snapshot).map_err(scope_status)?);}else if let Ok(mut flow)=state.native_rename.lock(){flow.clear();}
     if show_settings {
         data.effective=Some(NativeSettings::load_web(&state.nero_home,&state.config));
         data.skill_compat=Some(match skill{Some(view)=>view,None=>state.native_skill_compat.lock().map_err(|_|StatusCode::SERVICE_UNAVAILABLE)?.begin(&state.nero_home,Some(&session_id),requested.clone(),active).map_err(scope_status)?});
@@ -444,6 +467,7 @@ struct RenameForm{rename_ticket:String,title:String,tabs:Option<String>,active:O
 async fn rename_chat(State(state):State<HttpServerState>,Path(session):Path<String>,Form(form):Form<RenameForm>)->Response{
     clear_files(&state);clear_tasks(&state);clear_skill(&state);
     if !view::valid_session_id(&session){clear_panels(&state);return (StatusCode::BAD_REQUEST,"Rename scope not accepted.").into_response();}
+    if !crate::native_reviewed_agent_web::ordinary_allowed(&state){return (StatusCode::CONFLICT,"Exit Agent mode before renaming.").into_response();}
     if state.native_approvals.review(&state.nero_home,&session).is_some(){clear_panels(&state);return (StatusCode::CONFLICT,"Resolve pending review before renaming.").into_response();}
     let query=ChatQuery{tabs:form.tabs,active:form.active};
     let requested=match requested_tabs(&query){Ok(ids)=>ids,Err(status)=>{clear_panels(&state);return(status,"Preview state was not accepted.").into_response();}};
@@ -598,6 +622,9 @@ async fn send_chat(
     }
     if crate::native_model_setup_web::restart_required(&state){
         return (StatusCode::CONFLICT,"Local model settings need a server restart before sending. No message sent.").into_response();
+    }
+    if !crate::native_reviewed_agent_web::ordinary_allowed(&state){
+        return (StatusCode::CONFLICT,"Finish or exit Agent mode before sending another text message.").into_response();
     }
     // Validate and later resolve preview IDs, but never let them choose input
     // context or model destination. Existing tabs can survive a saved turn.

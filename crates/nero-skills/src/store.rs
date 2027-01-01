@@ -124,10 +124,84 @@ pub struct FileSkillStore {
     skills_dir: PathBuf,
 }
 
+/// Exact selected reusable prompt material. Not serializable and not an
+/// approval or execution grant. The owner must separately review its body
+/// and scope before an agent may receive it.
+#[derive(PartialEq, Eq)]
+pub struct ReviewedPromptSkill {
+    id: String,
+    revision: String,
+    version: Option<String>,
+    body: String,
+}
+impl ReviewedPromptSkill {
+    pub fn id(&self)->&str{&self.id}
+    pub fn revision(&self)->&str{&self.revision}
+    pub fn version(&self)->Option<&str>{self.version.as_deref()}
+    pub fn body(&self)->&str{&self.body}
+}
+pub const MAX_REVIEWED_PROMPT_SKILL_BYTES:usize=8*1024;
+
 impl FileSkillStore {
     /// Create a new store rooted at `skills_dir`.
     pub fn new(skills_dir: PathBuf) -> Self {
         Self { skills_dir }
+    }
+
+    /// Read only the explicitly selected canonical local SKILL.md. Unlike
+    /// ordinary get/list, this never searches categories or inventories skills;
+    /// a root bare name selects that root only, qualified names select their
+    /// exact directory. No support files, external providers or scripts.
+    #[cfg(unix)]
+    pub fn reviewed_prompt_at(&self,id:&str,policy:&nero_config::SkillsSettings)->Result<ReviewedPromptSkill,SkillError>{
+        let rejected=||SkillError::GuardViolation("Selected prompt skill is unavailable or unsafe".into());
+        if id.len()>256||!id.split('/').all(crate::support_path::safe_component)
+            || !nero_config::curated_memory::safe_prompt_entry(id){return Err(rejected());}
+        let relative=Self::relative_id(id).map_err(|_|rejected())?;
+        let name=relative.file_name().and_then(|n|n.to_str()).ok_or_else(rejected)?;
+        let category=relative.parent().and_then(|p|p.to_str()).filter(|s|!s.is_empty());
+        // Exact selected policy rejects before any content read.
+        if !policy.is_skill_enabled_in_category(name,category,Some("http"))
+            || !policy.is_skill_enabled_in_category(name,category,Some("local")){return Err(rejected());}
+        self.private_review_root().map_err(|_|rejected())?;
+        use std::os::unix::fs::MetadataExt;
+        let dir=std::fs::File::from(self.open_relative_directory(&relative,false).map_err(|_|rejected())?);
+        let meta=dir.metadata().map_err(|_|rejected())?;
+        supporting::directory_ok(&dir,meta.dev()).map_err(|_|rejected())?;
+        supporting::refuse_catalog(&dir).map_err(|_|rejected())?;
+        // Read marker and content via the same held descriptor. No catalog
+        // marker content is opened. The existing private regular single-link
+        // reader rejects symlinks, unsafe permissions and concurrent edits.
+        let bytes=supporting::read_text(&dir,"SKILL.md",meta.dev()).map_err(|_|rejected())?;
+        if bytes.len()>2*MAX_REVIEWED_PROMPT_SKILL_BYTES{return Err(rejected());}
+        // Also prove the absolute selected path still resolves via the
+        // existing private nofollow ancestor traversal to the same content.
+        let selected=nero_config::private_file::read_private_file(&self.skills_dir.join(&relative).join("SKILL.md"))
+            .map_err(|_|rejected())?.ok_or_else(rejected)?;
+        if selected!=bytes{return Err(rejected());}
+        let current=std::fs::File::from(self.open_relative_directory(&relative,false).map_err(|_|rejected())?);
+        let current_meta=current.metadata().map_err(|_|rejected())?;
+        if (meta.dev(),meta.ino())!=(current_meta.dev(),current_meta.ino()){return Err(rejected());}
+        supporting::refuse_catalog(&current).map_err(|_|rejected())?;
+        let raw=std::str::from_utf8(&bytes).map_err(|_|rejected())?;
+        let offset=Self::reviewed_body_offset(raw).map_err(|_|rejected())?;
+        let (fm,body)=Self::parse_skill_file(raw).map_err(|_|rejected())?;
+        let resolved=Self::resolved_category(&relative,&fm.name).map_err(|_|rejected())?;
+        if body!=raw[offset..]||body.len()>MAX_REVIEWED_PROMPT_SKILL_BYTES||body.trim().is_empty()
+            ||!crate::support_path::safe_text(&body)||!nero_config::curated_memory::safe_prompt_entry(&body)
+            ||!policy.is_skill_enabled_in_category(&fm.name,resolved.as_deref(),Some("http"))
+            ||!policy.is_skill_enabled_in_category(&fm.name,resolved.as_deref(),Some("local")){
+            return Err(rejected());
+        }
+        let skill=Skill{name:fm.name,content:body.clone(),category:resolved,description:None};
+        crate::SkillGuard::default().validate_skill(&skill).map_err(|_|rejected())?;
+        let version=fm.version.filter(|v|v.len()<=32&&!v.is_empty()&&v.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'.'|b'-'|b'_'))
+            &&nero_config::curated_memory::safe_prompt_entry(v));
+        Ok(ReviewedPromptSkill{id:id.into(),revision:self.reviewed_revision(&relative,&bytes).map_err(|_|rejected())?,version,body})
+    }
+    #[cfg(not(unix))]
+    pub fn reviewed_prompt_at(&self,_:&str,_:&nero_config::SkillsSettings)->Result<ReviewedPromptSkill,SkillError>{
+        Err(SkillError::GuardViolation("Selected prompt skill unavailable on this platform".into()))
     }
 
     /// Return the default skills directory: `~/.nero/skills/`.

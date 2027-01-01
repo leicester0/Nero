@@ -19,6 +19,7 @@ pub mod private_file;
 mod profile_lock;
 pub mod curated_memory;
 pub mod retired_provider;
+pub mod reviewed_local;
 pub mod platform;
 mod python_platform_env;
 mod python_yaml_compat;

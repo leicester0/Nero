@@ -786,6 +786,7 @@ pub struct AgentLoop {
     // Trusted host-only scoped adapter. Never set from serialized config,
     // request arguments, plugins, or model messages.
     host_reviewed_read: bool,
+    legacy_http_claim: Option<Arc<crate::session_scope::LegacyHttpTurnClaim>>,
 }
 
 #[derive(Debug, Clone)]
@@ -961,6 +962,7 @@ impl AgentLoop {
             sub_agent_orchestrator: None,
             pending_steer: Arc::new(Mutex::new(None)),
             host_reviewed_read: false,
+            legacy_http_claim: None,
         }
     }
 
@@ -993,6 +995,7 @@ impl AgentLoop {
             sub_agent_orchestrator: None,
             pending_steer: Arc::new(Mutex::new(None)),
             host_reviewed_read: false,
+            legacy_http_claim: None,
         }
     }
 
@@ -1000,6 +1003,15 @@ impl AgentLoop {
     pub(crate) fn with_host_reviewed_read(mut self) -> Self {
         self.host_reviewed_read = true;
         self
+    }
+
+    pub(crate) fn with_legacy_http_claim(mut self,claim:Arc<crate::session_scope::LegacyHttpTurnClaim>)->Self{
+        self.legacy_http_claim=Some(claim);
+        self
+    }
+    fn ensure_legacy_http_claim(&self)->Result<(),AgentError>{
+        if let Some(claim)=self.legacy_http_claim.as_ref(){claim.still_owned()?;}
+        Ok(())
     }
 
     /// Install a trusted host review callback. No model/tool result can
@@ -1015,6 +1027,7 @@ impl AgentLoop {
         params: &Value,
         builtin: bool,
     ) -> Result<(), &'static str> {
+        if self.ensure_legacy_http_claim().is_err(){return Err("Session turn no longer owned; tool was not run.");}
         if self.interrupt.is_interrupted() {
             return Err("Turn interrupted; tool was not run.");
         }
@@ -2358,6 +2371,7 @@ impl AgentLoop {
         tool_schemas: &[ToolSchema],
         route: Option<&TurnRuntimeRoute>,
     ) -> Result<nero_core::LlmResponse, AgentError> {
+        self.ensure_legacy_http_claim()?;
         if self.host_reviewed_read {
             self.interrupt.check_interrupt()?;
             // The scoped adapter owns the exact provider and enforces its
@@ -2388,6 +2402,7 @@ impl AgentLoop {
         let default_extra_body = self.extra_body_for_api_mode(&self.config.api_mode);
 
         for attempt in 0..=effective_max_retries {
+            self.ensure_legacy_http_claim()?;
             self.interrupt.check_interrupt()?;
             let pre_api_ctx = serde_json::json!({
                 "attempt": attempt,
@@ -2506,6 +2521,7 @@ impl AgentLoop {
                                             model,
                                             fallback
                                         );
+                                        self.ensure_legacy_http_claim()?;
                                         let fallback_result = self
                                             .llm_provider
                                             .chat_completion(
@@ -2649,6 +2665,7 @@ impl AgentLoop {
         active_model: &str,
         on_chunk: &(dyn Fn(StreamChunk) + Send + Sync),
     ) -> Result<StreamCollectOutcome, AgentError> {
+        self.ensure_legacy_http_claim()?;
         let api_messages = self.messages_for_api_call(ctx);
         let default_extra_body = self.extra_body_for_api_mode(&self.config.api_mode);
         let (_, active_request_model) = self.extract_provider_and_model(active_model);
@@ -2843,6 +2860,7 @@ impl AgentLoop {
         messages: Vec<Message>,
         tools: Option<Vec<ToolSchema>>,
     ) -> Result<AgentResult, AgentError> {
+        self.ensure_legacy_http_claim()?;
         let mut ctx = ContextManager::default_budget();
         let mut tool_errors: Vec<nero_core::ToolErrorRecord> = Vec::new();
         let session_id = self.config.session_id.as_deref().unwrap_or("");
@@ -2983,6 +3001,7 @@ impl AgentLoop {
             tracing::debug!("Agent turn {}", total_turns);
 
             // Refresh oauth-backed runtime credentials before routing/provider selection.
+            self.ensure_legacy_http_claim()?;
             self.refresh_oauth_store_tokens_if_needed().await;
 
             // Skill nudge counter — Python `run_agent.py`: increment at the start of each inner API iteration.
@@ -3513,6 +3532,7 @@ impl AgentLoop {
         tools: Option<Vec<ToolSchema>>,
         on_chunk: Option<Box<dyn Fn(StreamChunk) + Send + Sync>>,
     ) -> Result<AgentResult, AgentError> {
+        self.ensure_legacy_http_claim()?;
         if self.host_reviewed_read {
             return Err(AgentError::LlmApi("Reviewed host mode requires nonstreaming completion.".into()));
         }
@@ -3702,6 +3722,7 @@ impl AgentLoop {
             total_turns += 1;
 
             // Refresh oauth-backed runtime credentials before routing/provider selection.
+            self.ensure_legacy_http_claim()?;
             self.refresh_oauth_store_tokens_if_needed().await;
 
             if self.config.skill_creation_nudge_interval > 0
@@ -4633,6 +4654,7 @@ impl AgentLoop {
         &self,
         ctx: &mut ContextManager,
     ) -> Result<Option<Message>, AgentError> {
+        self.ensure_legacy_http_claim()?;
         if self.host_reviewed_read { return Ok(None); }
         ctx.add_message(Message::system(
             "[SYSTEM] Maximum conversation turns reached. Please provide a brief summary of \
@@ -4787,16 +4809,22 @@ impl AgentLoop {
             let handler = entry.handler.clone();
             let tool_call_id = tc.id.clone();
             let interrupt = self.interrupt.clone();
+            let turn_claim=self.legacy_http_claim.clone();
             join_set.spawn(async move {
+                if turn_claim.as_ref().is_some_and(|claim|claim.still_owned().is_err()){
+                    return ToolResult::err(&tool_call_id,"Session turn no longer owned; tool was not run.");
+                }
                 // A cancellation after a review but before dispatch cannot
                 // produce an action merely because the review was approved.
                 if interrupt.is_interrupted() {
                     return ToolResult::err(&tool_call_id, "Turn interrupted; tool was not run.");
                 }
-                match handler(params) {
+                let result=match handler(params) {
                     Ok(output) => ToolResult::ok(&tool_call_id, output),
                     Err(e) => ToolResult::err(&tool_call_id, e.to_string()),
-                }
+                };
+                drop(turn_claim);
+                result
             });
         }
 
@@ -4942,8 +4970,11 @@ impl AgentLoop {
         let tools = self.tool_registry.clone();
         let provider = self.llm_provider.clone();
         let review_cb = self.callbacks.background_review_callback.clone();
+        let turn_claim=self.legacy_http_claim.clone();
         tokio::spawn(async move {
-            let agent = AgentLoop::new(cfg, tools, provider);
+            let mut agent = AgentLoop::new(cfg, tools, provider);
+            if let Some(claim)=turn_claim {agent=agent.with_legacy_http_claim(claim);}
+
             match agent.run(hist, None).await {
                 Ok(result) => {
                     if let Some(cb) = review_cb.as_ref() {
@@ -5121,6 +5152,56 @@ fn merge_usage(existing: Option<UsageStats>, new: &UsageStats) -> UsageStats {
 mod tests {
     use super::*;
     use nero_core::JsonSchema;
+
+    #[cfg(unix)]
+    #[tokio::test(flavor="multi_thread",worker_threads=4)]
+    async fn cancelled_legacy_tool_dispatch_retains_claim_until_blocking_handler_returns() {
+        use crate::session_scope::{initialize_http_db,create_http_session,LegacyHttpTurnClaim,ScopeError};
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::Ordering;
+        struct NeverProvider;
+        #[async_trait::async_trait]
+        impl LlmProvider for NeverProvider {
+            async fn chat_completion(&self,_:&[Message],_:&[ToolSchema],_:Option<u32>,_:Option<f64>,_:Option<&str>,_:Option<&Value>)->Result<nero_core::LlmResponse,AgentError>{panic!("fixture has no provider request")}
+            fn chat_completion_stream(&self,_:&[Message],_:&[ToolSchema],_:Option<u32>,_:Option<f64>,_:Option<&str>,_:Option<&Value>)->futures::stream::BoxStream<'static,Result<StreamChunk,AgentError>>{panic!("fixture has no stream")}
+        }
+        let t=tempfile::tempdir().unwrap();
+        let home=t.path().canonicalize().unwrap();
+        std::fs::set_permissions(&home,std::fs::Permissions::from_mode(0o700)).unwrap();
+        initialize_http_db(&home).unwrap();
+        create_http_session(&home,"owned","Owned",None).unwrap();
+        let (claim,_)=LegacyHttpTurnClaim::acquire(&home,"owned").unwrap();
+        let started=Arc::new(tokio::sync::Notify::new());
+        let done=Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (release,wait)=std::sync::mpsc::channel::<()>();
+        let wait=Mutex::new(wait);
+        let mut registry=ToolRegistry::new();
+        let began=started.clone();let completed=done.clone();
+        // Trusted fixture read handler (no provider, no real I/O).
+        registry.register_snapshot("skills_list",ToolSchema::new("skills_list","fixture",JsonSchema::new("object")),Arc::new(move |_|{
+            began.notify_one();wait.lock().unwrap().recv_timeout(Duration::from_secs(5)).unwrap();
+            completed.store(true,Ordering::SeqCst);Ok("fixture".into())
+        }),true);
+        let agent=AgentLoop::new(AgentConfig::default(),Arc::new(registry),Arc::new(NeverProvider)).with_legacy_http_claim(Arc::new(claim));
+        let task=tokio::spawn(async move {
+            let call=ToolCall{id:"call".into(),function:nero_core::FunctionCall{name:"skills_list".into(),arguments:"{}".into()}};
+            agent.execute_tool_calls(&[call],1,None,&mut Vec::new()).await
+        });
+        tokio::time::timeout(Duration::from_secs(3),started.notified()).await.unwrap();
+        task.abort();assert!(task.await.unwrap_err().is_cancelled());
+        assert!(!done.load(Ordering::SeqCst));
+        assert!(matches!(LegacyHttpTurnClaim::acquire(&home,"owned"),Err(ScopeError::Conflict)));
+        release.send(()).unwrap();
+        let until=Instant::now()+Duration::from_secs(3);
+        loop{
+            match LegacyHttpTurnClaim::acquire(&home,"owned"){
+                Ok((claim,_))=>{drop(claim);break;}
+                Err(ScopeError::Conflict)=>{assert!(Instant::now()<until);tokio::time::sleep(Duration::from_millis(10)).await;}
+                Err(_)=>panic!("unexpected claim failure"),
+            }
+        }
+        assert!(done.load(Ordering::SeqCst));
+    }
 
     #[test]
     fn test_agent_config_default() {

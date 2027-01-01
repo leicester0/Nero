@@ -400,3 +400,13 @@ nav .disabled-nav{display:flex;align-items:center;gap:8px;padding:5px 8px;min-he
 .model-setup-form input#local-model-port{width:110px}
 .model-setup-form button{margin-top:10px}
 .model-setup-link{font-weight:600;text-decoration:underline;text-underline-offset:2px}
+/* Integrated reviewed Agent mode: same chat composer and stable dock. */
+.agent-mode-selector{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:6px 4px 0;font-size:11px;color:var(--muted)}
+.agent-mode-selector button,.reviewed-agent-composer>form:not(.chat-composer) button{padding:5px 10px;border-radius:16px;font-size:12px}
+.reviewed-agent-composer>header{display:flex;align-items:baseline;justify-content:flex-start;gap:8px;margin:0 4px 6px}
+.reviewed-agent-composer>header span{font-size:11px;color:var(--muted)}
+.agent-disclosure{font-size:12px;color:var(--muted);margin:4px 4px 8px}
+.reviewed-agent-composer>form:not(.chat-composer){margin:8px 4px 0}
+.agent-inline-review{background:var(--field);border:1px solid var(--line);border-radius:14px;padding:12px;margin:6px 0}
+.agent-inline-review h3{margin:0}
+.agent-inline-review form{display:flex;flex-wrap:wrap;gap:6px}

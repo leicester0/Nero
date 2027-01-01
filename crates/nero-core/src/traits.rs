@@ -16,6 +16,14 @@ use crate::types::{CommandOutput, LlmResponse, Message, Skill, SkillMeta, Suppor
 /// Trait for LLM provider backends.
 #[async_trait]
 pub trait LlmProvider: Send + Sync {
+    /// Trusted host implementation's actual immutable reviewed local route
+    /// and full endpoint. Default unbound; no model input can assert this.
+    /// Ordinary provider adapters must leave this absent. Implementations
+    /// that opt in must derive it from their actual guarded transport.
+    fn reviewed_local_destination(&self) -> Option<(String, String)> {
+        None
+    }
+
     /// Perform a single chat completion request.
     async fn chat_completion(
         &self,
@@ -287,6 +295,14 @@ pub struct AgentReply {
 /// whether the agent runs in-process or remotely.
 #[async_trait]
 pub trait AgentService: Send + Sync {
+    /// Trusted host integration contract for sharing an existing native HTTP
+    /// session store. Implementations may opt in only if the exact selected
+    /// profile's pre-dispatch durable claim covers all provider/tool execution
+    /// (including cancellation and detached work), and writes compare that
+    /// claim + session generation atomically. Remote/unverified adapters are
+    /// denied native legacy dispatch by default, not silently treated as safe.
+    fn owns_native_http_turn_claims(&self, _home: &std::path::Path) -> bool { false }
+
     /// Send a message to a session and get the reply.
     async fn send_message(
         &self,

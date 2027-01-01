@@ -11,12 +11,15 @@ pub mod dashboard;
 pub mod native_workspace;
 pub mod native_chat;
 pub mod desktop_utc;
+pub mod reviewed_agent_ui;
 mod native_web;
 mod native_utc_web;
 mod native_utc_reply_web;
 mod native_files;
 mod native_project_text;
 mod native_model_setup_web;
+mod native_reviewed_agent_web;
+mod native_mode_admission;
 pub mod native_tasks;
 pub mod native_settings;
 pub mod native_skill_compat;
@@ -69,9 +72,16 @@ pub struct HttpServerState {
     pub skill_store: Option<Arc<dyn nero_skills::SkillStore>>,
     pub runtime_gateway_running: Option<Arc<AtomicBool>>,
     agent_service: Arc<dyn nero_core::traits::AgentService>,
+    // Only the scoped local service proves pre-dispatch claim ownership.
+    legacy_service_claimed: bool,
+    // Shared sticky listener latch, including the existing immutable legacy
+    // agent service. Only constructing/restarting a new server clears it.
+    pub(crate) model_restart_latch: Arc<AtomicBool>,
     pub(crate) native_files: Arc<std::sync::Mutex<native_files::Flow>>,
     pub(crate) native_project_text: Arc<std::sync::Mutex<native_project_text::Flow>>,
     pub(crate) native_model_setup: Arc<std::sync::Mutex<native_model_setup_web::Flow>>,
+    pub(crate) native_reviewed_agent: Arc<std::sync::Mutex<Option<reviewed_agent_ui::ReviewedAgentUi>>>,
+    pub(crate) native_mode_admission: Arc<std::sync::Mutex<()>>,
     pub(crate) native_tasks: Arc<std::sync::Mutex<native_tasks::Flow>>,
     pub(crate) native_rename: Arc<std::sync::Mutex<native_rename::Flow>>,
     pub(crate) native_skill_compat: Arc<std::sync::Mutex<native_skill_compat::Flow>>,
@@ -102,6 +112,7 @@ impl HttpServerState {
         // Mutating model settings are bound to the actual selected private
         // listener profile, never a programmatic or ambient host context.
         state.native_model_setup=Arc::new(std::sync::Mutex::new(native_model_setup_web::Flow::for_listener(&state.nero_home)));
+        state.native_reviewed_agent=Arc::new(std::sync::Mutex::new(reviewed_agent_ui::ReviewedAgentUi::for_listener(state.nero_home.clone(),&state.config)));
         Ok(state)
     }
 
@@ -127,13 +138,15 @@ impl HttpServerState {
         );
         session_scope::initialize_http_db(&nero_home)?;
 
-        // Create LocalAgentService
+        // Create LocalAgentService with the same sticky restart latch used
+        // by the settings writer. It rechecks after SQLite claim admission.
+        let model_restart_latch=Arc::new(AtomicBool::new(false));
         let agent_service: Arc<dyn nero_core::traits::AgentService> =
             Arc::new(nero_agent::LocalAgentService::new(
                 Arc::new(config.clone()),
                 tool_registry.clone(),
                 session_persistence.clone(),
-            ).with_http_session_scope(nero_home.clone()));
+            ).with_http_session_scope(nero_home.clone()).with_model_restart_latch(model_restart_latch.clone()));
 
         // Initialize cron scheduler backed by `$nero_home/cron`
         let cron_dir = nero_home.join("cron");
@@ -157,9 +170,13 @@ impl HttpServerState {
             skill_store: Some(skill_store),
             runtime_gateway_running: None,
             agent_service,
+            legacy_service_claimed: true,
+            model_restart_latch,
             native_files: Arc::new(std::sync::Mutex::new(native_files::Flow::default())),
             native_project_text: Arc::new(std::sync::Mutex::new(native_project_text::Flow::default())),
             native_model_setup: Arc::new(std::sync::Mutex::new(native_model_setup_web::Flow::default())),
+            native_reviewed_agent: Arc::new(std::sync::Mutex::new(None)),
+            native_mode_admission: Arc::new(std::sync::Mutex::new(())),
             native_tasks: Arc::new(std::sync::Mutex::new(native_tasks::Flow::default())),
             native_rename: Arc::new(std::sync::Mutex::new(native_rename::Flow::default())),
             native_skill_compat: Arc::new(std::sync::Mutex::new(native_skill_compat::Flow::default())),
@@ -169,6 +186,9 @@ impl HttpServerState {
         })
     }
 
+    /// Inject a service for the selected profile. Legacy HTTP/WS dispatch is
+    /// admitted only by the service's explicit native turn-ownership contract;
+    /// unknown external adapters may still support read-only dashboard use.
     pub async fn build_with_agent_service(
         config: GatewayConfig,
         agent_service: Arc<dyn nero_core::traits::AgentService>,
@@ -202,6 +222,7 @@ impl HttpServerState {
 
         let config = Arc::new(config);
         let native_text = native_chat::NativeTextContext::from_loaded_server(nero_home.clone(), config.clone());
+        let legacy_service_claimed=agent_service.owns_native_http_turn_claims(&nero_home);
         Ok(Self {
             config,
             tool_registry,
@@ -211,9 +232,13 @@ impl HttpServerState {
             skill_store: Some(skill_store),
             runtime_gateway_running: None,
             agent_service,
+            legacy_service_claimed,
+            model_restart_latch:Arc::new(AtomicBool::new(false)),
             native_files: Arc::new(std::sync::Mutex::new(native_files::Flow::default())),
             native_project_text: Arc::new(std::sync::Mutex::new(native_project_text::Flow::default())),
             native_model_setup: Arc::new(std::sync::Mutex::new(native_model_setup_web::Flow::default())),
+            native_reviewed_agent: Arc::new(std::sync::Mutex::new(None)),
+            native_mode_admission: Arc::new(std::sync::Mutex::new(())),
             native_tasks: Arc::new(std::sync::Mutex::new(native_tasks::Flow::default())),
             native_rename: Arc::new(std::sync::Mutex::new(native_rename::Flow::default())),
             native_skill_compat: Arc::new(std::sync::Mutex::new(native_skill_compat::Flow::default())),
@@ -227,6 +252,7 @@ impl HttpServerState {
     /// draining requests. No route or model can invoke this directly.
     pub fn shutdown_native_utc(&self) {
         if let Some(manager) = &self.native_utc { manager.shutdown(); }
+        if let Ok(mut slot)=self.native_reviewed_agent.lock(){if let Some(agent)=slot.as_mut(){agent.shutdown();}}
     }
 
     pub fn with_runtime_gateway_running(
@@ -511,12 +537,14 @@ pub async fn run_server_with_state(
 ) -> Result<(), AgentError> {
     let (security, cors) = prepare_http_listener(addr)?;
     let utc = state.native_utc.clone();
+    let reviewed=state.native_reviewed_agent.clone();
     let app = router_with_security(state, security, cors);
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .map_err(|e| AgentError::Io(e.to_string()))?;
     tracing::info!("nero-server listening on {}", addr);
     let shutdown_utc = utc.clone();
+    let shutdown_reviewed=reviewed.clone();
     let shutdown = async move {
         #[cfg(unix)]
         {
@@ -532,6 +560,7 @@ pub async fn run_server_with_state(
         #[cfg(not(unix))]
         let _ = tokio::signal::ctrl_c().await;
         if let Some(manager) = shutdown_utc { manager.shutdown(); }
+        if let Ok(mut slot)=shutdown_reviewed.lock(){if let Some(agent)=slot.as_mut(){agent.shutdown();}}
         tracing::info!("nero-server graceful shutdown");
     };
     let result = axum::serve(
@@ -542,6 +571,9 @@ pub async fn run_server_with_state(
     .await
     .map_err(|e| AgentError::Io(e.to_string()));
     if let Some(manager) = utc { manager.shutdown(); }
+    // Explicit cancellation before the last shared host is dropped and joins
+    // its owned worker. No detached AgentLoop after server shutdown.
+    if let Ok(mut slot)=reviewed.lock(){if let Some(agent)=slot.as_mut(){agent.shutdown();}}
     result
 }
 
@@ -671,12 +703,29 @@ async fn get_session_messages(
     Ok(Json(SessionMessagesResponse{session_id,messages}))
 }
 
+fn require_claimed_agent_service(state:&HttpServerState)->Result<(),HttpError>{
+    if crate::native_model_setup_web::restart_required(state){
+        return Err(HttpError{status:StatusCode::CONFLICT,message:"Model settings changed. Restart the local server before sending another message.".into()});
+    }
+    if !state.legacy_service_claimed{
+        return Err(HttpError{status:StatusCode::SERVICE_UNAVAILABLE,message:"Unverified external agent service is not admitted to native session dispatch".into()});
+    }
+    Ok(())
+}
+
+fn scoped_agent_error(error:AgentError)->HttpError{
+    let conflict=matches!(error,AgentError::Io(ref text) if text==&ScopeError::Conflict.to_string());
+    HttpError{status:if conflict {StatusCode::CONFLICT}else{StatusCode::INTERNAL_SERVER_ERROR},
+        message:"Session turn failed or changed".into()}
+}
+
 async fn send_message(
     Path(session_id): Path<String>,
     State(state): State<HttpServerState>,
     Json(req): Json<SendMessageRequest>,
 ) -> Result<Json<SendMessageResponse>, HttpError> {
     require_session_in_state(&state,&session_id)?;
+    require_claimed_agent_service(&state)?;
     nero_telemetry::record_http_request();
     let trace_id = nero_transport::new_trace_id();
 
@@ -691,10 +740,7 @@ async fn send_message(
         .agent_service
         .send_message(&session_id, &req.text, overrides)
         .await
-        .map_err(|_| HttpError {
-            status: StatusCode::INTERNAL_SERVER_ERROR,
-            message: "Session turn failed or changed".to_owned(),
-        })?;
+        .map_err(scoped_agent_error)?;
 
     Ok(Json(SendMessageResponse {
         session_id,
@@ -725,6 +771,7 @@ async fn exec_command(
 
     let session_id=req.session_id.clone().filter(|s|!s.is_empty()).ok_or(ScopeError::Invalid)?;
     require_session_in_state(&state,&session_id)?;
+    require_claimed_agent_service(&state)?;
 
     // For now, we'll just send the command as a regular message
     // In a real implementation, we'd need to handle slash commands specially
@@ -733,10 +780,7 @@ async fn exec_command(
         .agent_service
         .send_message(&session_id, &cmd, overrides)
         .await
-        .map_err(|_| HttpError {
-            status: StatusCode::INTERNAL_SERVER_ERROR,
-            message: "Session turn failed or changed".to_owned(),
-        })?;
+        .map_err(scoped_agent_error)?;
 
     Ok(Json(CommandResponse {
         accepted: true,
@@ -749,6 +793,7 @@ async fn ws_upgrade(
     Path(session_id): Path<String>,
     State(state): State<HttpServerState>,
 ) -> Response {
+    if let Err(error)=require_claimed_agent_service(&state){return error.into_response();}
     if let Err(error)=require_session_in_state(&state,&session_id) {
         return error.into_response();
     }
@@ -764,7 +809,7 @@ async fn handle_ws(mut socket: WebSocket, state: HttpServerState, session_id: St
     while let Some(Ok(msg)) = socket.next().await {
         match msg {
             WsMessage::Text(text) => {
-                if require_session_in_state(&state,&session_id).is_err() {
+                if require_session_in_state(&state,&session_id).is_err() || require_claimed_agent_service(&state).is_err() {
                     let _=socket.send(WsMessage::Close(None)).await;
                     break;
                 }
@@ -814,10 +859,17 @@ async fn ws_stream_upgrade(
     Path(session_id): Path<String>,
     State(state): State<HttpServerState>,
 ) -> Response {
+    if let Err(error)=require_claimed_agent_service(&state){return error.into_response();}
     if let Err(error)=require_session_in_state(&state,&session_id) {
         return error.into_response();
     }
     ws.on_upgrade(move |socket| handle_ws_stream(socket, state, session_id))
+}
+
+/// Abort a producer if the connection future itself is cancelled.
+struct WsProducer(tokio::task::JoinHandle<()>);
+impl Drop for WsProducer {
+    fn drop(&mut self){self.0.abort();}
 }
 
 /// Streaming WebSocket handler.
@@ -841,7 +893,7 @@ async fn handle_ws_stream(mut socket: WebSocket, state: HttpServerState, session
     while let Some(Ok(msg)) = socket.next().await {
         match msg {
             WsMessage::Text(text) => {
-                if require_session_in_state(&state,&session_id).is_err() {
+                if require_session_in_state(&state,&session_id).is_err() || require_claimed_agent_service(&state).is_err() {
                     let _=socket.send(WsMessage::Close(None)).await;
                     break;
                 }
@@ -894,7 +946,7 @@ async fn handle_ws_stream(mut socket: WebSocket, state: HttpServerState, session
                 let session_id_clone = session_id.clone();
                 let request_text = request.text.clone();
 
-                tokio::spawn(async move {
+                let mut producer=WsProducer(tokio::spawn(async move {
                     match agent_service
                         .send_message_stream(&session_id_clone, &request_text, overrides, on_chunk)
                         .await
@@ -925,22 +977,24 @@ async fn handle_ws_stream(mut socket: WebSocket, state: HttpServerState, session
                                 .await;
                         }
                     }
-                });
+                }));
 
-                // Forward channel events to WebSocket
-                while let Some(event_json) = rx.recv().await {
-                    if socket
-                        .send(WsMessage::Text(
-                            serde_json::to_string(&event_json)
-                                .unwrap_or_default()
-                                .into(),
-                        ))
-                        .await
-                        .is_err()
-                    {
-                        break;
+                // Watch inbound close/error while a producer is active.
+                // A second text request is not queued silently or dispatched.
+                loop {
+                    let event=tokio::select! {
+                        message=socket.next()=>match message {
+                            Some(Ok(WsMessage::Ping(_)))|Some(Ok(WsMessage::Pong(_)))=>continue,
+                            _=>{producer.0.abort();let _=(&mut producer.0).await;return;}
+                        },
+                        event=rx.recv()=>event,
+                    };
+                    let Some(event)=event else{break;};
+                    if socket.send(WsMessage::Text(serde_json::to_string(&event).unwrap_or_default().into())).await.is_err(){
+                        producer.0.abort();let _=(&mut producer.0).await;return;
                     }
                 }
+                let _=(&mut producer.0).await;
             }
             WsMessage::Close(_) => break,
             _ => {}

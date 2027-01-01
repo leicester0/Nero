@@ -1,7 +1,7 @@
 //! Local in-process implementation of the `AgentService` trait.
 
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}};
 
 use async_trait::async_trait;
 
@@ -14,7 +14,7 @@ use crate::agent_builder::{bridge_tool_registry, build_agent_config, build_provi
 use crate::agent_loop::{AgentCallbacks, AgentConfig, AgentLoop};
 use crate::plugins::PluginManager;
 use crate::session_persistence::SessionPersistence;
-use crate::session_scope::{self, HttpSessionSnapshot, ScopeError};
+use crate::session_scope::{self, HttpSessionSnapshot, LegacyHttpTurnClaim, ScopeError};
 
 /// Local in-process agent service.
 ///
@@ -33,6 +33,7 @@ pub struct LocalAgentService {
     plugin_manager: Option<Arc<Mutex<PluginManager>>>,
     /// Trusted explicit selected profile for HTTP-only session operations.
     http_scope: Option<PathBuf>,
+    model_restart_latch: Option<Arc<AtomicBool>>,
 }
 
 pub type ProviderFactory = Arc<dyn Fn(&GatewayConfig, &str) -> Arc<dyn LlmProvider> + Send + Sync>;
@@ -61,6 +62,7 @@ impl LocalAgentService {
             provider_factory: None,
             plugin_manager: None,
             http_scope: None,
+            model_restart_latch: None,
         }
     }
 
@@ -80,6 +82,7 @@ impl LocalAgentService {
             provider_factory: None,
             plugin_manager: Some(plugin_manager),
             http_scope: None,
+            model_restart_latch: None,
         }
     }
 
@@ -97,6 +100,7 @@ impl LocalAgentService {
             provider_factory: Some(provider_factory),
             plugin_manager: None,
             http_scope: None,
+            model_restart_latch: None,
         }
     }
 
@@ -107,21 +111,43 @@ impl LocalAgentService {
         self
     }
 
+    /// Actual listener construction shares the sticky settings restart latch.
+    /// Recheck after taking the session claim; saving settings checks that no
+    /// claim exists under the same SQLite write lock.
+    pub fn with_model_restart_latch(mut self,latch:Arc<AtomicBool>)->Self{
+        self.model_restart_latch=Some(latch);
+        self
+    }
+    fn require_current_model(&self)->Result<(),AgentError>{
+        if self.model_restart_latch.as_ref().is_some_and(|latch|latch.load(Ordering::Acquire)){
+            return Err(ScopeError::Conflict.into());
+        }
+        Ok(())
+    }
+
     fn load_turn(
         &self,
         session_id: &str,
-    ) -> Result<(Vec<Message>, Option<HttpSessionSnapshot>), AgentError> {
+    ) -> Result<(Vec<Message>, Option<HttpSessionSnapshot>, Option<Arc<LegacyHttpTurnClaim>>), AgentError> {
         if let Some(home) = self.http_scope.as_deref() {
-            let snapshot = session_scope::snapshot_http_session(home, session_id)?;
+            if self.plugin_manager.is_some() {
+                return Err(AgentError::Io("Unverified plugin runtime cannot own an HTTP session turn".into()));
+            }
+            // Acquire before provider construction, plugin hook or tool
+            // dispatch, and load the exact generation within that transaction.
+            self.require_current_model()?;
+            let (claim,snapshot) = LegacyHttpTurnClaim::acquire(home, session_id)?;
+            self.require_current_model()?;
             let messages = session_scope::to_agent_messages(&snapshot)?;
-            Ok((messages, Some(snapshot)))
+            Ok((messages, Some(snapshot), Some(Arc::new(claim))))
         } else {
-            Ok((
-                self.session_persistence
-                    .load_session(session_id)
-                    .unwrap_or_default(),
-                None,
-            ))
+            let claim=self.session_persistence.reserve_non_http_turn(session_id)?.map(Arc::new);
+            let messages=if let Some(claim)=claim.as_deref(){
+                self.session_persistence.load_claimed_non_http_session(session_id,claim)?
+            }else{
+                self.session_persistence.load_session(session_id).unwrap_or_default()
+            };
+            Ok((messages,None,claim))
         }
     }
 
@@ -145,12 +171,19 @@ impl LocalAgentService {
         messages: &[Message],
         model: &str,
         snapshot: Option<&HttpSessionSnapshot>,
+        claim: Option<&LegacyHttpTurnClaim>,
     ) -> Result<usize, AgentError> {
         if let Some(home) = self.http_scope.as_deref() {
             let snapshot = snapshot.ok_or(ScopeError::Conflict)?;
-            return Ok(session_scope::append_http_agent_result(
-                home, session_id, snapshot, text, messages, model,
+            let claim=claim.ok_or(ScopeError::Conflict)?;
+            claim.still_owned()?;
+            return Ok(session_scope::append_claimed_http_agent_result(
+                home, session_id, snapshot, text, messages, model, claim.id(),
             )?);
+        }
+        if let Some(claim)=claim{
+            self.session_persistence.persist_claimed_non_http_session(session_id,messages,model,claim)?;
+            return Ok(messages.len());
         }
         self.session_persistence.persist_session(
             session_id,
@@ -175,8 +208,10 @@ impl LocalAgentService {
         agent_config: AgentConfig,
         agent_tool_registry: Arc<crate::agent_loop::ToolRegistry>,
         provider: Arc<dyn LlmProvider>,
+        claim: Option<Arc<LegacyHttpTurnClaim>>,
     ) -> AgentLoop {
         let mut agent = AgentLoop::new(agent_config, agent_tool_registry, provider);
+        if let Some(claim)=claim{agent=agent.with_legacy_http_claim(claim);}
         if let Some(pm) = &self.plugin_manager {
             agent = agent.with_plugins(pm.clone());
         }
@@ -186,6 +221,10 @@ impl LocalAgentService {
 
 #[async_trait]
 impl AgentService for LocalAgentService {
+    fn owns_native_http_turn_claims(&self,home:&std::path::Path)->bool{
+        self.http_scope.as_deref()==Some(home) && self.plugin_manager.is_none()
+    }
+
     async fn send_message(
         &self,
         session_id: &str,
@@ -193,7 +232,7 @@ impl AgentService for LocalAgentService {
         overrides: AgentOverrides,
     ) -> Result<AgentReply, AgentError> {
         // Load existing session messages
-        let (mut messages, snapshot) = self.load_turn(session_id)?;
+        let (mut messages, snapshot, claim) = self.load_turn(session_id)?;
 
         // Append the new user message
         messages.push(Message::user(text));
@@ -218,13 +257,15 @@ impl AgentService for LocalAgentService {
         }
 
         // Build provider
+        if let Some(claim)=claim.as_ref(){claim.still_owned()?;}
+        self.require_current_model()?;
         let provider = self.resolve_provider(&effective_model);
 
         // Bridge tool registry
         let agent_tool_registry = Arc::new(bridge_tool_registry(&self.tool_registry));
 
         // Create and run agent
-        let agent = self.spawn_agent_loop(agent_config, agent_tool_registry, provider);
+        let agent = self.spawn_agent_loop(agent_config, agent_tool_registry, provider, claim.clone());
         let result = agent.run(messages.clone(), None).await?;
 
         // Update messages with agent response
@@ -237,6 +278,7 @@ impl AgentService for LocalAgentService {
             &messages,
             &effective_model,
             snapshot.as_ref(),
+            claim.as_deref(),
         )?;
 
         // Extract the last assistant reply
@@ -261,7 +303,7 @@ impl AgentService for LocalAgentService {
         on_chunk: Arc<dyn Fn(StreamChunk) + Send + Sync>,
     ) -> Result<AgentReply, AgentError> {
         // Load existing session messages
-        let (mut messages, snapshot) = self.load_turn(session_id)?;
+        let (mut messages, snapshot, claim) = self.load_turn(session_id)?;
 
         // Append the new user message
         messages.push(Message::user(text));
@@ -286,6 +328,8 @@ impl AgentService for LocalAgentService {
         }
 
         // Build provider
+        if let Some(claim)=claim.as_ref(){claim.still_owned()?;}
+        self.require_current_model()?;
         let provider = self.resolve_provider(&effective_model);
 
         // Bridge tool registry
@@ -374,7 +418,7 @@ impl AgentService for LocalAgentService {
 
         // Create and run agent with streaming
         let agent = self
-            .spawn_agent_loop(agent_config, agent_tool_registry, provider)
+            .spawn_agent_loop(agent_config, agent_tool_registry, provider, claim.clone())
             .with_callbacks(callbacks);
         let result = agent
             .run_stream(messages.clone(), None, Some(boxed_on_chunk))
@@ -390,6 +434,7 @@ impl AgentService for LocalAgentService {
             &messages,
             &effective_model,
             snapshot.as_ref(),
+            claim.as_deref(),
         )?;
 
         // Extract the last assistant reply
@@ -411,6 +456,7 @@ impl AgentService for LocalAgentService {
             let snapshot = session_scope::snapshot_http_session(home, session_id)?;
             return Ok(session_scope::to_agent_messages(&snapshot)?);
         }
+        self.session_persistence.ensure_non_http_session(session_id)?;
         self.session_persistence
             .load_session(session_id)
             .map_err(|e| AgentError::Io(e.to_string()))
@@ -421,6 +467,7 @@ impl AgentService for LocalAgentService {
             session_scope::clear_http_history(home, session_id)?;
             return Ok(());
         }
+        self.session_persistence.ensure_non_http_session(session_id)?;
         // First check if session exists
         let messages = self.session_persistence.load_session(session_id);
         if messages.is_ok() {

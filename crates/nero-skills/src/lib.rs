@@ -21,5 +21,5 @@ mod version;
 pub use guard::SkillGuard;
 pub use hub::{SkillUpdate, SkillsHubClient};
 pub use skill::{SkillError, SkillManager};
-pub use store::{FileSkillStore, SkillStore};
+pub use store::{FileSkillStore, SkillStore, ReviewedPromptSkill, MAX_REVIEWED_PROMPT_SKILL_BYTES};
 pub use version::{compare_versions, compute_version, track_change, SkillChange, SkillVersion};

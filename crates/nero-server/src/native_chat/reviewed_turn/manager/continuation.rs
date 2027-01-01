@@ -39,6 +39,12 @@ pub(crate) enum ReplyOutcome {
     TextProposal { proposal: ReplyTextProposal, meaning: &'static str },
 }
 
+pub(crate) struct ReservedForward {
+    captured:PendingForward,
+    active:Active,
+    decision:ForwardDecision,
+    phase:PhaseGuard,
+}
 pub(super) struct PendingForward {
     reading: UtcReadResult,
     forward_id: String,
@@ -107,7 +113,13 @@ impl UtcPilotManager {
     pub(crate) async fn start_reply(
         self: &Arc<Self>, context: &NativeTextContext, session: &str, id: &str,
     ) -> Result<PendingView, ChatFailure> {
-        self.start_mode(context, session, id, IntentMode::ReplyOffer).await
+        let reserved=self.reserve_start_reply(context,session,id)?;
+        self.complete_start(reserved).await
+    }
+    pub(crate) fn reserve_start_reply(
+        self:&Arc<Self>,context:&NativeTextContext,session:&str,id:&str
+    )->Result<ReservedStart,ChatFailure>{
+        self.reserve_start_mode(context,session,id,IntentMode::ReplyOffer)
     }
     pub(crate) fn review_reply_clock(&self, context: &NativeTextContext, session: &str) -> Option<PendingView> {
         self.review_mode(context, session, IntentMode::ReplyOffer)
@@ -186,6 +198,12 @@ impl UtcPilotManager {
         self: &Arc<Self>, context: &NativeTextContext, session: &str,
         forward_id: &str, decision: ForwardDecision,
     ) -> Result<ReplyOutcome, ChatFailure> {
+        let reserved=self.reserve_forward(context,session,forward_id,decision)?;
+        self.complete_forward(reserved).await
+    }
+    pub(crate) fn reserve_forward(
+        self:&Arc<Self>,context:&NativeTextContext,session:&str,forward_id:&str,decision:ForwardDecision,
+    )->Result<ReservedForward,ChatFailure>{
         if self.context.home != context.home || !Arc::ptr_eq(&self.context.config,&context.config) {
             return Err(ChatFailure::conflict());
         }
@@ -202,14 +220,28 @@ impl UtcPilotManager {
             state.phase=Phase::Forwarding(active.clone());
             (active,captured)
         };
-        let _guard=PhaseGuard { manager:Arc::downgrade(self), id:active.id };
+        let reserved=ReservedForward{
+            phase:PhaseGuard{manager:Arc::downgrade(self),id:active.id.clone()},captured,active,decision,
+        };
         self.check_reply_context(context)?;
-        captured.preview(&self.context,session,&_guard.id)?;
+        reserved.captured.preview(&self.context,session,&reserved.active.id)?;
+        Ok(reserved)
+    }
+    pub(crate) async fn complete_forward(
+        self:&Arc<Self>,reserved:ReservedForward,
+    )->Result<ReplyOutcome,ChatFailure>{
+        let _phase=reserved.phase;
+        let captured=reserved.captured;
+        let active=reserved.active;
+        let decision=reserved.decision;
+        // A canceled exact reservation cannot forward even if it was
+        // canceled between synchronous admission and first async poll.
+        captured.preview(&self.context,&active.session,&active.id)?;
         if matches!(decision,ForwardDecision::Deny) {
             drop(captured);
             return Ok(ReplyOutcome::Denied);
         }
-        let proposal=request_reply(captured,&self.context,session).await?;
+        let proposal=request_reply(captured,&self.context,&active.session).await?;
         Ok(ReplyOutcome::TextProposal { proposal, meaning:"Local model reply proposal only; no additional tool call or conversation history saved." })
     }
 }

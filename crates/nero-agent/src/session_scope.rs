@@ -433,6 +433,7 @@ pub fn create_http_session(
     }
     let (mut conn, identity) = open_existing_http_db(home, true)?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    refuse_active_native_turn(&tx,id)?;
     let now = Utc::now().to_rfc3339();
     tx.execute("INSERT INTO sessions(id,model,platform,created_at,updated_at,title,message_count,system_prompt)
                 VALUES(?1,?2,?3,?4,?4,?5,0,NULL)", params![id,model,HTTP_PLATFORM,now,title.trim()])?;
@@ -445,7 +446,7 @@ pub fn create_http_session(
 
 // Both legacy and native title updates use the same claim check within their
 // IMMEDIATE transactions, after exact HTTP session ownership is established.
-fn refuse_active_native_turn(conn: &Connection, id: &str) -> Result<(), ScopeError> {
+pub(crate) fn refuse_active_native_turn(conn: &Connection, id: &str) -> Result<(), ScopeError> {
     let claims: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='nero_native_turn_claims')",
         [], |r| r.get(0),
@@ -457,6 +458,121 @@ fn refuse_active_native_turn(conn: &Connection, id: &str) -> Result<(), ScopeErr
         return Err(ScopeError::Conflict);
     }
     Ok(())
+}
+
+pub(crate) fn require_live_turn_claim(conn:&Connection,id:&str,claim_id:&str)->Result<(),ScopeError>{
+    if claim_id.len()!=36 || uuid::Uuid::parse_str(claim_id).is_err(){return Err(ScopeError::Conflict);}
+    let owned:bool=conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM nero_native_turn_claims WHERE session_id=?1 AND claim_id=?2 AND expires_at>?3)",
+        params![id,claim_id,Utc::now().timestamp()],|r|r.get(0))?;
+    if !owned{return Err(ScopeError::Conflict);}
+    Ok(())
+}
+
+/// Legacy HTTP/WS runs have no proven wall-clock bound. They must not use
+/// the native 90-second expiration as a recovery mechanism while an actual
+/// provider or blocking handler can still be active. A non-expiring exact row
+/// is held by all owned dispatch lifetimes. Clean completion/cancellation
+/// releases it; a crashed process leaves a fail-closed hold pending explicit
+/// offline owner recovery (no automatic stale-row deletion).
+pub(crate) struct LegacyHttpTurnClaim {
+    home: PathBuf,
+    identity: SessionDbIdentity,
+    session: String,
+    id: String,
+    revision: Option<[u8; 32]>,
+}
+impl LegacyHttpTurnClaim {
+    pub(crate) fn acquire(home: &Path, session: &str) -> Result<(Self,HttpSessionSnapshot),ScopeError> {
+        let (mut conn,identity)=open_existing_http_db(home,true)?;
+        let tx=conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let snapshot=read_snapshot(&tx,identity.clone(),session)?;
+        tx.execute_batch("CREATE TABLE IF NOT EXISTS nero_native_turn_claims (
+            session_id TEXT PRIMARY KEY, claim_id TEXT NOT NULL, expires_at INTEGER NOT NULL
+        )")?;
+        let now=Utc::now().timestamp();
+        tx.execute("DELETE FROM nero_native_turn_claims WHERE session_id=?1 AND expires_at<=?2",params![session,now])?;
+        let id=uuid::Uuid::new_v4().to_string();
+        if tx.execute("INSERT OR IGNORE INTO nero_native_turn_claims(session_id,claim_id,expires_at) VALUES(?1,?2,?3)",params![session,id,i64::MAX])?!=1 {
+            return Err(ScopeError::Conflict);
+        }
+        if identify(home)?!=identity{return Err(ScopeError::Conflict);}
+        tx.commit()?;
+        let claim=Self{home:home.into(),identity,session:session.into(),id,revision:Some(snapshot.revision)};
+        Ok((claim,snapshot))
+    }
+    /// Reserve an unscoped local session ID in the same namespace, even
+    /// when no sessions row exists yet. The HTTP creator shares this row
+    /// check transaction, so it cannot adopt the ID during local inference.
+    pub(crate) fn acquire_non_http(home:&Path,session:&str)->Result<Self,ScopeError>{
+        let (mut conn,identity)=open_existing_http_db(home,true)?;
+        let tx=conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let is_http:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1 AND platform=?2)",
+            params![session,HTTP_PLATFORM],|r|r.get(0))?;
+        if is_http{return Err(ScopeError::Conflict);}
+        tx.execute_batch("CREATE TABLE IF NOT EXISTS nero_native_turn_claims (
+            session_id TEXT PRIMARY KEY, claim_id TEXT NOT NULL, expires_at INTEGER NOT NULL
+        )")?;
+        tx.execute("DELETE FROM nero_native_turn_claims WHERE session_id=?1 AND expires_at<=?2",params![session,Utc::now().timestamp()])?;
+        let id=uuid::Uuid::new_v4().to_string();
+        if tx.execute("INSERT OR IGNORE INTO nero_native_turn_claims(session_id,claim_id,expires_at) VALUES(?1,?2,?3)",params![session,id,i64::MAX])?!=1{return Err(ScopeError::Conflict);}
+        if identify(home)?!=identity{return Err(ScopeError::Conflict);}
+        tx.commit()?;
+        Ok(Self{home:home.into(),identity,session:session.into(),id,revision:None})
+    }
+    pub(crate) fn home(&self)->&Path{&self.home}
+    pub(crate) fn id(&self)->&str{&self.id}
+    /// Open the exact identity reserved by an unscoped local turn. Do not
+    /// use a later generic SQLite open which could select a copied DB with
+    /// the same claim row. A different session or HTTP claim is refused.
+    pub(crate) fn open_non_http_connection(&self,session:&str,writable:bool)->Result<Connection,ScopeError>{
+        if self.revision.is_some()||self.session!=session{return Err(ScopeError::Conflict);}
+        let (conn,identity)=open_existing_http_db(&self.home,writable)?;
+        if identity!=self.identity{return Err(ScopeError::Conflict);}
+        self.verify_non_http_connection(&conn,session)?;
+        Ok(conn)
+    }
+    /// Call inside the same read/write transaction both before and after
+    /// reading/replacing the non-HTTP transcript, and immediately before
+    /// committing. The descriptor's opening identity was checked above;
+    /// this also refuses any observed selected-path replacement.
+    pub(crate) fn verify_non_http_connection(&self,conn:&Connection,session:&str)->Result<(),ScopeError>{
+        if self.revision.is_some()||self.session!=session||identify(&self.home)?!=self.identity{return Err(ScopeError::Conflict);}
+        let owns:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM nero_native_turn_claims WHERE session_id=?1 AND claim_id=?2 AND expires_at=?3)",
+            params![self.session,self.id,i64::MAX],|r|r.get(0))?;
+        let is_http:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1 AND platform=?2)",
+            params![self.session,HTTP_PLATFORM],|r|r.get(0))?;
+        if !owns||is_http||identify(&self.home)?!=self.identity{return Err(ScopeError::Conflict);}
+        Ok(())
+    }
+    pub(crate) fn still_owned(&self)->Result<(),ScopeError>{
+        let (mut conn,identity)=open_existing_http_db(&self.home,false)?;
+        if identity!=self.identity{return Err(ScopeError::Conflict);}
+        let tx=conn.transaction()?;
+        let owns:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM nero_native_turn_claims WHERE session_id=?1 AND claim_id=?2 AND expires_at=?3)",
+            params![self.session,self.id,i64::MAX],|r|r.get(0))?;
+        if !owns || identify(&self.home)?!=identity{return Err(ScopeError::Conflict);}
+        if let Some(revision)=self.revision{
+            if read_snapshot(&tx,identity.clone(),&self.session)?.revision!=revision{return Err(ScopeError::Conflict);}
+        }else{
+            let is_http:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1 AND platform=?2)",
+                params![self.session,HTTP_PLATFORM],|r|r.get(0))?;
+            if is_http{return Err(ScopeError::Conflict);}
+        }
+        tx.commit()?;
+        Ok(())
+    }
+}
+impl Drop for LegacyHttpTurnClaim {
+    fn drop(&mut self){
+        // Only delete our exact row from the same database identity. Never
+        // auto-clear a foreign/crashed owner or a replacement profile.
+        if let Ok((conn,identity))=open_existing_http_db(&self.home,true){
+            if identity==self.identity {
+                let _=conn.execute("DELETE FROM nero_native_turn_claims WHERE session_id=?1 AND claim_id=?2",params![self.session,self.id]);
+            }
+        }
+    }
 }
 
 /// Title-only UPDATE: all original metadata, IDs, messages, and timestamps
@@ -526,6 +642,7 @@ pub fn delete_http_session(home: &Path, id: &str) -> Result<(), ScopeError> {
     let (mut conn, identity) = open_existing_http_db(home, true)?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     require_http_session(&tx, id)?;
+    refuse_active_native_turn(&tx, id)?;
     tx.execute("DELETE FROM messages WHERE session_id=?1", params![id])?;
     let changed = tx.execute(
         "DELETE FROM sessions WHERE id=?1 AND platform=?2",
@@ -555,6 +672,22 @@ pub fn append_http_turn(
     assistant: &str,
     model: Option<&str>,
 ) -> Result<usize, ScopeError> {
+    append_http_turn_inner(home,id,expected_identity,expected_revision,user,assistant,model,None)
+}
+
+/// The native ordinary text writer verifies its exact live claim in the
+/// same transaction as the transcript CAS, not only before that transaction.
+pub fn append_claimed_http_turn(
+    home:&Path,id:&str,expected_identity:&SessionDbIdentity,expected_revision:&[u8;32],
+    user:&str,assistant:&str,model:Option<&str>,claim_id:&str,
+)->Result<usize,ScopeError>{
+    append_http_turn_inner(home,id,expected_identity,expected_revision,user,assistant,model,Some(claim_id))
+}
+
+fn append_http_turn_inner(
+    home:&Path,id:&str,expected_identity:&SessionDbIdentity,expected_revision:&[u8;32],
+    user:&str,assistant:&str,model:Option<&str>,claim_id:Option<&str>,
+)->Result<usize,ScopeError>{
     if user.trim().is_empty()
         || assistant.trim().is_empty()
         || user.len() > 1_000_000
@@ -567,6 +700,8 @@ pub fn append_http_turn(
         return Err(ScopeError::Conflict);
     }
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if let Some(claim_id)=claim_id{require_live_turn_claim(&tx,id,claim_id)?;}
+    else{refuse_active_native_turn(&tx,id)?;}
     let current = read_snapshot(&tx, identity.clone(), id)?;
     if &current.revision != expected_revision {
         return Err(ScopeError::Conflict);
@@ -588,6 +723,7 @@ pub fn append_http_turn(
     if changed != 1 || identify(home)? != identity {
         return Err(ScopeError::Conflict);
     }
+    if let Some(claim_id)=claim_id{require_live_turn_claim(&tx,id,claim_id)?;}
     tx.commit()?;
     Ok(count)
 }
@@ -638,7 +774,7 @@ pub fn append_http_agent_result(
     result: &[Message],
     model: &str,
 ) -> Result<usize, ScopeError> {
-    append_http_agent_result_inner(home,id,expected,requested_text,result,model,None)
+    append_http_agent_result_inner(home,id,expected,requested_text,result,model,None,false).map(|(count,_)|count)
 }
 
 /// Exact native reviewed worker append. The claim identity and expiry are
@@ -650,13 +786,40 @@ pub fn append_claimed_http_agent_result(
     if claim_id.len()!=36 || uuid::Uuid::parse_str(claim_id).is_err() {
         return Err(ScopeError::Conflict);
     }
-    append_http_agent_result_inner(home,id,expected,requested_text,result,model,Some(claim_id))
+    append_http_agent_result_inner(home,id,expected,requested_text,result,model,Some(claim_id),false).map(|(count,_)|count)
 }
 
+/// Opaque proof of the exact committed reviewed-agent transcript. No raw
+/// content, Debug, Serialize, or externally supplied revision. Only present
+/// Saved while this exact selected conversation revision still exists.
+pub struct CommittedHttpAgentResult {
+    session:String,
+    identity:SessionDbIdentity,
+    revision:[u8;32],
+    message_count:usize,
+}
+impl CommittedHttpAgentResult {
+    pub fn message_count(&self)->usize{self.message_count}
+    pub fn matches_snapshot(&self,id:&str,snapshot:&HttpSessionSnapshot)->bool{
+        id==self.session&&snapshot.identity==self.identity&&snapshot.revision==self.revision
+    }
+    pub fn still_current(&self,home:&Path,id:&str)->bool{
+        snapshot_http_session(home,id).is_ok_and(|snapshot|self.matches_snapshot(id,&snapshot))
+    }
+}
+/// Same exact claim and append CAS, but capture the final revision in the
+/// same write transaction. Legacy callers retain their count-only API.
+pub fn append_claimed_http_agent_result_with_receipt(
+    home:&Path,id:&str,expected:&HttpSessionSnapshot,requested_text:&str,result:&[Message],model:&str,claim_id:&str,
+)->Result<CommittedHttpAgentResult,ScopeError>{
+    if claim_id.len()!=36||uuid::Uuid::parse_str(claim_id).is_err(){return Err(ScopeError::Conflict);}
+    append_http_agent_result_inner(home,id,expected,requested_text,result,model,Some(claim_id),true)?
+        .1.ok_or(ScopeError::Conflict)
+}
 fn append_http_agent_result_inner(
     home: &Path, id: &str, expected: &HttpSessionSnapshot, requested_text: &str,
-    result: &[Message], model: &str, claim_id: Option<&str>,
-) -> Result<usize, ScopeError> {
+    result: &[Message], model: &str, claim_id: Option<&str>, capture_receipt:bool,
+) -> Result<(usize,Option<CommittedHttpAgentResult>), ScopeError> {
     let start = result
         .iter()
         .rposition(|m| m.role == MessageRole::User && m.content.as_deref() == Some(requested_text))
@@ -678,11 +841,7 @@ fn append_http_agent_result_inner(
     }
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if let Some(claim_id) = claim_id {
-        let owned: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM nero_native_turn_claims WHERE session_id=?1 AND claim_id=?2 AND expires_at>?3)",
-            params![id,claim_id,Utc::now().timestamp()], |row| row.get(0),
-        )?;
-        if !owned { return Err(ScopeError::Conflict); }
+        require_live_turn_claim(&tx,id,claim_id)?;
     } else {
         refuse_active_native_turn(&tx,id)?;
     }
@@ -715,15 +874,16 @@ fn append_http_agent_result_inner(
     if changed != 1 || identify(home)? != identity {
         return Err(ScopeError::Conflict);
     }
+    let receipt=if capture_receipt{
+        let committed=read_snapshot(&tx,identity.clone(),id)?;
+        if committed.messages.len()!=count||identify(home)?!=identity{return Err(ScopeError::Conflict);}
+        Some(CommittedHttpAgentResult{session:id.to_owned(),identity:identity.clone(),revision:committed.revision,message_count:count})
+    }else{None};
     if let Some(claim_id) = claim_id {
-        let owned: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM nero_native_turn_claims WHERE session_id=?1 AND claim_id=?2 AND expires_at>?3)",
-            params![id,claim_id,Utc::now().timestamp()], |row| row.get(0),
-        )?;
-        if !owned { return Err(ScopeError::Conflict); }
+        require_live_turn_claim(&tx,id,claim_id)?;
     }
     tx.commit()?;
-    Ok(count)
+    Ok((count,receipt))
 }
 
 /// Reset only an existing HTTP session; leave metadata intact except for
@@ -732,6 +892,7 @@ pub fn clear_http_history(home: &Path, id: &str) -> Result<(), ScopeError> {
     let (mut conn, identity) = open_existing_http_db(home, true)?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     require_http_session(&tx, id)?;
+    refuse_active_native_turn(&tx, id)?;
     tx.execute("DELETE FROM messages WHERE session_id=?1", params![id])?;
     let changed = tx.execute(
         "UPDATE sessions SET message_count=0,updated_at=?1 WHERE id=?2 AND platform=?3",

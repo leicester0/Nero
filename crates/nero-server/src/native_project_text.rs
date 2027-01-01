@@ -75,6 +75,7 @@ async fn page(State(state): State<HttpServerState>, Path(session): Path<String>)
     if !valid_session_id(&session) {
         return unavailable();
     }
+    crate::native_reviewed_agent_web::leave_view(&state);
     crate::native_utc_web::leave_view(&state);
     crate::native_web::clear_panels(&state);
     let scope = match Scope::from_selected(&state, session.clone(), vec![], None) {

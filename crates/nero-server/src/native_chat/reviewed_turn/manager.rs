@@ -8,7 +8,7 @@ use super::*;
 mod continuation;
 // Held API types for an independently reviewed future host integration.
 #[allow(unused_imports)]
-pub(crate) use continuation::{ForwardDecision, ForwardReview, ReplyCaptureOutcome, ReplyReadDecision, ReplyOutcome, ReplyTextProposal};
+pub(crate) use continuation::{ReservedForward,ForwardDecision, ForwardReview, ReplyCaptureOutcome, ReplyReadDecision, ReplyOutcome, ReplyTextProposal};
 
 const START_WINDOW: Duration = Duration::from_secs(60);
 const FIXED_QUESTION: &str = "What is the current UTC date and time? Request the defined UTC time function exactly once.";
@@ -97,6 +97,16 @@ fn clock_review(mode: IntentMode, mut review: PilotReview) -> PilotReview {
     review
 }
 
+/// Synchronously reserved exact start and claim. Field drop order releases
+/// the claim before publishing Idle even if the async continuation is never
+/// polled, e.g. its HTTP client disconnects immediately.
+pub(crate) struct ReservedStart {
+    turn: PilotTurn,
+    active: Active,
+    mode: IntentMode,
+    phase: PhaseGuard,
+}
+
 /// Bounded one intent/one active operation per selected listener profile.
 /// No serialized grant or persisted tool result. A Weak timer owns no claim.
 pub(crate) struct UtcPilotManager {
@@ -123,6 +133,11 @@ impl UtcPilotManager {
     pub(crate) fn available(&self, context: &NativeTextContext) -> bool {
         self.check_context(context).is_ok()
             && self.state.lock().is_ok_and(|state| !state.closed)
+    }
+    /// Actual phase occupancy, including a cancelled in-flight request
+    /// until its owning future returns and releases the claim.
+    pub(crate) fn idle(&self)->bool{
+        self.state.lock().is_ok_and(|state|matches!(&state.phase,Phase::Idle))
     }
     /// Safe exact in-flight start ID for the selected local owner pane.
     /// Exposes no model response or tool call and does not create a claim.
@@ -170,11 +185,17 @@ impl UtcPilotManager {
     pub(crate) async fn start(
         self: &Arc<Self>, context: &NativeTextContext, session: &str, id: &str,
     ) -> Result<PendingView, ChatFailure> {
-        self.start_mode(context, session, id, IntentMode::CaptureOnly).await
+        let reserved=self.reserve_start(context,session,id)?;
+        self.complete_start(reserved).await
     }
-    async fn start_mode(
+    pub(crate) fn reserve_start(
+        self:&Arc<Self>,context:&NativeTextContext,session:&str,id:&str,
+    )->Result<ReservedStart,ChatFailure>{
+        self.reserve_start_mode(context,session,id,IntentMode::CaptureOnly)
+    }
+    fn reserve_start_mode(
         self: &Arc<Self>, context: &NativeTextContext, session: &str, id: &str, mode: IntentMode,
-    ) -> Result<PendingView, ChatFailure> {
+    ) -> Result<ReservedStart, ChatFailure> {
         self.check_context(context)?;
         if mode == IntentMode::ReplyOffer { self.check_reply_context(context)?; }
         let (intent, active) = {
@@ -193,7 +214,7 @@ impl UtcPilotManager {
             state.phase = Phase::Starting(active.clone());
             (intent, active)
         };
-        let _guard = PhaseGuard { manager: Arc::downgrade(self), id: active.id.clone() };
+        let phase = PhaseGuard { manager: Arc::downgrade(self), id: active.id.clone() };
         let snapshot = snapshot_http_session(&self.context.home, session).map_err(scope_error)?;
         if snapshot.identity != intent.identity || snapshot.revision != intent.revision
             || intent.expires <= Instant::now()
@@ -201,7 +222,16 @@ impl UtcPilotManager {
             return Err(ChatFailure::conflict());
         }
         let turn = PilotTurn::begin(&self.context, session, &snapshot, active.cancel.clone())?;
-        drop(snapshot);
+        Ok(ReservedStart{turn,active,mode,phase})
+    }
+    /// Inference is outside the shared short mode-admission lock. The
+    /// reservation owns the exact phase and durable claim until completion.
+    pub(crate) async fn complete_start(self:&Arc<Self>,reserved:ReservedStart)->Result<PendingView,ChatFailure>{
+        let _phase=reserved.phase;
+        let turn=reserved.turn;
+        let active=reserved.active;
+        let mode=reserved.mode;
+        let session=&active.session;
         let mut pending = request_proposal(turn, &self.context, session).await?;
         pending.turn.ticket.expires = pending.turn.ticket.expires.min(Instant::now() + self.pending_window);
         let expires = pending.turn.ticket.expires;

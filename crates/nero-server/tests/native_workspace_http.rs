@@ -236,6 +236,8 @@ mod native_send {
         headers: HeaderMap,
         Json(body): Json<Value>,
     ) -> axum::response::Response {
+        let agent_followup=body.get("messages").and_then(Value::as_array).is_some_and(|m|m.len()==4);
+        let utc_proposal=body["tools"][0]["function"]["name"]=="native_utc_time";
         model.requests.lock().unwrap().push((
             headers
                 .get(header::AUTHORIZATION)
@@ -250,6 +252,16 @@ mod native_send {
         }
         if mode == 2 {
             model.release.notified().await;
+        }
+        if matches!(mode,15|16)&&utc_proposal{
+            if mode==15{model.release.notified().await;}
+            return Json(json!({"model":"fixture-model","choices":[{"index":0,"finish_reason":"tool_calls","message":{"role":"assistant","content":null,"tool_calls":[{"id":"utc-call","type":"function","function":{"name":"native_utc_time","arguments":"{}"}}]}}]})).into_response();
+        }
+        if matches!(mode,14|15|16){
+            if agent_followup{
+                return Json(json!({"model":"fixture-model","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"One ready project."}}]})).into_response();
+            }
+            return Json(json!({"model":"fixture-model","choices":[{"index":0,"finish_reason":"tool_calls","message":{"role":"assistant","content":null,"tool_calls":[{"id":"agent-call","type":"function","function":{"name":"project_summary","arguments":"{}"}}]}}]})).into_response();
         }
         if mode >= 4 {
             return sse_fixture(model, mode);
@@ -684,7 +696,7 @@ mod native_send {
             .header(header::CONTENT_TYPE,"application/x-www-form-urlencoded")
             .extension(ConnectInfo("127.0.0.1:54321".parse::<SocketAddr>().unwrap()));
         if let Some(origin)=origin{builder=builder.header(header::ORIGIN,origin);}
-        builder.body(Body::from(encoded.query().unwrap().to_owned())).unwrap()
+        builder.body(Body::from(encoded.query().unwrap_or("").to_owned())).unwrap()
     }
     fn model_token(html:&str,field:&str)->String{
         let marker=format!("name=\"{field}\" value=\"");
@@ -709,6 +721,222 @@ mod native_send {
         assert_eq!(status,StatusCode::OK,"{review}");
         assert!(review.contains(model)&&review.contains("Review exact change")&&review.contains("restart"));
         model_token(&review,"model_save_token")
+    }
+
+    async fn reviewed_agent_listener()->(Fixture,tempfile::TempDir){
+        let mut f=setup().await;
+        let project=tempfile::tempdir().unwrap();
+        let store=nero_config::project_registry::ProjectStore::open(&f.state.nero_home).unwrap();
+        store.register_reviewed(store.review("agent-project","PRIVATE_AGENT_PROJECT",&project.path().canonicalize().unwrap()).unwrap()).unwrap();
+        let mut loaded=(*f.state.config).clone();
+        loaded.model=Some("custom:fixture-model".into());
+        loaded.native_reviewed_agent=true;
+        loaded.streaming.enabled=false;
+        loaded.llm_providers.get_mut("custom").unwrap().api_key=None;
+        nero_config::private_file::write_private_file(&f.state.nero_home.join("config.yaml"),serde_yaml::to_string(&loaded).unwrap().as_bytes()).unwrap();
+        f.model.mode.store(14,Ordering::SeqCst);
+        let state=HttpServerState::build_for_listener(loaded).await.unwrap();
+        f.app=nero_server::router(state.clone());f.state=state;
+        (f,project)
+    }
+    fn agent_token(html:&str,action:&str,field:&str)->String{
+        let marker=format!("action=\"{action}\"");
+        let form=html.split_once(&marker).expect("exact agent form").1.split_once("</form>").unwrap().0;
+        model_token(form,field)
+    }
+    async fn wait_native_agent(f:&Fixture,path:&str,marker:&str)->String{
+        let deadline=std::time::Instant::now()+Duration::from_secs(7);
+        loop{
+            let(status,html)=body(&f.app,get(path)).await;
+            assert_eq!(status,StatusCode::OK);
+            if html.contains(marker){return html;}
+            assert!(std::time::Instant::now()<deadline,"Agent status did not reach {marker}");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+    async fn prepare_native_agent(f:&Fixture,query:&str,fields:&[(&str,&str)])->String{
+        assert_eq!(body(&f.app,post_model("/native/chat/native-one/agent/prepare",ORIGIN,fields)).await.0,StatusCode::SEE_OTHER);
+        let(status,html)=body(&f.app,get(query)).await;assert_eq!(status,StatusCode::OK);
+        assert!(html.contains("Sends only this question and fixed instructions"));
+        assert!(html.contains("custom:fixture-model")&&!html.contains("/native/chat/native-one/send"));
+        agent_token(&html,"/native/chat/native-one/agent/start","agent_id")
+    }
+
+    async fn both_native_modes(block_utc:bool)->(Fixture,tempfile::TempDir){
+        let(mut f,project)=reviewed_agent_listener().await;
+        let mut config=(*f.state.config).clone();
+        config.native_utc_pilot=true;config.native_utc_reply_pilot=true;
+        nero_config::private_file::write_private_file(&f.state.nero_home.join("config.yaml"),serde_yaml::to_string(&config).unwrap().as_bytes()).unwrap();
+        let state=HttpServerState::build_for_listener(config).await.unwrap();
+        f.app=nero_server::router(state.clone());f.state=state;
+        f.model.mode.store(if block_utc{15}else{16},Ordering::SeqCst);
+        (f,project)
+    }
+    #[tokio::test]
+    async fn reviewed_agent_mode_admission_refuses_prepare_while_cancelled_utc_claim_is_still_owned(){
+        // Current-thread runtime is intentional: the blocked UTC request
+        // cannot observe its cancel flag until the synchronous prepare
+        // handler has checked actual retained phase/claim and returned.
+        let(f,_project)=both_native_modes(true).await;
+        let before_one=rows(&f,"native-one");let before_two=rows(&f,"native-two");
+        let(status,page)=body(&f.app,get("/native/chat/native-two/utc")).await;
+        assert_eq!(status,StatusCode::OK);
+        let token=agent_token(&page,"/native/chat/native-two/utc/start","start_id");
+        let app=f.app.clone();
+        let pending=tokio::spawn(async move{body(&app,post_model("/native/chat/native-two/utc/start",ORIGIN,&[("start_id",&token)])).await});
+        tokio::time::timeout(Duration::from_secs(5),f.model.started.notified()).await.unwrap();
+        assert_eq!(f.model.count(),1);
+        let (status,refused)=body(&f.app,post_model("/native/chat/native-one/agent/prepare",ORIGIN,&[])).await;
+        assert_eq!(status,StatusCode::CONFLICT);assert!(refused.contains("previous native"));
+        assert_eq!(f.model.count(),1);
+        let returned=tokio::time::timeout(Duration::from_secs(5),pending).await.unwrap().unwrap();
+        assert_eq!(returned.0,StatusCode::CONFLICT);
+        f.model.release.notify_one();
+        let token=prepare_native_agent(&f,"/native/chat/native-one",&[]).await;
+        assert_eq!(f.model.count(),1);
+        assert_eq!(body(&f.app,post_model("/native/chat/native-one/agent/exit",ORIGIN,&[("agent_id",&token)])).await.0,StatusCode::SEE_OTHER);
+        assert_eq!(rows(&f,"native-one"),before_one);assert_eq!(rows(&f,"native-two"),before_two);
+    }
+    #[tokio::test]
+    async fn reviewed_agent_mode_admission_refuses_old_other_session_utc_start_and_reply_continuations(){
+        let(f,_project)=both_native_modes(false).await;
+        let before_one=rows(&f,"native-one");let before_two=rows(&f,"native-two");
+        let (status,capture_page)=body(&f.app,get("/native/chat/native-two/utc")).await;
+        assert_eq!(status,StatusCode::OK);
+        let old_start=agent_token(&capture_page,"/native/chat/native-two/utc/start","start_id");
+        let (status,reply_page)=body(&f.app,get("/native/chat/native-two/utc/reply")).await;
+        assert_eq!(status,StatusCode::OK);
+        let reply_start=agent_token(&reply_page,"/native/chat/native-two/utc/reply/start","start_id");
+        let (status,review)=body(&f.app,post_model("/native/chat/native-two/utc/reply/start",ORIGIN,&[("start_id",&reply_start)])).await;
+        assert_eq!(status,StatusCode::OK);assert_eq!(f.model.count(),1);
+        let reply_clock=agent_token(&review,"/native/chat/native-two/utc/reply/capture","review_id");
+        let (status,forward)=body(&f.app,post_model("/native/chat/native-two/utc/reply/capture",ORIGIN,&[("review_id",&reply_clock),("decision","capture_for_optional_reply")])).await;
+        assert_eq!(status,StatusCode::OK);
+        let reply_forward=agent_token(&forward,"/native/chat/native-two/utc/reply/forward","forward_id");
+        assert_eq!(f.model.count(),1);
+        // Prepared captured clock cancellation releases its retained claim;
+        // only then may the owner select and start the other session's agent.
+        let token=prepare_native_agent(&f,"/native/chat/native-one",&[]).await;
+        assert_eq!(body(&f.app,post_model("/native/chat/native-one/agent/start",ORIGIN,&[("agent_id",&token),("question","Review counts")])).await.0,StatusCode::SEE_OTHER);
+        let agent_review=wait_native_agent(&f,"/native/chat/native-one","Approve reading and sending project counts").await;
+        let review_id=agent_token(&agent_review,"/native/chat/native-one/agent/decide","review_id");
+        assert_eq!(f.model.count(),2);
+        for (url,fields) in [
+            ("/native/chat/native-two/utc/start",vec![("start_id",old_start.as_str())]),
+            ("/native/chat/native-two/utc/reply/start",vec![("start_id",reply_start.as_str())]),
+            ("/native/chat/native-two/utc/reply/capture",vec![("review_id",reply_clock.as_str()),("decision","capture_for_optional_reply")]),
+            ("/native/chat/native-two/utc/reply/forward",vec![("forward_id",reply_forward.as_str()),("decision","approve_forward")]),
+        ] {
+            let (status,message)=body(&f.app,post_model(url,ORIGIN,&fields)).await;
+            assert_eq!(status,StatusCode::CONFLICT);assert!(message.contains("previous native"));
+        }
+        assert_eq!(f.model.count(),2);
+        // Same-conversation Settings is an explicit exit, even though the
+        // sidebar selection did not change. A stale approval cannot run.
+        let _=body(&f.app,get("/native/chat/native-one/settings")).await;
+        assert_eq!(body(&f.app,post_model("/native/chat/native-one/agent/decide",ORIGIN,&[("agent_id",&token),("review_id",&review_id),("decision","approve_project_counts")])).await.0,StatusCode::CONFLICT);
+        wait_native_agent(&f,"/native/chat/native-one","/native/chat/native-one/send").await;
+        assert_eq!(f.model.count(),2);assert_eq!(rows(&f,"native-one"),before_one);assert_eq!(rows(&f,"native-two"),before_two);
+    }
+    #[tokio::test]
+    async fn reviewed_agent_mode_admission_utc_navigation_waits_for_reviewed_worker(){
+        let(f,_project)=both_native_modes(false).await;
+        let before=rows(&f,"native-one");
+        let token=prepare_native_agent(&f,"/native/chat/native-one",&[]).await;
+        assert_eq!(body(&f.app,post_model("/native/chat/native-one/agent/start",ORIGIN,&[("agent_id",&token),("question","Review counts")])).await.0,StatusCode::SEE_OTHER);
+        wait_native_agent(&f,"/native/chat/native-one","Approve reading and sending project counts").await;
+        let (status,page)=body(&f.app,get("/native/chat/native-two/utc")).await;
+        assert!(matches!(status,StatusCode::OK|StatusCode::CONFLICT));
+        // The worker can finish quickly on a separate thread. A new UTC
+        // intent may appear only once its actual native claim has gone.
+        if status==StatusCode::OK{
+            let conn=rusqlite::Connection::open(f.state.nero_home.join("sessions.db")).unwrap();
+            assert_eq!(conn.query_row("SELECT COUNT(*) FROM nero_native_turn_claims",[],|r|r.get::<_,i64>(0)).unwrap(),0);
+            assert!(page.contains("Request UTC proposal"));
+        }else{assert!(page.contains("previous native"));}
+        assert_eq!(f.model.count(),1);
+        wait_native_agent(&f,"/native/chat/native-one","/native/chat/native-one/send").await;
+        assert_eq!(rows(&f,"native-one"),before);
+    }
+
+    #[tokio::test]
+    async fn reviewed_agent_actual_native_http_mode_persists_real_agent_turn_and_preserves_preview(){
+        let off=listener_fixture().await;
+        let(_,off_page)=body(&off.app,get("/native/chat/native-one")).await;
+        assert!(!off_page.contains("/native/chat/native-one/agent/prepare"));
+        assert_eq!(body(&off.app,post_model("/native/chat/native-one/agent/prepare",ORIGIN,&[])).await.0,StatusCode::NOT_FOUND);
+        let mut keyed=(*off.state.config).clone();keyed.native_reviewed_agent=true;
+        nero_config::private_file::write_private_file(&off.state.nero_home.join("config.yaml"),serde_yaml::to_string(&keyed).unwrap().as_bytes()).unwrap();
+        let keyed_app=nero_server::router(HttpServerState::build_for_listener(keyed).await.unwrap());
+        let(_,keyed_page)=body(&keyed_app,get("/native/chat/native-one")).await;
+        assert!(!keyed_page.contains("/native/chat/native-one/agent/prepare"));assert_eq!(off.model.count(),0);
+        let(f,_project)=reviewed_agent_listener().await;
+        let before=rows(&f,"native-one");
+        let id=snapshot_http_session(&f.state.nero_home,"native-one").unwrap().messages.into_iter()
+            .find(|m|m.role=="assistant").unwrap().id.to_string();
+        let path=format!("/native/chat/native-one?tabs={id}&active={id}");
+        let(_,initial)=body(&f.app,get(&path)).await;
+        assert!(initial.contains("/native/chat/native-one/send")&&initial.contains("/native/chat/native-one/agent/prepare"));
+        let old_text=agent_token(&initial,"/native/chat/native-one/send","ticket");
+        assert_eq!(f.model.count(),0);
+        let fields=[("tabs",id.as_str()),("active",id.as_str())];
+        assert_eq!(body(&f.app,post_model("/native/chat/native-one/agent/prepare",Some("http://wrong.local"),&fields)).await.0,StatusCode::FORBIDDEN);
+        let token=prepare_native_agent(&f,&path,&fields).await;
+        assert_eq!(f.model.count(),0);
+        let start_fields=[("agent_id",token.as_str()),("question","How many ready projects?"),("tabs",id.as_str()),("active",id.as_str())];
+        assert_eq!(body(&f.app,post_model("/native/chat/native-one/agent/start",None,&start_fields)).await.0,StatusCode::FORBIDDEN);
+        assert_eq!(body(&f.app,post_model("/native/chat/native-one/agent/start",ORIGIN,&start_fields)).await.0,StatusCode::SEE_OTHER);
+        let review=wait_native_agent(&f,&path,"Approve reading and sending project counts").await;
+        assert_eq!(f.model.count(),1);assert_eq!(rows(&f,"native-one"),before);
+        assert!(review.contains("artifact-dock")&&review.contains("workspace-drawer agent-popover")&&!review.contains("PRIVATE_AGENT_PROJECT"));
+        let review_id=agent_token(&review,"/native/chat/native-one/agent/decide","review_id");
+        let decision=[("agent_id",token.as_str()),("review_id",review_id.as_str()),("decision","approve_project_counts"),("tabs",id.as_str()),("active",id.as_str())];
+        assert_eq!(body(&f.app,post_model("/native/chat/native-two/agent/decide",ORIGIN,&decision)).await.0,StatusCode::CONFLICT);
+        assert_eq!(body(&f.app,post_text("native-one",&old_text,ORIGIN,"competing old text")).await.0,StatusCode::CONFLICT);
+        assert_eq!(f.model.count(),1);
+        assert_eq!(body(&f.app,post_model("/native/chat/native-one/agent/decide",ORIGIN,&decision)).await.0,StatusCode::SEE_OTHER);
+        let saved=wait_native_agent(&f,&path,"Agent reply saved to this conversation").await;
+        assert!(saved.contains("One ready project.")&&saved.contains("artifact-dock"));
+        let after=rows(&f,"native-one");assert_eq!(after.len(),before.len()+4);assert_eq!(&after[..before.len()],before.as_slice());
+        assert_eq!(f.model.count(),2);
+        let requests=f.model.requests.lock().unwrap();
+        assert!(requests.iter().all(|r|r.0.is_none()));
+        assert_eq!(requests[0].1["messages"].as_array().unwrap().len(),2);
+        assert_eq!(requests[0].1["messages"][1]["content"],"How many ready projects?");
+        assert_eq!(requests[1].1["messages"].as_array().unwrap().len(),4);
+        assert_eq!(serde_json::from_str::<Value>(requests[1].1["messages"][3]["content"].as_str().unwrap()).unwrap(),json!({"registered":1,"ready":1,"missing_or_changed":0}));
+        assert!(!requests[1].1.to_string().contains("PRIVATE_AGENT_PROJECT")&&!requests[1].1.to_string().contains("SYNTHETIC_SYSTEM_PRIVATE"));
+        drop(requests);
+        assert_eq!(body(&f.app,post_model("/native/chat/native-one/agent/decide",ORIGIN,&decision)).await.0,StatusCode::CONFLICT);
+        let exit=[("agent_id",token.as_str()),("tabs",id.as_str()),("active",id.as_str())];
+        assert_eq!(body(&f.app,post_model("/native/chat/native-one/agent/exit",ORIGIN,&exit)).await.0,StatusCode::SEE_OTHER);
+        let current=wait_native_agent(&f,&path,"/native/chat/native-one/send").await;
+        assert!(current.contains("One ready project.")&&current.contains("artifact-dock"));
+    }
+
+    #[tokio::test]
+    async fn reviewed_agent_actual_native_http_denial_and_cross_session_navigation_do_not_save(){
+        for action in ["deny","switch"]{
+            let(f,_project)=reviewed_agent_listener().await;
+            let before=rows(&f,"native-one");
+            let token=prepare_native_agent(&f,"/native/chat/native-one",&[]).await;
+            let fields=[("agent_id",token.as_str()),("question","Review counts")];
+            assert_eq!(body(&f.app,post_model("/native/chat/native-one/agent/start",ORIGIN,&fields)).await.0,StatusCode::SEE_OTHER);
+            let review=wait_native_agent(&f,"/native/chat/native-one","Approve reading and sending project counts").await;
+            let review_id=agent_token(&review,"/native/chat/native-one/agent/decide","review_id");
+            if action=="deny"{
+                let fields=[("agent_id",token.as_str()),("review_id",review_id.as_str()),("decision","deny")];
+                assert_eq!(body(&f.app,post_model("/native/chat/native-one/agent/decide",ORIGIN,&fields)).await.0,StatusCode::SEE_OTHER);
+                wait_native_agent(&f,"/native/chat/native-one","Agent turn did not report a completed save").await;
+                assert_eq!(body(&f.app,post_model("/native/chat/native-one/agent/exit",ORIGIN,&[("agent_id",&token)])).await.0,StatusCode::SEE_OTHER);
+            }else{
+                let _=body(&f.app,get("/native/chat/native-two")).await;
+                let stale=[("agent_id",token.as_str()),("review_id",review_id.as_str()),("decision","approve_project_counts")];
+                assert_eq!(body(&f.app,post_model("/native/chat/native-one/agent/decide",ORIGIN,&stale)).await.0,StatusCode::CONFLICT);
+                wait_native_agent(&f,"/native/chat/native-two","/native/chat/native-two/send").await;
+            }
+            assert_eq!(f.model.count(),1);assert_eq!(rows(&f,"native-one"),before);
+        }
     }
 
     #[tokio::test]
@@ -756,6 +984,22 @@ mod native_send {
         let(_,blocked)=body(&f.app,get("/native/chat/native-one")).await;
         assert!(!blocked.contains("/native/chat/native-one/send")&&blocked.contains("Restart the local Nero server"));
         assert_eq!(body(&f.app,post_text("native-one",&old_ticket,ORIGIN,"stale existing token")).await.0,StatusCode::CONFLICT);
+        // Legacy API dispatch shares the sticky restart gate. It must not
+        // use the immutable old route after the owner reviewed a new one.
+        for (path, payload) in [
+            ("/v1/sessions/native-one/messages",json!({"text":"old legacy route"})),
+            ("/v1/commands",json!({"session_id":"native-one","command":"old-command"})),
+        ]{
+            let request=Request::builder().method("POST").uri(path)
+                .header(header::HOST,"127.0.0.1:8080")
+                .header(header::ORIGIN,ORIGIN.expect("actual local origin"))
+                .header(header::CONTENT_TYPE,"application/json")
+                .extension(ConnectInfo("127.0.0.1:54321".parse::<SocketAddr>().unwrap()))
+                .body(Body::from(payload.to_string())).unwrap();
+            let (status,error)=body(&f.app,request).await;
+            assert_eq!(status,StatusCode::CONFLICT);
+            assert!(error.contains("Restart the local server"));
+        }
         assert_eq!(f.model.count(),0);assert_eq!(other.model.count(),0);
         // Explicit actual new listener state, not a browser refresh or fake
         // reload endpoint: exact saved profile config used for native text.
@@ -1080,8 +1324,14 @@ mod native_send {
         let (status, _) = body(&f.app, post_text("native-one", &token_b, ORIGIN, "second")).await;
         assert_eq!(status, StatusCode::CONFLICT);
         assert_eq!(f.model.count(), 1);
-        // Delete via the same safe native helper while provider is responding.
-        delete_http_session(&f.state.nero_home, "native-one").unwrap();
+        // Normal deletion must refuse while a live turn owns the session.
+        assert!(delete_http_session(&f.state.nero_home, "native-one").is_err());
+        // Simulate a foreign writer only in this disposable fixture. A stale
+        // provider completion must not recreate a deleted session.
+        let conn=rusqlite::Connection::open(f.state.nero_home.join("sessions.db")).unwrap();
+        conn.execute("DELETE FROM messages WHERE session_id='native-one'",[]).unwrap();
+        conn.execute("DELETE FROM sessions WHERE id='native-one'",[]).unwrap();
+        drop(conn);
         f.model.release.notify_one();
         let status = tokio::time::timeout(Duration::from_secs(5), first)
             .await

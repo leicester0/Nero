@@ -27,7 +27,7 @@ pub(crate) fn router() -> Router<HttpServerState> {
 }
 
 pub(crate) fn available(state: &HttpServerState) -> bool {
-    state.native_utc.as_ref().zip(state.native_text.as_ref().ok())
+    crate::native_mode_admission::utc_allowed(state)&&state.native_utc.as_ref().zip(state.native_text.as_ref().ok())
         .is_some_and(|(manager, context)| manager.available(context))
 }
 
@@ -86,10 +86,13 @@ fn outcome_page(session: &str, outcome: UtcPilotOutcome) -> Html<String> {
 }
 
 async fn page(State(state): State<HttpServerState>, Path(session): Path<String>) -> Response {
-    crate::native_model_setup_web::leave_view(&state);
-    crate::native_project_text::leave_view(&state);
     let (manager, context) = match parts(&state) { Ok(parts) => parts, Err(response) => return response };
     if !valid_session_id(&session) { return invalid(); }
+    let _admission=match crate::native_mode_admission::lock(&state){Ok(guard)=>guard,Err(response)=>return response};
+    crate::native_reviewed_agent_web::leave_view(&state);
+    if !crate::native_mode_admission::utc_allowed(&state){return crate::native_mode_admission::conflict();}
+    crate::native_model_setup_web::leave_view(&state);
+    crate::native_project_text::leave_view(&state);
     // Matching stale pending reviews are released before an unavailable
     // session/profile is reported, never revived.
     let existing = manager.review(context, &session);
@@ -114,7 +117,13 @@ struct StartForm { start_id: String }
 async fn start(State(state): State<HttpServerState>, Path(session): Path<String>, Form(form): Form<StartForm>) -> Response {
     let (manager, context) = match parts(&state) { Ok(parts) => parts, Err(response) => return response };
     if !valid_session_id(&session) || !token_ok(&form.start_id) { return invalid(); }
-    match manager.start(context, &session, &form.start_id).await {
+    let reserved={
+        let _admission=match crate::native_mode_admission::lock(&state){Ok(guard)=>guard,Err(response)=>return response};
+        if !crate::native_mode_admission::utc_allowed(&state){return crate::native_mode_admission::conflict();}
+        match manager.reserve_start(context,&session,&form.start_id){Ok(reserved)=>reserved,Err(error)=>return failure(error)}
+    };
+    // Only the reservation and claim survive admission, never the lock.
+    match manager.complete_start(reserved).await {
         Ok(review) => review_page(&session, &review).into_response(),
         Err(error) => failure(error),
     }
@@ -131,6 +140,8 @@ async fn decide(State(state): State<HttpServerState>, Path(session): Path<String
         "deny" => UtcReadDecision::Deny,
         _ => return invalid(),
     };
+    let _admission=match crate::native_mode_admission::lock(&state){Ok(guard)=>guard,Err(response)=>return response};
+    if !crate::native_mode_admission::utc_allowed(&state){return crate::native_mode_admission::conflict();}
     match manager.decide(context, &session, &form.review_id, decision) {
         Ok(outcome) => outcome_page(&session, outcome).into_response(),
         Err(error) => failure(error),

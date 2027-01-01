@@ -47,7 +47,6 @@ struct Pending {
 #[derive(Default)]
 pub(crate) struct Flow{
     selected_db:Option<SessionDbIdentity>,
-    restart_required:bool,
     pending:Option<Pending>,
 }
 impl Flow{
@@ -66,7 +65,8 @@ pub(crate) fn available(state:&HttpServerState)->bool{
 }
 pub(crate) fn restart_required(state:&HttpServerState)->bool{
     // A poisoned flow cannot establish that sending remains safe.
-    state.native_model_setup.lock().map(|flow|flow.restart_required).unwrap_or(true)
+    state.native_model_setup.lock().is_err()
+        || state.model_restart_latch.load(std::sync::atomic::Ordering::Acquire)
 }
 pub(crate) fn leave_view(state:&HttpServerState){
     if let Ok(mut flow)=state.native_model_setup.lock(){flow.pending=None;}
@@ -100,6 +100,7 @@ async fn page(State(state):State<HttpServerState>)->Response{
     if !available(&state){return absent();}
     // Dedicated view navigation clears old independent review state, but
     // does not authorize another model request or terminate the local server.
+    crate::native_reviewed_agent_web::leave_view(&state);
     crate::native_utc_web::leave_view(&state);
     native_web::clear_panels(&state);
     let Some(scope)=Scope::current(&state)else{return conflict();};
@@ -172,7 +173,7 @@ async fn save(State(state):State<HttpServerState>,Form(form):Form<SaveForm>)->Re
     }
     // Fail closed for even an uncertain write (e.g. fsync failure after
     // atomic publication). Never advertise the old immutable model as live.
-    flow.restart_required=true;
+    state.model_restart_latch.store(true,std::sync::atomic::Ordering::Release);
     let result=local_model_setup::save(&state.nero_home,reviewed);
     drop(tx); // no DB mutations were made
     drop(conn);
@@ -182,7 +183,7 @@ async fn save(State(state):State<HttpServerState>,Form(form):Form<SaveForm>)->Re
     native_web::clear_panels(&state);
     match result{
         Ok(saved) if saved.still_current(&state.nero_home)=>frame(&state,
-            r#"<section class="card model-setup-card"><h2>Local model saved</h2><p>No message has been sent. Restart the local Nero server using its existing launcher, then reopen the browser page. Refreshing the browser alone will not reload settings. Until the server is restarted, native text sending stays disabled.</p><p>Other running clients may also need a restart.</p><p><a href="/native/settings">Return to Settings</a></p></section>"#),
-        _=> (StatusCode::CONFLICT,"Model change did not complete normally. Inspect or review settings again; native text sending requires a local server restart. No model request was made by this setup.").into_response(),
+            r#"<section class="card model-setup-card"><h2>Local model saved</h2><p>No message has been sent. Restart the local Nero server using its existing launcher, then reopen the browser page. Refreshing the browser alone will not reload settings. Until the server is restarted, native and legacy model sending stays disabled.</p><p>Other running clients may also need a restart.</p><p><a href="/native/settings">Return to Settings</a></p></section>"#),
+        _=> (StatusCode::CONFLICT,"Model change did not complete normally. Inspect or review settings again; model sending requires a local server restart. No model request was made by this setup.").into_response(),
     }
 }

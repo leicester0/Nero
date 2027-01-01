@@ -19,7 +19,7 @@ impl Drop for ScopedPrivateLock {
 fn refusal() -> SkillError {
     SkillError::GuardViolation("Supporting text scope unavailable, unsafe or changed".into())
 }
-fn directory_ok(d: &File, device: u64) -> Result<(), SkillError> {
+pub(super) fn directory_ok(d: &File, device: u64) -> Result<(), SkillError> {
     let m = d.metadata()?;
     if !m.is_dir()
         || m.dev() != device
@@ -102,7 +102,7 @@ impl Drop for ImportStage<'_> {
         let _ = rfs::unlinkat(self.parent, self.name.as_str(), AtFlags::REMOVEDIR);
     }
 }
-fn read_text(parent: &File, name: &str, device: u64) -> Result<Vec<u8>, SkillError> {
+pub(super) fn read_text(parent: &File, name: &str, device: u64) -> Result<Vec<u8>, SkillError> {
     let before = rfs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW).map_err(|_| refusal())?;
     if FileType::from_raw_mode(before.st_mode) != FileType::RegularFile || before.st_nlink != 1 {
         return Err(refusal());
@@ -162,7 +162,7 @@ fn revision(skill_revision: &str, path: &str, bytes: &[u8]) -> String {
     }
     format!("sha256:{:x}", h.finalize())
 }
-fn refuse_catalog(dir: &File) -> Result<(), SkillError> {
+pub(super) fn refuse_catalog(dir: &File) -> Result<(), SkillError> {
     // Catalog/provider-owned metadata is not a local editable skill.
     // Refuse generic catalog/provenance markers without reading them.
     let mut entries = rfs::Dir::read_from(dir).map_err(|_| refusal())?;

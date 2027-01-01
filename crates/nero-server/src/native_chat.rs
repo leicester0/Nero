@@ -14,7 +14,7 @@ use std::time::{Duration, Instant, SystemTime};
 use axum::http::StatusCode;
 use futures::StreamExt;
 use nero_agent::session_scope::{
-    append_http_turn, open_existing_http_db, require_http_session, snapshot_http_session,
+    append_claimed_http_turn, open_existing_http_db, require_http_session, snapshot_http_session,
     HttpSessionSnapshot, ScopeError, SessionDbIdentity,
 };
 use nero_config::GatewayConfig;
@@ -1020,7 +1020,7 @@ pub async fn submit_with_cancel(
     // The provider may have answered, but never append it to a wrong session.
     drop(verify_snapshot(&ticket)?);
     check_cancel()?;
-    append_http_turn(
+    append_claimed_http_turn(
         &ticket.home,
         id,
         &ticket.identity,
@@ -1028,6 +1028,7 @@ pub async fn submit_with_cancel(
         &form.text,
         &answer,
         Some(&configured.route),
+        &claim.claim_id,
     )
     .map_err(scope_error)?;
     drop(claim);
