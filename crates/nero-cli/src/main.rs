@@ -43,6 +43,17 @@ use oauth_store::{AuthManager, FileTokenStore, OAuthCredential};
 async fn main() {
     let cli = Cli::parse();
 
+    // Explicit named profile selection is a separate bounded read-only
+    // route. Never fall through to legacy ambient config/session handlers,
+    // telemetry or provider setup, even on invalid/missing selection.
+    if cli.profile.is_some(){
+        match nero_cli::named_profile::selected_output(&cli){
+            Ok(output)=>println!("{output}"),
+            Err(error)=>{eprintln!("{error}");std::process::exit(1);}
+        }
+        return;
+    }
+
     // Owner-local source staging must not activate a configured telemetry
     // exporter, even on a refusal. It requires no remote/provider access.
     if !matches!(cli.effective_command(), CliCommand::Project {

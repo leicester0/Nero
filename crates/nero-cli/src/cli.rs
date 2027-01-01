@@ -433,6 +433,10 @@ pub struct Cli {
     #[arg(short = 'C', long, global = true)]
     pub config_dir: Option<String>,
 
+    /// Select an existing named owner-private profile for scoped read-only commands. With --config-dir, that directory is the profile base root.
+    #[arg(long, global = true)]
+    pub profile: Option<String>,
+
     /// Override the default model (e.g. "openai:gpt-4o").
     #[arg(short = 'm', long, global = true)]
     pub model: Option<String>,
@@ -461,6 +465,16 @@ mod tests {
         assert!(matches!(cli.effective_command(), CliCommand::Project { action: ProjectAction::Register { .. } }));
         assert!(Cli::try_parse_from(["nero", "project", "register", "project-k", "Project K", "/project", "--yes"]).is_err());
         assert!(matches!(Cli::try_parse_from(["nero", "project", "list"]).unwrap().effective_command(), CliCommand::Project { action: ProjectAction::List }));
+    }
+
+    #[test]
+    fn cli_parse_named_profile_preserves_personality_short_alias(){
+        let parsed=Cli::try_parse_from(["nero","--config-dir","/selected","--profile","alpha","config","get","model"]).unwrap();
+        assert_eq!(parsed.profile.as_deref(),Some("alpha"));
+        assert_eq!(parsed.config_dir.as_deref(),Some("/selected"));
+        let legacy=Cli::try_parse_from(["nero","-p","persona"]).unwrap();
+        assert_eq!(legacy.personality.as_deref(),Some("persona"));
+        assert!(legacy.profile.is_none());
     }
 
     #[test]

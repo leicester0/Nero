@@ -145,6 +145,61 @@ pub fn open_existing_http_db(
     Ok((conn, identity))
 }
 
+/// Explicit owner-local CLI profile metadata only. No session content, title,
+/// provider, cross-platform row, creation, or legacy fallback. Require an
+/// existing private rollback-journal database with no active sidecars for this
+/// read-only pilot; a busy/unsafe/legacy store is refused rather than changed.
+#[cfg(unix)]
+pub fn list_selected_cli_session_ids(home:&Path)->Result<Vec<String>,ScopeError>{
+    use std::{io::Read,os::unix::fs::MetadataExt};
+    let strict=||->Result<(u64,u64,u64,i64,i64),ScopeError>{
+        let root=validate_profile_directory(home)?;
+        if root.uid()!=rustix::process::geteuid().as_raw()||root.mode()&0o7777!=0o700{return Err(ScopeError::Unavailable);}
+        for suffix in ["sessions.db-wal","sessions.db-shm","sessions.db-journal"]{
+            if !matches!(std::fs::symlink_metadata(home.join(suffix)),Err(e) if e.kind()==std::io::ErrorKind::NotFound){
+                return Err(ScopeError::Unavailable);
+            }
+        }
+        let path=home.join("sessions.db");
+        let before=std::fs::symlink_metadata(&path).map_err(|_|ScopeError::Unavailable)?;
+        if !before.is_file()||before.uid()!=root.uid()||before.nlink()!=1||before.mode()&0o7777!=0o600{
+            return Err(ScopeError::Unavailable);
+        }
+        // Reject WAL-format header before SQLite opens it. A no-create
+        // read-only connection must not trigger WAL/SHM initialization.
+        let fd=rustix::fs::open(&path,rustix::fs::OFlags::RDONLY|rustix::fs::OFlags::NOFOLLOW|rustix::fs::OFlags::NONBLOCK|rustix::fs::OFlags::CLOEXEC,rustix::fs::Mode::empty()).map_err(|_|ScopeError::Unavailable)?;
+        let mut f=std::fs::File::from(fd);let m=f.metadata().map_err(|_|ScopeError::Unavailable)?;
+        if (m.dev(),m.ino(),m.uid(),m.nlink(),m.mode())!=(before.dev(),before.ino(),before.uid(),before.nlink(),before.mode()){
+            return Err(ScopeError::Unavailable);
+        }
+        let mut header=[0u8;20];f.read_exact(&mut header).map_err(|_|ScopeError::Unavailable)?;
+        if &header[..16]!=b"SQLite format 3\0"||header[18]!=1||header[19]!=1{return Err(ScopeError::Unavailable);}
+        let after=f.metadata().map_err(|_|ScopeError::Unavailable)?;
+        if (m.dev(),m.ino(),m.len(),m.ctime(),m.ctime_nsec())!=(after.dev(),after.ino(),after.len(),after.ctime(),after.ctime_nsec()){
+            return Err(ScopeError::Conflict);
+        }
+        Ok((m.dev(),m.ino(),m.len(),m.ctime(),m.ctime_nsec()))
+    };
+    let stamp=strict()?;
+    let (conn,identity)=open_existing_http_db(home,false)?;
+    conn.pragma_update(None,"query_only",true)?;
+    let mut stmt=conn.prepare("SELECT id FROM sessions WHERE platform='cli' ORDER BY id LIMIT 1001")?;
+    let mut ids=Vec::new();
+    let mut rows=stmt.query([])?;
+    while let Some(row)=rows.next()?{
+        let id:String=row.get(0)?;
+        if ids.len()>=1000||!valid_http_session_id(&id)||!nero_config::curated_memory::safe_prompt_entry(&id){
+            return Err(ScopeError::Unavailable);
+        }
+        ids.push(id);
+    }
+    drop(rows);drop(stmt);drop(conn);
+    if identify(home)?!=identity||strict()?!=stamp{return Err(ScopeError::Conflict);}
+    Ok(ids)
+}
+#[cfg(not(unix))]
+pub fn list_selected_cli_session_ids(_home:&Path)->Result<Vec<String>,ScopeError>{Err(ScopeError::Unavailable)}
+
 // Startup owns this stable, private lock inode through creation and schema
 // verification. It is intentionally never removed: unlinking would allow two
 // constructors to lock different inodes. Existing reads remain CREATE-free.

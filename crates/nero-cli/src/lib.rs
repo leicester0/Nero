@@ -31,6 +31,7 @@ pub mod auth;
 pub mod banner;
 pub mod checklist;
 pub mod claw_migrate;
+pub mod named_profile;
 pub mod cli;
 pub mod commands;
 pub mod copilot_auth;
