@@ -102,6 +102,137 @@ impl Drop for ImportStage<'_> {
         let _ = rfs::unlinkat(self.parent, self.name.as_str(), AtFlags::REMOVEDIR);
     }
 }
+// Held owner-selected creation uses a stricter, descriptor-only namespace
+// absence proof. The filtered portable roster is not an absence oracle:
+// disabled, managed and malformed existing leaf names still collide.
+#[cfg(any(target_os="linux",target_os="macos"))]
+pub(super) struct StrictCreateRoot {
+    home:PathBuf,
+    profile:(u64,u64),
+    root:(u64,u64),
+}
+#[cfg(any(target_os="linux",target_os="macos"))]
+impl StrictCreateRoot {
+    fn open(home:&Path)->Result<(File,File),SkillError>{
+        use std::path::Component;
+        if !home.is_absolute()||home.parent().is_none()
+            ||home.as_os_str()!=home.components().collect::<PathBuf>().as_os_str(){return Err(refusal());}
+        let flags=OFlags::RDONLY|OFlags::DIRECTORY|OFlags::NOFOLLOW|OFlags::CLOEXEC;
+        let mut profile=File::from(rfs::open("/",flags,Mode::empty()).map_err(|_|refusal())?);
+        for part in home.components(){
+            match part{
+                Component::RootDir=>{},
+                Component::Normal(name)=>profile=File::from(rfs::openat(&profile,name,flags,Mode::empty()).map_err(|_|refusal())?),
+                _=>return Err(refusal()),
+            }
+        }
+        let m=profile.metadata()?;
+        directory_ok(&profile,m.dev())?;
+        if m.mode()&0o777!=0o700{return Err(refusal());}
+        let root=child_dir(&profile,"skills",m.dev())?.ok_or_else(refusal)?;
+        if root.metadata()?.mode()&0o777!=0o700{return Err(refusal());}
+        Ok((profile,root))
+    }
+    pub(super) fn capture(home:&Path)->Result<Self,SkillError>{
+        let (profile,root)=Self::open(home)?;
+        let p=profile.metadata()?;let r=root.metadata()?;
+        Ok(Self{home:home.to_owned(),profile:(p.dev(),p.ino()),root:(r.dev(),r.ino())})
+    }
+    fn current_root(&self)->Result<File,SkillError>{
+        let (profile,root)=Self::open(&self.home)?;
+        let p=profile.metadata()?;let r=root.metadata()?;
+        if (p.dev(),p.ino())!=self.profile||(r.dev(),r.ino())!=self.root{return Err(refusal());}
+        Ok(root)
+    }
+}
+#[cfg(any(target_os="linux",target_os="macos"))]
+fn directory_stamp(dir:&File)->Result<(u64,u64,i64,i64,i64,i64,u64),SkillError>{
+    let m=dir.metadata()?;
+    Ok((m.dev(),m.ino(),m.mtime(),m.mtime_nsec(),m.ctime(),m.ctime_nsec(),m.len()))
+}
+#[cfg(any(target_os="linux",target_os="macos"))]
+fn strict_absence(root:&File,name:&str,device:u64,excluded:Option<(&str,&File)>)->Result<String,SkillError>{
+    struct Walk<'a>{name:&'a str,device:u64,entries:usize,dirs:usize,hash:Sha256}
+    impl Walk<'_>{
+        fn scan(&mut self,dir:&File,id:&str,depth:usize,excluded:Option<(&str,&File)>)->Result<(),SkillError>{
+            self.dirs+=1;
+            if self.dirs>256||depth>16{return Err(refusal());}
+            directory_ok(dir,self.device)?;
+            let before=directory_stamp(dir)?;
+            // Any skill marker, even a symlink or malformed file, makes
+            // that candidate a terminal leaf. Never descend into support.
+            if depth!=0{
+                match rfs::statat(dir,"SKILL.md",AtFlags::SYMLINK_NOFOLLOW){
+                    Ok(_)=>{
+                        if directory_stamp(dir)?!=before{return Err(refusal());}
+                        self.hash.update(format!("{id}:{before:?}:leaf").as_bytes());return Ok(());
+                    },
+                    Err(rustix::io::Errno::NOENT)=>{},
+                    Err(_)=>return Err(refusal()),
+                }
+            }
+            let mut rows=rfs::Dir::read_from(dir).map_err(|_|refusal())?;
+            let mut children=Vec::new();
+            let mut entries=Vec::new();
+            while let Some(row)=rows.read(){
+                self.entries+=1;
+                if self.entries>2048{return Err(refusal());}
+                let row=row.map_err(|_|refusal())?;
+                let n=row.file_name().to_str().map_err(|_|refusal())?;
+                if n=="."||n==".."{continue;}
+                if n.eq_ignore_ascii_case(self.name){return Err(refusal());}
+                if n.starts_with('.'){
+                    // Hidden names cannot resolve as portable skill paths.
+                    // Do not traverse them, and refuse abandoned/foreign
+                    // import staging rather than making an absence claim.
+                    if n.starts_with(".text-import-"){
+                        let Some((expected,held))=excluded.filter(|(e,_)|*e==n)else{return Err(refusal());};
+                        let observed=child_dir(dir,expected,self.device)?.ok_or_else(refusal)?;
+                        if !ImportStage::identical(&observed,held){return Err(refusal());}
+                    }
+                    continue;
+                }
+                // Refuse ambiguous non-ASCII namespaces, not just ASCII
+                // case aliases: filesystem normalization can differ by OS.
+                if !n.is_ascii(){return Err(refusal());}
+                let m=rfs::statat(dir,n,AtFlags::SYMLINK_NOFOLLOW).map_err(|_|refusal())?;
+                let ty=FileType::from_raw_mode(m.st_mode);
+                let identity=(m.st_dev as u64,m.st_ino as u64);
+                entries.push(format!("{n}:{identity:?}:{:?}",m.st_mode));
+                match ty{
+                    FileType::Directory=>{
+                        if !safe_component(n)||depth==16{return Err(refusal());}
+                        children.push((n.to_owned(),identity));
+                    },
+                    FileType::RegularFile=>{},
+                    // An unsafe category or symlink is not proof that an
+                    // alias is absent. No following foreign directories.
+                    _=>return Err(refusal()),
+                }
+            }
+            drop(rows);
+            entries.sort();
+            self.hash.update(format!("{id}:{before:?}").as_bytes());
+            for item in entries{self.hash.update((item.len() as u64).to_be_bytes());self.hash.update(item.as_bytes());}
+            children.sort();
+            for (n,expected) in children{
+                let child=child_dir(dir,&n,self.device)?.ok_or_else(refusal)?;
+                let m=child.metadata()?;
+                if (m.dev(),m.ino())!=expected{return Err(refusal());}
+                let next=if id.is_empty(){n.clone()}else{format!("{id}/{n}")};
+                self.scan(&child,&next,depth+1,None)?;
+                let current=child_dir(dir,&n,self.device)?.ok_or_else(refusal)?;
+                if !ImportStage::identical(&child,&current){return Err(refusal());}
+            }
+            if directory_stamp(dir)?!=before{return Err(refusal());}
+            Ok(())
+        }
+    }
+    let mut walk=Walk{name,device,entries:0,dirs:0,hash:Sha256::new()};
+    walk.hash.update(b"nero-strict-skill-namespace-v1");
+    walk.scan(root,"",0,excluded)?;
+    Ok(format!("sha256:{:x}",walk.hash.finalize()))
+}
 /// Internal held-storage outcome. The installed public import API remains
 /// Result<(), SkillError> and must never report success after an ambiguous
 /// rename or durability/identity check failure. No retry or rollback grant.
@@ -309,6 +440,34 @@ impl FileSkillStore {
         Ok((parent, name.to_owned()))
     }
     #[cfg(any(target_os="linux",target_os="macos"))]
+    fn strict_import_destination(&self,scope:&StrictCreateRoot,skill:&Skill,raw:&str,
+        excluded:Option<(&str,&File)>)->Result<(PathBuf,File,File,u64,String),SkillError>{
+        if self.skills_dir!=scope.home.join("skills")||skill.category.is_some()
+            ||crate::text_import::candidate(&skill.name,raw).as_ref()!=Some(skill){return Err(refusal());}
+        let root=scope.current_root()?;
+        let device=root.metadata()?.dev();
+        refuse_catalog(&root)?;
+        if !matches!(rfs::statat(&root,"SKILL.md",AtFlags::SYMLINK_NOFOLLOW),Err(rustix::io::Errno::NOENT)){return Err(refusal());}
+        let namespace=strict_absence(&root,&skill.name,device,excluded)?;
+        if !ImportStage::identical(&root,&scope.current_root()?){return Err(refusal());}
+        let relative=PathBuf::from(&skill.name);
+        let bind=self.reviewed_revision(&relative,raw.as_bytes())?;
+        let stamp=format!("held-create-v1/{:?}/{:?}/{namespace}",scope.profile,scope.root);
+        let proof=revision(&bind,"new-skill",stamp.as_bytes());
+        let parent=root.try_clone()?;
+        Ok((relative,root,parent,device,proof))
+    }
+    #[cfg(any(target_os="linux",target_os="macos"))]
+    pub(super) fn review_strict_create(&self,scope:&StrictCreateRoot,skill:&Skill,raw:&str)->Result<String,SkillError>{
+        self.strict_import_destination(scope,skill,raw,None).map(|(_,_,_,_,proof)|proof)
+    }
+    #[cfg(any(target_os="linux",target_os="macos"))]
+    pub(super) async fn publish_strict_create(&self,scope:&StrictCreateRoot,skill:&Skill,raw:&str,snapshot:&str,
+        current:impl Fn()->bool+Send+Sync)->TextImportPublication{
+        self.publish_import_guarded_inner(skill,raw,&[],snapshot,|_|Ok(()),std::future::ready(()),current,
+            |parent|parent.sync_all().map_err(Into::into),Some(scope)).await
+    }
+    #[cfg(any(target_os="linux",target_os="macos"))]
     async fn import_destination(
         &self,skill:&Skill,raw:&str,refs:&[(String,String)],
     )->Result<(PathBuf,File,File,u64,String),SkillError>{
@@ -398,11 +557,26 @@ impl FileSkillStore {
         current:impl Fn()->bool+Send+Sync,
         sync_parent:impl FnOnce(&File)->Result<(),SkillError>+Send,
     )->TextImportPublication{
+        self.publish_import_guarded_inner(skill,raw,refs,snapshot,after_reference,before_publish,current,sync_parent,None).await
+    }
+    #[cfg(any(target_os="linux",target_os="macos"))]
+    #[allow(clippy::too_many_arguments)]
+    async fn publish_import_guarded_inner(
+        &self,skill:&Skill,raw:&str,refs:&[(String,String)],snapshot:&str,
+        after_reference:impl Fn(usize)->Result<(),SkillError>+Send+Sync,
+        before_publish:impl std::future::Future<Output=()>+Send,
+        current:impl Fn()->bool+Send+Sync,
+        sync_parent:impl FnOnce(&File)->Result<(),SkillError>+Send,
+        strict:Option<&StrictCreateRoot>,
+    )->TextImportPublication{
         use std::io::Write;
         let mut may_have_published=false;
         let result:Result<(),SkillError>=async{
         if !current(){return Err(refusal());}
-        let (relative,root,parent,device,proof)=self.import_destination(skill,raw,refs).await?;
+        let (relative,root,parent,device,proof)=match strict{
+            Some(scope)=>self.strict_import_destination(scope,skill,raw,None)?,
+            None=>self.import_destination(skill,raw,refs).await?,
+        };
         if proof!=snapshot{return Err(refusal());}
         let a=root.metadata()?;let b=parent.metadata()?;
         // Serialize cooperating imports across categories. The distinct
@@ -417,7 +591,10 @@ impl FileSkillStore {
             m.dev()!=device || m.mode()&0o077!=0{return Err(refusal());}
         rfs::flock(&lock,rfs::FlockOperation::NonBlockingLockExclusive).map_err(|_|refusal())?;
         let _lock=ScopedPrivateLock(lock);
-        let (_,current_root,current_parent,_,_)=self.import_destination(skill,raw,refs).await?;
+        let (_,current_root,current_parent,_,_)=match strict{
+            Some(scope)=>self.strict_import_destination(scope,skill,raw,None)?,
+            None=>self.import_destination(skill,raw,refs).await?,
+        };
         let c=current_root.metadata()?;let d=current_parent.metadata()?;
         if (a.dev(),a.ino(),b.dev(),b.ino())!=(c.dev(),c.ino(),d.dev(),d.ino()){return Err(refusal());}
         let temp=format!(".text-import-{}",uuid::Uuid::new_v4());
@@ -458,7 +635,10 @@ impl FileSkillStore {
             // Recheck selected namespace and identities immediately before
             // moving the complete directory. Staging changed parent ctime
             // itself, so compare identity and actual absence at this step.
-            let (_,fresh_root,fresh_parent,_,_)=self.import_destination(skill,raw,refs).await?;
+            let (_,fresh_root,fresh_parent,_,_)=match strict{
+            Some(scope)=>self.strict_import_destination(scope,skill,raw,Some((&temp,&stage.dir)))?,
+            None=>self.import_destination(skill,raw,refs).await?,
+        };
             let c=fresh_root.metadata()?;let d=fresh_parent.metadata()?;
             if (a.dev(),a.ino(),b.dev(),b.ino())!=(c.dev(),c.ino(),d.dev(),d.ino()){return Err(refusal());}
             let check=child_dir(&fresh_parent,&temp,device)?.ok_or_else(refusal)?;
@@ -479,9 +659,14 @@ impl FileSkillStore {
             sync_parent(&parent)?;
             // After observed publication, verify exact physical current
             // root/parent and document again. No rollback on any failure.
-            self.private_review_root()?;
-            let final_root=File::from(self.open_relative_directory(Path::new(""),false)?);
-            let final_parent=File::from(self.open_relative_directory(relative.parent().ok_or_else(refusal)?,false)?);
+            let (final_root,final_parent)=match strict{
+                Some(scope)=>{let root=scope.current_root()?;let parent=root.try_clone()?;(root,parent)},
+                None=>{
+                    self.private_review_root()?;
+                    (File::from(self.open_relative_directory(Path::new(""),false)?),
+                    File::from(self.open_relative_directory(relative.parent().ok_or_else(refusal)?,false)?))
+                },
+            };
             let c=final_root.metadata()?;let d=final_parent.metadata()?;
             if (a.dev(),a.ino(),b.dev(),b.ino())!=(c.dev(),c.ino(),d.dev(),d.ino()){return Err(refusal());}
             let published=child_dir(&final_parent,skill.name.as_str(),device)?.ok_or_else(refusal)?;
@@ -1107,6 +1292,31 @@ mod bundle_stage_tests{
         assert!(matches!(store.publish_text_import_guarded(&skill,SINGLE_RAW,&proof,||true).await,TextImportPublication::Saved));
         assert_eq!(std::fs::read(root.join("example/SKILL.md")).unwrap(),SINGLE_RAW.as_bytes());
         assert!(matches!(store.publish_text_import_guarded(&skill,SINGLE_RAW,&proof,||true).await,TextImportPublication::NotPublished(_)));
+    }
+
+    #[tokio::test]
+    async fn strict_create_rechecks_late_category_collision_and_uncertain_sync(){
+        let (_tmp,root,store,skill)=private_fixture();
+        let scope=StrictCreateRoot::capture(root.parent().unwrap()).unwrap();
+        let proof=store.review_strict_create(&scope,&skill,SINGLE_RAW).unwrap();
+        let alias=root.join("category/EXAMPLE");
+        let outcome=store.publish_import_guarded_inner(&skill,SINGLE_RAW,&[],&proof,|_|Ok(()),async{
+            nero_config::private_file::ensure_private_directory(&alias).unwrap();
+            nero_config::private_file::write_private_file(&alias.join("SKILL.md"),b"existing fixture").unwrap();
+        },||true,|parent|parent.sync_all().map_err(Into::into),Some(&scope)).await;
+        assert!(matches!(outcome,TextImportPublication::NotPublished(_)));
+        assert!(!root.join("example").exists());assert!(pending_dirs(&root).is_empty());
+        assert_eq!(std::fs::read(alias.join("SKILL.md")).unwrap(),b"existing fixture");
+        // Use a separate pristine root for an actual observed rename with
+        // synthetic post-rename parent sync refusal. Never roll back.
+        let (_tmp,root,store,skill)=private_fixture();
+        let scope=StrictCreateRoot::capture(root.parent().unwrap()).unwrap();
+        let proof=store.review_strict_create(&scope,&skill,SINGLE_RAW).unwrap();
+        let outcome=store.publish_import_guarded_inner(&skill,SINGLE_RAW,&[],&proof,|_|Ok(()),std::future::ready(()),
+            ||true,|_|Err(refusal()),Some(&scope)).await;
+        assert!(matches!(outcome,TextImportPublication::PublishedUncertain));
+        assert_eq!(std::fs::read(root.join("example/SKILL.md")).unwrap(),SINGLE_RAW.as_bytes());
+        assert!(pending_dirs(&root).is_empty());
     }
 
     #[tokio::test]

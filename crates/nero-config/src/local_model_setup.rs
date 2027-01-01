@@ -1,6 +1,7 @@
 //! Narrow, owner-reviewed local model configuration. No model discovery,
 //! credential handling, environment merge, or network request. A confirmed
-//! edit changes only the default model and the reserved local provider entry;
+//! edit changes only reviewed model preferences and, for the manual setup,
+//! the reserved local provider entry;
 //! YAML formatting/comments may be normalized. Other values are preserved.
 use std::{path::{Path,PathBuf},time::{Duration,Instant}};
 pub use crate::config::ConversationChoice;
@@ -8,6 +9,7 @@ pub use crate::config::ConversationChoice;
 pub const ROUTE: &str = "nero-local";
 pub const DEFAULT_OLLAMA_PORT: u16 = 11434;
 pub const MAX_MODEL_CHARS: usize = 128;
+const MAX_CONFIGURED_ROUTES:usize=32;
 const REVIEW_TTL: Duration=Duration::from_secs(120);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -52,6 +54,7 @@ pub struct LocalModelReview {
     agent_enabled: Option<bool>,
     history_enabled:Option<bool>,
     conversation_choice:Option<ConversationChoice>,
+    configured_route:bool,
     expires: Instant,
     #[cfg(unix)]
     revision: crate::private_file::ProfileConfigRevision,
@@ -63,6 +66,7 @@ impl LocalModelReview {
     pub fn agent_enabled(&self)->Option<bool>{self.agent_enabled}
     pub fn history_enabled(&self)->Option<bool>{self.history_enabled}
     pub fn conversation_choice(&self)->Option<ConversationChoice>{self.conversation_choice}
+    pub fn configured_route(&self)->bool{self.configured_route}
     pub fn expires(&self)->Instant{self.expires}
 }
 
@@ -127,7 +131,7 @@ pub fn review(home:&Path,model:&str,port:u16)->Result<LocalModelReview,SetupErro
         let (raw,revision)=crate::private_file::read_reviewed_profile_config(home).map_err(|_|SetupError::Unavailable)?;
         // Do not retain raw proposal (which may contain unrelated private data).
         let _=build(raw.as_deref(),model,port)?;
-        Ok(LocalModelReview{home:home.to_path_buf(),model:model.into(),route:format!("{ROUTE}:{model}"),endpoint:format!("http://127.0.0.1:{port}/v1"),port,agent_enabled:None,history_enabled:None,conversation_choice:None,expires:Instant::now()+REVIEW_TTL,revision})
+        Ok(LocalModelReview{home:home.to_path_buf(),model:model.into(),route:format!("{ROUTE}:{model}"),endpoint:format!("http://127.0.0.1:{port}/v1"),port,agent_enabled:None,history_enabled:None,conversation_choice:None,configured_route:false,expires:Instant::now()+REVIEW_TTL,revision})
     }
     #[cfg(not(unix))] {let _=home;Err(SetupError::Unavailable)}
 }
@@ -169,7 +173,7 @@ pub fn review_agent_mode(home:&Path,enabled:bool)->Result<LocalModelReview,Setup
         let (_,destination,previous)=build_agent(raw.as_deref(),enabled)?;
         if previous==enabled{return Err(SetupError::Changed);}
         Ok(LocalModelReview{home:home.to_path_buf(),model:destination.model,route:destination.route,endpoint:destination.base,
-            port:0,agent_enabled:Some(enabled),history_enabled:None,conversation_choice:None,expires:Instant::now()+REVIEW_TTL,revision})
+            port:0,agent_enabled:Some(enabled),history_enabled:None,conversation_choice:None,configured_route:false,expires:Instant::now()+REVIEW_TTL,revision})
     }
     #[cfg(not(unix))]{let _=(home,enabled);Err(SetupError::Unavailable)}
 }
@@ -230,7 +234,7 @@ pub fn review_history_mode(home:&Path,enabled:bool)->Result<LocalModelReview,Set
         // eligible selected route. Absence already OFF remains a no-op.
         if previous==enabled&&(enabled||!had_metadata){return Err(SetupError::Changed);}
         Ok(LocalModelReview{home:home.to_path_buf(),model:destination.model,route:destination.route,endpoint:destination.base,
-            port:0,agent_enabled:None,history_enabled:Some(enabled),conversation_choice:None,expires:Instant::now()+REVIEW_TTL,revision})
+            port:0,agent_enabled:None,history_enabled:Some(enabled),conversation_choice:None,configured_route:false,expires:Instant::now()+REVIEW_TTL,revision})
     }
     #[cfg(not(unix))]{let _=(home,enabled);Err(SetupError::Unavailable)}
 }
@@ -350,9 +354,183 @@ pub fn review_conversation_default(home:&Path,choice:ConversationChoice)->Result
         let expected=if choice==ConversationChoice::AgentDefault{ConversationMode::AgentDefault}else{ConversationMode::ChatOnly};
         if previous==expected{return Err(SetupError::Changed);}
         Ok(LocalModelReview{home:home.to_path_buf(),model:destination.model,route:destination.route,endpoint:destination.base,
-            port:0,agent_enabled:None,history_enabled:None,conversation_choice:Some(choice),expires:Instant::now()+REVIEW_TTL,revision})
+            port:0,agent_enabled:None,history_enabled:None,conversation_choice:Some(choice),configured_route:false,expires:Instant::now()+REVIEW_TTL,revision})
     }
     #[cfg(not(unix))]{let _=(home,choice);Err(SetupError::Unavailable)}
+}
+
+/// Safe metadata about an explicitly configured candidate. This is not a
+/// model availability result, provider credential, or permission to send.
+#[derive(Clone,PartialEq,Eq)]
+pub struct ConfiguredModelCandidate {
+    pub route:String,
+    pub model:String,
+    pub endpoint:String,
+    pub selected:bool,
+}
+
+/// One owner-local metadata list, scoped to the exact selected physical
+/// profile/config revision. No raw config, paths or credentials projected.
+/// Not Clone, Debug or Serialize; consume it for one exact route review.
+pub struct ConfiguredModelSelection {
+    home:PathBuf,
+    entries:Vec<ConfiguredModelCandidate>,
+    expires:Instant,
+    #[cfg(unix)]
+    revision:crate::private_file::ProfileConfigRevision,
+}
+impl ConfiguredModelSelection {
+    pub fn still_current(&self,home:&Path)->bool{
+        if home!=self.home||Instant::now()>=self.expires{return false;}
+        #[cfg(unix)]{
+            crate::private_file::read_reviewed_profile_config(home).is_ok_and(|(_,r)|r==self.revision)
+                &&Instant::now()<self.expires
+        }
+        #[cfg(not(unix))]{false}
+    }
+    /// Caller must also recheck after rendering its exact owner-scoped view.
+    pub fn entries(&self,home:&Path)->Option<&[ConfiguredModelCandidate]>{
+        self.still_current(home).then_some(self.entries.as_slice())
+    }
+    pub fn expires(&self)->Instant{self.expires}
+}
+
+#[cfg(unix)]
+fn safe_configured_label(value:&str,model:bool)->bool{
+    // Deliberately narrower than manual model input: do not project path-
+    // like, URL-like or secret-looking labels merely because they parse.
+    if value.is_empty()||value.len()>(if model{MAX_MODEL_CHARS}else{64})
+        ||!value.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'-'|b'_'|b'.')||(model&&b==b':'))
+        ||value.contains("..")||!value.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+        ||!value.as_bytes().last().is_some_and(u8::is_ascii_alphanumeric){return false;}
+    for part in value.split(':'){
+        let lower=part.to_ascii_lowercase();
+        if part.is_empty()||["sk-","sk_","ghp_","gho_","ghu_","ghs_","ghr_","github_pat_","xox","akia","eyj","bearer","token","secret","password","apikey","api_key","private"]
+            .iter().any(|prefix|lower.starts_with(prefix))
+            ||(part.len()>24&&part.bytes().all(|b|b.is_ascii_alphanumeric())){return false;}
+    }
+    true
+}
+
+/// Compare against literal values under credential-like keys in the already
+/// selected private config; never retain or project them. This conservative
+/// bounded screen is not a general secret classifier.
+#[cfg(unix)]
+fn credentials_in_config<'a>(value:&'a serde_yaml::Value,sensitive:bool,out:&mut Vec<&'a str>,budget:&mut usize)->Result<(),SetupError>{
+    use serde_yaml::Value;
+    *budget=budget.checked_sub(1).ok_or(SetupError::Incompatible)?;
+    match value{
+        Value::String(s) if sensitive&&!s.is_empty()=>{
+            if out.len()>=512{return Err(SetupError::Incompatible);}
+            out.push(s);
+        },
+        Value::Mapping(map)=>for (key,value) in map{
+            let sensitive_key=key.as_str().is_some_and(|key|{
+                let normalized:String=key.to_ascii_lowercase().chars().filter(|c|c.is_ascii_alphanumeric()).collect();
+                ["apikey","credential","secret","password","token","clientid","authorization","authkey","privatekey"].iter().any(|part|normalized.contains(part))
+            });
+            if sensitive{credentials_in_config(key,true,out,budget)?;}
+            credentials_in_config(value,sensitive||sensitive_key,out,budget)?;
+        },
+        Value::Sequence(rows)=>for value in rows{credentials_in_config(value,sensitive,out,budget)?;},
+        Value::Tagged(tagged)=>credentials_in_config(&tagged.value,sensitive,out,budget)?,
+        _=>{},
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn configured_candidates(raw:&[u8])->Result<Vec<ConfiguredModelCandidate>,SetupError>{
+    use std::collections::BTreeSet;
+    let config:crate::GatewayConfig=serde_yaml::from_slice(raw).map_err(|_|SetupError::Incompatible)?;
+    crate::validate_config(&config).map_err(|_|SetupError::Incompatible)?;
+    let raw_value:serde_yaml::Value=serde_yaml::from_slice(raw).map_err(|_|SetupError::Incompatible)?;
+    let mut literal_credentials=Vec::new();let mut budget=20_000usize;
+    credentials_in_config(&raw_value,false,&mut literal_credentials,&mut budget)?;
+    let mut routes=BTreeSet::new();
+    if let Some(route)=config.model.as_ref(){routes.insert(route.clone());}
+    let mut configured_count=routes.len();
+    // Never reinterpret an invalid provider key as another provider route.
+    for (provider,entry) in &config.llm_providers{
+        if let Some(model)=entry.model.as_ref(){
+            let route=format!("{provider}:{model}");
+            if config.model.as_deref()!=Some(route.as_str()){
+                configured_count+=1;
+                if configured_count>MAX_CONFIGURED_ROUTES{return Err(SetupError::Incompatible);}
+            }
+            if safe_configured_label(provider,false){routes.insert(route);}
+        }
+    }
+    let mut eligible=Vec::new();
+    for route in routes{
+        let Some((provider,model))=route.split_once(':')else{continue;};
+        if !safe_configured_label(provider,false)||!safe_configured_label(model,true)||!valid_model(model){continue;}
+        // Suppress literal credentials even when disguised as model or
+        // provider names or embedded in a tag. Short credentials compare as
+        // exact names only; longer credentials use conservative substring.
+        if literal_credentials.iter().any(|secret|{
+            provider==*secret||model==*secret||route==*secret
+                ||(secret.len()>=4&&route.contains(*secret))
+        }){continue;}
+        let mut candidate=config.clone();candidate.native_reviewed_agent=true;candidate.model=Some(route.clone());
+        let Some(destination)=crate::reviewed_local::reviewed_local_destination(&candidate)else{continue;};
+        eligible.push(ConfiguredModelCandidate{selected:config.model.as_deref()==Some(route.as_str()),
+            route:destination.route,model:destination.model,endpoint:destination.base});
+    }
+    Ok(eligible)
+}
+
+/// Held owner-local metadata only. No provider discovery, endpoint request,
+/// model or route mutation. Callers admit it only in an explicit selected UI.
+pub fn configured_models(home:&Path)->Result<ConfiguredModelSelection,SetupError>{
+    #[cfg(unix)]{
+        let(raw,revision)=crate::private_file::read_reviewed_profile_config(home).map_err(|_|SetupError::Unavailable)?;
+        let entries=configured_candidates(raw.as_deref().ok_or(SetupError::Incompatible)?)?;
+        if !crate::private_file::read_reviewed_profile_config(home).is_ok_and(|(_,r)|r==revision){return Err(SetupError::Changed);}
+        Ok(ConfiguredModelSelection{home:home.to_path_buf(),entries,expires:Instant::now()+REVIEW_TTL,revision})
+    }
+    #[cfg(not(unix))]{let _=home;Err(SetupError::Unavailable)}
+}
+
+#[cfg(unix)]
+fn build_configured_route(raw:Option<&[u8]>,route:&str)->Result<(Vec<u8>,ConfiguredModelCandidate),SetupError>{
+    let raw=raw.ok_or(SetupError::Incompatible)?;
+    let candidate=configured_candidates(raw)?.into_iter().find(|c|c.route==route).ok_or(SetupError::Invalid)?;
+    if candidate.selected{return Err(SetupError::Changed);}
+    let mut document:serde_yaml::Value=serde_yaml::from_slice(raw).map_err(|_|SetupError::Incompatible)?;
+    let config:crate::GatewayConfig=serde_yaml::from_slice(raw).map_err(|_|SetupError::Incompatible)?;
+    let map=document.as_mapping_mut().ok_or(SetupError::Incompatible)?;
+    let key=|v:&str|serde_yaml::Value::String(v.into());
+    map.insert(key("model"),key(route));
+    // Same explicit history revocation as manual model setup. Preserve the
+    // old conversation preference and native_reviewed_agent flag verbatim:
+    // a different route makes that explicit preference ReviewRequired.
+    map.remove(&key("native_reviewed_history"));
+    let output=serde_yaml::to_string(&document).map_err(|_|SetupError::Incompatible)?.into_bytes();
+    if output.len()>2*1024*1024{return Err(SetupError::Incompatible);}
+    let after:crate::GatewayConfig=serde_yaml::from_slice(&output).map_err(|_|SetupError::Incompatible)?;
+    crate::validate_config(&after).map_err(|_|SetupError::Incompatible)?;
+    if after.model.as_deref()!=Some(route)||after.llm_providers!=config.llm_providers
+        ||after.native_reviewed_agent!=config.native_reviewed_agent||after.native_conversation_default!=config.native_conversation_default
+        ||after.native_reviewed_history.is_some(){return Err(SetupError::Incompatible);}
+    Ok((output,candidate))
+}
+
+/// Consume the exact unexpired selected metadata list into the existing
+/// owner-private config review. Selection never saves or calls any provider.
+pub fn review_configured_route(home:&Path,selection:ConfiguredModelSelection,route:&str)->Result<LocalModelReview,SetupError>{
+    if !selection.still_current(home){return Err(SetupError::Changed);}
+    #[cfg(unix)]{
+        let selected=selection.entries.iter().find(|c|c.route==route).ok_or(SetupError::Invalid)?;
+        if selected.selected{return Err(SetupError::Changed);}
+        let(raw,revision)=crate::private_file::read_reviewed_profile_config(home).map_err(|_|SetupError::Changed)?;
+        if revision!=selection.revision||Instant::now()>=selection.expires{return Err(SetupError::Changed);}
+        let(_,candidate)=build_configured_route(raw.as_deref(),route)?;
+        if &candidate!=selected||!selection.still_current(home){return Err(SetupError::Changed);}
+        Ok(LocalModelReview{home:home.to_path_buf(),model:candidate.model,route:candidate.route,endpoint:candidate.endpoint,
+            port:0,agent_enabled:None,history_enabled:None,conversation_choice:None,configured_route:true,expires:Instant::now()+REVIEW_TTL,revision})
+    }
+    #[cfg(not(unix))]{let _=(selection,route);Err(SetupError::Unavailable)}
 }
 
 /// A saved exact config awaiting explicit reload. This receipt is opaque and
@@ -383,11 +561,12 @@ pub fn save(home:&Path,review:LocalModelReview)->Result<LocalModelSaved,SetupErr
         use sha2::{Digest,Sha256};
         let expected=crate::private_file::update_reviewed_profile_config(home,&review.revision,|raw|{
             if Instant::now()>=review.expires{return Err(std::io::Error::other("Model review expired"));}
-            let output=match (review.agent_enabled,review.history_enabled,review.conversation_choice){
-                (Some(enabled),None,None)=>build_agent(raw.as_deref(),enabled).map(|(bytes,_,_)|bytes),
-                (None,Some(enabled),None)=>build_history(raw.as_deref(),enabled).map(|(bytes,_,_,_)|bytes),
-                (None,None,Some(choice))=>build_conversation(raw.as_deref(),&review.revision.conversation_binding(home),choice).map(|(bytes,_,_)|bytes),
-                (None,None,None)=>build(raw.as_deref(),&review.model,review.port),
+            let output=match (review.agent_enabled,review.history_enabled,review.conversation_choice,review.configured_route){
+                (Some(enabled),None,None,false)=>build_agent(raw.as_deref(),enabled).map(|(bytes,_,_)|bytes),
+                (None,Some(enabled),None,false)=>build_history(raw.as_deref(),enabled).map(|(bytes,_,_,_)|bytes),
+                (None,None,Some(choice),false)=>build_conversation(raw.as_deref(),&review.revision.conversation_binding(home),choice).map(|(bytes,_,_)|bytes),
+                (None,None,None,true)=>build_configured_route(raw.as_deref(),&review.route).map(|(bytes,_)|bytes),
+                (None,None,None,false)=>build(raw.as_deref(),&review.model,review.port),
                 _=>Err(SetupError::Incompatible),
             }
                 .map_err(|_|std::io::Error::other("Reviewed model settings not accepted"))?;
@@ -417,6 +596,133 @@ mod tests{
         crate::private_file::write_private_file(&home.join("config.yaml"),bytes).unwrap();
     }
     const CONVERSATION_CONFIG:&[u8]=b"model: 'nero-local:qwen3.5:0.8b'\nllm_providers:\n  nero-local: {base_url: 'http://127.0.0.1:11434/v1'}\n  other: {api_key: 'SYNTHETIC_NOT_A_REAL_KEY'}\nunknown_future_value: {hello: [1, 2]}\n";
+    const ROUTE_ROSTER_CONFIG:&[u8]=br#"
+model: 'nero-local:qwen3.5:0.8b'
+llm_providers:
+  nero-local:
+    base_url: 'http://127.0.0.1:11434/v1'
+    model: 'qwen3.5:0.8b'
+    unknown_provider_value: 'preserve exactly'
+  local-second:
+    base_url: 'http://127.0.0.1:11435/v1'
+    model: 'gemma4:2b'
+    temperature: 0.2
+  keyed:
+    base_url: 'http://127.0.0.1:11434/v1'
+    model: 'keyed-only'
+    api_key: 'fixture-credential-value'
+  no-model:
+    base_url: 'http://127.0.0.1:11434/v1'
+  remote:
+    base_url: 'https://example.invalid/v1'
+    model: 'remote-model'
+  cloud:
+    base_url: 'http://127.0.0.1:11434/v1'
+    model: 'qwen3:cloud'
+  path:
+    base_url: 'http://127.0.0.1:11434/v1'
+    model: 'private/path/model'
+  disguised:
+    base_url: 'http://127.0.0.1:11434/v1'
+    model: 'fixture-credential-value'
+  hidden:
+    base_url: 'http://127.0.0.1:11434/v1'
+    model: 'opaque-unknown-value'
+  token:
+    base_url: 'http://127.0.0.1:11434/v1'
+    model: 'normal-tag'
+  'local-second:bogus':
+    base_url: 'http://127.0.0.1:11434/v1'
+    model: 'should-not-reinterpret'
+  process:
+    base_url: 'http://127.0.0.1:11434/v1'
+    model: 'process-model'
+    command: 'never-run-this'
+future_unknown:
+  client_secret: 'opaque-unknown-value'
+  nested: [1, {x: y}]
+"#;
+    #[test]
+    fn configured_route_metadata_exact_local_candidates_without_write_or_discovery(){
+        let temp=private();let home=temp.path().canonicalize().unwrap();let path=home.join("config.yaml");
+        write(&home,ROUTE_ROSTER_CONFIG);
+        let select=configured_models(&home).unwrap();
+        let candidates=select.entries(&home).unwrap();
+        assert_eq!(candidates.len(),2);
+        assert_eq!(candidates.iter().map(|c|c.route.as_str()).collect::<Vec<_>>(),vec!["local-second:gemma4:2b","nero-local:qwen3.5:0.8b"]);
+        assert_eq!(candidates[0].model,"gemma4:2b");assert_eq!(candidates[0].endpoint,"http://127.0.0.1:11435/v1");assert!(!candidates[0].selected);
+        assert_eq!(candidates[1].model,"qwen3.5:0.8b");assert!(candidates[1].selected);
+        assert_eq!(std::fs::read(&path).unwrap(),ROUTE_ROSTER_CONFIG);
+        assert!(matches!(review_configured_route(&home,select,"nero-local:qwen3.5:0.8b"),Err(SetupError::Changed)));
+        let select=configured_models(&home).unwrap();
+        assert!(matches!(review_configured_route(&home,select,"local-second:invented"),Err(SetupError::Invalid)));
+        let select=configured_models(&home).unwrap();
+        assert!(matches!(review_configured_route(&home,select,"keyed:keyed-only"),Err(SetupError::Invalid)));
+        assert_eq!(std::fs::read(&path).unwrap(),ROUTE_ROSTER_CONFIG);
+    }
+    #[test]
+    fn configured_route_review_save_preserves_all_provider_and_unknown_fields_and_revokes_history(){
+        let temp=private();let home=temp.path().canonicalize().unwrap();let path=home.join("config.yaml");
+        write(&home,ROUTE_ROSTER_CONFIG);
+        save(&home,review_conversation_default(&home,ConversationChoice::AgentDefault).unwrap()).unwrap();
+        save(&home,review_history_mode(&home,true).unwrap()).unwrap();
+        let before=std::fs::read(&path).unwrap();
+        let selection=configured_models(&home).unwrap();
+        let reviewed=review_configured_route(&home,selection,"local-second:gemma4:2b").unwrap();
+        assert!(reviewed.configured_route());assert_eq!(reviewed.route(),"local-second:gemma4:2b");assert_eq!(reviewed.endpoint(),"http://127.0.0.1:11435/v1");
+        assert_eq!(reviewed.model(),"gemma4:2b");assert_eq!(std::fs::read(&path).unwrap(),before);
+        let saved=save(&home,reviewed).unwrap();assert!(saved.still_current(&home));
+        let after=std::fs::read(&path).unwrap();
+        let mut expected:serde_yaml::Value=serde_yaml::from_slice(&before).unwrap();
+        let map=expected.as_mapping_mut().unwrap();let key=|s:&str|serde_yaml::Value::String(s.into());
+        map.insert(key("model"),key("local-second:gemma4:2b"));map.remove(&key("native_reviewed_history"));
+        assert_eq!(serde_yaml::from_slice::<serde_yaml::Value>(&after).unwrap(),expected);
+        assert_eq!(conversation_mode_status(&home),Some(ConversationMode::ReviewRequired));
+        assert_eq!(history_mode_status(&home),Some(false));
+        let selection=configured_models(&home).unwrap();
+        assert!(selection.entries(&home).unwrap().iter().any(|c|c.selected&&c.route=="local-second:gemma4:2b"));
+    }
+    #[test]
+    fn configured_route_selection_and_review_refuse_stale_foreign_replaced_or_expired_scope(){
+        let temp=private();let home=temp.path().canonicalize().unwrap();let path=home.join("config.yaml");
+        let other=private();let foreign=other.path().canonicalize().unwrap();
+        write(&home,ROUTE_ROSTER_CONFIG);write(&foreign,ROUTE_ROSTER_CONFIG);
+        let selection=configured_models(&home).unwrap();
+        assert!(selection.entries(&foreign).is_none());
+        assert!(matches!(review_configured_route(&foreign,selection,"local-second:gemma4:2b"),Err(SetupError::Changed)));
+        assert_eq!(std::fs::read(foreign.join("config.yaml")).unwrap(),ROUTE_ROSTER_CONFIG);
+        let selection=configured_models(&home).unwrap();
+        // Same bytes, different physical revision.
+        write(&home,ROUTE_ROSTER_CONFIG);
+        assert!(selection.entries(&home).is_none());
+        assert!(matches!(review_configured_route(&home,selection,"local-second:gemma4:2b"),Err(SetupError::Changed)));
+        let mut selection=configured_models(&home).unwrap();selection.expires=Instant::now()-Duration::from_secs(1);
+        assert!(!selection.still_current(&home));
+        assert!(matches!(review_configured_route(&home,selection,"local-second:gemma4:2b"),Err(SetupError::Changed)));
+        let selection=configured_models(&home).unwrap();
+        let reviewed=review_configured_route(&home,selection,"local-second:gemma4:2b").unwrap();
+        let changed=[ROUTE_ROSTER_CONFIG,b"\nfuture_edit: true\n"].concat();write(&home,&changed);
+        assert!(matches!(save(&home,reviewed),Err(SetupError::Changed)));assert_eq!(std::fs::read(&path).unwrap(),changed);
+        std::fs::set_permissions(&path,std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(matches!(configured_models(&home),Err(SetupError::Unavailable)));
+        std::fs::remove_file(&path).unwrap();
+        symlink(foreign.join("config.yaml"),&path).unwrap();
+        assert!(matches!(configured_models(&home),Err(SetupError::Unavailable)));
+        assert_eq!(std::fs::read(foreign.join("config.yaml")).unwrap(),ROUTE_ROSTER_CONFIG);
+    }
+    #[test]
+    fn configured_route_cap_fails_closed_no_truncated_choices_or_writes(){
+        let temp=private();let home=temp.path().canonicalize().unwrap();let path=home.join("config.yaml");
+        let mut raw=String::from("model: 'route0:model0'\nllm_providers:\n");
+        for index in 0..32{raw.push_str(&format!("  route{index}: {{base_url: 'http://127.0.0.1:11434/v1', model: 'model{index}'}}\n"));}
+        write(&home,raw.as_bytes());
+        let selection=configured_models(&home).unwrap();assert_eq!(selection.entries(&home).unwrap().len(),MAX_CONFIGURED_ROUTES);
+        raw.push_str("  overflow: {base_url: 'http://127.0.0.1:11434/v1', model: 'model-overflow'}\n");
+        write(&home,raw.as_bytes());
+        assert!(matches!(configured_models(&home),Err(SetupError::Incompatible)));
+        assert_eq!(std::fs::read(&path).unwrap(),raw.as_bytes());
+    }
+
     #[test]
     fn legacy_generic_dispatch_requires_matching_legacy_private_config_or_genuinely_absent(){
         let temp=private();let home=temp.path().canonicalize().unwrap();let path=home.join("config.yaml");
