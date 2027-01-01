@@ -14,6 +14,10 @@ use crate::skill::SkillError;
 #[cfg(unix)]
 mod supporting;
 mod reviewed_create;
+#[cfg(not(any(target_os="linux",target_os="macos")))]
+mod reviewed_patch_unsupported;
+#[cfg(not(any(target_os="linux",target_os="macos")))]
+pub use reviewed_patch_unsupported::{PortableSkillPatchTarget,ReviewedPortableSkillPatch,PortableSkillPatchOutcome,PortableSkillPatchReceipt};
 #[cfg(any(target_os="linux",target_os="macos"))]
 pub use supporting::reviewed_patch::{PortableSkillPatchTarget,ReviewedPortableSkillPatch,PortableSkillPatchOutcome,PortableSkillPatchReceipt};
 pub use reviewed_create::{ReviewedPortableSkillCreate,PortableSkillCreateOutcome,PortableSkillCreateReceipt,PortableSkillCreateTarget};

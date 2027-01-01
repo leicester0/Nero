@@ -5,9 +5,9 @@
 //! review, and atomic claim + history CAS persistence. No ambient routes.
 use super::*;
 use futures::{stream::BoxStream,FutureExt};
-use nero_skills::{ReviewedPortableSkillCreate,PortableSkillCreateOutcome};
+use nero_skills::{ReviewedPortableSkillCreate,PortableSkillCreateOutcome,ReviewedPortableSkillPatch,PortableSkillPatchOutcome};
 use nero_agent::{
-    approval_broker::{ApprovalBroker, ApprovalReview, ReviewDecision, ScopedReadReview,ScopedMemoryWriteReview,ScopedSkillCreateReview},
+    approval_broker::{ApprovalBroker, ApprovalReview, ReviewDecision, ScopedReadReview,ScopedMemoryWriteReview,ScopedSkillCreateReview,ScopedSkillPatchReview},
     host_reviewed_agent::{ReviewedProjectAgent, SelectedSkillReview, ApprovedSkillContext,
         ProjectContextReview, ApprovedProjectContext, ReviewedSkillCompletion, ReviewedProjectContextCompletion,
         MemoryContextReview, ApprovedMemoryContext, ReviewedMemoryContextCompletion,
@@ -63,6 +63,7 @@ impl Guard {
 struct LoopbackProvider {
     guard: Arc<Guard>,
     allowed_create_skill:Option<String>,
+    allowed_patch_skill:Option<String>,
 }
 #[async_trait::async_trait]
 impl LlmProvider for LoopbackProvider {
@@ -83,11 +84,11 @@ impl LlmProvider for LoopbackProvider {
     ) -> Result<LlmResponse, AgentError> {
         self.guard.verify().map_err(|_| rejected())?;
         let config = local_provider_config(&self.guard.context.config).map_err(|_| rejected())?;
-        let memory_enabled=self.allowed_create_skill.is_none()&&tools.len()==3&&tools.iter().any(|t|t.name=="memory");
-        let skill_enabled=self.allowed_create_skill.is_some()&&tools.len()==3&&tools.iter().any(|t|t.name=="skill_manage");
+        let memory_enabled=self.allowed_create_skill.is_none()&&self.allowed_patch_skill.is_none()&&tools.len()==3&&tools.iter().any(|t|t.name=="memory");
+        let skill_enabled=(self.allowed_create_skill.is_some()||self.allowed_patch_skill.is_some())&&tools.len()==3&&tools.iter().any(|t|t.name=="skill_manage");
         let scoped=matches!(tools.len(),2|3)&&tools.iter().any(|t|t.name=="skill_view")&&tools.iter().any(|t|t.name=="read_file")
-            &&(tools.len()==2&&self.allowed_create_skill.is_none()||memory_enabled||skill_enabled);
-        let aggregate=self.allowed_create_skill.is_none()&&tools.len()==1&&tools[0].name=="project_summary";
+            &&(tools.len()==2&&self.allowed_create_skill.is_none()&&self.allowed_patch_skill.is_none()||memory_enabled||skill_enabled);
+        let aggregate=self.allowed_create_skill.is_none()&&self.allowed_patch_skill.is_none()&&tools.len()==1&&tools[0].name=="project_summary";
         if model != Some(config.model.as_str())
             || extra.is_some()
             || max_tokens != Some(1024)
@@ -141,7 +142,7 @@ impl LlmProvider for LoopbackProvider {
             bytes.extend_from_slice(&chunk);
         }
         self.guard.verify().map_err(|_| rejected())?;
-        parse_response_mode(&bytes, &config.model,scoped,memory_enabled,self.allowed_create_skill.as_deref().filter(|_|skill_enabled))
+        parse_response_scoped_mode(&bytes, &config.model,scoped,memory_enabled,self.allowed_create_skill.as_deref().filter(|_|skill_enabled),self.allowed_patch_skill.as_deref().filter(|_|skill_enabled))
     }
     fn chat_completion_stream(
         &self,
@@ -158,6 +159,10 @@ impl LlmProvider for LoopbackProvider {
 #[cfg(test)]
 fn parse_response(bytes: &[u8], model: &str) -> Result<LlmResponse, AgentError> {parse_response_mode(bytes,model,false,false,None)}
 fn parse_response_mode(bytes: &[u8], model: &str,scoped:bool,memory_enabled:bool,create_skill:Option<&str>) -> Result<LlmResponse, AgentError> {
+    parse_response_scoped_mode(bytes,model,scoped,memory_enabled,create_skill,None)
+}
+fn parse_response_scoped_mode(bytes: &[u8], model: &str,scoped:bool,memory_enabled:bool,create_skill:Option<&str>,patch_skill:Option<&str>) -> Result<LlmResponse, AgentError> {
+
     let UniqueJson(root) = serde_json::from_slice(bytes).map_err(|_| rejected())?;
     if root.get("model").and_then(Value::as_str) != Some(model) {
         return Err(rejected());
@@ -233,6 +238,12 @@ fn parse_response_mode(bytes: &[u8], model: &str,scoped:bool,memory_enabled:bool
                         args.len()>8192||serde_json::from_str::<UniqueJson>(args).ok().is_none_or(|UniqueJson(value)|
                             !value.as_object().is_some_and(|p|p.len()==3&&p.get("action").and_then(Value::as_str)==Some("add")
                                 &&p.get("target").and_then(Value::as_str).is_some()&&p.get("content").and_then(Value::as_str).is_some()))
+                    }else if name=="skill_manage"&&patch_skill.is_some(){
+                        args.len()>64*1024||serde_json::from_str::<UniqueJson>(args).ok().is_none_or(|UniqueJson(value)|
+                            !value.as_object().is_some_and(|p|p.len()==5&&p.get("action").and_then(Value::as_str)==Some("patch")
+                                &&p.get("name").and_then(Value::as_str)==patch_skill
+                                &&p.get("expected_revision").and_then(Value::as_str).is_some_and(|r|r.len()==71&&r.starts_with("sha256:"))
+                                &&["old_string","new_string"].iter().all(|k|p.get(*k).and_then(Value::as_str).is_some_and(|v|v.len()<=nero_skills::MAX_REVIEWED_PROMPT_SKILL_BYTES))))
                     }else if name=="skill_manage"&&create_skill.is_some(){
                         args.len()>64*1024||serde_json::from_str::<UniqueJson>(args).ok().is_none_or(|UniqueJson(value)|
                             !value.as_object().is_some_and(|p|p.len()==3&&p.get("action").and_then(Value::as_str)==Some("create")
@@ -338,6 +349,7 @@ pub struct ReviewedScopedIntent{
     pub route:String,pub destination:String,
     pub write_target:Option<nero_config::curated_memory::Target>,pub write_revision:Option<String>,
     pub create_skill:Option<String>,pub create_revision:Option<String>,
+    pub patch_skill:Option<String>,pub patch_revision:Option<String>,
 }
 enum IntentAttachment {
     Skill(SkillIntent),
@@ -444,6 +456,12 @@ impl ScopedSkillTerminalReceipt{
         })
     }
 }
+/// Separate held patch outcome. No raw proposal; cannot be consumed by
+/// the current create receipt controller.
+pub struct ScopedSkillPatchTerminalReceipt(ScopedSkillTerminalReceipt);
+impl ScopedSkillPatchTerminalReceipt{
+    pub fn for_profile(&self,home:&Path)->Option<ScopedSkillReceiptProjection>{self.0.for_profile(home)}
+}
 #[derive(Clone,Copy,PartialEq,Eq)]
 enum WriteAttempt{NotAttempted,Entered,DefinitiveRefusal}
 struct CommitState {
@@ -463,6 +481,7 @@ struct Active {
     commit: Arc<Mutex<CommitState>>,
     write_target:Option<nero_config::curated_memory::Target>,
     create_skill:Option<String>,
+    patch_skill:Option<String>,
     origin_profile:ProfileStamp,
     receipt_taken:bool,
     worker: Option<std::thread::JoinHandle<Result<CommittedHttpAgentResult, ChatFailure>>>,
@@ -505,7 +524,7 @@ impl Active {
     fn terminal_skill_receipt(&mut self,home:&Path)->Option<ScopedSkillTerminalReceipt>{
         self.reap();
         if self.worker.is_some()||self.result.is_none()||self.receipt_taken{return None;}
-        let name=self.create_skill.clone()?;
+        let name=self.create_skill.as_ref().or(self.patch_skill.as_ref())?.clone();
         let poisoned=self.commit.is_poisoned();
         let state=self.commit.lock().unwrap_or_else(|e|e.into_inner());
         let publication=match state.skill{
@@ -519,7 +538,7 @@ impl Active {
         self.receipt_taken=true;Some(receipt)
     }
     fn has_undrained_write(&self)->bool{
-        (self.write_target.is_some()||self.create_skill.is_some())&&!self.receipt_taken
+        (self.write_target.is_some()||self.create_skill.is_some()||self.patch_skill.is_some())&&!self.receipt_taken
     }
     fn reap(&mut self) {
         if self.worker.as_ref().is_some_and(|w| w.is_finished()) {
@@ -943,30 +962,37 @@ impl NativeReviewedAgentHost {
     /// Owner must see exact registered root, selected skill IDs, optional
     /// prior visible pairs and model destination before separate decision.
     pub fn issue_scoped(&self,session:&str,project:&str,skills:Vec<String>,question:String,include_history:bool,memory_target:Option<nero_config::curated_memory::Target>)->Result<ReviewedScopedIntent,ChatFailure>{
-        self.issue_scoped_inner(session,project,skills,question,include_history,memory_target,None,None)
+        self.issue_scoped_inner(session,project,skills,question,include_history,memory_target,None,None,None)
     }
     /// Held trusted host-only explicit proposal scope. Existing web/desktop
     /// scoped turns never enable a write target.
     pub fn issue_scoped_with_memory_add(&self,session:&str,project:&str,skills:Vec<String>,question:String,include_history:bool,memory_target:Option<nero_config::curated_memory::Target>,write_target:nero_config::curated_memory::Target)->Result<ReviewedScopedIntent,ChatFailure>{
-        self.issue_scoped_inner(session,project,skills,question,include_history,memory_target,Some(write_target),None)
+        self.issue_scoped_inner(session,project,skills,question,include_history,memory_target,Some(write_target),None,None)
     }
     /// Held host only. Initial approval authorizes one proposal, not any
     /// publication or automatic use; no existing UI/route calls this.
     pub fn issue_scoped_with_skill_create(&self,session:&str,project:&str,skills:Vec<String>,question:String,include_history:bool,
         memory_target:Option<nero_config::curated_memory::Target>,name:String)->Result<ReviewedScopedIntent,ChatFailure>{
-        self.issue_scoped_inner(session,project,skills,question,include_history,memory_target,None,Some(name))
+        self.issue_scoped_inner(session,project,skills,question,include_history,memory_target,None,Some(name),None)
     }
-    fn issue_scoped_inner(&self,session:&str,project:&str,skills:Vec<String>,question:String,include_history:bool,memory_target:Option<nero_config::curated_memory::Target>,write_target:Option<nero_config::curated_memory::Target>,create_skill:Option<String>)->Result<ReviewedScopedIntent,ChatFailure>{
+    /// Held exact patch scope only. Model proposal is distinct from create;
+    /// full old/candidate documents require a later typed owner review.
+    pub fn issue_scoped_with_skill_patch(&self,session:&str,project:&str,skills:Vec<String>,question:String,include_history:bool,
+        memory_target:Option<nero_config::curated_memory::Target>,name:String)->Result<ReviewedScopedIntent,ChatFailure>{
+        self.issue_scoped_inner(session,project,skills,question,include_history,memory_target,None,None,Some(name))
+    }
+    fn issue_scoped_inner(&self,session:&str,project:&str,skills:Vec<String>,question:String,include_history:bool,memory_target:Option<nero_config::curated_memory::Target>,write_target:Option<nero_config::curated_memory::Target>,create_skill:Option<String>,patch_skill:Option<String>)->Result<ReviewedScopedIntent,ChatFailure>{
         if !valid_text(&question,MAX_PROMPT_BYTES){return Err(ChatFailure::bad("Enter a bounded non-empty question."));}
         self.context.stamp()?;
-        let review=match create_skill{
-            Some(name) if write_target.is_none()=>ScopedTurnReview::prepare_skill_create(self.context.home.clone(),session.into(),project,skills,question,include_history,memory_target,name),
-            None=>ScopedTurnReview::prepare(self.context.home.clone(),session.into(),project,skills,question,include_history,memory_target,write_target),
+        let review=match (create_skill,patch_skill){
+            (None,Some(name)) if write_target.is_none()=>ScopedTurnReview::prepare_skill_patch(self.context.home.clone(),session.into(),project,skills,question,include_history,memory_target,name),
+            (Some(name),None) if write_target.is_none()=>ScopedTurnReview::prepare_skill_create(self.context.home.clone(),session.into(),project,skills,question,include_history,memory_target,name),
+            (None,None)=>ScopedTurnReview::prepare(self.context.home.clone(),session.into(),project,skills,question,include_history,memory_target,write_target),
             _=>return Err(ChatFailure::conflict()),
         }.map_err(|_|ChatFailure::unavailable())?;
         let mut projection=ReviewedScopedIntent{id:String::new(),project_id:review.project_id().into(),folder:review.folder().to_owned(),
             skills:review.skills().to_vec(),history:review.history().map(|h|h.to_vec()),memory:review.memory().map(|m|ReviewedScopedMemory{target:m.target(),revision:m.revision().into(),body:m.body().into()}),revision:review.revision(),question:review.question().into(),route:review.route().into(),destination:review.destination().into(),write_target:review.write_target(),write_revision:review.write_revision().map(str::to_owned),
-            create_skill:review.create_skill().map(str::to_owned),create_revision:review.create_revision().map(str::to_owned)};
+            create_skill:review.create_skill().map(str::to_owned),create_revision:review.create_revision().map(str::to_owned),patch_skill:review.patch_skill().map(str::to_owned),patch_revision:review.patch_revision().map(str::to_owned)};
         projection.id=self.issue_inner(session,Some(IntentAttachment::Scoped(review)))?.id;
         if !self.scoped_intent_current(session,&projection.id,None){self.cancel(session,&projection.id);return Err(ChatFailure::conflict());}
         Ok(projection)
@@ -983,16 +1009,19 @@ impl NativeReviewedAgentHost {
             &&self.context.stamp().is_ok()&&intent.expires>Instant::now()
     }
     pub fn decide_scoped(&self,session:&str,id:&str,decision:ReviewDecision)->Result<(),ChatFailure>{
-        self.decide_scoped_kind(session,id,decision,false)
+        self.decide_scoped_kind(session,id,decision,0)
     }
     pub fn decide_scoped_skill_create_scope(&self,session:&str,id:&str,decision:ReviewDecision)->Result<(),ChatFailure>{
-        self.decide_scoped_kind(session,id,decision,true)
+        self.decide_scoped_kind(session,id,decision,1)
     }
-    fn decide_scoped_kind(&self,session:&str,id:&str,decision:ReviewDecision,create_scope:bool)->Result<(),ChatFailure>{
+    pub fn decide_scoped_skill_patch_scope(&self,session:&str,id:&str,decision:ReviewDecision)->Result<(),ChatFailure>{
+        self.decide_scoped_kind(session,id,decision,2)
+    }
+    fn decide_scoped_kind(&self,session:&str,id:&str,decision:ReviewDecision,kind:u8)->Result<(),ChatFailure>{
         self.context.stamp()?;
         let mut state=self.state.lock().map_err(|_|ChatFailure::unavailable())?;
         if !state.intent.as_ref().is_some_and(|intent|intent.session==session&&intent.id==id
-            &&matches!(intent.attachment.as_ref(),Some(IntentAttachment::Scoped(r)) if r.create_skill().is_some()==create_scope)){
+            &&matches!(intent.attachment.as_ref(),Some(IntentAttachment::Scoped(r)) if match kind{0=>r.create_skill().is_none()&&r.patch_skill().is_none(),1=>r.create_skill().is_some()&&r.patch_skill().is_none(),2=>r.patch_skill().is_some()&&r.create_skill().is_none(),_=>false})){
             return Err(ChatFailure::conflict());
         }
         let mut intent=Self::take_intent(&mut state,session,id)?;
@@ -1101,12 +1130,43 @@ impl NativeReviewedAgentHost {
         }
         scoped.decide_skill_create(review_id,decision)
     }
+    pub fn scoped_skill_patch_review(&self,session:&str,id:&str)->Option<ScopedSkillPatchReview>{
+        self.context.stamp().ok()?;
+        let state=self.state.lock().ok()?;
+        let active=state.active.as_ref().filter(|a|a.session==session&&a.id==id&&a.worker.is_some()&&a.patch_skill.is_some())?;
+        let scoped=active.scoped.as_ref()?;
+        if !scoped.still_current(){active.cancel();return None;}
+        let review=scoped.skill_patch_review()?;
+        self.context.stamp().ok()?;Some(review)
+    }
+    pub fn scoped_skill_patch_review_current(&self,session:&str,id:&str,review_id:&str,snapshot:Option<&HttpSessionSnapshot>)->bool{
+        let Ok(state)=self.state.lock()else{return false;};
+        let Some(active)=state.active.as_ref().filter(|a|a.session==session&&a.id==id&&a.worker.is_some()&&a.patch_skill.is_some())else{return false;};
+        let Some(scoped)=active.scoped.as_ref()else{return false;};
+        if self.context.stamp().is_err()||!scoped.still_current(){active.cancel();return false;}
+        scoped.skill_patch_review_matches(review_id,snapshot)&&self.context.stamp().is_ok()
+    }
+    pub fn decide_scoped_skill_patch(&self,session:&str,id:&str,review_id:&str,decision:ReviewDecision)->bool{
+        let Ok(state)=self.state.lock()else{return false;};
+        let Some(active)=state.active.as_ref().filter(|a|a.session==session&&a.id==id&&a.worker.is_some()&&a.patch_skill.is_some())else{return false;};
+        if self.context.stamp().is_err(){active.cancel();return false;}
+        if active.commit.lock().map_or(true,|c|c.cancelled||c.committed||c.skill.is_some()||c.skill_attempt!=WriteAttempt::NotAttempted){return false;}
+        let Some(scoped)=active.scoped.as_ref()else{return false;};
+        if !scoped.still_current(){active.cancel();return false;}
+        if !scoped.skill_patch_review_matches(review_id,None){return false;}
+        scoped.decide_skill_patch(review_id,decision)
+    }
+    pub fn take_scoped_skill_patch_receipt(&self,session:&str,id:&str)->Option<ScopedSkillPatchTerminalReceipt>{
+        let mut state=self.state.lock().ok()?;
+        let active=state.active.as_mut().filter(|a|a.session==session&&a.id==id&&a.patch_skill.is_some())?;
+        active.terminal_skill_receipt(&self.context.home).map(ScopedSkillPatchTerminalReceipt)
+    }
     /// Only after worker join. The opaque receipt survives leaving the view,
     /// cancellation and terminal chat errors; projection is physical-profile
     /// scoped. Caller must retain it without automatic retry/rollback.
     pub fn take_scoped_skill_receipt(&self,session:&str,id:&str)->Option<ScopedSkillTerminalReceipt>{
         let mut state=self.state.lock().ok()?;
-        let active=state.active.as_mut().filter(|a|a.session==session&&a.id==id)?;
+        let active=state.active.as_mut().filter(|a|a.session==session&&a.id==id&&a.create_skill.is_some())?;
         active.terminal_skill_receipt(&self.context.home)
     }
     /// Owner-only historical result of this exact active turn, including a
@@ -1217,7 +1277,8 @@ impl NativeReviewedAgentHost {
         let origin_profile=profile.clone();
         let write_target=match attachment.as_ref(){Some(ApprovedAttachment::Scoped(grant))=>grant.write_target(),_=>None};
         let create_skill=match attachment.as_ref(){Some(ApprovedAttachment::Scoped(grant))=>grant.create_skill().map(str::to_owned),_=>None};
-        if write_target.is_some()&&create_skill.is_some(){return Err(ChatFailure::conflict());}
+        let patch_skill=match attachment.as_ref(){Some(ApprovedAttachment::Scoped(grant))=>grant.patch_skill().map(str::to_owned),_=>None};
+        if usize::from(write_target.is_some())+usize::from(create_skill.is_some())+usize::from(patch_skill.is_some())>1{return Err(ChatFailure::conflict());}
         let selected = local_provider_config(&self.context.config)?;
         let session = intent.session.as_str();
         let id = intent.id.as_str();
@@ -1262,7 +1323,23 @@ impl NativeReviewedAgentHost {
                     result
                 });
                 let external=Arc::new(move||selected_guard.upgrade().is_some_and(|g|g.verify().is_ok()));
-                let controller=if let Some(name)=create_skill.clone(){
+                let controller=if let Some(name)=patch_skill.clone(){
+                    let skill_state=commit.clone();let skill_guard=Arc::downgrade(&guard);
+                    let home=self.context.home.clone();let policy=self.context.config.skills.clone();
+                    let patch_publication=Arc::new(move|candidate:ReviewedPortableSkillPatch,current:&(dyn Fn()->bool+Send+Sync)|{
+                        let Ok(mut state)=skill_state.lock()else{return PortableSkillPatchOutcome::PublishedUncertain;};
+                        if state.cancelled||state.committed||state.skill.is_some()||state.skill_attempt!=WriteAttempt::NotAttempted||candidate.name()!=name{return PortableSkillPatchOutcome::NotPublished;}
+                        state.skill_attempt=WriteAttempt::Entered;
+                        let result=candidate.commit(&home,&policy,||current()&&skill_guard.upgrade().is_some_and(|g|g.verify().is_ok()));
+                        state.skill=match &result{
+                            PortableSkillPatchOutcome::Saved(_)=>Some(SkillTerminalPublication::Saved),
+                            PortableSkillPatchOutcome::PublishedUncertain=>Some(SkillTerminalPublication::Uncertain),
+                            PortableSkillPatchOutcome::NotPublished=>{state.skill_attempt=WriteAttempt::DefinitiveRefusal;None},
+                        };
+                        result
+                    });
+                    ScopedToolController::new_with_skill_patch(grant,broker.clone(),interrupt.clone(),external,patch_publication)
+                }else if let Some(name)=create_skill.clone(){
                     let skill_state=commit.clone();
                     let skill_guard=Arc::downgrade(&guard);
                     let home=self.context.home.clone();let policy=self.context.config.skills.clone();
@@ -1306,7 +1383,7 @@ impl NativeReviewedAgentHost {
             Some(grant)
         });
         let provider = Arc::new(LoopbackProvider {
-            guard: guard.clone(),allowed_create_skill:create_skill.clone(),
+            guard: guard.clone(),allowed_create_skill:create_skill.clone(),allowed_patch_skill:patch_skill.clone(),
         });
         let agent = ReviewedProjectAgent::new(
             self.context.home.clone(),
@@ -1375,7 +1452,7 @@ impl NativeReviewedAgentHost {
             broker,
             scoped,
             commit,
-            write_target,create_skill,
+            write_target,create_skill,patch_skill,
             origin_profile,
             receipt_taken:false,
             worker: Some(worker),
@@ -1506,6 +1583,20 @@ impl NativeReviewedAgentHost {
         }
         active.terminal_skill_receipt(&self.context.home)
     }
+    /// Held patch consumers must retain this opaque result before retiring
+    /// a host. No existing active controller/route uses the patch capability.
+    pub fn close_and_take_skill_patch_receipt(&mut self,session:&str,id:&str)->Option<ScopedSkillPatchTerminalReceipt>{
+        let state=self.state.get_mut().unwrap_or_else(|e|e.into_inner());
+        if !state.active.as_ref().is_some_and(|a|a.session==session&&a.id==id&&a.patch_skill.is_some()){return None;}
+        state.closed=true;state.intent=None;state.default_composer=None;
+        let active=state.active.as_mut()?;
+        active.cancel();active.interrupt.interrupt(None);active.broker.cancel_all();
+        if let Some(worker)=active.worker.take(){
+            active.result=Some(worker.join().unwrap_or_else(|_|Err(ChatFailure::conflict())));
+            active.scoped=None;
+        }
+        active.terminal_skill_receipt(&self.context.home).map(ScopedSkillPatchTerminalReceipt)
+    }
     pub fn shutdown(&self) {
         if let Ok(mut state) = self.state.lock() {
             state.closed = true;
@@ -1611,6 +1702,21 @@ Review the supplied diff. Distinguish observed findings from unrun tests.";
         mock.requests.lock().unwrap().push(body.clone());
         let messages = body["messages"].as_array().unwrap();
         if let Some(answer)=diff_reply(messages) { return Json(answer); }
+        if let Some(question)=messages.iter().find_map(|m|m["content"].as_str().filter(|s|m["role"]=="user"&&s.starts_with("Skill patch fixture"))){
+            let calls=messages.iter().filter(|m|m["role"]=="tool").collect::<Vec<_>>();
+            let emit=|id:&str,name:&str,args:Value|Json(json!({"model":"fixture-model","choices":[{"index":0,"finish_reason":"tool_calls","message":{"role":"assistant","content":null,"tool_calls":[{"id":id,"type":"function","function":{"name":name,"arguments":args.to_string()}}]}}]}));
+            if calls.is_empty(){
+                assert!(!body.to_string().contains(PATCH_BEFORE));
+                if question.ends_with("early"){return emit("patch-too-early","skill_manage",json!({"action":"patch","name":PATCH_NAME,"expected_revision":format!("sha256:{}","0".repeat(64)),"old_string":PATCH_BEFORE,"new_string":PATCH_AFTER}));}
+                return emit("patch-read","skill_view",json!({"name":PATCH_NAME}));
+            }
+            assert_eq!(calls.len(),1,"no continuation once patch publication attempted");
+            let reviewed:Value=serde_json::from_str(calls[0]["content"].as_str().unwrap()).unwrap();
+            assert_eq!(reviewed["name"],PATCH_NAME);assert!(reviewed["content"].as_str().unwrap().contains(PATCH_BEFORE));
+            let name=if question.ends_with("wrong-target"){"other-skill"}else{PATCH_NAME};
+            let revision=if question.ends_with("wrong-revision"){format!("sha256:{}","0".repeat(64))}else{reviewed["revision"].as_str().unwrap().into()};
+            return emit("patch-write","skill_manage",json!({"action":"patch","name":name,"expected_revision":revision,"old_string":PATCH_BEFORE,"new_string":PATCH_AFTER}));
+        }
         if body["tools"].as_array().unwrap().iter().any(|tool|tool["function"]["name"]=="skill_manage"){
             let question=messages.iter().find_map(|m|m["content"].as_str().filter(|s|m["role"]=="user"&&s.starts_with("Skill create fixture"))).expect("skill proposal question");
             let calls=messages.iter().filter(|m|m["role"]=="tool").collect::<Vec<_>>();
@@ -2721,7 +2827,7 @@ Review the supplied diff. Distinguish observed findings from unrun tests.";
             panic!("synthetic post-attempt worker failure without actual publication");
         });
         let mut active=Active{id:"synthetic".into(),session:"owned".into(),interrupt:InterruptController::new(),broker:Arc::new(ApprovalBroker::default()),
-            scoped:None,commit,write_target:None,create_skill:Some(CREATE_NAME.into()),
+            scoped:None,commit,write_target:None,create_skill:Some(CREATE_NAME.into()),patch_skill:None,
             origin_profile:profile_stamp(&f.home).unwrap_or_else(|_|panic!("private profile")),receipt_taken:false,worker:Some(worker),result:None};
         let until=Instant::now()+Duration::from_secs(2);
         while active.worker.as_ref().is_some_and(|w|!w.is_finished()){assert!(Instant::now()<until);tokio::time::sleep(Duration::from_millis(5)).await;}
@@ -3147,6 +3253,75 @@ Review the supplied diff. Distinguish observed findings from unrun tests.";
         }
     }
 
+    const PATCH_NAME:&str="patch-review-guide";
+    const PATCH_BEFORE:&str="Confirm observed evidence.";
+    const PATCH_AFTER:&str="Verify observed evidence.";
+    const PATCH_DOC:&str="---\nname: patch-review-guide\ndescription: Reviewed local method.\nversion: v1\n---\n\n# Review\nConfirm observed evidence.\nKeep the source unchanged.";
+    fn prepare_patch_fixture(f:&Fixture)->PathBuf{
+        prepare_scoped_fixture(f);
+        let dir=f.home.join("skills").join(PATCH_NAME);
+        std::fs::create_dir(&dir).unwrap();std::fs::set_permissions(&dir,std::fs::Permissions::from_mode(0o700)).unwrap();
+        let path=dir.join("SKILL.md");nero_config::private_file::write_private_file(&path,PATCH_DOC.as_bytes()).unwrap();
+        path
+    }
+    async fn patch_review(host:&NativeReviewedAgentHost,id:&str)->ScopedSkillPatchReview{
+        let deadline=Instant::now()+Duration::from_secs(7);
+        loop{
+            if let Some(review)=host.scoped_skill_patch_review("owned",id){return review;}
+            assert!(Instant::now()<deadline,"patch review timeout");
+            assert!(!matches!(host.poll("owned",id).unwrap_or_else(|_|panic!("poll")),ReviewedAgentStatus::Failed(_)));
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+    #[tokio::test(flavor="multi_thread",worker_threads=2)]
+    async fn held_scoped_skill_patch_actual_read_then_exact_approval_saved_partial_and_refusals(){
+        for (mode,question) in [(0,"Skill patch fixture success"),(1,"Skill patch fixture deny"),(2,"Skill patch fixture stale"),(3,"Skill patch fixture wrong-target"),(4,"Skill patch fixture wrong-revision"),(5,"Skill patch fixture early"),(6,"Skill patch fixture cancel") ]{
+            let f=Fixture::new().await;let path=prepare_patch_fixture(&f);let host=f.open();
+            let snapshot=snapshot_http_session(&f.home,"owned").unwrap();
+            let intent=host.issue_scoped_with_skill_patch("owned","project-k",vec![PATCH_NAME.into()],question.into(),false,None,PATCH_NAME.into()).unwrap_or_else(|_|panic!("held exact patch scope"));
+            assert_eq!(intent.patch_skill.as_deref(),Some(PATCH_NAME));assert!(intent.patch_revision.is_some()&&intent.create_skill.is_none()&&intent.write_target.is_none());
+            assert!(!host.decide_scoped("owned",&intent.id,ReviewDecision::Approve).is_ok());
+            assert!(!host.decide_scoped_skill_create_scope("owned",&intent.id,ReviewDecision::Approve).is_ok());
+            assert_eq!(f.calls(),0);assert_eq!(std::fs::read_to_string(&path).unwrap(),PATCH_DOC);
+            assert!(host.decide_scoped_skill_patch_scope("owned",&intent.id,ReviewDecision::Approve).is_ok());
+            assert!(host.decide_scoped_skill_patch_scope("owned",&intent.id,ReviewDecision::Approve).is_err());
+            if mode!=5{
+                let read=scoped_review(&host,&intent.id).await;
+                assert_eq!(read.name,PATCH_NAME);assert!(read.body.contains(PATCH_BEFORE));assert_eq!(Some(read.revision.as_str()),intent.patch_revision.as_deref());
+                assert_eq!(f.calls(),1);assert!(!host.decide_scoped_skill_patch("owned",&intent.id,&read.id,ReviewDecision::Approve));
+                assert!(host.decide_scoped_tool("owned",&intent.id,&read.id,ReviewDecision::Approve));
+            }
+            if matches!(mode,0|1|2|6){
+                let review=patch_review(&host,&intent.id).await;
+                assert_eq!(review.before,PATCH_DOC);assert_eq!(review.after,PATCH_DOC.replace(PATCH_BEFORE,PATCH_AFTER));
+                assert_eq!(review.old_literal,PATCH_BEFORE);assert_eq!(review.new_literal,PATCH_AFTER);
+                assert_eq!(f.calls(),2);assert_eq!(std::fs::read_to_string(&path).unwrap(),PATCH_DOC);
+                assert!(host.scoped_skill_patch_review_current("owned",&intent.id,&review.id,Some(&snapshot)));
+                assert!(!host.decide_scoped_skill_create("owned",&intent.id,&review.id,ReviewDecision::Approve));
+                assert!(!host.decide_scoped_tool("owned",&intent.id,&review.id,ReviewDecision::Approve));
+                assert!(!host.decide_scoped_skill_patch("other",&intent.id,&review.id,ReviewDecision::Approve));
+                match mode{
+                    0=>{assert!(host.decide_scoped_skill_patch("owned",&intent.id,&review.id,ReviewDecision::Approve));assert!(!host.decide_scoped_skill_patch("owned",&intent.id,&review.id,ReviewDecision::Approve));},
+                    1=>assert!(host.decide_scoped_skill_patch("owned",&intent.id,&review.id,ReviewDecision::Deny)),
+                    2=>{nero_config::private_file::write_private_file(&path,PATCH_DOC.as_bytes()).unwrap();assert!(!host.decide_scoped_skill_patch("owned",&intent.id,&review.id,ReviewDecision::Approve));},
+                    _=>{assert!(host.cancel("owned",&intent.id));assert!(!host.decide_scoped_skill_patch("owned",&intent.id,&review.id,ReviewDecision::Approve));},
+                }
+            }
+            let terminal=finish(&host,&intent.id).await;
+            assert!(matches!(terminal,ReviewedAgentStatus::Failed(_)));
+            assert!(host.take_scoped_skill_receipt("owned",&intent.id).is_none());
+            let receipt=host.take_scoped_skill_patch_receipt("owned",&intent.id).expect("joined exact patch outcome");
+            let projection=receipt.for_profile(&f.home).unwrap();
+            assert!(projection.publication==if mode==0{SkillTerminalPublication::Saved}else{SkillTerminalPublication::NotPublished});
+            assert!(!projection.chat_saved);assert_eq!(projection.name,PATCH_NAME);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(),if mode==0{PATCH_DOC.replace(PATCH_BEFORE,PATCH_AFTER)}else{PATCH_DOC.into()});
+            assert_eq!(f.calls(),if mode==5{1}else{2});
+            assert!(!path.parent().unwrap().join(".catalog").exists());
+            assert!(host.take_scoped_skill_patch_receipt("owned",&intent.id).is_none());
+            assert_eq!(snapshot_http_session(&f.home,"owned").unwrap().revision,snapshot.revision,"no raw patch or claimed chat completion persisted");
+        }
+    }
+
     const WRITE_ENTRY:&str="Use verified owner access evidence in future.";
     async fn memory_write_review(host:&NativeReviewedAgentHost,id:&str)->ScopedMemoryWriteReview{
         let until=Instant::now()+Duration::from_secs(7);
@@ -3310,7 +3485,7 @@ Review the supplied diff. Distinguish observed findings from unrun tests.";
             panic!("synthetic post-attempt worker failure");
         });
         let mut active=Active{id:"synthetic".into(),session:"owned".into(),interrupt:InterruptController::new(),broker:Arc::new(ApprovalBroker::default()),
-            scoped:None,commit,write_target:Some(Target::Memory),create_skill:None,origin_profile:profile_stamp(&f.home).unwrap_or_else(|_|panic!("private profile")),
+            scoped:None,commit,write_target:Some(Target::Memory),create_skill:None,patch_skill:None,origin_profile:profile_stamp(&f.home).unwrap_or_else(|_|panic!("private profile")),
             receipt_taken:false,worker:Some(worker),result:None};
         let until=Instant::now()+Duration::from_secs(2);
         while active.worker.as_ref().is_some_and(|w|!w.is_finished()){assert!(Instant::now()<until);tokio::time::sleep(Duration::from_millis(5)).await;}

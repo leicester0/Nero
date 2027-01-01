@@ -42,7 +42,7 @@ mod scoped_tools;
 mod worker_proposal;
 #[cfg(unix)]
 pub use worker_proposal::{DeveloperOperation,DeveloperWorkProposal,DeveloperWorkReview,VerifiedIsolatedWorkerLease};
-pub use scoped_tools::{ScopedTurnReview,ApprovedScopedTurn,ScopedToolController,ScopedMemoryCommit,ScopedSkillCreateCommit};
+pub use scoped_tools::{ScopedTurnReview,ApprovedScopedTurn,ScopedToolController,ScopedMemoryCommit,ScopedSkillCreateCommit,ScopedSkillPatchCommit};
 pub use history::{HistoryReview, ApprovedHistory};
 pub use memory_context::{ApprovedMemoryContext, MemoryContextReview};
 pub use project_context::{ApprovedProjectContext, ProjectContextReview};

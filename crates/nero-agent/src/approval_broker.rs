@@ -134,16 +134,24 @@ pub struct ScopedSkillCreateReview{
     pub question:String,
     pub destination:String,
 }
+/// One separately reviewed literal replacement of an existing portable skill.
+#[derive(Clone)]
+pub struct ScopedSkillPatchReview{
+    pub id:String,pub name:String,pub baseline_revision:String,pub candidate_revision:String,
+    pub before:String,pub after:String,pub old_literal:String,pub new_literal:String,
+    pub question:String,pub destination:String,
+}
 #[derive(Clone)]
 pub(crate) enum ScopedReview{
     Read(ScopedReadReview),
     Memory(ScopedMemoryWriteReview),
     SkillCreate(ScopedSkillCreateReview),
+    SkillPatch(ScopedSkillPatchReview),
 }
 impl ScopedReview{
-    fn id(&self)->&str{match self{Self::Read(r)=>&r.id,Self::Memory(r)=>&r.id,Self::SkillCreate(r)=>&r.id}}
-    fn set_id(&mut self,id:String){match self{Self::Read(r)=>r.id=id,Self::Memory(r)=>r.id=id,Self::SkillCreate(r)=>r.id=id}}
-    fn kind(&self)->u8{match self{Self::Read(_)=>1,Self::Memory(_)=>2,Self::SkillCreate(_)=>3}}
+    fn id(&self)->&str{match self{Self::Read(r)=>&r.id,Self::Memory(r)=>&r.id,Self::SkillCreate(r)=>&r.id,Self::SkillPatch(r)=>&r.id}}
+    fn set_id(&mut self,id:String){match self{Self::Read(r)=>r.id=id,Self::Memory(r)=>r.id=id,Self::SkillCreate(r)=>r.id=id,Self::SkillPatch(r)=>r.id=id}}
+    fn kind(&self)->u8{match self{Self::Read(_)=>1,Self::Memory(_)=>2,Self::SkillCreate(_)=>3,Self::SkillPatch(_)=>4}}
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ReviewDecision {
@@ -310,6 +318,15 @@ impl ApprovalBroker {
         let p=state.pending.as_ref()?;
         if !p.scope.belongs(home,session)||p.decision.is_some()||Instant::now()>=p.deadline||!p.scope.current(){return None;}
         match p.scoped.as_ref()?{ScopedReview::SkillCreate(r)=>Some(r.clone()),_=>None}
+    }
+    pub(crate) fn skill_patch_review(&self,home:&Path,session:&str)->Option<ScopedSkillPatchReview>{
+        let state=self.state.lock().ok()?;
+        let p=state.pending.as_ref()?;
+        if !p.scope.belongs(home,session)||p.decision.is_some()||Instant::now()>=p.deadline||!p.scope.current(){return None;}
+        match p.scoped.as_ref()?{ScopedReview::SkillPatch(r)=>Some(r.clone()),_=>None}
+    }
+    pub(crate) fn decide_skill_patch(&self,home:&Path,session:&str,id:&str,decision:ReviewDecision)->bool{
+        self.decide_inner(home,session,id,decision,4)
     }
     pub(crate) fn decide_skill_create(&self,home:&Path,session:&str,id:&str,decision:ReviewDecision)->bool{
         self.decide_inner(home,session,id,decision,3)
