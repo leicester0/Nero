@@ -9,6 +9,9 @@ use nero_core::{AgentError, Message, MessageRole};
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use sha2::{Digest, Sha256};
 
+#[cfg(unix)]
+pub mod context_preference;
+
 pub const HTTP_PLATFORM: &str = "http";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]

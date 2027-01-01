@@ -22,6 +22,13 @@ impl ReviewedRequestBudget {
         (turn_deadline > now && turn_deadline <= now.checked_add(Duration::from_secs(80))?)
             .then_some(Self { turn_deadline: Some(turn_deadline), cap: Duration::from_secs(30) })
     }
+    /// Exact held standard selected-file turn: legacy 5-second requests,
+    /// capped by the same immutable 80-second whole-turn deadline.
+    pub fn held_standard(turn_deadline:Instant)->Option<Self>{
+        let now=Instant::now();
+        (turn_deadline>now&&turn_deadline<=now.checked_add(Duration::from_secs(80))?)
+            .then_some(Self{turn_deadline:Some(turn_deadline),cap:Duration::from_secs(5)})
+    }
     /// Mutation paths deliberately retain their legacy cap even if a caller
     /// has obtained a held read-only budget.
     pub fn for_read_only(self, read_only: bool) -> Self {
@@ -41,6 +48,12 @@ mod tests {
     fn held_budget_fixed_caps_and_never_extends_turn() {
         let now=Instant::now();
         assert!(ReviewedRequestBudget::held_read_only(now).is_none());
+        assert!(ReviewedRequestBudget::held_standard(now).is_none());
+        assert!(ReviewedRequestBudget::held_standard(now+Duration::from_secs(81)).is_none());
+        let standard=ReviewedRequestBudget::held_standard(now+Duration::from_secs(2)).unwrap();
+        assert_eq!(standard.deadline(),Some(now+Duration::from_secs(2)));
+        let standard=ReviewedRequestBudget::held_standard(now+Duration::from_secs(70)).unwrap();
+        assert!(standard.deadline().unwrap().saturating_duration_since(Instant::now())<=Duration::from_secs(5));
         assert!(ReviewedRequestBudget::held_read_only(now+Duration::from_secs(81)).is_none());
         let short=now+Duration::from_secs(2);
         let b=ReviewedRequestBudget::held_read_only(short).unwrap();

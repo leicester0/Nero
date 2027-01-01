@@ -200,6 +200,10 @@ impl ReviewedProjectText {
 pub const MAX_PROJECT_TEXT_BYTES: u64 = 32 * 1024;
 #[cfg(unix)]
 pub use unix::selected_files::{ProjectFileSelectionReview,ProjectFileSelection,SelectedProjectFileReview,ReviewedSelectedProjectText,SelectedProjectFileMetadata,MAX_SELECTED_PROJECT_FILE_BYTES,MAX_SELECTED_PROJECT_FILES_BYTES};
+#[cfg(not(unix))]
+mod selected_files_unsupported;
+#[cfg(not(unix))]
+pub use selected_files_unsupported::{ProjectFileSelectionReview,ProjectFileSelection,SelectedProjectFileReview,ReviewedSelectedProjectText,SelectedProjectFileMetadata,MAX_SELECTED_PROJECT_FILE_BYTES,MAX_SELECTED_PROJECT_FILES_BYTES};
 
 /// Metadata names are intentionally conservative: hidden, control, bidi/format
 /// and separator-containing names cannot enter a UI or model context.

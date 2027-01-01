@@ -115,6 +115,15 @@ mod unix {
         pub(crate) fn matches_file_identity(&self,dev:u64,ino:u64)->bool{
             self.file.as_ref().is_some_and(|f|f.dev==dev&&f.ino==ino)
         }
+        pub(crate) fn context_preference_fingerprint(&self,home:&Path)->Option<[u8;32]>{
+            use sha2::{Digest,Sha256};
+            let f=self.file.as_ref()?;
+            let payload=serde_json::to_vec(&(home,self.root,f.dev,f.ino,f.len,
+                f.mtime,f.mtime_nsec,f.ctime,f.ctime_nsec,f.digest)).ok()?;
+            let mut hash=Sha256::new();
+            hash.update(b"nero-context-preference-config-v1\0");hash.update(payload);
+            Some(hash.finalize().into())
+        }
         /// Binds a reviewed preference to this selected physical profile,
         /// independent of later atomic replacements of its config file.
         /// A copied or moved profile needs a new explicit owner review.
@@ -431,6 +440,20 @@ mod unix {
 }
 #[cfg(unix)]
 pub(crate) use unix::{ProfileConfigRevision,read_reviewed_profile_config,update_reviewed_profile_config,read_reviewed_memory_target,update_reviewed_memory_target};
+/// Private digest of the exact loaded config revision for held remembered
+/// selection metadata. Includes device/inode/raw bytes and ctime, never raw
+/// configuration or credentials. No connection/dispatch authorization.
+pub fn selected_context_config_fingerprint(home:&Path,loaded:&crate::GatewayConfig)->Option<[u8;32]>{
+    #[cfg(unix)] {
+        let(raw,revision)=read_reviewed_profile_config(home).ok()?;
+        let config:crate::GatewayConfig=serde_yaml::from_slice(raw.as_deref()?).ok()?;
+        if &config!=loaded{return None;}
+        crate::validate_config(&config).ok()?;
+        if read_reviewed_profile_config(home).ok()?.1!=revision{return None;}
+        revision.context_preference_fingerprint(home)
+    }
+    #[cfg(not(unix))] {let _=(home,loaded);None}
+}
 #[cfg(unix)]
 pub use unix::{ensure_private_directory, read_private_file, update_private_file, ensure_private_state_directory, list_private_state_names, read_private_state_file, write_private_state_file, delete_private_state_file};
 #[cfg(not(unix))]

@@ -69,6 +69,7 @@ struct LoopbackProvider {
     guard: Arc<Guard>,
     allowed_create_skill:Option<String>,
     allowed_patch_skill:Option<String>,
+    allowed_selected_paths:Option<Vec<String>>,
     request_budget:ReviewedRequestBudget,
 }
 #[async_trait::async_trait]
@@ -90,11 +91,17 @@ impl LlmProvider for LoopbackProvider {
     ) -> Result<LlmResponse, AgentError> {
         self.guard.verify().map_err(|_| rejected())?;
         let config = local_provider_config(&self.guard.context.config).map_err(|_| rejected())?;
-        let memory_enabled=self.allowed_create_skill.is_none()&&self.allowed_patch_skill.is_none()&&tools.len()==3&&tools.iter().any(|t|t.name=="memory");
-        let skill_enabled=(self.allowed_create_skill.is_some()||self.allowed_patch_skill.is_some())&&tools.len()==3&&tools.iter().any(|t|t.name=="skill_manage");
+        let memory_enabled=self.allowed_selected_paths.is_none()&&self.allowed_create_skill.is_none()&&self.allowed_patch_skill.is_none()&&tools.len()==3&&tools.iter().any(|t|t.name=="memory");
+        let skill_enabled=self.allowed_selected_paths.is_none()&&(self.allowed_create_skill.is_some()||self.allowed_patch_skill.is_some())&&tools.len()==3&&tools.iter().any(|t|t.name=="skill_manage");
         let scoped=matches!(tools.len(),2|3)&&tools.iter().any(|t|t.name=="skill_view")&&tools.iter().any(|t|t.name=="read_file")
             &&(tools.len()==2&&self.allowed_create_skill.is_none()&&self.allowed_patch_skill.is_none()||memory_enabled||skill_enabled);
-        let aggregate=self.allowed_create_skill.is_none()&&self.allowed_patch_skill.is_none()&&tools.len()==1&&tools[0].name=="project_summary";
+        let aggregate=self.allowed_selected_paths.is_none()&&self.allowed_create_skill.is_none()&&self.allowed_patch_skill.is_none()&&tools.len()==1&&tools[0].name=="project_summary";
+        if let Some(paths)=self.allowed_selected_paths.as_ref(){
+            if tools.len()!=2||!tools.iter().any(|t|t.name=="skill_view")||!tools.iter().any(|t|t.name=="read_file"&&
+                serde_json::to_value(&t.parameters).ok().and_then(|v|v.pointer("/properties/path/enum").cloned())==Some(json!(paths))){
+                return Err(rejected());
+            }
+        }
         if model != Some(config.model.as_str())
             || extra.is_some()
             || max_tokens != Some(1024)
@@ -110,6 +117,7 @@ impl LlmProvider for LoopbackProvider {
         }).collect();
         let body = json!({"model":config.model,"stream":false,"max_tokens":config.max_tokens.min(1024),"messages":wire,
             "tools":tools.iter().map(|t|json!({"type":"function","function":{"name":t.name,"description":t.description,"parameters":t.parameters}})).collect::<Vec<_>>()});
+        if self.allowed_selected_paths.is_some()&&serde_json::to_vec(&body).map_err(|_|rejected())?.len()>256*1024{return Err(rejected());}
         // Only read-only schema families may use the held timing allowance.
         // The transport also independently bounds the same original turn;
         // outer AgentLoop wrapper owns cancellation and complete-response wait.
@@ -155,7 +163,7 @@ impl LlmProvider for LoopbackProvider {
             bytes.extend_from_slice(&chunk);
         }
         self.guard.verify().map_err(|_| rejected())?;
-        parse_response_scoped_mode(&bytes, &config.model,scoped,memory_enabled,self.allowed_create_skill.as_deref().filter(|_|skill_enabled),self.allowed_patch_skill.as_deref().filter(|_|skill_enabled))
+        parse_response_scoped_mode(&bytes, &config.model,scoped,memory_enabled,self.allowed_create_skill.as_deref().filter(|_|skill_enabled),self.allowed_patch_skill.as_deref().filter(|_|skill_enabled),self.allowed_selected_paths.as_deref())
     }
     fn chat_completion_stream(
         &self,
@@ -172,9 +180,9 @@ impl LlmProvider for LoopbackProvider {
 #[cfg(test)]
 fn parse_response(bytes: &[u8], model: &str) -> Result<LlmResponse, AgentError> {parse_response_mode(bytes,model,false,false,None)}
 fn parse_response_mode(bytes: &[u8], model: &str,scoped:bool,memory_enabled:bool,create_skill:Option<&str>) -> Result<LlmResponse, AgentError> {
-    parse_response_scoped_mode(bytes,model,scoped,memory_enabled,create_skill,None)
+    parse_response_scoped_mode(bytes,model,scoped,memory_enabled,create_skill,None,None)
 }
-fn parse_response_scoped_mode(bytes: &[u8], model: &str,scoped:bool,memory_enabled:bool,create_skill:Option<&str>,patch_skill:Option<&str>) -> Result<LlmResponse, AgentError> {
+fn parse_response_scoped_mode(bytes: &[u8], model: &str,scoped:bool,memory_enabled:bool,create_skill:Option<&str>,patch_skill:Option<&str>,selected_paths:Option<&[String]>) -> Result<LlmResponse, AgentError> {
 
     let UniqueJson(root) = serde_json::from_slice(bytes).map_err(|_| rejected())?;
     if root.get("model").and_then(Value::as_str) != Some(model) {
@@ -265,7 +273,7 @@ fn parse_response_scoped_mode(bytes: &[u8], model: &str,scoped:bool,memory_enabl
                     }else{
                         let key=match name{"skill_view"=>"name","read_file"=>"path",_=>return Err(rejected())};
                         args.len()>1024||serde_json::from_str::<UniqueJson>(args).ok().is_none_or(|UniqueJson(value)|
-                            !value.as_object().is_some_and(|p|p.len()==1&&p.get(key).and_then(Value::as_str).is_some()))
+                            !value.as_object().is_some_and(|p|p.len()==1&&p.get(key).and_then(Value::as_str).is_some_and(|v|name!="read_file"||selected_paths.is_none_or(|paths|paths.iter().any(|p|p==v)))))
                     }
                 }else{name!="project_summary"||args.trim()!="{}"}
             {
@@ -363,6 +371,7 @@ pub struct ReviewedScopedIntent{
     pub write_target:Option<nero_config::curated_memory::Target>,pub write_revision:Option<String>,
     pub create_skill:Option<String>,pub create_revision:Option<String>,
     pub patch_skill:Option<String>,pub patch_revision:Option<String>,
+    pub selected_files:Option<Vec<nero_config::project_registry::SelectedProjectFileMetadata>>,
 }
 enum IntentAttachment {
     Skill(SkillIntent),
@@ -1002,37 +1011,44 @@ impl NativeReviewedAgentHost {
     /// Owner must see exact registered root, selected skill IDs, optional
     /// prior visible pairs and model destination before separate decision.
     pub fn issue_scoped(&self,session:&str,project:&str,skills:Vec<String>,question:String,include_history:bool,memory_target:Option<nero_config::curated_memory::Target>)->Result<ReviewedScopedIntent,ChatFailure>{
-        self.issue_scoped_inner(session,project,skills,question,include_history,memory_target,None,None,None)
+        self.issue_scoped_inner(session,project,skills,question,include_history,memory_target,None,None,None,None)
     }
     /// Held trusted host-only explicit proposal scope. Existing web/desktop
     /// scoped turns never enable a write target.
     pub fn issue_scoped_with_memory_add(&self,session:&str,project:&str,skills:Vec<String>,question:String,include_history:bool,memory_target:Option<nero_config::curated_memory::Target>,write_target:nero_config::curated_memory::Target)->Result<ReviewedScopedIntent,ChatFailure>{
-        self.issue_scoped_inner(session,project,skills,question,include_history,memory_target,Some(write_target),None,None)
+        self.issue_scoped_inner(session,project,skills,question,include_history,memory_target,Some(write_target),None,None,None)
     }
     /// Held host only. Initial approval authorizes one proposal, not any
     /// publication or automatic use; no existing UI/route calls this.
     pub fn issue_scoped_with_skill_create(&self,session:&str,project:&str,skills:Vec<String>,question:String,include_history:bool,
         memory_target:Option<nero_config::curated_memory::Target>,name:String)->Result<ReviewedScopedIntent,ChatFailure>{
-        self.issue_scoped_inner(session,project,skills,question,include_history,memory_target,None,Some(name),None)
+        self.issue_scoped_inner(session,project,skills,question,include_history,memory_target,None,Some(name),None,None)
     }
     /// Held exact patch scope only. Model proposal is distinct from create;
     /// full old/candidate documents require a later typed owner review.
     pub fn issue_scoped_with_skill_patch(&self,session:&str,project:&str,skills:Vec<String>,question:String,include_history:bool,
         memory_target:Option<nero_config::curated_memory::Target>,name:String)->Result<ReviewedScopedIntent,ChatFailure>{
-        self.issue_scoped_inner(session,project,skills,question,include_history,memory_target,None,None,Some(name))
+        self.issue_scoped_inner(session,project,skills,question,include_history,memory_target,None,None,Some(name),None)
     }
-    fn issue_scoped_inner(&self,session:&str,project:&str,skills:Vec<String>,question:String,include_history:bool,memory_target:Option<nero_config::curated_memory::Target>,write_target:Option<nero_config::curated_memory::Target>,create_skill:Option<String>,patch_skill:Option<String>)->Result<ReviewedScopedIntent,ChatFailure>{
+    /// Held exact selected multi-file read-only scope; no existing active
+    /// native UI or generic caller has this distinct owner decision.
+    pub fn issue_scoped_selected_files(&self,session:&str,project:&str,skills:Vec<String>,question:String,include_history:bool,
+        memory_target:Option<nero_config::curated_memory::Target>,paths:Vec<String>)->Result<ReviewedScopedIntent,ChatFailure>{
+        self.issue_scoped_inner(session,project,skills,question,include_history,memory_target,None,None,None,Some(paths))
+    }
+    fn issue_scoped_inner(&self,session:&str,project:&str,skills:Vec<String>,question:String,include_history:bool,memory_target:Option<nero_config::curated_memory::Target>,write_target:Option<nero_config::curated_memory::Target>,create_skill:Option<String>,patch_skill:Option<String>,selected_files:Option<Vec<String>>)->Result<ReviewedScopedIntent,ChatFailure>{
         if !valid_text(&question,MAX_PROMPT_BYTES){return Err(ChatFailure::bad("Enter a bounded non-empty question."));}
         self.checked_timing_stamp()?;
-        let review=match (create_skill,patch_skill){
-            (None,Some(name)) if write_target.is_none()=>ScopedTurnReview::prepare_skill_patch(self.context.home.clone(),session.into(),project,skills,question,include_history,memory_target,name),
-            (Some(name),None) if write_target.is_none()=>ScopedTurnReview::prepare_skill_create(self.context.home.clone(),session.into(),project,skills,question,include_history,memory_target,name),
-            (None,None)=>ScopedTurnReview::prepare(self.context.home.clone(),session.into(),project,skills,question,include_history,memory_target,write_target),
+        let review=match (create_skill,patch_skill,selected_files){
+            (None,None,Some(paths)) if write_target.is_none()=>ScopedTurnReview::prepare_selected_files(self.context.home.clone(),session.into(),project,skills,question,include_history,memory_target,paths),
+            (None,Some(name),None) if write_target.is_none()=>ScopedTurnReview::prepare_skill_patch(self.context.home.clone(),session.into(),project,skills,question,include_history,memory_target,name),
+            (Some(name),None,None) if write_target.is_none()=>ScopedTurnReview::prepare_skill_create(self.context.home.clone(),session.into(),project,skills,question,include_history,memory_target,name),
+            (None,None,None)=>ScopedTurnReview::prepare(self.context.home.clone(),session.into(),project,skills,question,include_history,memory_target,write_target),
             _=>return Err(ChatFailure::conflict()),
         }.map_err(|_|ChatFailure::unavailable())?;
         let mut projection=ReviewedScopedIntent{id:String::new(),project_id:review.project_id().into(),folder:review.folder().to_owned(),
             skills:review.skills().to_vec(),history:review.history().map(|h|h.to_vec()),memory:review.memory().map(|m|ReviewedScopedMemory{target:m.target(),revision:m.revision().into(),body:m.body().into()}),revision:review.revision(),question:review.question().into(),route:review.route().into(),destination:review.destination().into(),write_target:review.write_target(),write_revision:review.write_revision().map(str::to_owned),
-            create_skill:review.create_skill().map(str::to_owned),create_revision:review.create_revision().map(str::to_owned),patch_skill:review.patch_skill().map(str::to_owned),patch_revision:review.patch_revision().map(str::to_owned)};
+            create_skill:review.create_skill().map(str::to_owned),create_revision:review.create_revision().map(str::to_owned),patch_skill:review.patch_skill().map(str::to_owned),patch_revision:review.patch_revision().map(str::to_owned),selected_files:review.selected_files().map(|files|files.to_vec())};
         projection.id=self.issue_inner(session,Some(IntentAttachment::Scoped(review)))?.id;
         if !self.scoped_intent_current(session,&projection.id,None){self.cancel(session,&projection.id);return Err(ChatFailure::conflict());}
         Ok(projection)
@@ -1057,11 +1073,14 @@ impl NativeReviewedAgentHost {
     pub fn decide_scoped_skill_patch_scope(&self,session:&str,id:&str,decision:ReviewDecision)->Result<(),ChatFailure>{
         self.decide_scoped_kind(session,id,decision,2)
     }
+    pub fn decide_scoped_selected_files(&self,session:&str,id:&str,decision:ReviewDecision)->Result<(),ChatFailure>{
+        self.decide_scoped_kind(session,id,decision,3)
+    }
     fn decide_scoped_kind(&self,session:&str,id:&str,decision:ReviewDecision,kind:u8)->Result<(),ChatFailure>{
         self.checked_timing_stamp()?;
         let mut state=self.state.lock().map_err(|_|ChatFailure::unavailable())?;
         if !state.intent.as_ref().is_some_and(|intent|intent.session==session&&intent.id==id
-            &&matches!(intent.attachment.as_ref(),Some(IntentAttachment::Scoped(r)) if match kind{0=>r.create_skill().is_none()&&r.patch_skill().is_none(),1=>r.create_skill().is_some()&&r.patch_skill().is_none(),2=>r.patch_skill().is_some()&&r.create_skill().is_none(),_=>false})){
+            &&matches!(intent.attachment.as_ref(),Some(IntentAttachment::Scoped(r)) if match kind{0=>r.create_skill().is_none()&&r.patch_skill().is_none()&&r.selected_files().is_none(),1=>r.create_skill().is_some()&&r.patch_skill().is_none()&&r.selected_files().is_none(),2=>r.patch_skill().is_some()&&r.create_skill().is_none()&&r.selected_files().is_none(),3=>r.selected_files().is_some()&&r.create_skill().is_none()&&r.patch_skill().is_none()&&r.write_target().is_none(),_=>false})){
             return Err(ChatFailure::conflict());
         }
         let mut intent=Self::take_intent(&mut state,session,id)?;
@@ -1075,14 +1094,13 @@ impl NativeReviewedAgentHost {
     /// Separate exact owner-only content review. Generic poll/decide cannot
     /// expose/approve it. Consumers must render body and destination literally.
     pub fn scoped_tool_review(&self,session:&str,id:&str)->Option<ScopedReadReview>{
-        self.checked_timing_stamp().ok()?;
         let state=self.state.lock().ok()?;
         let active=state.active.as_ref().filter(|a|a.session==session&&a.id==id&&a.worker.is_some())?;
         let scoped=active.scoped.as_ref()?;
-        if !scoped.still_current(){active.cancel();return None;}
-        let review=scoped.review()?;
-        self.checked_timing_stamp().ok()?;
-        Some(review)
+        if self.checked_timing_stamp().is_err()||!scoped.still_current(){active.cancel();return None;}
+        let review=scoped.review();
+        if self.checked_timing_stamp().is_err()||!scoped.still_current(){active.cancel();return None;}
+        review
     }
     /// Exact selected-session projection recheck, not a new read or grant.
     /// A stale old review ID does not cancel a newer legitimate tool review.
@@ -1091,7 +1109,9 @@ impl NativeReviewedAgentHost {
         let Some(active)=state.active.as_ref().filter(|a|a.session==session&&a.id==id&&a.worker.is_some())else{return false;};
         let Some(scoped)=active.scoped.as_ref()else{return false;};
         if self.checked_timing_stamp().is_err()||!scoped.still_current(){active.cancel();return false;}
-        scoped.review_matches(review_id,snapshot)&&self.checked_timing_stamp().is_ok()
+        let current=scoped.review_matches(review_id,snapshot)&&self.checked_timing_stamp().is_ok();
+        if !current&&(self.checked_timing_stamp().is_err()||!scoped.still_current()){active.cancel();}
+        current
     }
     pub fn decide_scoped_tool(&self,session:&str,id:&str,review_id:&str,decision:ReviewDecision)->bool{
         let Ok(state)=self.state.lock()else{return false;};
@@ -1323,7 +1343,8 @@ impl NativeReviewedAgentHost {
         let write_target=match attachment.as_ref(){Some(ApprovedAttachment::Scoped(grant))=>grant.write_target(),_=>None};
         let create_skill=match attachment.as_ref(){Some(ApprovedAttachment::Scoped(grant))=>grant.create_skill().map(str::to_owned),_=>None};
         let patch_skill=match attachment.as_ref(){Some(ApprovedAttachment::Scoped(grant))=>grant.patch_skill().map(str::to_owned),_=>None};
-        if usize::from(write_target.is_some())+usize::from(create_skill.is_some())+usize::from(patch_skill.is_some())>1{return Err(ChatFailure::conflict());}
+        let selected_paths=match attachment.as_ref(){Some(ApprovedAttachment::Scoped(grant))=>grant.selected_paths().map(|paths|paths.to_vec()),_=>None};
+        if usize::from(write_target.is_some())+usize::from(create_skill.is_some())+usize::from(patch_skill.is_some())+usize::from(selected_paths.is_some())>1{return Err(ChatFailure::conflict());}
         let selected = local_provider_config(&self.context.config)?;
         let session = intent.session.as_str();
         let id = intent.id.as_str();
@@ -1344,6 +1365,7 @@ impl NativeReviewedAgentHost {
             &&write_target.is_none()&&create_skill.is_none()&&patch_skill.is_none();
         let turn_deadline=ticket.expires;
         let request_budget=if slow{ReviewedRequestBudget::held_read_only(turn_deadline).ok_or_else(ChatFailure::conflict)?}
+            else if selected_paths.is_some(){ReviewedRequestBudget::held_standard(turn_deadline).ok_or_else(ChatFailure::conflict)?}
             else{ReviewedRequestBudget::default()};
         let claim = Claim::acquire(&ticket)?;
         let snapshot = verify_snapshot(&ticket)?;
@@ -1355,7 +1377,7 @@ impl NativeReviewedAgentHost {
             interrupt: interrupt.clone(),
             timing:self.timing.clone(),
         });
-        let broker = Arc::new(if slow{ApprovalBroker::bounded_by_turn(turn_deadline)}else{ApprovalBroker::default()});
+        let broker = Arc::new(if slow||selected_paths.is_some(){ApprovalBroker::bounded_by_turn(turn_deadline)}else{ApprovalBroker::default()});
         let commit=Arc::new(Mutex::new(CommitState{cancelled:false,committed:false,memory:None,memory_attempt:WriteAttempt::NotAttempted,skill:None,skill_attempt:WriteAttempt::NotAttempted}));
         let (attachment,scoped)=match attachment{
             Some(ApprovedAttachment::Scoped(grant))=>{
@@ -1437,7 +1459,7 @@ impl NativeReviewedAgentHost {
             Some(grant)
         });
         let provider = Arc::new(LoopbackProvider {
-            guard: guard.clone(),allowed_create_skill:create_skill.clone(),allowed_patch_skill:patch_skill.clone(),request_budget,
+            guard: guard.clone(),allowed_create_skill:create_skill.clone(),allowed_patch_skill:patch_skill.clone(),allowed_selected_paths:selected_paths,request_budget,
         });
         let agent = ReviewedProjectAgent::new(
             self.context.home.clone(),
@@ -1756,6 +1778,39 @@ Review the supplied diff. Distinguish observed findings from unrun tests.";
         mock.requests.lock().unwrap().push(body.clone());
         let messages = body["messages"].as_array().unwrap();
         if let Some(answer)=diff_reply(messages) { return Json(answer); }
+        if let Some(question)=messages.iter().find_map(|m|m["content"].as_str().filter(|s|m["role"]=="user"&&s.starts_with("Selected files fixture"))){
+            let calls=messages.iter().filter(|m|m["role"]=="tool").collect::<Vec<_>>();
+            let schema=body["tools"].as_array().unwrap().iter().find(|t|t["function"]["name"]=="read_file").unwrap();
+            assert_eq!(schema.pointer("/function/parameters/properties/path/enum"),Some(&json!(SELECTED_NAMES)));
+            assert_eq!(body["tools"].as_array().unwrap().len(),2);
+            let emit=|id:&str,args:Value|Json(json!({"model":"fixture-model","choices":[{"index":0,"finish_reason":"tool_calls","message":{"role":"assistant","content":null,"tool_calls":[{"id":id,"type":"function","function":{"name":"read_file","arguments":args.to_string()}}]}}]}));
+            let answer=||Json(json!({"model":"fixture-model","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"Selected files reviewed; no code changed or tests run."}}]}));
+            assert!(!body.to_string().contains("UNSELECTED_SELECTED_FIXTURE"));
+            if calls.is_empty(){
+                for text in SELECTED_BODIES{assert!(!body.to_string().contains(text));}
+                if question.ends_with("early"){return answer();}
+                if question.ends_with("wrong"){return emit("selected-wrong",json!({"path":"other.rs"}));}
+                if question.ends_with("extra"){return emit("selected-extra",json!({"path":SELECTED_NAMES[1],"offset":1}));}
+                return emit("selected-b",json!({"path":SELECTED_NAMES[1]}));
+            }
+            let order=[1,0,2];
+            for (i,call) in calls.iter().enumerate(){
+                let result:Value=serde_json::from_str(call["content"].as_str().unwrap()).unwrap();
+                assert_eq!(result["name"],SELECTED_NAMES[order[i]]);assert_eq!(result["content"],SELECTED_BODIES[order[i]]);
+                assert_eq!(call["tool_call_id"],["selected-b","selected-a","selected-c"][i]);
+            }
+            return match calls.len(){
+                1=>{
+                    if question.ends_with("early-after-one"){return answer();}
+                    if question.ends_with("repeat"){return emit("selected-repeat",json!({"path":SELECTED_NAMES[1]}));}
+                    if question.ends_with("duplicate-id"){return emit("selected-b",json!({"path":SELECTED_NAMES[0]}));}
+                    emit("selected-a",json!({"path":SELECTED_NAMES[0]}))
+                }
+                2=>emit("selected-c",json!({"path":SELECTED_NAMES[2]})),
+                3=>answer(),
+                _=>panic!("unexpected selected-file continuation"),
+            }
+        }
         if let Some(question)=messages.iter().find_map(|m|m["content"].as_str().filter(|s|m["role"]=="user"&&s.starts_with("Skill patch fixture"))){
             let calls=messages.iter().filter(|m|m["role"]=="tool").collect::<Vec<_>>();
             let emit=|id:&str,name:&str,args:Value|Json(json!({"model":"fixture-model","choices":[{"index":0,"finish_reason":"tool_calls","message":{"role":"assistant","content":null,"tool_calls":[{"id":id,"type":"function","function":{"name":name,"arguments":args.to_string()}}]}}]}));
@@ -4087,6 +4142,82 @@ Review the supplied diff. Distinguish observed findings from unrun tests.";
             assert!(Instant::now()<until,"scoped review timed out");
             assert!(!matches!(host.poll("owned",id).unwrap_or_else(|_|panic!("poll")),ReviewedAgentStatus::Failed(_)),"scoped turn failed before review");
             tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+    const SELECTED_NAMES:[&str;3]=["fixture.rs","src/other.rs","src/lib/helper.rs"];
+    const SELECTED_BODIES:[&str;3]=["// Selected source A.","// Selected source B.","// Selected source C."];
+    fn prepare_selected_files_fixture(f:&Fixture){
+        prepare_scoped_fixture(f);
+        let root=f.project_root();
+        std::fs::create_dir(root.join("src")).unwrap();std::fs::create_dir(root.join("src/lib")).unwrap();
+        for (name,body) in SELECTED_NAMES.iter().zip(SELECTED_BODIES){std::fs::write(root.join(name),body).unwrap();}
+        std::fs::write(root.join("other.rs"),"UNSELECTED_SELECTED_FIXTURE").unwrap();
+    }
+    #[tokio::test(flavor="multi_thread",worker_threads=2)]
+    async fn held_selected_files_actual_loopback_all_distinct_approved_and_no_raw_rows(){
+        let f=Fixture::new().await;prepare_selected_files_fixture(&f);
+        let snapshot=snapshot_http_session(&f.home,"owned").unwrap();
+        let host=f.open();let question="Selected files fixture full";
+        let scope=host.issue_scoped_selected_files("owned","project-k",vec!["review/advisory".into()],question.into(),false,None,SELECTED_NAMES.iter().map(|x|x.to_string()).collect()).unwrap_or_else(|_|panic!("held selected scope"));
+        assert_eq!(scope.selected_files.as_ref().unwrap().iter().map(|m|m.path()).collect::<Vec<_>>(),SELECTED_NAMES);
+        assert!(scope.write_target.is_none()&&scope.create_skill.is_none()&&scope.patch_skill.is_none());assert_eq!(f.calls(),0);
+        assert!(host.scoped_intent_current("owned",&scope.id,Some(&snapshot)));
+        assert!(host.decide_scoped("owned",&scope.id,ReviewDecision::Approve).is_err());
+        assert!(host.decide_scoped_skill_create_scope("owned",&scope.id,ReviewDecision::Approve).is_err());
+        assert!(host.decide_scoped_skill_patch_scope("owned",&scope.id,ReviewDecision::Approve).is_err());
+        assert!(host.decide_scoped_selected_files("other",&scope.id,ReviewDecision::Approve).is_err());
+        assert_eq!(f.calls(),0);
+        assert!(host.decide_scoped_selected_files("owned",&scope.id,ReviewDecision::Approve).is_ok());
+        let mut prior:Option<String>=None;
+        for (step,index) in [1,0,2].into_iter().enumerate(){
+            let review=scoped_review(&host,&scope.id).await;
+            assert_eq!(review.name,SELECTED_NAMES[index]);assert_eq!(review.body,SELECTED_BODIES[index]);assert!(review.revision.starts_with("sha256:"));
+            assert_eq!(f.calls(),step+1);
+            assert!(host.scoped_tool_review_current("owned",&scope.id,&review.id,Some(&snapshot)));
+            assert!(!host.decide("owned",&scope.id,&review.id,ReviewDecision::Approve));
+            assert!(!host.decide_scoped_tool("other",&scope.id,&review.id,ReviewDecision::Approve));
+            if let Some(old)=prior.take(){assert!(!host.decide_scoped_tool("owned",&scope.id,&old,ReviewDecision::Approve));}
+            assert!(host.decide_scoped_tool("owned",&scope.id,&review.id,ReviewDecision::Approve));prior=Some(review.id);
+        }
+        assert!(matches!(finish(&host,&scope.id).await,ReviewedAgentStatus::Saved{message_count:8}));
+        assert_eq!(f.calls(),4);
+        let rows=snapshot_http_session(&f.home,"owned").unwrap().messages;
+        assert_eq!(rows.len(),snapshot.messages.len()+8);
+        assert_eq!(rows.last().unwrap().content.as_deref(),Some("Selected files reviewed; no code changed or tests run."));
+        for row in &rows[snapshot.messages.len()..]{
+            for text in SELECTED_NAMES.iter().chain(SELECTED_BODIES.iter()){
+                assert!(!row.content.as_deref().unwrap_or("").contains(*text)&&!row.tool_calls.as_deref().unwrap_or("").contains(*text));
+            }
+        }
+    }
+    #[tokio::test(flavor="multi_thread",worker_threads=2)]
+    async fn held_selected_files_actual_loopback_denial_stale_early_repeat_wrong_cancel_no_partial_chat(){
+        for (mode,q) in [(0,"deny"),(1,"stale"),(2,"early"),(3,"early-after-one"),(4,"repeat"),(5,"duplicate-id"),(6,"wrong"),(7,"extra"),(8,"cancel")]{
+            let f=Fixture::new().await;prepare_selected_files_fixture(&f);
+            let initial=snapshot_http_session(&f.home,"owned").unwrap();let host=f.open();
+            let scope=host.issue_scoped_selected_files("owned","project-k",vec!["review/advisory".into()],format!("Selected files fixture {q}"),false,None,SELECTED_NAMES.iter().map(|x|x.to_string()).collect()).unwrap_or_else(|_|panic!("held selected scope"));
+            assert_eq!(f.calls(),0);assert!(host.decide_scoped_selected_files("owned",&scope.id,ReviewDecision::Approve).is_ok());
+            if !matches!(mode,2|6|7){
+                let read=scoped_review(&host,&scope.id).await;
+                assert_eq!(read.name,SELECTED_NAMES[1]);assert_eq!(f.calls(),1);
+                assert!(host.decide_scoped_tool("owned",&scope.id,&read.id,ReviewDecision::Approve));
+                if matches!(mode,0|1|8){
+                    let second=scoped_review(&host,&scope.id).await;
+                    assert_eq!(second.name,SELECTED_NAMES[0]);assert_eq!(f.calls(),2);
+                    match mode{
+                        0=>assert!(host.decide_scoped_tool("owned",&scope.id,&second.id,ReviewDecision::Deny)),
+                        1=>{
+                            std::fs::write(f.project_root().join(SELECTED_NAMES[2]),"Changed future selected source").unwrap();
+                            assert!(!host.scoped_tool_review_current("owned",&scope.id,&second.id,Some(&initial)));
+                            assert!(!host.decide_scoped_tool("owned",&scope.id,&second.id,ReviewDecision::Approve));
+                        },
+                        _=>{assert!(host.cancel("owned",&scope.id));assert!(!host.decide_scoped_tool("owned",&scope.id,&second.id,ReviewDecision::Approve));}
+                    }
+                }
+            }
+            assert!(matches!(finish(&host,&scope.id).await,ReviewedAgentStatus::Failed(_)),"mode {mode}");
+            assert_eq!(f.calls(),if matches!(mode,2|6|7){1}else{2});
+            assert_eq!(snapshot_http_session(&f.home,"owned").unwrap().revision,initial.revision,"no partial chat in mode {mode}");
         }
     }
     fn scoped_begin(host:&NativeReviewedAgentHost,q:&str,history:bool)->ReviewedScopedIntent{

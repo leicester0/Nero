@@ -24,7 +24,7 @@ use nero_config::{
     },
     project_registry::{
         safe_reviewed_conversation_text, ProjectInventory, ProjectInventoryReview, ProjectStore,
-        ReviewedProjectText,
+        ReviewedProjectText,ProjectFileSelectionReview,ProjectFileSelection,ReviewedSelectedProjectText,SelectedProjectFileMetadata,
     },
     SkillsSettings,
 };
@@ -113,7 +113,7 @@ impl Selection {
             Self::SkillCreate(name,_)|Self::SkillPatch(name,..)=>name,
         }
     }
-    fn from_call(call: &ToolCall) -> Option<Self> {
+    fn from_call(call: &ToolCall, selected:Option<&[String]>) -> Option<Self> {
         if call.id.is_empty()
             || call.id.len() > 128
             || !call
@@ -136,7 +136,7 @@ impl Selection {
                 .map(|a| Self::Skill(a.name)),
             "read_file" => serde_json::from_str::<FileArgs>(&call.function.arguments)
                 .ok()
-                .filter(|a| safe_part(&a.path))
+                .filter(|a| selected.map_or_else(||safe_part(&a.path),|paths|paths.contains(&a.path)))
                 .map(|a| Self::File(a.path)),
             "memory" => serde_json::from_str::<MemoryArgs>(&call.function.arguments)
                 .ok()
@@ -181,6 +181,7 @@ struct Binding {
     model: String,
     destination: String,
     skills: Vec<String>,
+    selected_paths:Option<Vec<String>>,
     policy: SkillsSettings,
     question: String,
     write_target: Option<Target>,
@@ -213,9 +214,15 @@ impl Binding {
             && self.current()
     }
 }
+enum ProjectScopeReview{Inventory(ProjectInventoryReview),Selected(ProjectFileSelectionReview)}
+impl ProjectScopeReview{
+    fn project_id(&self)->&str{match self{Self::Inventory(r)=>r.project_id(),Self::Selected(r)=>r.project_id()}}
+    fn folder(&self)->&Path{match self{Self::Inventory(r)=>r.path(),Self::Selected(r)=>r.folder()}}
+    fn current(&self,store:&ProjectStore)->bool{match self{Self::Inventory(r)=>store.inventory_review_current(r),Self::Selected(r)=>store.selected_project_files_review_current(r)}}
+}
 pub struct ScopedTurnReview {
     binding: Binding,
-    project: ProjectInventoryReview,
+    project: ProjectScopeReview,
     history: Option<HistoryReview>,
     memory: Option<MemoryContextReview>,
     write_baseline: Option<MemoryAddBaseline>,
@@ -233,25 +240,32 @@ impl ScopedTurnReview {
         memory_target: Option<Target>,
         write_target: Option<Target>,
     ) -> Result<Self, AgentError> {
-        Self::prepare_inner(home,session,project,skills,question,include_history,memory_target,write_target,None,None)
+        Self::prepare_inner(home,session,project,skills,question,include_history,memory_target,write_target,None,None,None)
     }
     /// Held explicit scope: proposes one exact new bare skill only. No
     /// overwrite, memory write or automatic skill use.
     pub fn prepare_skill_create(home:PathBuf,session:String,project:&str,skills:Vec<String>,question:String,
         include_history:bool,memory_target:Option<Target>,create_skill:String)->Result<Self,AgentError>{
-        Self::prepare_inner(home,session,project,skills,question,include_history,memory_target,None,Some(create_skill),None)
+        Self::prepare_inner(home,session,project,skills,question,include_history,memory_target,None,Some(create_skill),None,None)
     }
     pub fn prepare_skill_patch(home:PathBuf,session:String,project:&str,skills:Vec<String>,question:String,
         include_history:bool,memory_target:Option<Target>,patch_skill:String)->Result<Self,AgentError>{
-        Self::prepare_inner(home,session,project,skills,question,include_history,memory_target,None,None,Some(patch_skill))
+        Self::prepare_inner(home,session,project,skills,question,include_history,memory_target,None,None,Some(patch_skill),None)
+    }
+    /// Held read-only scope: explicit ordered names, metadata only. No
+    /// legacy inventory or mutation capability enters this variant.
+    pub fn prepare_selected_files(home:PathBuf,session:String,project:&str,skills:Vec<String>,question:String,
+        include_history:bool,memory_target:Option<Target>,paths:Vec<String>)->Result<Self,AgentError>{
+        Self::prepare_inner(home,session,project,skills,question,include_history,memory_target,None,None,None,Some(paths))
     }
     #[allow(clippy::too_many_arguments)]
     fn prepare_inner(home:PathBuf,session:String,project:&str,skills:Vec<String>,question:String,
-        include_history:bool,memory_target:Option<Target>,write_target:Option<Target>,create_skill:Option<String>,patch_skill:Option<String>)->Result<Self,AgentError>{
+        include_history:bool,memory_target:Option<Target>,write_target:Option<Target>,create_skill:Option<String>,patch_skill:Option<String>,selected_paths:Option<Vec<String>>)->Result<Self,AgentError>{
         if question.trim().is_empty()
             || question.len() > MAX_QUESTION
             || question.contains('\0')
             || write_target.is_some_and(|t| Some(t) == memory_target)
+            || selected_paths.is_some()&&(write_target.is_some()||create_skill.is_some()||patch_skill.is_some()||skills.len()!=1)
             || (write_target.is_some()&&create_skill.is_some())
             || patch_skill.as_ref().is_some_and(|name|write_target.is_some()||create_skill.is_some()||skills.len()!=1||skills.first()!=Some(name))
             || create_skill.as_ref().is_some_and(|name|skills.iter().any(|id|
@@ -269,8 +283,10 @@ impl ScopedTurnReview {
         let scope = Scope::new(home, session)?;
         let profile = selected_profile(&scope.home)?;
         let project = ProjectStore::open(&scope.home)
-            .and_then(|s| s.review_inventory(project))
-            .map_err(|_| refused())?;
+            .and_then(|s|match selected_paths.as_ref(){
+                Some(paths)=>s.review_selected_project_files(project,paths.clone()).map(ProjectScopeReview::Selected),
+                None=>s.review_inventory(project).map(ProjectScopeReview::Inventory),
+            }).map_err(|_|refused())?;
         let history = if include_history {
             Some(HistoryReview::prepare(
                 scope.home.clone(),
@@ -328,6 +344,7 @@ impl ScopedTurnReview {
             model: profile.model,
             destination: profile.destination,
             skills,
+            selected_paths,
             policy: profile.config.skills,
             question,
             write_target,create_skill,patch_skill,
@@ -349,7 +366,10 @@ impl ScopedTurnReview {
         self.project.project_id()
     }
     pub fn folder(&self) -> &Path {
-        self.project.path()
+        self.project.folder()
+    }
+    pub fn selected_files(&self)->Option<&[SelectedProjectFileMetadata]>{
+        match &self.project{ProjectScopeReview::Selected(r)=>Some(r.files()),_=>None}
     }
     pub fn skills(&self) -> &[String] {
         &self.binding.skills
@@ -401,7 +421,7 @@ impl ScopedTurnReview {
             &&self.create_baseline.as_ref().is_none_or(PortableSkillCreateTarget::still_current)
             &&self.patch_baseline.as_ref().is_none_or(|p|p.still_current(&self.binding.scope.home,&self.binding.policy))
             && ProjectStore::open(&self.binding.scope.home)
-                .is_ok_and(|s| s.inventory_review_current(&self.project))
+                .is_ok_and(|s| self.project.current(&s))
             && self.binding.current()
     }
     /// Explicit owner selected root permits a bounded local metadata inventory;
@@ -410,9 +430,11 @@ impl ScopedTurnReview {
         if !self.still_current() {
             return Err(refused());
         }
-        let inventory = ProjectStore::open(&self.binding.scope.home)
-            .and_then(|s| s.inventory_reviewed(self.project))
-            .map_err(|_| refused())?;
+        let (inventory,selected)=ProjectStore::open(&self.binding.scope.home)
+            .and_then(|s|match self.project{
+                ProjectScopeReview::Inventory(r)=>s.inventory_reviewed(r).map(|r|(Some(r),None)),
+                ProjectScopeReview::Selected(r)=>s.approve_selected_project_files(r).map(|r|(None,Some(r))),
+            }).map_err(|_|refused())?;
         let history = self.history.map(HistoryReview::approve).transpose()?;
         let memory = self.memory.map(MemoryContextReview::approve).transpose()?;
         if !self.binding.current() {
@@ -420,7 +442,7 @@ impl ScopedTurnReview {
         }
         Ok(ApprovedScopedTurn {
             binding: self.binding,
-            inventory,
+            inventory,selected,
             history,
             memory,
             write_baseline: self.write_baseline,create_baseline:self.create_baseline,patch_baseline:self.patch_baseline,
@@ -429,7 +451,8 @@ impl ScopedTurnReview {
 }
 pub struct ApprovedScopedTurn {
     binding: Binding,
-    inventory: ProjectInventory,
+    inventory: Option<ProjectInventory>,
+    selected:Option<ProjectFileSelection>,
     history: Option<ApprovedHistory>,
     memory: Option<ApprovedMemoryContext>,
     write_baseline: Option<MemoryAddBaseline>,
@@ -440,10 +463,12 @@ impl ApprovedScopedTurn{
     pub fn write_target(&self)->Option<Target>{self.binding.write_target}
     pub fn create_skill(&self)->Option<&str>{self.binding.create_skill.as_deref()}
     pub fn patch_skill(&self)->Option<&str>{self.binding.patch_skill.as_deref()}
+    pub fn selected_paths(&self)->Option<&[String]>{self.binding.selected_paths.as_deref()}
 }
 enum Artifact {
     Skill(ReviewedPromptSkill),
     File(ReviewedProjectText),
+    SelectedFile(ReviewedSelectedProjectText),
     MemoryProposal(ReviewedMemoryAddition),
     MemorySaved(CommittedMemoryAddition),
     SkillProposal(ReviewedPortableSkillCreate),
@@ -455,6 +480,7 @@ impl Artifact {
         match self {
             Self::Skill(s) => s.body(),
             Self::File(f) => f.text(),
+            Self::SelectedFile(f)=>f.text(),
             Self::MemoryProposal(m) => m.entry(),
             Self::MemorySaved(_) => "",
             Self::SkillProposal(candidate)=>candidate.document(),
@@ -466,6 +492,7 @@ impl Artifact {
         match self {
             Self::Skill(s) => s.revision().to_owned(),
             Self::File(f) => format!("{:x}", Sha256::digest(f.text().as_bytes())),
+            Self::SelectedFile(f)=>f.revision().into(),
             Self::MemoryProposal(m) => m.revision().to_owned(),
             Self::MemorySaved(_) => String::new(),
             Self::SkillProposal(candidate)=>candidate.candidate_revision().into(),
@@ -481,6 +508,7 @@ impl Artifact {
             Self::File(f) => {
                 ProjectStore::open(&b.scope.home).is_ok_and(|store| store.artifact_exact_current(f))
             }
+            Self::SelectedFile(f)=>ProjectStore::open(&b.scope.home).is_ok_and(|store|store.selected_project_artifact_exact_current(f)),
             Self::MemoryProposal(m) => m.still_current(),
             Self::MemorySaved(m) => m.still_current(),
             Self::SkillProposal(candidate)=>candidate.still_current(&b.scope.home,&b.policy),
@@ -498,6 +526,7 @@ struct Captured {
 }
 struct TurnState {
     inventory: Option<ProjectInventory>,
+    selected:Option<ProjectFileSelection>,
     write_baseline: Option<MemoryAddBaseline>,
     create_baseline:Option<PortableSkillCreateTarget>,
     patch_baseline:Option<PortableSkillPatchTarget>,
@@ -547,6 +576,7 @@ impl Runtime {
                 ProjectStore::open(&self.binding.scope.home)
                     .is_ok_and(|store| store.inventory_entries(i).is_ok())
             })
+            && s.selected.as_ref().is_none_or(|pick|ProjectStore::open(&self.binding.scope.home).is_ok_and(|store|store.selected_project_files_current(pick)))
             && s.prepared
                 .as_ref()
                 .is_none_or(|p| p.artifact.current(&self.binding))
@@ -558,6 +588,12 @@ impl Runtime {
         self.scope_current()
             && self.state.lock().is_ok_and(|s| self.state_current(&s))
             && self.scope_current()
+    }
+    fn all_selected_observed(&self,s:&TurnState)->bool{
+        self.binding.selected_paths.as_ref().is_none_or(|paths|{
+            s.selected.as_ref().is_some_and(|selected|selected.remaining()==0)
+                &&paths.iter().all(|path|s.completed.iter().filter(|c|c.approved&&matches!(&c.artifact,Artifact::SelectedFile(f) if f.path()==path)).count()==1)
+        })
     }
     fn fail(&self) {
         if let Ok(mut s) = self.state.lock() {
@@ -574,7 +610,7 @@ impl Runtime {
             return None;
         }
         let call = s.pending.take()?;
-        let selection = Selection::from_call(&call)?;
+        let selection = Selection::from_call(&call,self.binding.selected_paths.as_deref())?;
         if request.session_id != self.binding.scope.session
             || request.call_id != call.id
             || request.tool_name != selection.tool()
@@ -599,8 +635,13 @@ impl Runtime {
             }
             Selection::File(name) => {
                 let store = ProjectStore::open(&self.binding.scope.home).ok()?;
-                let review = store.review_text(s.inventory.take()?, name).ok()?;
-                Artifact::File(store.read_reviewed_artifact(review).ok()?)
+                if self.binding.selected_paths.is_some(){
+                    let review=store.review_selected_project_file(s.selected.as_mut()?,name).ok()?;
+                    Artifact::SelectedFile(store.read_selected_project_artifact(review).ok()?)
+                }else{
+                    let review = store.review_text(s.inventory.take()?, name).ok()?;
+                    Artifact::File(store.read_reviewed_artifact(review).ok()?)
+                }
             }
             Selection::Memory(target, entry) => {
                 if self.binding.write_target != Some(*target) {
@@ -797,7 +838,7 @@ impl ScopedToolController {
             history: approved.history,
             memory: approved.memory,
             state: Mutex::new(TurnState {
-                inventory: Some(approved.inventory),
+                inventory: approved.inventory,selected:approved.selected,
                 write_baseline: approved.write_baseline,
                 create_baseline:approved.create_baseline,patch_baseline:approved.patch_baseline,
                 pending: None,
@@ -920,7 +961,7 @@ impl ScopedToolController {
     pub fn close_receipts(&self) {
         if let Ok(mut state) = self.0.state.lock() {
             state.failed = true;
-            state.inventory = None;
+            state.inventory = None;state.selected=None;
             state.write_baseline = None;
             state.create_baseline=None;state.patch_baseline=None;
             state.pending = None;
@@ -1034,7 +1075,8 @@ impl LlmProvider for ScopedProvider {
             return Err(refused());
         }
         match response.message.tool_calls.as_deref().unwrap_or_default() {
-            [] if response.finish_reason.as_deref() == Some("stop")
+            [] if self.runtime.state.lock().is_ok_and(|state|self.runtime.all_selected_observed(&state))
+                && response.finish_reason.as_deref() == Some("stop")
                 && response
                     .message
                     .content
@@ -1044,7 +1086,7 @@ impl LlmProvider for ScopedProvider {
                 Ok(response)
             }
             [call]
-                if count < MAX_TOOL_READS + usize::from(b.write_target.is_some()||b.create_skill.is_some()||b.patch_skill.is_some())
+                if count < b.selected_paths.as_ref().map_or(MAX_TOOL_READS+usize::from(b.write_target.is_some()||b.create_skill.is_some()||b.patch_skill.is_some()),|paths|paths.len()+1)
                     && response.finish_reason.as_deref() == Some("tool_calls")
                     && response
                         .message
@@ -1052,12 +1094,13 @@ impl LlmProvider for ScopedProvider {
                         .as_deref()
                         .is_none_or(str::is_empty) =>
             {
-                let selection = Selection::from_call(call).ok_or_else(refused)?;
+                let selection = Selection::from_call(call,b.selected_paths.as_deref()).ok_or_else(refused)?;
                 let mut state = self.runtime.state.lock().map_err(|_| refused())?;
                 if state
                     .completed
                     .iter()
-                    .any(|c| c.call.id == call.id || c.selection.tool() == selection.tool())
+                    .any(|c| c.call.id==call.id || (c.selection.tool()==selection.tool()
+                        &&!(b.selected_paths.is_some()&&matches!((&c.selection,&selection),(Selection::File(a),Selection::File(b)) if a!=b))))
                     || matches!(&selection,Selection::Skill(name) if !b.skills.contains(name))
                     || matches!(&selection,Selection::Memory(target,_) if b.write_target!=Some(*target))
                     || matches!(&selection,Selection::SkillCreate(name,_) if b.create_skill.as_ref()!=Some(name))
@@ -1111,7 +1154,10 @@ impl ReviewedProjectAgent {
             ("skill_view","name","Load one selected portable skill by exact qualified name. Requires owner content review."),
             ("read_file","path","Read one safe immediate registered project root text file. Requires owner content review. No pagination or alternate paths."),
         ]{
-            let schema=ToolSchema::new(tool,description,JsonSchema::object([(key.to_owned(),json!({"type":"string"}))].into_iter().collect(),vec![key.to_owned()]));
+            let (description,value)=if tool=="read_file"{
+                match b.selected_paths.as_ref(){Some(paths)=>("Read a distinct exact selected project text path (one separate literal owner review per file). No discovery or pagination.",json!({"type":"string","enum":paths})),None=>(description,json!({"type":"string"}))}
+            }else{(description,json!({"type":"string"}))};
+            let schema=ToolSchema::new(tool,description,JsonSchema::object([(key.to_owned(),value)].into_iter().collect(),vec![key.to_owned()]));
             let state=runtime.clone();
             registry.register(tool,schema,Arc::new(move|args|state.dispatch(tool,args)));
         }
@@ -1151,7 +1197,11 @@ impl ReviewedProjectAgent {
             let state=runtime.clone();registry.register("skill_manage",schema,Arc::new(move|args|state.dispatch("skill_manage",args)));
         }
         let schemas = registry.schemas();
-        let mut prompt=format!("You are Nero. Answer the owner's request from observed evidence. Selected portable skill IDs: {}. Use skill_view for an applicable selected skill, and read_file for one immediate file in the selected registered project. Each content read requires separate owner approval. No commands, project file modifications, tests or other tools; never claim executed work.",b.skills.join(", "));
+        let mut prompt=if let Some(paths)=b.selected_paths.as_ref(){
+            format!("You are Nero. Answer the owner's request from observed evidence. Selected portable skill IDs: {}. Use skill_view for an applicable selected skill. Read every exact selected path once via read_file, separately approved: {}. Each content read requires separate owner approval. No other file, search, retry, discovery or pagination. Do not answer before all selected file contents are received. No commands, project file modifications, tests or other tools; never claim executed work.",b.skills.join(", "),paths.join(", "))
+        }else{
+            format!("You are Nero. Answer the owner's request from observed evidence. Selected portable skill IDs: {}. Use skill_view for an applicable selected skill, and read_file for one immediate file in the selected registered project. Each content read requires separate owner approval. No commands, project file modifications, tests or other tools; never claim executed work.",b.skills.join(", "))
+        };
         if let Some(target) = b.write_target {
             prompt.push_str(&format!(" You may additionally propose one literal memory addition to target {} with memory(action=add,target,content). Owner approval of the exact addition is required; claim saved only when tool result confirms it.",target.as_str()));
         }
@@ -1181,7 +1231,7 @@ impl ReviewedProjectAgent {
             &self.scope,
             self.model,
             self.approval,
-            if b.write_target.is_some()||b.create_skill.is_some()||b.patch_skill.is_some() { 4 } else { 3 },
+            b.selected_paths.as_ref().map_or(if b.write_target.is_some()||b.create_skill.is_some()||b.patch_skill.is_some(){4}else{3},|p|p.len() as u32+2),
         );
         config.skill_settings = b.policy.clone();
         let agent = AgentLoop::with_interrupt(config, Arc::new(registry), provider, self.interrupt)
@@ -1190,7 +1240,7 @@ impl ReviewedProjectAgent {
         let mut messages = prior;
         messages.push(Message::user(&b.question));
         let mut result = agent.run(messages, None).await?;
-        if !result.finished_naturally || result.interrupted || !runtime.current() {
+        if !result.finished_naturally || result.interrupted || !runtime.current()||!runtime.state.lock().is_ok_and(|s|runtime.all_selected_observed(&s)) {
             return Err(refused());
         }
         // Preserve structural correlation but never write the read body,
