@@ -336,3 +336,51 @@ nav .disabled-nav{display:flex;align-items:center;gap:8px;padding:5px 8px;min-he
 .utc-pilot-card .utc-primary{background:var(--primary);color:var(--primary-text);border-color:var(--primary)}
 .utc-clock-value{display:block;font:1rem ui-monospace,SFMono-Regular,Consolas,monospace;padding:12px;background:var(--field);border-radius:8px;overflow-wrap:anywhere}
 .utc-pilot-note{font-size:12px;margin-top:16px}
+
+/* Conversation-first refinement: show available navigation, one title, and
+   a readable centered conversation. Keep disclosure visible before send. */
+.sidebar .brand{padding:0 8px 12px;min-height:35px}
+.sidebar .brand strong{font-size:16px;letter-spacing:-.15px}
+.sidebar .nav-group{padding:21px 8px 6px;font-size:12px}
+.chat-view{width:100%;max-width:none;padding-top:12px;padding-bottom:18px}
+.chat-header{display:flex;align-items:center;gap:6px;flex-wrap:wrap;padding-right:48px;margin-bottom:16px;min-width:0;min-height:36px}
+.chat-header h1{font-size:16px;letter-spacing:-.2px;line-height:1.35;margin:0;min-width:0;max-width:calc(100% - 38px);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.chat-header .native-rename{width:auto;align-self:center;margin:0}
+.chat-header .native-rename[open]{width:100%}
+.chat-header .native-rename summary{display:inline-flex;align-items:center;justify-content:center;padding:6px}
+.chat-header .native-rename summary::-webkit-details-marker{display:none}
+.chat-header .native-rename summary::marker{content:""}
+.visually-hidden{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+.chat-stream,.chat-view .composer-wrap{width:min(100%,720px);margin-inline:auto}
+.chat-stream:has(.chat-landing){flex:1}
+.chat-landing{margin-top:auto;margin-bottom:auto;padding:24px 0}
+.chat-landing h2{font-size:clamp(23px,3vw,28px);line-height:1.3;font-weight:600;margin:0;letter-spacing:-.6px}
+.message.message-assistant{align-self:stretch;width:auto;max-width:100%;border:0;border-radius:0;background:transparent;padding:6px 0 16px;margin:8px 0;box-shadow:none}
+.message.message-user{background:var(--bubble);color:var(--text);max-width:83%;margin:8px 0 8px auto;padding:11px 16px}
+.message.message-user pre{margin:0}
+.message.message-assistant pre,.message.message-user pre{font-size:15px;line-height:1.6}
+.chat-view .native-review:not([open]):not(:target){display:none}
+.chat-view .chat-composer{padding:8px 10px 8px 14px;border:1px solid var(--line);border-radius:26px;gap:7px;box-shadow:none}
+.chat-composer textarea{border:0;box-shadow:none;min-height:38px;outline-offset:0}
+.chat-composer textarea:focus-visible{outline:1px solid var(--muted)}
+.chat-composer button{background:var(--primary);border-color:var(--primary);color:var(--primary-text);border-radius:50%;height:34px;width:34px}
+.composer-status,.composer-details{font-size:11px;line-height:1.4;color:var(--muted);margin:5px 4px 0;overflow-wrap:anywhere}
+.composer-status strong{font-weight:500}
+.composer-details summary{cursor:pointer;list-style:none;padding:2px 0}
+.composer-details summary::-webkit-details-marker{display:none}
+.composer-details summary::marker{content:""}
+.composer-details .details-label{display:inline-block;margin-left:5px;text-decoration:underline;text-underline-offset:2px}
+.composer-details p{margin:6px 0}
+@media(max-width:760px){
+ .chat-view{padding-top:10px;padding-bottom:14px}
+ .chat-header{margin-bottom:10px}
+ .chat-header h1{font-size:15px}
+ .chat-landing{padding:20px 0}
+ .chat-stream,.chat-view .composer-wrap{width:100%}
+}
+/* Empty conversation: keep the prompt and composer close to each other in
+   the middle of the canvas. Pending review or explicit pilot entries keep the
+   normal flow rather than hiding important content. */
+.chat-view:has(.chat-landing):not(:has(.native-utc-entry)):not(:has(.native-review[open])) .chat-stream{flex:none;margin-top:clamp(16px,30vh,280px)}
+.chat-view:has(.chat-landing):not(:has(.native-utc-entry)):not(:has(.native-review[open])) .chat-landing{padding:0 0 18px;margin:0}
+.chat-view:has(.chat-landing):not(:has(.native-utc-entry)):not(:has(.native-review[open])) .composer-wrap{margin-top:0;padding-top:0}

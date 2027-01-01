@@ -55,6 +55,10 @@ pub struct LayoutProof {
     pub tab_rects: Vec<Rect>,
     pub visible_tab_titles: Vec<String>,
     pub composer_enabled: bool,
+    pub conversation_column: Option<Rect>,
+    pub composer_rect: Option<Rect>,
+    pub composer_details: Option<Rect>,
+    pub empty_prompt: Option<Rect>,
     pub response_mode: Option<ResponseMode>,
     pub utc_visible: bool,
     pub utc_start: Option<Rect>,
@@ -115,8 +119,8 @@ impl Palette {
                 muted: Color32::from_rgb(180, 180, 183),
                 line: Color32::from_rgb(69, 69, 72),
                 selection: Color32::from_rgb(48, 48, 50),
-                user: Color32::from_rgb(0, 122, 187),
-                assistant: Color32::from_rgb(36, 36, 36),
+                user: Color32::from_rgb(48, 48, 50),
+                assistant: Color32::from_rgb(24, 24, 24),
                 composer: Color32::from_rgb(54, 54, 54),
             }
         } else {
@@ -128,8 +132,8 @@ impl Palette {
                 muted: Color32::from_rgb(95, 99, 104),
                 line: Color32::from_rgb(217, 218, 221),
                 selection: Color32::from_rgb(231, 232, 233),
-                user: Color32::from_rgb(0, 122, 187),
-                assistant: Color32::from_rgb(240, 240, 241),
+                user: Color32::from_rgb(240, 240, 241),
+                assistant: Color32::WHITE,
                 composer: Color32::from_rgb(247, 247, 248),
             }
         }
@@ -471,10 +475,6 @@ impl Desktop {
             cancel|=ui.input(|i|i.key_pressed(egui::Key::Escape));
             ui.label(RichText::new("Title only · messages and timestamps remain unchanged. Review expires in 2 minutes.").small().color(p.muted));
             if cancel{self.clear_rename();}else if save{self.save_rename();}
-        }else{
-            let button=outline_button(ui,"new",Some("Rename conversation"),self.can_rename(),p);
-            self.last_layout.rename_button=Some(button.rect);
-            if button.clicked(){self.open_rename();}
         }
         if let Some(notice)=&self.rename_notice{ui.label(RichText::new(notice).small().color(p.muted));}
     }
@@ -1033,8 +1033,7 @@ impl Desktop {
     fn sidebar(&mut self, ui: &mut Ui, p: Palette) {
         ui.horizontal(|ui| {
             if !self.sidebar_collapsed {
-                Self::paint_avatar(ui, 32., p);
-                ui.label(RichText::new("Nero").size(19.).strong());
+                ui.label(RichText::new("Nero").size(16.).strong());
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if outline_button(ui, "sidebar", None, true, p)
@@ -1046,14 +1045,11 @@ impl Desktop {
             });
         });
         ui.add_space(12.);
-        if !self.sidebar_collapsed {
-            ui.label(RichText::new("Workspace").size(11.).color(p.muted));
-        }
         if sidebar_row(ui,Some("new"),(!self.sidebar_collapsed).then_some("New chat"),"New chat",self.store.is_some(),false,p).clicked()
         {
             self.create();
         }
-        let search=sidebar_row(ui,Some("search"),(!self.sidebar_collapsed).then_some("Search conversations"),"Search conversations",self.store.is_some(),self.search_open,p);
+        let search=sidebar_row(ui,Some("search"),(!self.sidebar_collapsed).then_some("Search chats"),"Search conversations",self.store.is_some(),self.search_open,p);
         if self.search_open {
             self.last_layout.sidebar_current_count+=1;self.last_layout.sidebar_current=Some("search".into());self.last_layout.sidebar_current_rect=Some(search.rect);
         }
@@ -1062,45 +1058,26 @@ impl Desktop {
         if self.sidebar_collapsed { return; }
         let selected_id=self.selected.as_ref().map(|s|s.id.clone());
         let page=if self.search_open { NavigationPage::Search } else if self.show_settings { NavigationPage::Settings } else if let Some(id)=selected_id.as_deref() { NavigationPage::Conversation(id) } else { NavigationPage::Overview };
-        for (name, label) in [("folder", "Projects"), ("plugins", "Plugins")] {
-            sidebar_row(ui,Some(name),Some(label),label,false,false,p).on_hover_text("Not connected yet");
-        }
         let current=page==NavigationPage::Overview;
         let overview=sidebar_row(ui,Some("overview"),Some("Overview"),"Overview",true,current,p);
         self.last_layout.sidebar_row_widths.push(overview.rect.width());
         if current {self.last_layout.sidebar_current_count+=1;self.last_layout.sidebar_current=Some("overview".into());self.last_layout.sidebar_current_rect=Some(overview.rect);}
         if overview.clicked() { self.go_overview(); }
-        sidebar_row(ui,Some("document"),Some("Tickets"),"Tickets",false,false,p)
-            .on_hover_text("Read-only project tasks are in the Activity panel");
-        ui.add_space(10.);
-        ui.label(RichText::new("Operations").size(11.).color(p.muted));
-        for (name, label) in [
-            ("usage", "Usage"),
-            ("learning", "Learning"),
-            ("schedule", "Schedules"),
-            ("monitor", "Monitoring"),
-            ("document", "Logs"),
-        ] {
-            sidebar_row(ui,Some(name),Some(label),label,false,false,p).on_hover_text("Not connected yet");
-        }
         if sidebar_row(ui,Some("review"),Some("Review inbox"),"Review inbox",self.selected.is_some() && !self.show_settings,false,p).clicked()
         {
             self.review_open = !self.review_open;
         }
-        ui.add_space(10.);
-        ui.label(RichText::new("Configuration").size(11.).color(p.muted));
-        sidebar_row(ui,Some("skills"),Some("Skills"),"Skills",false,false,p).on_hover_text("Not connected yet");
         let current=page==NavigationPage::Settings;
         let settings=sidebar_row(ui,Some("settings"),Some("Settings"),"Settings",true,current,p);
         self.last_layout.sidebar_row_widths.push(settings.rect.width());
         if current {self.last_layout.sidebar_current_count+=1;self.last_layout.sidebar_current=Some("settings".into());self.last_layout.sidebar_current_rect=Some(settings.rect);}
         if settings.clicked(){self.open_settings();}
-        ui.separator();
+        ui.add_space(18.);
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Sessions").size(11.).color(p.muted));
-            if ui.small_button("Refresh").clicked() {
-                self.refresh();
-            }
+            ui.label(RichText::new("Chats").size(12.).strong().color(p.muted));
+            ui.with_layout(Layout::right_to_left(Align::Center),|ui|{
+                if outline_button(ui,"refresh",None,true,p).on_hover_text("Refresh saved chats").clicked(){self.refresh();}
+            });
         });
         let mut clicked = None;
         for session in &self.sessions {
@@ -1115,17 +1092,12 @@ impl Desktop {
         }
         if self.sessions.is_empty() {
             ui.label(
-                RichText::new("No native conversations loaded")
+                RichText::new("No chats yet")
                     .size(12.)
                     .color(p.muted),
             );
         }
-        ui.add_space(12.);
-        ui.label(
-            RichText::new("Nero · Native workspace")
-                .size(12.)
-                .color(p.muted),
-        );
+
     }
 
     fn dock(&mut self, ui: &mut Ui, p: Palette) {
@@ -1281,35 +1253,30 @@ impl Desktop {
             return;
         }
         ui.horizontal(|ui| {
-            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                ui.label(RichText::new("Local profile").size(12.).color(p.muted));
-            });
+            let chat_title=self.selected.as_ref().map(|s|s.title.as_str()).unwrap_or("Nero");
+            let controls=if self.selected.is_some()&&self.rename_review.is_none(){2.0}else{1.0};
+            // Reserve measured icon/button widths before laying out title.
+            // A long title must never expand the central panel into the dock.
+            let title_cap=(ui.available_width()-controls*(28.+ui.spacing().item_spacing.x)).max(1.);
+            let title_width=ui.fonts(|f|f.layout_no_wrap(chat_title.to_owned(),egui::FontId::proportional(16.),p.text).size().x).min(title_cap);
+            let label=ui.add_sized(egui::vec2(title_width.max(1.),28.),egui::Label::new(RichText::new(chat_title).size(16.).strong()).truncate()).on_hover_text(chat_title);
+            label.widget_info(||egui::WidgetInfo::labeled(egui::WidgetType::Label,true,chat_title));
+            if self.selected.is_some()&&self.rename_review.is_none(){
+                let button=outline_button(ui,"new",None,self.can_rename(),p).on_hover_text("Rename conversation");
+                button.widget_info(||egui::WidgetInfo::labeled(egui::WidgetType::Button,self.can_rename(),"Rename conversation"));
+                self.last_layout.rename_button=Some(button.rect);
+                if button.clicked(){self.open_rename();}
+            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if outline_button(ui, "activity", None, true, p)
                     .on_hover_text("Activity, Files and Customize")
                     .clicked()
                 {
-                    if self.overlay_open {
-                        self.close_workspace();
-                    } else {
-                        self.overlay_open = true;
-                    }
+                    if self.overlay_open { self.close_workspace(); } else { self.overlay_open = true; }
                 }
             });
         });
-        ui.vertical_centered(|ui| {
-            Self::paint_avatar(ui, 32., p);
-            ui.label(RichText::new("Nero").strong().size(16.));
-            if let Some(s) = &self.selected {
-                ui.label(RichText::new(&s.title).strong().size(18.));
-                ui.label(
-                    RichText::new("Latest 50 visible messages")
-                        .size(12.)
-                        .color(p.muted),
-                );
-            }
-        });
-        if self.selected.is_some(){self.rename_ui(ui,p);}
+        ui.add_space(8.);
         if let Some(err) = &self.notice {
             ui.label(RichText::new(err).color(p.muted));
         }
@@ -1321,6 +1288,19 @@ impl Desktop {
             });
             return;
         }
+        let width=ui.available_width().min(720.0);
+        let height=ui.available_height();
+        let column=ui.with_layout(Layout::top_down(Align::Center),|ui|{
+            ui.allocate_ui_with_layout(egui::vec2(width,height),Layout::top_down(Align::Min),|ui|{
+                ui.set_width(width);
+                self.conversation_ui(ui,p);
+            })
+        }).inner;
+        self.last_layout.conversation_column=Some(column.response.rect);
+    }
+
+    fn conversation_ui(&mut self,ui:&mut Ui,p:Palette){
+        if self.selected.is_some(){self.rename_ui(ui,p);}
         let review = self
             .store
             .as_ref()
@@ -1354,25 +1334,33 @@ impl Desktop {
         }
         let available = ui.available_height();
         let mut preview = None;
+        let landing=self.messages.is_empty()&&self.utc_pilot.is_none()&&!self.review_open&&review.is_none();
+        if landing {
+            // Empty chat centers its prompt and composer as one quiet
+            // group; a populated chat keeps the composer below transcript.
+            ui.add_space((available*0.36-36.).max(8.));
+            ui.vertical_centered(|ui|{
+                let heading=ui.label(RichText::new("What can I help with?").size(27.).strong());
+                self.last_layout.empty_prompt=Some(heading.rect);
+            });
+            ui.add_space(18.);
+        } else {
         ScrollArea::vertical()
             .id_salt("chat-messages")
-            .max_height((available - 96.).max(50.))
+            .max_height((available - 108.).max(50.))
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 self.utc_pilot_ui(ui,p);
                 if self.messages.is_empty() {
+                    if self.utc_pilot.is_none(){ui.add_space((available*0.32).clamp(24.,240.));}
                     ui.vertical_centered(|ui| {
-                        ui.heading("What can I help with?");
-                        ui.label(RichText::new("No saved messages yet").color(p.muted));
+                        let heading=ui.label(RichText::new("What can I help with?").size(27.).strong());
+                        self.last_layout.empty_prompt=Some(heading.rect);
                     });
                 }
                 for msg in &self.messages {
                     let fill = if msg.assistant { p.assistant } else { p.user };
-                    let fg = if msg.assistant {
-                        p.text
-                    } else {
-                        Color32::WHITE
-                    };
+                    let fg = p.text;
                     let layout = if msg.assistant {
                         Layout::left_to_right(Align::Min)
                     } else {
@@ -1382,17 +1370,14 @@ impl Desktop {
                         Frame::new()
                             .fill(fill)
                             .corner_radius(egui::CornerRadius::same(23))
-                            .inner_margin(egui::Margin::same(12))
+                            .inner_margin(egui::Margin::same(if msg.assistant{3}else{12}))
                             .show(ui, |ui| {
-                                ui.set_max_width(ui.available_width().min(620.) * 0.86);
+                                let cap=if msg.assistant{ui.available_width()}else{ui.available_width()*0.83};
+                                ui.set_max_width(cap.max(32.));
                                 ui.vertical(|ui| {
-                                    ui.label(
-                                        RichText::new(if msg.assistant { "Nero" } else { "You" })
-                                            .size(12.)
-                                            .color(fg)
-                                            .strong(),
-                                    );
-                                    ui.label(RichText::new(&msg.text).color(fg));
+                                    if msg.assistant{ui.label(RichText::new("Nero").size(12.).color(p.muted).strong());}
+                                    let text=ui.add(egui::Label::new(RichText::new(&msg.text).size(15.).color(fg)).wrap().selectable(true));
+                                    if !msg.assistant{text.widget_info(||egui::WidgetInfo::labeled(egui::WidgetType::Label,true,format!("You: {}",msg.text)));}
                                     if msg.assistant && !msg.text.trim().is_empty() {
                                         if outline_button(ui, "document", Some("Preview"), true, p)
                                             .clicked()
@@ -1406,6 +1391,7 @@ impl Desktop {
                     ui.add_space(8.);
                 }
             });
+        }
         if let Some(id) = preview {
             self.open_preview(id);
         }
@@ -1416,7 +1402,7 @@ impl Desktop {
         self.last_layout.composer_enabled = editor_enabled;
         self.last_layout.sending = pending;
         let mut clicked = false;
-        Frame::new()
+        let composer_frame=Frame::new()
             .fill(p.composer)
             .corner_radius(egui::CornerRadius::same(25))
             .inner_margin(egui::Margin::same(8))
@@ -1425,52 +1411,66 @@ impl Desktop {
                     let hint = if pending {
                         "Text request in progress…"
                     } else if destination.is_some() {
-                        "Message Nero (text only)"
+                        "Message Nero"
                     } else {
-                        "Configure a supported text-only model"
+                        "Connect a model to send messages"
                     };
+                    // TextEdit's desired_width is the INNER text width.
+                    // Its margin, the real send control and inter-widget
+                    // spacing also occupy the parent column. Budget all
+                    // three so egui cannot expand the panel across the dock.
+                    let edit_margin=egui::Margin::symmetric(4,2);
+                    let edit_width=(ui.available_width()-SEND_DIAMETER-ui.spacing().item_spacing.x-edit_margin.sum().x).max(24.);
                     ui.add_enabled(
                         editor_enabled,
                         egui::TextEdit::multiline(&mut self.draft)
+                            .frame(false)
+                            .margin(edit_margin)
                             .desired_rows(2)
                             .char_limit(MAX_PROMPT_BYTES)
                             .hint_text(hint)
-                            .desired_width((ui.available_width() - 44.).max(40.)),
+                            .desired_width(edit_width),
                     );
-                    let send = outline_button(ui, "send", None, self.can_send(), p)
-                        .on_hover_text("Send text message");
+                    let send = send_button(ui,self.can_send(),p).on_hover_text("Send text message");
                     self.last_layout.send_button = Some(send.rect);
                     clicked = send.clicked();
                 });
             });
+        self.last_layout.composer_rect=Some(composer_frame.response.rect);
         if clicked {
             self.start_send(ui.ctx());
         }
         if pending {
-            ui.label(
-                RichText::new(
-                    "Sending to the configured model. The original conversation is kept in scope.",
-                )
-                .size(11.)
-                .color(p.muted),
-            );
+            ui.label(RichText::new("Sending to the configured model…").size(11.).color(p.muted));
         } else if self.utc_turn.is_some() {
-            ui.label(RichText::new("Local UTC pilot must finish or close before sending another text message. Your draft is preserved.").size(11.).color(p.muted));
+            ui.label(RichText::new("Finish or close the UTC pilot to send. Draft kept.").size(11.).color(p.muted));
+        } else if review.is_some() {
+            ui.label(RichText::new("Resolve the pending review before sending.").size(11.).color(p.muted));
         } else if let Some(destination) = destination {
-            ui.label(RichText::new(format!("Text-only mode · {destination}. Sending shares this message and up to 50 recent visible text messages (48 KiB prior context). Tools, files, browser, memory and system prompts are not connected.")).size(11.).color(p.muted));
-            // Pending approval is a separate blocker; do not advertise a
-            // response transport while the text-send gate is closed.
-            if review.is_none() {
-                if let Some(mode)=response_mode {
-                    self.last_layout.response_mode=Some(mode);
-                    ui.label(RichText::new(mode.label()).size(11.).color(p.muted));
-                }
-            }
-            if self.draft.len() > MAX_PROMPT_BYTES {
-                ui.label("Message exceeds 8 KiB.");
-            }
+            // Keep destination and disclosure visible before sending. More
+            // technical constraints are available without cluttering the chat.
+            ui.add(egui::Label::new(RichText::new(format!("Text-only mode · {destination}")).size(11.).color(p.muted)).wrap());
+            ui.horizontal_wrapped(|ui|{
+                ui.label(RichText::new("Shares this message and up to 50 recent messages.").size(11.).color(p.muted));
+                let details=ui.menu_button("Details",|ui|{
+                    ui.set_max_width(320.);
+                    ui.label("Sending shares this message and up to 50 recent visible text messages (48 KiB prior context) with this configured model.");
+                    ui.label("Tools, files, browser, memory and system prompts are not connected to this mode.");
+                    if let Some(mode)=response_mode{ui.label(mode.label());}
+                });
+                self.last_layout.composer_details=Some(details.response.rect);
+            });
+            if let Some(mode)=response_mode{self.last_layout.response_mode=Some(mode);}
+            if self.draft.len() > MAX_PROMPT_BYTES {ui.label("Message exceeds 8 KiB.");}
         } else {
-            ui.label(RichText::new("Read-only restoration mode. Configure an explicit compatible model in the selected private profile config.yaml (directory 0700, sensitive files 0600) and refresh. Tool execution remains disabled.").size(11.).color(p.muted));
+            ui.horizontal_wrapped(|ui|{
+                ui.label(RichText::new("Model not connected · Read-only chat").size(11.).color(p.muted));
+                let details=ui.menu_button("Details",|ui|{
+                    ui.set_max_width(320.);
+                    ui.label("Configure an explicit compatible model in the selected private profile config.yaml (directory 0700, sensitive files 0600) and refresh. Tool execution remains disabled.");
+                });
+                self.last_layout.composer_details=Some(details.response.rect);
+            });
         }
         if let Some(message) = &self.background_notice {
             ui.label(RichText::new(message).size(11.).color(p.muted));
@@ -1905,7 +1905,6 @@ impl Desktop {
                 )
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
-                        Self::paint_avatar(ui, 30., p);
                         ui.label(RichText::new("Nero").strong());
                         if ui.button("Menu").clicked() {
                             self.sidebar_collapsed = !self.sidebar_collapsed;
@@ -2060,8 +2059,25 @@ fn outline_button(
     })
     .inner
 }
+const SEND_DIAMETER:f32=34.;
+fn send_button(ui:&mut Ui,enabled:bool,p:Palette)->egui::Response{
+    ui.add_enabled_ui(enabled,|ui|{
+        let (rect,response)=ui.allocate_exact_size(Vec2::splat(SEND_DIAMETER),egui::Sense::click());
+        let fill=if enabled{p.text}else{p.selection};
+        ui.painter().circle_filled(rect.center(),SEND_DIAMETER*0.5,fill);
+        let glyph=if enabled{p.canvas}else{p.muted};
+        draw_icon(ui,Rect::from_center_size(rect.center(),Vec2::splat(19.)),"send",glyph);
+        if response.has_focus(){ui.painter().circle_stroke(rect.center(),18.,egui::Stroke::new(1.5_f32,p.muted));}
+        response.widget_info(||egui::WidgetInfo::labeled(egui::WidgetType::Button,enabled,"Send text message"));
+        response
+    }).inner
+}
 fn draw_icon(ui: &Ui, rect: Rect, name: &str, color: Color32) {
     let paths: &[&[(f32, f32)]] = match name {
+        "refresh" => &[
+            &[(19.,9.),(17.,5.),(12.,3.),(7.,5.),(4.,9.),(4.,14.),(7.,18.),(12.,20.),(17.,18.),(20.,14.)],
+            &[(15.,9.),(20.,9.),(20.,4.)],
+        ],
         "sidebar" => &[
             &[(3., 5.), (21., 5.), (21., 19.), (3., 19.), (3., 5.)],
             &[(9., 5.), (9., 19.)],
@@ -3004,6 +3020,59 @@ mod native_desktop_text_tests {
         assert!(app.utc_turn.is_none(),"UTC worker must be completed and joined");
         paint(app,ctx,vec![]);
     }
+    #[test]
+    fn conversation_first_geometry_keeps_empty_composer_centered_and_panels_independent() {
+        let ep=Endpoint::new(Mode::Success);
+        let home=home(&ep,"layout fixture");
+        nero_agent::session_scope::create_http_session(home.path(),"empty-layout","New chat",None).unwrap();
+        let mut app=Desktop::from_store(Store::new(home.path().to_path_buf()));
+        app.select("empty-layout");
+        let ctx=Context::default();
+        paint(&mut app,&ctx,vec![]);paint(&mut app,&ctx,vec![]);
+        fn check_column(proof:&LayoutProof){
+            let chat=proof.chat.unwrap();let column=proof.conversation_column.unwrap();let composer=proof.composer_rect.unwrap();
+            assert!(column.width()<=721., "text column exceeds readable max: {column:?}");
+            assert!((column.center().x-chat.center().x).abs()<=2., "column not centered: {column:?} vs {chat:?}");
+            assert!(composer.width()<=721.&&composer.left()>=chat.left()&&composer.right()<=chat.right(), "composer exceeds available chat: {composer:?}");
+            assert!((composer.center().x-column.center().x).abs()<=3., "composer not centered in column");
+            assert!(proof.composer_details.is_some());
+        }
+        check_column(&app.last_layout);
+        let empty=app.last_layout.empty_prompt.unwrap();let composer=app.last_layout.composer_rect.unwrap();
+        assert!(composer.top()>=empty.bottom()&&composer.top()-empty.bottom()<=48.);
+        let chat=app.last_layout.chat.unwrap();
+        assert!((empty.center().y-chat.center().y).abs()<chat.height()*0.30);
+        assert!(app.last_layout.rename_button.is_some()&&app.last_layout.composer_enabled);
+        assert_eq!(app.last_layout.response_mode,Some(ResponseMode::Single));
+        app.select("native-one");
+        let preview=app.messages.iter().find(|m|m.assistant).unwrap().id;
+        app.open_preview(preview);app.draft="Unsent layout fixture".into();
+        let original_title=app.selected.as_ref().unwrap().title.clone();
+        app.selected.as_mut().unwrap().title="A very long conversation title without truncation ".repeat(12);
+        paint(&mut app,&ctx,vec![]);paint(&mut app,&ctx,vec![]);
+        check_column(&app.last_layout);
+        assert!(app.last_layout.empty_prompt.is_none());
+        let dock=app.last_layout.dock.unwrap();let chat=app.last_layout.chat.unwrap();
+        assert!(chat.right()<=dock.left()+1.);
+        app.overlay_open=true;paint(&mut app,&ctx,vec![]);
+        let overlay=app.last_layout.overlay.unwrap();
+        assert!(overlay.intersects(chat)&&overlay.right()<=dock.left()+1.);
+        check_column(&app.last_layout);
+        assert_eq!(app.tabs.active,Some(preview));assert_eq!(app.draft,"Unsent layout fixture");
+        // Compact and large desktop surfaces use the same bounded column.
+        app.close_workspace();app.tabs.open.clear();app.tabs.active=None;
+        app.selected.as_mut().unwrap().title=original_title;
+        for width in [640.,2000.]{
+            let ctx=Context::default();
+            for _ in 0..2{
+                let raw=egui::RawInput{screen_rect:Some(Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(width,900.))),..Default::default()};
+                assert!(!ctx.run(raw,|ctx|app.paint(ctx)).shapes.is_empty());
+            }
+            check_column(&app.last_layout);
+        }
+        assert_eq!(ep.count(),0);
+    }
+
     #[test]
     fn desktop_utc_owner_pilot_paint_exact_approve_no_history_or_forwarding(){
         let ep=Endpoint::new(Mode::UtcProposal);

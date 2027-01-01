@@ -215,16 +215,6 @@ fn link(out: &mut String, href: &str, label: &str, name: &str, current: bool) {
         escape(label)
     );
 }
-fn disabled(out: &mut String, label: &str, name: &str) {
-    let _ = write!(
-        out,
-        r#"<div class="disabled-nav" aria-disabled="true" title="{} — not connected yet">{}<span>{}</span></div>"#,
-        escape(label),
-        icon(name),
-        escape(label)
-    );
-}
-
 /// Shared actual navigation context. The desktop has inline search and creates
 /// chats directly; only the browser renders those as separate pages.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -244,7 +234,7 @@ impl<'a> NavigationPage<'a> {
 fn sidebar(sessions: &[Session], page: NavigationPage<'_>) -> String {
     let selected=page.session();
     let mut out = format!(
-        r#"<aside class="sidebar"><div class="brand"><span class="brand-mark" aria-hidden="true">N</span><div><strong>Nero</strong><span class="brand-sub">Agent workspace</span></div><label class="desktop-nav-toggle" title="Toggle sidebar"><input type="checkbox" aria-label="Toggle sidebar"><span>{}</span></label></div><div class="sidebar-nav"><label class="compact-menu"><input type="checkbox" aria-label="Show workspace navigation"><span>{}</span><span>Menu</span></label><nav aria-label="Workspace navigation"><div class="nav-group">Workspace</div>"#,
+        r#"<aside class="sidebar"><div class="brand"><div><strong>Nero</strong></div><label class="desktop-nav-toggle" title="Toggle sidebar"><input type="checkbox" aria-label="Toggle sidebar"><span>{}</span></label></div><div class="sidebar-nav"><label class="compact-menu"><input type="checkbox" aria-label="Show workspace navigation"><span>{}</span><span>Menu</span></label><nav aria-label="Workspace navigation">"#,
         icon("sidebar"),
         icon("sidebar")
     );
@@ -252,12 +242,10 @@ fn sidebar(sessions: &[Session], page: NavigationPage<'_>) -> String {
     link(
         &mut out,
         "/native/search",
-        "Search conversations",
+        "Search chats",
         "search",
         page==NavigationPage::Search,
     );
-    disabled(&mut out, "Projects", "projects");
-    disabled(&mut out, "Plugins", "plugins");
     link(
         &mut out,
         "/native",
@@ -265,26 +253,11 @@ fn sidebar(sessions: &[Session], page: NavigationPage<'_>) -> String {
         "overview",
         page==NavigationPage::Overview,
     );
-    disabled(&mut out, "Tickets", "document");
-    out.push_str(r#"<div class="nav-group">Operations</div>"#);
-    for (label, name) in [
-        ("Usage", "usage"),
-        ("Learning", "learning"),
-        ("Schedules", "schedule"),
-        ("Review inbox", "review"),
-        ("Monitoring", "monitoring"),
-        ("Logs", "document"),
-    ] {
-        if name == "review" && selected.is_some() {
-            link(&mut out, "#native-review", label, name, false);
-        } else {
-            disabled(&mut out, label, name);
-        }
+    if selected.is_some() {
+        link(&mut out, "#native-review", "Review inbox", "review", false);
     }
-    out.push_str(r#"<div class="nav-group">Configuration</div>"#);
-    disabled(&mut out, "Skills", "skills");
     link(&mut out, "/native/settings", "Settings", "settings", page==NavigationPage::Settings);
-    out.push_str(r#"<div class="nav-group">Sessions</div>"#);
+    out.push_str(r#"<div class="nav-group">Chats</div>"#);
     for s in sessions.iter().filter(|s| valid_session_id(&s.id)) {
         let current = if selected == Some(s.id.as_str()) {
             r#" aria-current="page""#
@@ -302,9 +275,9 @@ fn sidebar(sessions: &[Session], page: NavigationPage<'_>) -> String {
         );
     }
     if sessions.is_empty() {
-        out.push_str(r#"<p class="sidebar-empty">No saved native conversations.</p>"#);
+        out.push_str(r#"<p class="sidebar-empty">No chats yet</p>"#);
     }
-    out.push_str(r#"</nav></div><div class="nav-foot">Nero · Native workspace</div></aside>"#);
+    out.push_str(r#"</nav></div></aside>"#);
     out
 }
 
@@ -676,19 +649,11 @@ pub(crate) fn render_chat_with_panels(
 ) -> String {
     assert!(valid_session_id(&selected.id));
     let tabs = PreviewTabs::resolve(messages, requested, active);
-    let mut content = String::from(
-        r#"<main id="main-content" class="chat-view"><div class="topline chat-identity"><div class="chat-identity-center"><span class="chat-avatar" aria-hidden="true">N</span><strong>Nero</strong></div><span class="local-badge">Local profile</span></div>"#,
-    );
+    let mut content = String::from(r#"<main id="main-content" class="chat-view">"#);
     content.push_str(&overlay(data,&selected.id,&tabs,files,tasks));
-    let _=write!(content,r#"<h1>{}</h1>"#,escape(&selected.title));
-    if data.utc_pilot_available && composer.is_some() && review.is_none(){
-        let _=write!(content,r#"<div class="native-utc-entry"><a href="/native/chat/{}/utc" class="native-utc-link" aria-describedby="native-utc-note">{}<span>Local UTC pilot</span></a><small id="native-utc-note">Separate opt-in page for one fixed UTC question. Leaves this view; unsent text is not saved.</small></div>"#,escape(&selected.id),icon("schedule"));
-    }
-    if data.utc_reply_available && composer.is_some() && review.is_none(){
-        let _=write!(content,r#"<div class="native-utc-entry"><a href="/native/chat/{}/utc/reply" class="native-utc-link" aria-describedby="native-utc-reply-note">{}<span>Local UTC + reply pilot</span></a><small id="native-utc-reply-note">Separate opt-in page. A second explicit approval sends the captured time to the same local endpoint; no chat history saved. Leaves this view; unsent text is not saved.</small></div>"#,escape(&selected.id),icon("schedule"));
-    }
+    let _=write!(content,r#"<header class="chat-header"><h1 title="{}">{}</h1>"#,escape(&selected.title),escape(&selected.title));
     if let Some(rename)=&data.rename{
-        let _=write!(content,r#"<details class="native-rename"><summary>Rename conversation</summary><form method="post" action="/native/chat/{}/rename"><input type="hidden" name="rename_ticket" value="{}"><label for="rename-title">New title</label><input id="rename-title" name="title" value="{}" maxlength="100" required>"#,escape(&selected.id),escape(&rename.ticket),escape(&rename.initial_title));
+        let _=write!(content,r#"<details class="native-rename"><summary aria-label="Rename conversation" title="Rename conversation">{}<span class="visually-hidden">Rename conversation</span></summary><form method="post" action="/native/chat/{}/rename"><input type="hidden" name="rename_ticket" value="{}"><label for="rename-title">New title</label><input id="rename-title" name="title" value="{}" maxlength="100" required>"#,icon("new"),escape(&selected.id),escape(&rename.ticket),escape(&rename.initial_title));
         if !tabs.open.is_empty(){
             let ids=tabs.open.iter().map(i64::to_string).collect::<Vec<_>>().join(",");
             let _=write!(content,r#"<input type="hidden" name="tabs" value="{}">"#,escape(&ids));
@@ -696,14 +661,22 @@ pub(crate) fn render_chat_with_panels(
         }
         let _=write!(content,r#"<button type="submit">Save title</button><a href="{}">Cancel</a></form><p class="muted">Title only · messages and timestamps remain unchanged. Review expires in 2 minutes.</p></details>"#,escape(&tabs.href(&selected.id)));
     }
-    content.push_str(r#"<p class="muted">Latest 50 visible messages</p><div class="chat-stream">"#);
+    content.push_str(r#"</header>"#);
+    if data.utc_pilot_available && composer.is_some() && review.is_none(){
+        let _=write!(content,r#"<div class="native-utc-entry"><a href="/native/chat/{}/utc" class="native-utc-link" aria-describedby="native-utc-note">{}<span>Local UTC pilot</span></a><small id="native-utc-note">Separate opt-in page for one fixed UTC question. Leaves this view; unsent text is not saved.</small></div>"#,escape(&selected.id),icon("schedule"));
+    }
+    if data.utc_reply_available && composer.is_some() && review.is_none(){
+        let _=write!(content,r#"<div class="native-utc-entry"><a href="/native/chat/{}/utc/reply" class="native-utc-link" aria-describedby="native-utc-reply-note">{}<span>Local UTC + reply pilot</span></a><small id="native-utc-reply-note">Separate opt-in page. A second explicit approval sends the captured time to the same local endpoint; no chat history saved. Leaves this view; unsent text is not saved.</small></div>"#,escape(&selected.id),icon("schedule"));
+    }
+    content.push_str(r#"<div class="chat-stream">"#);
     for msg in messages.iter() {
         let role = if msg.assistant { "assistant" } else { "user" };
         let who = if msg.assistant { "Nero" } else { "You" };
         let _ = write!(
             content,
-            r#"<article class="card message message-{role}"><strong>{who}</strong><pre>{}</pre>"#,
-            escape(&msg.text)
+            r#"<article class="card message message-{role}" aria-label="{who}">{role_label}<pre>{}</pre>"#,
+            escape(&msg.text),
+            role_label=if msg.assistant{"<strong>Nero</strong>"}else{""}
         );
         if msg.assistant && !msg.text.trim().is_empty() {
             let _ = write!(
@@ -716,7 +689,7 @@ pub(crate) fn render_chat_with_panels(
         content.push_str("</article>");
     }
     if messages.is_empty() {
-        content.push_str(r#"<div class="chat-landing"><h1>What can I help with?</h1><p class="muted">This native conversation has no saved messages yet.</p></div>"#)
+        content.push_str(r#"<div class="chat-landing"><h2>What can I help with?</h2></div>"#)
     }
     content.push_str(&review_card(&selected.id, &tabs, review));
     content.push_str(r#"</div><div class="composer-wrap">"#);
@@ -746,20 +719,20 @@ pub(crate) fn render_chat_with_panels(
                 );
             }
         }
-        content.push_str(r#"<label for="native-message">Message Nero</label><textarea id="native-message" name="text" required maxlength="8192" placeholder="Message Nero (text only)"></textarea><button type="submit" aria-label="Send text message">"#);
+        content.push_str(r#"<label for="native-message">Message Nero</label><textarea id="native-message" name="text" required maxlength="8192" aria-describedby="native-destination native-sharing" placeholder="Message Nero"></textarea><button type="submit" aria-label="Send text message">"#);
         content.push_str(&icon("send"));
         let _ = write!(
             content,
-            r#"<span>Send</span></button></form><p class="composer-note">Text-only mode · <strong>{}</strong>. Sending shares this message and up to 50 recent visible text messages (48 KiB prior context) with this configured model. Tools, files, browser, memory and system prompts are not connected to this mode.</p>"#,
+            r#"<span>Send</span></button></form><p class="composer-status" id="native-destination">Text-only mode · <strong>{}</strong></p><details class="composer-details"><summary><span id="native-sharing">Shares this message and up to 50 recent messages.</span> <span class="details-label">Details</span></summary><p>Sending shares this message and up to 50 recent visible text messages (48 KiB prior context) with this configured model. Tools, files, browser, memory and system prompts are not connected to this mode.</p>"#,
             escape(&composer.destination)
         );
-        let _=write!(content,r#"<p class="composer-note response-mode">{}</p>"#,escape(composer.response_mode.label()));
+        let _=write!(content,r#"<p class="composer-note response-mode">{}</p></details>"#,escape(composer.response_mode.label()));
     } else if review.is_some() {
         content.push_str(r#"<p class="composer-note">Resolve the pending review before sending another text message.</p>"#);
     } else {
-        content.push_str(r#"<div class="chat-composer"><label for="unavailable-composer">Message Nero</label><textarea id="unavailable-composer" disabled placeholder="Configure a supported text-only model"></textarea><button disabled aria-label="Send (not connected)">"#);
+        content.push_str(r#"<div class="chat-composer"><label for="unavailable-composer">Message Nero</label><textarea id="unavailable-composer" disabled placeholder="Connect a model to send messages"></textarea><button disabled aria-label="Send (not connected)">"#);
         content.push_str(&icon("send"));
-        content.push_str(r#"<span>Send</span></button></div><p class="composer-note">Read-only restoration mode. Configure an explicit supported OpenAI-compatible provider and model in a private profile (directory 0700, sensitive files 0600) to enable text sending. Tool execution remains disabled.</p>"#);
+        content.push_str(r#"<span>Send</span></button></div><details class="composer-details"><summary>Model not connected · Read-only chat <span class="details-label">Details</span></summary><p>Read-only restoration mode. Configure an explicit supported OpenAI-compatible provider and model in a private profile (directory 0700, sensitive files 0600) to enable text sending. Tool execution remains disabled.</p></details>"#);
     }
     content.push_str("</div></main>");
     let dock = if tabs.open.is_empty() {

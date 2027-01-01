@@ -396,6 +396,29 @@ mod native_send {
         }
     }
 
+    #[tokio::test]
+    async fn conversation_first_native_page_retains_safe_send_and_details_without_nav_clutter(){
+        let f=setup().await;
+        let (status,html)=body(&f.app,get("/native/chat/native-one")).await;
+        assert_eq!(status,StatusCode::OK);
+        let nav=html.split_once("<nav aria-label=\"Workspace navigation\">").unwrap().1.split_once("</nav>").unwrap().0;
+        assert!(nav.contains("New chat")&&nav.contains("Search chats")&&nav.contains("Settings")&&nav.contains("Chats"));
+        for unavailable in ["Projects","Plugins","Tickets","Schedules","Monitoring","Configuration","Operations"]{assert!(!nav.contains(unavailable),"{unavailable} should not clutter available navigation");}
+        assert_eq!(nav.matches("aria-current=\"page\"").count(),1);
+        assert!(html.contains("class=\"chat-header\"")&&!html.contains("<p class=\"muted\">Latest 50 visible messages</p>"));
+        assert!(html.contains("aria-label=\"Rename conversation\""));
+        assert!(html.contains("Text-only mode")&&html.contains("custom:local-fixture"));
+        assert!(html.contains("Shares this message and up to 50 recent messages."));
+        assert!(html.contains("aria-describedby=\"native-destination native-sharing\""));
+        assert!(html.contains("<details class=\"composer-details\">")&&html.contains("48 KiB prior context"));
+        assert!(html.contains("Tools, files, browser, memory and system prompts are not connected"));
+        assert!(html.contains("width:min(100%,720px)"));
+        assert!(!html.contains("synthetic-not-a-secret"));
+        assert!(html.contains("/native/chat/native-one/send"));
+        assert!(html.contains("workspace-drawer agent-popover"));
+        assert!(f.model.requests.lock().unwrap().is_empty());
+    }
+
     async fn ticket(f: &Fixture, id: &str) -> String {
         let (status, html) = body(&f.app, get(&format!("/native/chat/{id}"))).await;
         assert_eq!(status, StatusCode::OK);
@@ -1324,7 +1347,7 @@ async fn native_rename_title_only_explicit_scoped_and_preserves_preview(){
         .body(Body::from(format!("rename_ticket={ticket}&title={title}&tabs={first}&active={first}{extra}"))).unwrap();
     const ORIGIN:&str="http://127.0.0.1:8080";
     let (_,html)=body(&app,get(&path)).await;let ticket=token(&html);
-    assert!(html.contains("<summary>Rename conversation</summary>")&&html.contains("value=\"Visible &lt;one&gt;\""));assert!(!html.contains("Delete conversation"));
+    assert!(html.contains("<summary aria-label=\"Rename conversation\" title=\"Rename conversation\">")&&html.contains("value=\"Visible &lt;one&gt;\""));assert!(!html.contains("Delete conversation"));
     assert_eq!(snapshot_http_session(&state.nero_home,"native-one").unwrap().revision,before.revision);
     assert_eq!(body(&app,form("native-one",&ticket,"Rejected","https://other.invalid","")).await.0,StatusCode::FORBIDDEN);
     assert!(body(&app,form("native-one",&ticket,"Rejected",ORIGIN,"&scope=forged")).await.0.is_client_error());
