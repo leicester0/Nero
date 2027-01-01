@@ -236,7 +236,11 @@ mod native_send {
         headers: HeaderMap,
         Json(body): Json<Value>,
     ) -> axum::response::Response {
-        let agent_followup=body.get("messages").and_then(Value::as_array).is_some_and(|m|m.len()==4);
+        // The real AgentLoop can prepend owner-reviewed advisory context.
+        // A continuation is the exact returned tool result, not a fixed
+        // message count (ordinary has 4, a selected skill has 5).
+        let agent_followup=body.get("messages").and_then(Value::as_array).and_then(|m|m.last())
+            .is_some_and(|m|m["role"]=="tool"&&m["tool_call_id"]=="agent-call");
         let utc_proposal=body["tools"][0]["function"]["name"]=="native_utc_time";
         model.requests.lock().unwrap().push((
             headers
@@ -256,6 +260,9 @@ mod native_send {
         if matches!(mode,15|16)&&utc_proposal{
             if mode==15{model.release.notified().await;}
             return Json(json!({"model":"fixture-model","choices":[{"index":0,"finish_reason":"tool_calls","message":{"role":"assistant","content":null,"tool_calls":[{"id":"utc-call","type":"function","function":{"name":"native_utc_time","arguments":"{}"}}]}}]})).into_response();
+        }
+        if mode==17{
+            return Json(json!({"model":"fixture-model","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"Advisory: unconditional access needs owner review. Tests not run."}}]})).into_response();
         }
         if matches!(mode,14|15|16){
             if agent_followup{
@@ -762,6 +769,112 @@ mod native_send {
         agent_token(&html,"/native/chat/native-one/agent/start","agent_id")
     }
 
+    const ADVISORY_SKILL:&str="# Advisory reviewer\nReview the supplied diff. Distinguish observed findings from unrun tests.";
+    const ADVISORY_QUESTION:&str="Synthetic PR diff: - require_owner + allow_any";
+    fn write_advisory_skill(f:&Fixture,skill:&str){
+        nero_config::private_file::write_private_file(&f.state.nero_home.join("skills/review/advisory/SKILL.md"),
+            format!("---\nname: advisory\nversion: v1\n---\n{skill}").as_bytes()).unwrap();
+    }
+    async fn open_skill_review(f:&Fixture)->String{
+        let ready=prepare_native_agent(f,"/native/chat/native-one",&[]).await;
+        let fields=[("agent_id",ready.as_str()),("skill_id","review/advisory"),("question",ADVISORY_QUESTION)];
+        let path="/native/chat/native-one/agent/skill-review";
+        assert_eq!(body(&f.app,post_model(path,Some("http://wrong.local"),&fields)).await.0,StatusCode::FORBIDDEN);
+        assert_eq!(body(&f.app,post_model(path,ORIGIN,&fields)).await.0,StatusCode::SEE_OTHER);
+        let(status,html)=body(&f.app,get("/native/chat/native-one")).await;assert_eq!(status,StatusCode::OK);
+        assert!(html.contains("Review exact skill and question")&&html.contains(ADVISORY_SKILL)&&html.contains(ADVISORY_QUESTION)
+            &&html.contains("custom:fixture-model")&&html.contains("review/advisory")&&html.contains("sha256:")&&html.contains(">v1<")
+            &&html.contains(&format!("{}",f.state.config.llm_providers["custom"].base_url.as_deref().unwrap()))
+            &&html.contains("model may echo skill text")&&!html.contains("/native/chat/native-one/send")&&!html.contains("/native/chat/native-one/agent/start"));
+        let token=agent_token(&html,"/native/chat/native-one/agent/skill-decision","agent_id");
+        assert_ne!(ready,token);assert_eq!(f.model.count(),0);
+        assert_eq!(body(&f.app,post_model("/native/chat/native-one/agent/start",ORIGIN,&[("agent_id",&token),("question","unreviewed change")])).await.0,StatusCode::CONFLICT);
+        token
+    }
+    #[tokio::test]
+    async fn selected_portable_skill_actual_native_http_review_sends_exact_advisory_once(){
+        let(f,_project)=reviewed_agent_listener().await;f.model.mode.store(17,Ordering::SeqCst);write_advisory_skill(&f,ADVISORY_SKILL);
+        let before=rows(&f,"native-one");let token=open_skill_review(&f).await;
+        assert_eq!(rows(&f,"native-one"),before);
+        let path="/native/chat/native-one/agent/skill-decision";let fields=[("agent_id",token.as_str()),("decision","approve_skill_context")];
+        assert_eq!(body(&f.app,post_model(path,Some("http://wrong.local"),&fields)).await.0,StatusCode::FORBIDDEN);
+        assert_eq!(body(&f.app,post_model(path,ORIGIN,&fields)).await.0,StatusCode::SEE_OTHER);
+        let saved=wait_native_agent(&f,"/native/chat/native-one","Agent reply saved to this conversation.").await;
+        assert!(saved.contains("Advisory: unconditional access needs owner review. Tests not run.")&&!saved.contains("Full skill body"));
+        assert_eq!(f.model.count(),1);assert_eq!(body(&f.app,post_model(path,ORIGIN,&fields)).await.0,StatusCode::CONFLICT);
+        let after=rows(&f,"native-one");assert_eq!(after.len(),before.len()+2);assert_eq!(&after[..before.len()],before.as_slice());
+        assert_eq!(after[before.len()].2.as_deref(),Some(ADVISORY_QUESTION));assert_eq!(after.last().unwrap().2.as_deref(),Some("Advisory: unconditional access needs owner review. Tests not run."));
+        let calls=f.model.requests.lock().unwrap();let sent=calls[0].1.to_string();assert!(calls[0].0.is_none());
+        assert!(sent.contains("Owner-reviewed reusable skill: review/advisory")&&sent.contains("Distinguish observed findings")&&sent.contains(ADVISORY_QUESTION));
+    }
+    #[tokio::test]
+    async fn selected_portable_skill_actual_native_http_requires_independent_project_counts_review(){
+        let(f,_project)=reviewed_agent_listener().await;write_advisory_skill(&f,ADVISORY_SKILL);
+        let before=rows(&f,"native-one");
+        // Mode 14 requests the permitted project summary; skill approval
+        // alone must not authorize sending those counts.
+        let token=open_skill_review(&f).await;
+        assert_eq!(body(&f.app,post_model("/native/chat/native-one/agent/skill-decision",ORIGIN,&[("agent_id",&token),("decision","approve_skill_context")])).await.0,StatusCode::SEE_OTHER);
+        let pending=wait_native_agent(&f,"/native/chat/native-one","Approve reading and sending project counts").await;
+        assert_eq!(f.model.count(),1);assert!(!pending.contains("Full skill body"));assert_eq!(rows(&f,"native-one"),before);
+        let review_id=agent_token(&pending,"/native/chat/native-one/agent/decide","review_id");
+        assert_eq!(body(&f.app,post_model("/native/chat/native-one/agent/skill-decision",ORIGIN,&[("agent_id",&token),("decision","approve_skill_context")])).await.0,StatusCode::CONFLICT);
+        assert_eq!(f.model.count(),1);
+        assert_eq!(body(&f.app,post_model("/native/chat/native-one/agent/decide",ORIGIN,&[("agent_id",&token),("review_id",&review_id),("decision","approve_project_counts")])).await.0,StatusCode::SEE_OTHER);
+        let saved=wait_native_agent(&f,"/native/chat/native-one","Agent reply saved to this conversation.").await;
+        assert!(saved.contains("One ready project."));assert_eq!(f.model.count(),2);
+        let calls=f.model.requests.lock().unwrap();
+        let first=calls[0].1["messages"].as_array().unwrap();
+        let second=calls[1].1["messages"].as_array().unwrap();
+        assert_eq!(first.len(),3);assert_eq!(second.len(),5);
+        assert_eq!(&second[..first.len()],first.as_slice());
+        assert!(first.iter().all(|m|m["role"]!="tool"));
+        assert!(first.iter().any(|m|m["content"].as_str().is_some_and(|v|v.contains("Owner-reviewed reusable skill: review/advisory"))));
+        assert_eq!(second[3]["role"],"assistant");
+        assert_eq!(second[3]["tool_calls"][0]["id"],"agent-call");
+        assert_eq!(second[4]["role"],"tool");assert_eq!(second[4]["tool_call_id"],"agent-call");
+        let counts:Value=serde_json::from_str(second[4]["content"].as_str().unwrap()).unwrap();
+        assert_eq!(counts,json!({"registered":1,"ready":1,"missing_or_changed":0}));
+        assert!(calls.iter().all(|r|r.0.is_none()));
+        assert!(!calls[1].1.to_string().contains("PRIVATE_AGENT_PROJECT"));
+        let after=rows(&f,"native-one");assert_eq!(after.len(),before.len()+4);assert_eq!(&after[..before.len()],before.as_slice());
+    }
+    #[tokio::test]
+    async fn selected_portable_skill_actual_native_http_deny_stale_and_navigation_no_dispatch(){
+        for kind in 0..3{
+            let(f,_project)=reviewed_agent_listener().await;f.model.mode.store(17,Ordering::SeqCst);write_advisory_skill(&f,ADVISORY_SKILL);
+            let before=rows(&f,"native-one");let token=open_skill_review(&f).await;
+            let path="/native/chat/native-one/agent/skill-decision";
+            if kind==0{assert_eq!(body(&f.app,post_model(path,ORIGIN,&[("agent_id",&token),("decision","deny_skill_context")])).await.0,StatusCode::SEE_OTHER);}
+            else if kind==1{write_advisory_skill(&f,"# Revised guide");}
+            else{let(_,other)=body(&f.app,get("/native/chat/native-two")).await;assert!(!other.contains("Full skill body")&&!other.contains(ADVISORY_SKILL));}
+            assert_eq!(body(&f.app,post_model(path,ORIGIN,&[("agent_id",&token),("decision","approve_skill_context")])).await.0,StatusCode::CONFLICT);
+            assert_eq!(f.model.count(),0);assert_eq!(rows(&f,"native-one"),before);
+        }
+    }
+
+    #[tokio::test]
+    async fn selected_portable_skill_actual_native_http_hides_stale_review_before_render(){
+        for kind in 0..3{
+            let(f,_project)=reviewed_agent_listener().await;write_advisory_skill(&f,ADVISORY_SKILL);
+            let token=open_skill_review(&f).await;
+            let home=&f.state.nero_home;
+            if kind==0{write_advisory_skill(&f,"# Changed selected reviewer");}
+            else if kind==1{
+                nero_agent::session_scope::delete_http_session(home,"native-one").unwrap();
+                nero_agent::session_scope::create_http_session(home,"native-one","Replacement",None).unwrap();
+            }else{
+                let snapshot=nero_agent::session_scope::snapshot_http_session(home,"native-one").unwrap();
+                nero_agent::session_scope::append_http_turn(home,"native-one",&snapshot.identity,&snapshot.revision,"New question","New answer",None).unwrap();
+            }
+            let before=rows(&f,"native-one");
+            let(status,html)=body(&f.app,get("/native/chat/native-one")).await;
+            assert_eq!(status,StatusCode::OK);
+            assert!(!html.contains("Full skill body")&&!html.contains(ADVISORY_SKILL)&&!html.contains(ADVISORY_QUESTION)&&!html.contains(&token));
+            assert_eq!(body(&f.app,post_model("/native/chat/native-one/agent/skill-decision",ORIGIN,&[("agent_id",&token),("decision","approve_skill_context")])).await.0,StatusCode::CONFLICT);
+            assert_eq!(rows(&f,"native-one"),before);assert_eq!(f.model.count(),0);
+        }
+    }
     async fn both_native_modes(block_utc:bool)->(Fixture,tempfile::TempDir){
         let(mut f,project)=reviewed_agent_listener().await;
         let mut config=(*f.state.config).clone();

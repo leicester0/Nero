@@ -436,6 +436,21 @@ impl NativeReviewedAgentHost {
         self.start_intent(&mut state, intent, question, None)
     }
 
+    /// Read-only revalidation of the exact pending skill projection. The
+    /// caller may bind it to the conversation snapshot that will be rendered.
+    /// No new intent, claim, approval, model request or content is returned.
+    pub fn skill_intent_current(&self,session:&str,id:&str,snapshot:Option<&HttpSessionSnapshot>)->bool{
+        if self.context.stamp().is_err(){return false;}
+        let Ok(state)=self.state.lock()else{return false;};
+        if state.closed||state.active.is_some(){return false;}
+        let Some(intent)=state.intent.as_ref().filter(|i|i.session==session&&i.id==id&&i.expires>Instant::now())else{return false;};
+        let Some(skill)=intent.skill.as_ref()else{return false;};
+        let matched=|s:&HttpSessionSnapshot|s.identity==intent.identity&&s.revision==intent.revision;
+        if snapshot.is_some_and(|s|!matched(s)){return false;}
+        skill.review.still_current()
+            &&snapshot_http_session(&self.context.home,session).is_ok_and(|s|matched(&s))
+            &&self.context.stamp().is_ok()&&intent.expires>Instant::now()
+    }
     /// Separate owner decision; exact session and intent, no supplied replacement
     /// question, skill bytes, provider, or tool authority. Denial consumes.
     pub fn decide_skill(&self, session: &str, id: &str, decision: ReviewDecision)

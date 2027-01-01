@@ -772,13 +772,17 @@ fn agent_preview_fields(tabs:&PreviewTabs)->String{
     out
 }
 fn reviewed_agent_composer(session:&str,tabs:&PreviewTabs,view:&crate::reviewed_agent_ui::AgentView)->String{
-    use crate::reviewed_agent_ui::{AgentView,DISCLOSURE};
+    use crate::reviewed_agent_ui::{AgentView,DISCLOSURE,SKILL_DISCLOSURE};
     let session=escape(session);let fields=agent_preview_fields(tabs);
     let mut out=String::from(r#"<section class="reviewed-agent-composer"><header><strong>Agent mode</strong><span>Reviewed local agent</span></header>"#);
     let refresh=|label:&str|format!(r#"<a href="{}">{}</a>"#,escape(&tabs.href(&session)),escape(label));
     match view{
         AgentView::Ready{id,destination}=>{
             let _=write!(out,r#"<p class="composer-status">Model: <strong>{}</strong></p><p class="agent-disclosure">{}</p><form class="chat-composer" action="/native/chat/{}/agent/start" method="post"><input type="hidden" name="agent_id" value="{}">{}<label for="agent-question">Message Nero in Agent mode</label><textarea id="agent-question" name="question" maxlength="8192" placeholder="Message Nero" required></textarea><button type="submit" aria-label="Start reviewed agent question">{}<span>Send</span></button></form>"#,escape(destination),escape(DISCLOSURE),session,escape(id),fields,icon("send"));
+            let _=write!(out,r#"<details class="agent-skill-choice"><summary>Use a reusable skill</summary><p>Enter the exact existing portable skill ID, such as review/advisory, and your question here. This opens a local review before anything is sent to the model; no automatic scan or skill activation.</p><form method="post" action="/native/chat/{}/agent/skill-review"><input type="hidden" name="agent_id" value="{}">{}<label for="agent-skill-id">Canonical skill ID</label><input id="agent-skill-id" name="skill_id" maxlength="256" placeholder="review/advisory" required><label for="agent-skill-question">Question using this skill</label><textarea id="agent-skill-question" name="question" maxlength="8192" required></textarea><button type="submit">Review selected skill and question</button></form></details>"#,session,escape(id),fields);
+        }
+        AgentView::SkillReview{review,session:chosen,..}=>{
+            let _=write!(out,r#"<section class="agent-inline-review agent-skill-review"><h3>Review exact skill and question</h3><p>{}</p><dl><dt>Conversation</dt><dd>{}</dd><dt>Skill ID</dt><dd>{}</dd><dt>Declared version</dt><dd>{}</dd><dt>Revision</dt><dd>{}</dd><dt>Model route</dt><dd>{}</dd><dt>Destination</dt><dd>{}</dd></dl><h4>Exact question</h4><div class="agent-skill-literal" tabindex="0" aria-label="Exact question">{}</div><h4>Full skill body</h4><div class="agent-skill-literal" tabindex="0" aria-label="Full reviewed skill body">{}</div><p>One-use owner review, expires within 60 seconds. Nothing has been sent yet.</p><form method="post" action="/native/chat/{}/agent/skill-decision"><input type="hidden" name="agent_id" value="{}">{}<button type="submit" name="decision" value="approve_skill_context">Approve sending exact skill and question</button><button type="submit" name="decision" value="deny_skill_context">Deny</button></form></section>"#,escape(SKILL_DISCLOSURE),escape(chosen),escape(&review.skill_id),escape(review.declared_version.as_deref().unwrap_or("Not specified")),escape(&review.revision),escape(&review.route),escape(&review.destination),escape(&review.question),escape(&review.body),session,escape(&review.id),fields);
         }
         AgentView::Running{destination,..}=>{
             let _=write!(out,r#"<p>Agent is working on the submitted question.</p><p class="composer-status">Model: {}</p>{}"#,escape(destination),refresh("Refresh agent status"));

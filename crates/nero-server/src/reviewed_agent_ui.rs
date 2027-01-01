@@ -2,14 +2,16 @@
 //! web use the same controller so mode/intent/review/cancel semantics cannot
 //! drift. No provider, registry, credentials, prompt history or raw grant
 //! enters this presentation adapter.
-use crate::native_chat::reviewed_agent::{NativeReviewedAgentHost,ReviewedAgentStatus};
+use crate::native_chat::reviewed_agent::{NativeReviewedAgentHost,ReviewedAgentStatus,ReviewedSkillIntent};
 use nero_agent::approval_broker::{ApprovalReview,ReviewDecision};
-use std::{path::PathBuf,time::{Duration,Instant}};
+use std::{path::PathBuf,sync::Arc,time::{Duration,Instant}};
 
+pub const SKILL_DISCLOSURE:&str="Approval sends this exact question and reviewed skill body as advisory context, without saved chat history, to the shown local model. The endpoint may relay requests and the model may echo skill text into its saved answer. Project counts, if requested, still require a separate owner approval. No scripts, plugins, supporting files, additional tools, or work execution.";
 pub const DISCLOSURE:&str="Sends only this question and fixed instructions to the shown local model, not saved chat history. The model may request aggregate project counts once; only your separate approval allows reading and sending the counts. No project names, paths, file contents, other tools or work execution. A successful reviewed turn is saved in this conversation. The loopback service may relay requests elsewhere.";
 #[derive(Clone)]
 pub enum AgentView {
     Ready { id:String,destination:String },
+    SkillReview { review:Arc<ReviewedSkillIntent>, session:String, expires:Instant },
     Running { id:String,destination:String },
     Review { id:String,destination:String,review:ApprovalReview },
     Cancelling { id:String },
@@ -19,11 +21,11 @@ pub enum AgentView {
 }
 impl AgentView {
     pub fn active_id(&self)->Option<&str>{
-        match self{Self::Ready{id,..}|Self::Running{id,..}|Self::Review{id,..}|Self::Cancelling{id,..}|Self::Saved{id,..}|Self::Failed{id}=>Some(id),Self::ClosingPrior=>None}
+        match self{Self::Ready{id,..}|Self::Running{id,..}|Self::Review{id,..}|Self::Cancelling{id,..}|Self::Saved{id,..}|Self::Failed{id}=>Some(id),Self::SkillReview{review,..}=>Some(&review.id),Self::ClosingPrior=>None}
     }
 }
 struct Chosen{session:String,id:String,destination:String}
-struct Ready{chosen:Chosen,expires:Instant}
+struct Ready{chosen:Chosen,expires:Instant,skill:Option<Arc<ReviewedSkillIntent>>}
 struct Running{chosen:Chosen,visible:bool}
 pub struct ReviewedAgentUi {
     host:NativeReviewedAgentHost,
@@ -52,7 +54,7 @@ impl ReviewedAgentUi{
         match self.host.issue(session){
             Ok(intent)=>{
                 self.ready=Some(Ready{chosen:Chosen{session:session.into(),id:intent.id,destination:intent.destination},
-                    expires:Instant::now()+Duration::from_secs(60)});
+                    expires:Instant::now()+Duration::from_secs(60),skill:None});
                 true
             }
             Err(_)=>false,
@@ -60,7 +62,7 @@ impl ReviewedAgentUi{
     }
     pub fn start(&mut self,session:&str,id:&str,question:String)->bool{
         if self.destination().is_none()||self.active.is_some(){return false;}
-        if !self.ready.as_ref().is_some_and(|r|r.chosen.session==session&&r.chosen.id==id&&r.expires>Instant::now()){
+        if !self.ready.as_ref().is_some_and(|r|r.chosen.session==session&&r.chosen.id==id&&r.expires>Instant::now()&&r.skill.is_none()){
             return false;
         }
         let Some(ready)=self.ready.take()else{return false;};
@@ -70,6 +72,39 @@ impl ReviewedAgentUi{
         }
         self.active=Some(Running{chosen:ready.chosen,visible:true});
         true
+    }
+    /// Convert only the exact ordinary Ready intent to a separately reviewed
+    /// selected skill intent. No dispatch; old ordinary token is consumed.
+    pub fn review_skill(&mut self,session:&str,id:&str,skill_id:&str,question:String)->bool{
+        if self.destination().is_none()||self.active.is_some()||!self.ready.as_ref().is_some_and(|r|
+            r.skill.is_none()&&r.chosen.session==session&&r.chosen.id==id&&r.expires>Instant::now()){return false;}
+        let Some(ready)=self.ready.take()else{return false;};
+        self.host.cancel(session,id);
+        match self.host.issue_skill(session,skill_id,question){
+            Ok(review)=>{
+                // Retain only the selected projection, never raw grants.
+                let chosen=Chosen{session:session.into(),id:review.id.clone(),destination:format!("{} · {}",review.destination,review.route)};
+                self.ready=Some(Ready{chosen,skill:Some(Arc::new(review)),expires:Instant::now()+Duration::from_secs(60)});
+                true
+            }
+            Err(_)=>{drop(ready);self.host.leave_view();false}
+        }
+    }
+    pub fn decide_skill(&mut self,session:&str,id:&str,decision:ReviewDecision)->bool{
+        if self.destination().is_none()||self.active.is_some()||!self.ready.as_ref().is_some_and(|r|
+            r.skill.is_some()&&r.chosen.session==session&&r.chosen.id==id&&r.expires>Instant::now()){return false;}
+        let Some(ready)=self.ready.take()else{return false;};
+        if self.host.decide_skill(session,id,decision).is_err(){self.host.cancel(session,id);return false;}
+        if decision==ReviewDecision::Approve{self.active=Some(Running{chosen:ready.chosen,visible:true});}
+        true
+    }
+    pub fn skill_review_current(&mut self,session:&str,id:&str,snapshot:Option<&nero_agent::session_scope::HttpSessionSnapshot>)->bool{
+        let matches=self.ready.as_ref().is_some_and(|r|r.skill.is_some()&&r.chosen.session==session&&r.chosen.id==id);
+        if !matches{return false;}
+        let current=self.host.skill_intent_current(session,id,snapshot)
+            &&self.ready.as_ref().is_some_and(|r|r.expires>Instant::now());
+        if !current{self.ready=None;self.host.cancel(session,id);}
+        current
     }
     pub fn saved_matches(&mut self,session:&str,id:&str,snapshot:&nero_agent::session_scope::HttpSessionSnapshot)->bool{
         self.active.as_ref().is_some_and(|a|a.visible&&a.chosen.session==session&&a.chosen.id==id)
@@ -127,7 +162,11 @@ impl ReviewedAgentUi{
         if self.ready.as_ref().is_some_and(|r|r.expires<=Instant::now()){
             self.ready=None;self.host.leave_view();
         }
+        if let Some(id)=self.ready.as_ref().filter(|r|r.skill.is_some()).map(|r|r.chosen.id.clone()){
+            if !self.skill_review_current(session,&id,None){return None;}
+        }
         if let Some(r)=self.ready.as_ref(){
+            if let Some(review)=r.skill.as_ref(){return Some(AgentView::SkillReview{review:review.clone(),session:r.chosen.session.clone(),expires:r.expires});}
             return Some(AgentView::Ready{id:r.chosen.id.clone(),destination:r.chosen.destination.clone()});
         }
         let active=self.active.as_ref()?;

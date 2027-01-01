@@ -410,3 +410,16 @@ nav .disabled-nav{display:flex;align-items:center;gap:8px;padding:5px 8px;min-he
 .agent-inline-review{background:var(--field);border:1px solid var(--line);border-radius:14px;padding:12px;margin:6px 0}
 .agent-inline-review h3{margin:0}
 .agent-inline-review form{display:flex;flex-wrap:wrap;gap:6px}
+
+/* Exact selected portable skill review, never a markdown or executable view. */
+.agent-skill-choice{margin:8px 4px 0;font-size:13px}
+.agent-skill-choice summary{cursor:pointer;color:var(--muted)}
+.agent-skill-choice form{display:grid;gap:7px}
+.agent-skill-choice input,.agent-skill-choice textarea{min-width:0;width:100%;box-sizing:border-box}
+.agent-skill-choice textarea{min-height:60px;resize:vertical}
+.agent-skill-choice button{justify-self:start}
+.agent-skill-review dl{display:grid;grid-template-columns:minmax(85px,auto) minmax(0,1fr);gap:4px 12px}
+.agent-skill-review dt{color:var(--muted)}
+.agent-skill-review dd{margin:0;overflow-wrap:anywhere}
+.agent-skill-review h4{margin:8px 0 4px}
+.agent-skill-literal{white-space:pre-wrap;overflow-wrap:anywhere;max-height:160px;overflow:auto;padding:8px;border:1px solid var(--line);border-radius:8px;user-select:text;font-family:monospace;font-size:12px}

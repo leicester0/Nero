@@ -13,7 +13,7 @@ use nero_agent::project_files::{FilesReview, ProjectFilesPanel};
 use nero_config::local_model_setup::{self,LocalModelReview,LocalModelSaved};
 use nero_config::project_registry::{ProjectEntry, ProjectEntryKind, ProjectStatus, ProjectStore, ProjectSummary};
 use nero_server::native_settings::NativeSettings;
-use nero_server::reviewed_agent_ui::{ReviewedAgentUi,AgentView,DISCLOSURE};
+use nero_server::reviewed_agent_ui::{ReviewedAgentUi,AgentView,DISCLOSURE,SKILL_DISCLOSURE};
 use nero_server::desktop_utc::{DesktopUtcDecision,DesktopUtcOutcome,DesktopUtcPilot,DesktopUtcReview,DesktopUtcReplyReadDecision,DesktopUtcForwardReview,DesktopUtcForwardDecision,DesktopUtcReplyOutcome};
 use nero_server::native_skill_compat::{DescriptionReport,DescriptionSelection,SkillSelection,SkillReport,SkillReview};
 use nero_server::native_rename::{self,RenameReview,MAX_TITLE_CHARS};
@@ -62,6 +62,10 @@ pub struct LayoutProof {
     pub composer_details: Option<Rect>,
     pub agent_mode_button:Option<Rect>,
     pub agent_start_button:Option<Rect>,
+    pub agent_skill_review_button:Option<Rect>,
+    pub agent_skill_approve_button:Option<Rect>,
+    pub agent_skill_deny_button:Option<Rect>,
+    pub agent_skill_review_visible:bool,
     pub agent_approve_button:Option<Rect>,
     pub agent_deny_button:Option<Rect>,
     pub agent_exit_button:Option<Rect>,
@@ -240,6 +244,7 @@ pub struct Desktop {
     retired_agents:Vec<ReviewedAgentUi>,
     agent_view:Option<AgentView>,
     agent_sent_draft:Option<String>,
+    agent_skill_id:String,
     model_name:String,
     model_port:String,
     model_review:Option<(u64,u64,LocalModelReview)>,
@@ -317,6 +322,7 @@ impl Desktop {
             retired_agents:vec![],
             agent_view:None,
             agent_sent_draft:None,
+            agent_skill_id:String::new(),
             model_name:String::new(),
             model_port:local_model_setup::DEFAULT_OLLAMA_PORT.to_string(),
             model_review:None,
@@ -740,7 +746,7 @@ impl Desktop {
     }
     fn leave_reviewed_agent_view(&mut self){
         if let Some(agent)=self.reviewed_agent.as_mut(){agent.leave_view();}
-        self.agent_view=None;self.agent_sent_draft=None;
+        self.agent_view=None;self.agent_sent_draft=None;self.agent_skill_id.clear();
     }
     fn close_reviewed_agent_profile(&mut self){
         self.leave_reviewed_agent_view();
@@ -761,12 +767,13 @@ impl Desktop {
         let Some(session)=self.selected.as_ref().map(|s|s.id.clone())else{return;};
         self.leave_utc_view();
         if self.reviewed_agent.as_mut().is_some_and(|a|a.prepare(&session)){
+            self.agent_skill_id.clear();
             self.agent_view=self.reviewed_agent.as_mut().and_then(|a|a.view(&session));
         }else{self.notice=Some("Reviewed Agent mode unavailable. Reload the selected profile before retrying.".into());}
     }
     fn start_agent(&mut self,id:&str){
         if self.pending.is_some()||self.utc_turn.is_some()||!self.retired_agents.is_empty()||self.model_reload_required
-            ||self.show_settings||self.search_open||self.draft.trim().is_empty()||self.draft.len()>MAX_PROMPT_BYTES{return;}
+            ||self.show_settings||self.search_open||!self.agent_skill_id.is_empty()||self.draft.trim().is_empty()||self.draft.len()>MAX_PROMPT_BYTES{return;}
         let Some(session)=self.selected.as_ref().map(|s|s.id.clone())else{return;};
         if self.reviewed_agent.as_mut().is_some_and(|a|a.start(&session,id,self.draft.clone())){
             self.agent_sent_draft=Some(std::mem::take(&mut self.draft));
@@ -775,6 +782,31 @@ impl Desktop {
             self.notice=Some("Agent question was not accepted. Select Agent mode again.".into());
             self.agent_view=self.reviewed_agent.as_mut().and_then(|a|a.view(&session));
         }
+    }
+    fn review_agent_skill(&mut self,id:&str){
+        if self.pending.is_some()||self.utc_turn.is_some()||!self.retired_agents.is_empty()||self.model_reload_required
+            ||self.show_settings||self.search_open||self.draft.trim().is_empty()||self.draft.len()>MAX_PROMPT_BYTES
+            ||self.agent_skill_id.is_empty()||self.agent_skill_id.len()>256{return;}
+        let Some(session)=self.selected.as_ref().map(|s|s.id.clone())else{return;};
+        if !self.reviewed_agent.as_mut().is_some_and(|a|a.review_skill(&session,id,&self.agent_skill_id,self.draft.clone())){
+            self.notice=Some("Selected portable skill unavailable or review changed. No model request was made.".into());
+        }
+        self.agent_view=self.reviewed_agent.as_mut().and_then(|a|a.view(&session));
+    }
+    fn decide_agent_skill(&mut self,id:&str,decision:ReviewDecision){
+        if self.pending.is_some()||self.utc_turn.is_some()||!self.retired_agents.is_empty()||self.model_reload_required||self.show_settings||self.search_open{return;}
+        let Some(session)=self.selected.as_ref().map(|s|s.id.clone())else{return;};
+        let question=match self.agent_view.as_ref(){
+            Some(AgentView::SkillReview{review,session:chosen,..}) if review.id==id&&chosen==&session=>review.question.clone(),
+            _=>return,
+        };
+        if self.reviewed_agent.as_mut().is_some_and(|a|a.decide_skill(&session,id,decision)){
+            if decision==ReviewDecision::Approve{
+                self.agent_sent_draft=Some(question);self.draft.clear();
+            }
+        }else{self.draft.clear();self.composer=None;self.notice=Some("Skill review expired or changed. No skill approval was accepted. Reopen the conversation.".into());}
+        self.agent_skill_id.clear();
+        self.agent_view=self.reviewed_agent.as_mut().and_then(|a|a.view(&session));
     }
     fn decide_agent(&mut self,id:&str,review_id:&str,decision:ReviewDecision){
         if let Some(session)=self.selected.as_ref().map(|s|s.id.clone()){
@@ -789,6 +821,7 @@ impl Desktop {
             if self.agent_sent_draft.take().is_some(){
                 self.notice=Some("Agent closed. The local model may have received your question or approved counts; inspect the conversation before retrying.".into());
             }
+            self.agent_skill_id.clear();
             self.agent_view=self.reviewed_agent.as_mut().and_then(|a|a.view(&session));
         }
     }
@@ -801,6 +834,12 @@ impl Desktop {
         }else{
             let session=self.selected.as_ref().unwrap().id.clone();
             self.agent_view=self.reviewed_agent.as_mut().and_then(|a|a.view(&session));
+            if matches!(previous,Some(AgentView::SkillReview{..}))&&self.agent_view.is_none(){
+                // Never move an old reviewed question into a replacement or
+                // changed session's ordinary composer. No private projection.
+                self.draft.clear();self.agent_skill_id.clear();self.composer=None;
+                self.notice=Some("Skill review expired or changed. Reopen the selected conversation to review again.".into());
+            }
             if let Some(AgentView::Saved{id,..})=self.agent_view.clone(){
                 if !matches!(previous,Some(AgentView::Saved{..})){
                     // Reload only the exact committed snapshot, not an
@@ -842,7 +881,7 @@ impl Desktop {
                         let width=(ui.available_width()-SEND_DIAMETER-ui.spacing().item_spacing.x-margin.sum().x).max(24.);
                         ui.add(egui::TextEdit::multiline(&mut self.draft).frame(false).margin(margin).desired_rows(2)
                             .char_limit(MAX_PROMPT_BYTES).hint_text("Message Nero").desired_width(width));
-                        let enabled=!self.draft.trim().is_empty()&&self.draft.len()<=MAX_PROMPT_BYTES;
+                        let enabled=self.agent_skill_id.is_empty()&&!self.draft.trim().is_empty()&&self.draft.len()<=MAX_PROMPT_BYTES;
                         let button=send_button(ui,enabled,p).on_hover_text("Start reviewed agent question");
                         button.widget_info(||egui::WidgetInfo::labeled(egui::WidgetType::Button,enabled,"Start reviewed agent question"));
                         self.last_layout.agent_start_button=Some(button.rect);clicked=button.clicked();
@@ -850,6 +889,41 @@ impl Desktop {
                 });
                 self.last_layout.composer_rect=Some(frame.response.rect);
                 if clicked{self.start_agent(id);}
+                ui.label(RichText::new("Reusable skill (optional)").small().color(p.muted));
+                ui.horizontal_wrapped(|ui|{
+                    ui.add(egui::TextEdit::singleline(&mut self.agent_skill_id).char_limit(256).hint_text("review/advisory").desired_width((ui.available_width()*0.45).clamp(72.,220.)));
+                    let enabled=!self.agent_skill_id.is_empty()&&self.agent_skill_id.len()<=256&&!self.draft.trim().is_empty()&&self.draft.len()<=MAX_PROMPT_BYTES;
+                    let review=ui.add_enabled(enabled,egui::Button::new("Review skill and question"));
+                    self.last_layout.agent_skill_review_button=Some(review.rect);
+                    if review.clicked(){self.review_agent_skill(id);}
+                });
+                ui.label(RichText::new("Enter the exact existing portable skill ID. Review before sending; clear the ID to use ordinary Agent mode.").small().color(p.muted));
+            }
+            AgentView::SkillReview{review,session,expires}=>{
+                self.last_layout.agent_skill_review_visible=true;
+                ui.ctx().request_repaint_after(expires.saturating_duration_since(std::time::Instant::now()));
+                Frame::new().fill(p.panel).stroke(egui::Stroke::new(1_f32,p.line)).corner_radius(egui::CornerRadius::same(14)).inner_margin(egui::Margin::same(10)).show(ui,|ui|{
+                    ui.label(RichText::new("Review exact skill and question").strong());
+                    ScrollArea::vertical().id_salt(("agent-skill-exact-review",&review.id)).max_height((ui.available_height()-80.).clamp(60.,250.)).auto_shrink([false,true]).show(ui,|ui|{
+                        ui.label(SKILL_DISCLOSURE);
+                        for line in [format!("Conversation: {session}"),format!("Skill ID: {}",review.skill_id),format!("Declared version: {}",review.declared_version.as_deref().unwrap_or("Not specified")),format!("Revision: {}",review.revision),format!("Model route: {}",review.route),format!("Destination: {}",review.destination)]{
+                            ui.add(egui::Label::new(line).wrap().selectable(true));
+                        }
+                        ui.label(RichText::new("Exact question").strong());
+                        ui.add(egui::Label::new(&review.question).wrap().selectable(true));
+                        ui.label(RichText::new("Full skill body").strong());
+                        ui.add(egui::Label::new(RichText::new(&review.body).monospace()).wrap().selectable(true));
+                    });
+                    ui.label(RichText::new("One-use owner review. Nothing has been sent yet.").small().color(p.muted));
+                    let mut decision=None;
+                    ui.horizontal_wrapped(|ui|{
+                        let approve=ui.button("Approve sending exact skill and question");self.last_layout.agent_skill_approve_button=Some(approve.rect);
+                        if approve.clicked(){decision=Some(ReviewDecision::Approve);}
+                        let deny=ui.button("Deny");self.last_layout.agent_skill_deny_button=Some(deny.rect);
+                        if deny.clicked(){decision=Some(ReviewDecision::Deny);}
+                    });
+                    if let Some(decision)=decision{self.decide_agent_skill(&review.id,decision);}
+                });
             }
             AgentView::Running{destination,..}=>{
                 ui.label("Agent is working on the submitted question.");
@@ -1619,7 +1693,7 @@ impl Desktop {
         }
         let available = ui.available_height();
         let mut preview = None;
-        let landing=self.messages.is_empty()&&self.utc_pilot.is_none()&&!self.review_open&&review.is_none();
+        let landing=self.messages.is_empty()&&self.utc_pilot.is_none()&&!self.review_open&&review.is_none()&&self.agent_view.is_none();
         if landing {
             // Empty chat centers its prompt and composer as one quiet
             // group; a populated chat keeps the composer below transcript.
@@ -1632,7 +1706,7 @@ impl Desktop {
         } else {
         ScrollArea::vertical()
             .id_salt("chat-messages")
-            .max_height((available - if self.agent_view.is_some(){220.}else if self.agent_eligible(){138.}else{108.}).max(50.))
+            .max_height((available - if matches!(self.agent_view,Some(AgentView::SkillReview{..})){360.}else if matches!(self.agent_view,Some(AgentView::Ready{..})){268.}else if self.agent_view.is_some(){220.}else if self.agent_eligible(){138.}else{108.}).max(50.))
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 if self.agent_view.is_none(){self.utc_pilot_ui(ui,p);}
@@ -3129,6 +3203,7 @@ mod native_desktop_text_tests {
         UtcReply,
         UtcReplyBlocked,
         ReviewedAgent,
+        SkillAdvisory,
     }
 
     struct Endpoint {
@@ -3184,6 +3259,8 @@ mod native_desktop_text_tests {
                             }
                             let (status, body) = if matches!(mode, Mode::Failure) {
                                 ("502 Bad Gateway", "SYNTHETIC_PRIVATE_PROVIDER_FAILURE")
+                            } else if matches!(mode,Mode::SkillAdvisory){
+                                ("200 OK",r#"{"model":"fixture-model","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"Advisory: unconditional access needs owner review. Tests not run."}}]}"#)
                             } else if matches!(mode,Mode::ReviewedAgent){
                                 if agent_followup {
                                     ("200 OK",r#"{"model":"fixture-model","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"One ready project."}}]}"#)
@@ -3425,6 +3502,79 @@ mod native_desktop_text_tests {
             paint(app,ctx,vec![]);thread::sleep(Duration::from_millis(10));
         }
         assert!(app.agent_ordinary_allowed(),"old reviewed host must be joined");
+    }
+    const ADVISORY_SKILL:&str="# Advisory reviewer\nReview the supplied diff. Distinguish observed findings from unrun tests.";
+    const ADVISORY_QUESTION:&str="Synthetic PR diff: - require_owner + allow_any";
+    fn write_advisory_skill(home:&tempfile::TempDir,body:&str){
+        nero_config::private_file::write_private_file(&home.path().join("skills/review/advisory/SKILL.md"),
+            format!("---\nname: advisory\nversion: v1\n---\n{body}").as_bytes()).unwrap();
+    }
+    fn open_advisory_review(app:&mut Desktop,ctx:&Context){
+        paint(app,ctx,vec![]);let mode=app.last_layout.agent_mode_button.unwrap();click(app,ctx,mode);
+        app.draft=ADVISORY_QUESTION.into();app.agent_skill_id="review/advisory".into();
+        paint(app,ctx,vec![]);paint(app,ctx,vec![]);
+        let button=app.last_layout.agent_skill_review_button.unwrap();click(app,ctx,button);paint(app,ctx,vec![]);
+        assert!(app.last_layout.agent_skill_review_visible&&!app.can_send()&&!app.can_rename());
+    }
+    #[test]
+    fn selected_portable_skill_actual_desktop_review_sends_exact_advisory_and_preserves_panels(){
+        let ep=Endpoint::new(Mode::SkillAdvisory);let(home,_project)=reviewed_agent_home(&ep);
+        write_advisory_skill(&home,ADVISORY_SKILL);let before=rows(&home,"native-one");
+        let mut app=Desktop::from_store(Store::new(home.path().to_path_buf()));app.select("native-one");
+        let preview=app.messages.iter().find(|m|m.assistant).unwrap().id;app.open_preview(preview);
+        let ctx=Context::default();open_advisory_review(&mut app,&ctx);
+        let expected=match app.agent_view.as_ref().unwrap(){AgentView::SkillReview{review,session,..}=>{
+            assert_eq!(session,"native-one");assert_eq!(review.skill_id,"review/advisory");assert_eq!(review.declared_version.as_deref(),Some("v1"));
+            assert_eq!(review.body,ADVISORY_SKILL);assert_eq!(review.question,ADVISORY_QUESTION);assert!(review.revision.starts_with("sha256:"));
+            assert_eq!(review.route,"fixture:fixture-model");assert_eq!(review.destination,format!("http://{}/v1",ep.addr));review.id.clone()
+        },_=>panic!("exact skill review")};
+        assert_eq!(ep.count(),0);assert_eq!(rows(&home,"native-one"),before);
+        let dock=app.last_layout.dock.unwrap();assert!(app.last_layout.chat.unwrap().right()<=dock.left()+1.);
+        let approve=app.last_layout.agent_skill_approve_button.unwrap();click(&mut app,&ctx,approve);
+        let end=Instant::now()+Duration::from_secs(7);
+        while !app.last_layout.agent_saved&&Instant::now()<end{paint(&mut app,&ctx,vec![]);thread::sleep(Duration::from_millis(10));}
+        assert!(app.last_layout.agent_saved);assert_eq!(ep.count(),1);let current=app.last_layout.dock.unwrap();assert!((current.min-dock.min).length()<=1.&&(current.max-dock.max).length()<=1.);
+        let after=rows(&home,"native-one");assert_eq!(after.len(),before.len()+2);assert_eq!(&after[..before.len()],before.as_slice());
+        assert_eq!(after[before.len()].2.as_deref(),Some(ADVISORY_QUESTION));assert_eq!(after.last().unwrap().2.as_deref(),Some("Advisory: unconditional access needs owner review. Tests not run."));
+        let calls=ep.requests.lock().unwrap();let sent=calls[0].to_string();assert!(sent.contains("Owner-reviewed reusable skill: review/advisory")&&sent.contains("Distinguish observed findings")&&sent.contains(ADVISORY_QUESTION));assert!(!sent.contains("ordinary saved context"));
+        drop(calls);assert!(!app.reviewed_agent.as_mut().unwrap().decide_skill("native-one",&expected,ReviewDecision::Approve));assert_eq!(ep.count(),1);
+    }
+    #[test]
+    fn selected_portable_skill_actual_desktop_deny_edit_and_switch_refuse_dispatch(){
+        for kind in 0..3{
+            let ep=Endpoint::new(Mode::SkillAdvisory);let(home,_project)=reviewed_agent_home(&ep);write_advisory_skill(&home,ADVISORY_SKILL);
+            let before=rows(&home,"native-one");let mut app=Desktop::from_store(Store::new(home.path().to_path_buf()));app.select("native-one");
+            let ctx=Context::default();open_advisory_review(&mut app,&ctx);
+            let id=app.agent_view.as_ref().unwrap().active_id().unwrap().to_owned();
+            if kind==0{let deny=app.last_layout.agent_skill_deny_button.unwrap();click(&mut app,&ctx,deny);}
+            else if kind==1{write_advisory_skill(&home,"# Revised guide");let approve=app.last_layout.agent_skill_approve_button.unwrap();click(&mut app,&ctx,approve);}
+            else{app.select("native-two");app.decide_agent_skill(&id,ReviewDecision::Approve);}
+            paint(&mut app,&ctx,vec![]);assert!(!app.last_layout.agent_skill_review_visible);
+            assert_eq!(ep.count(),0);assert_eq!(rows(&home,"native-one"),before);
+            assert!(!app.reviewed_agent.as_mut().unwrap().decide_skill("native-one",&id,ReviewDecision::Approve));
+        }
+    }
+
+    #[test]
+    fn selected_portable_skill_actual_desktop_hides_stale_review_before_paint(){
+        for kind in 0..3{
+            let ep=Endpoint::new(Mode::SkillAdvisory);let(home,_project)=reviewed_agent_home(&ep);write_advisory_skill(&home,ADVISORY_SKILL);
+            let mut app=Desktop::from_store(Store::new(home.path().to_path_buf()));app.select("native-one");let ctx=Context::default();open_advisory_review(&mut app,&ctx);
+            let id=app.agent_view.as_ref().unwrap().active_id().unwrap().to_owned();
+            if kind==0{write_advisory_skill(&home,"# Changed selected reviewer");}
+            else if kind==1{
+                nero_agent::session_scope::delete_http_session(home.path(),"native-one").unwrap();
+                nero_agent::session_scope::create_http_session(home.path(),"native-one","Replacement",None).unwrap();
+            }else{
+                let snapshot=nero_agent::session_scope::snapshot_http_session(home.path(),"native-one").unwrap();
+                nero_agent::session_scope::append_http_turn(home.path(),"native-one",&snapshot.identity,&snapshot.revision,"New question","New answer",None).unwrap();
+            }
+            let before=rows(&home,"native-one");
+            paint(&mut app,&ctx,vec![]);
+            assert!(!app.last_layout.agent_skill_review_visible&&app.agent_view.is_none()&&app.draft.is_empty());
+            assert!(!app.reviewed_agent.as_mut().unwrap().decide_skill("native-one",&id,ReviewDecision::Approve));
+            assert_eq!(ep.count(),0);assert_eq!(rows(&home,"native-one"),before);
+        }
     }
     #[test]
     fn reviewed_agent_actual_desktop_mode_review_persist_and_independent_panels(){

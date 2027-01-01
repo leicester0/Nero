@@ -117,6 +117,10 @@ impl SelectedSkillReview {
     pub fn destination(&self) -> &str {
         &self.selected.destination
     }
+    /// Revalidate the opaque selected scope for a pending owner-only UI
+    /// projection. Reads only the exact selected skill and private profile;
+    /// never issues a grant, writes, or dispatches.
+    pub fn still_current(&self) -> bool { self.selected.current() }
     /// Trusted host alone may consume an exact review after the owner has
     /// affirmatively approved the displayed body, identity, and destination.
     /// Review alone grants nothing and dropping it performs no action.
