@@ -357,7 +357,7 @@ async fn save(State(state):State<HttpServerState>,Form(form):Form<SaveForm>)->Re
         Ok(true)=>matches!(tx.query_row("SELECT EXISTS(SELECT 1 FROM nero_native_turn_claims WHERE expires_at>?1)",[chrono::Utc::now().timestamp()],|r|r.get::<_,bool>(0)),Ok(false)),
         Err(_)=>false,
     };
-    if !idle{return (StatusCode::CONFLICT,"Finish the active native model request before reviewing and saving model settings.").into_response();}
+    if !idle||!crate::native_mode_admission::non_skill_dispatch_idle(&state){return (StatusCode::CONFLICT,"Finish the active native model request before reviewing and saving model settings.").into_response();}
     // Scope confirmation inside the transaction; profile metadata check
     // does not read credentials or acquire a second SQLite write lock.
     if pending.expires<=Instant::now()||pending.selected.as_ref().is_some_and(|selected|!selected.current(&state,&identity))||profile_stamp(&state.nero_home).ok().is_none_or(|s|s!=pending.scope.profile)

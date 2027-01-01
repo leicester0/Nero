@@ -15,8 +15,8 @@ use nero_config::config::ConversationChoice;
 use nero_server::native_chat::reviewed_agent::DefaultAgentComposer;
 use nero_config::project_registry::{ProjectEntry, ProjectEntryKind, ProjectStatus, ProjectStore, ProjectSummary};
 use nero_server::native_settings::NativeSettings;
-use nero_server::reviewed_agent_ui::{ReviewedAgentUi,AgentView,DISCLOSURE,SKILL_DISCLOSURE,PROJECT_CONTEXT_DISCLOSURE,MEMORY_CONTEXT_DISCLOSURE,HISTORY_DISCLOSURE,SCOPED_SCOPE_DISCLOSURE,SCOPED_TOOL_DISCLOSURE,SCOPED_MEMORY_WRITE_SCOPE_DISCLOSURE,SCOPED_MEMORY_WRITE_DISCLOSURE,MEMORY_RECEIPT_LIFETIME,MEMORY_RECEIPT_PARTIAL};
-use nero_server::native_chat::reviewed_agent::{ScopedMemoryTerminalReceipt,MemoryTerminalPublication};
+use nero_server::reviewed_agent_ui::{ReviewedAgentUi,SkillCreateReceiptInbox,AgentView,DISCLOSURE,SKILL_DISCLOSURE,PROJECT_CONTEXT_DISCLOSURE,MEMORY_CONTEXT_DISCLOSURE,HISTORY_DISCLOSURE,SCOPED_SCOPE_DISCLOSURE,SCOPED_TOOL_DISCLOSURE,SCOPED_MEMORY_WRITE_SCOPE_DISCLOSURE,SCOPED_MEMORY_WRITE_DISCLOSURE,MEMORY_RECEIPT_LIFETIME,MEMORY_RECEIPT_PARTIAL};
+use nero_server::native_chat::reviewed_agent::{ScopedMemoryTerminalReceipt,MemoryTerminalPublication,SkillTerminalPublication};
 use nero_server::desktop_utc::{DesktopUtcDecision,DesktopUtcOutcome,DesktopUtcPilot,DesktopUtcReview,DesktopUtcReplyReadDecision,DesktopUtcForwardReview,DesktopUtcForwardDecision,DesktopUtcReplyOutcome};
 use nero_server::native_skill_compat::{DescriptionReport,DescriptionSelection,SkillSelection,SkillReport,SkillReview};
 use nero_server::native_rename::{self,RenameReview,MAX_TITLE_CHARS};
@@ -171,6 +171,9 @@ pub struct LayoutProof {
     pub memory_receipt_status:Option<&'static str>,
     pub memory_receipt_chat_saved:Option<bool>,
     pub memory_close_blocked:bool,
+    pub skill_receipt_visible:bool,
+    pub skill_receipt_ack:Option<Rect>,
+    pub skill_close_blocked:bool,
     pub agent_scoped_review_button:Option<Rect>,
     pub agent_scoped_scope_visible:bool,
     pub agent_scoped_scope_approve:Option<Rect>,
@@ -392,6 +395,11 @@ pub struct Desktop {
     // Process-lifetime opaque receipts; no profile path, note body or
     // historical result is displayed outside its original physical owner.
     memory_receipts:Vec<ScopedMemoryTerminalReceipt>,
+    // One process-lifetime owner across all selected/retired profiles.
+    // The production constructor deliberately remains legacy while the
+    // separate typed skill-create UI is held.
+    skill_receipts:SkillCreateReceiptInbox,
+    #[cfg(test)] held_skill_receipt_controller:bool,
     agent_write_scope:bool,
     agent_view:Option<AgentView>,
     agent_sent_draft:Option<String>,
@@ -487,6 +495,8 @@ impl Desktop {
             reviewed_agent:None,
             retired_agents:vec![],
             memory_receipts:vec![],
+            skill_receipts:SkillCreateReceiptInbox::default(),
+            #[cfg(test)] held_skill_receipt_controller:false,
             agent_write_scope:false,
             agent_view:None,
             agent_sent_draft:None,
@@ -607,18 +617,27 @@ impl Desktop {
         }
         self.draft.clear();
     }
+    fn open_owned_agent(&self,store:&Store)->Option<ReviewedAgentUi>{
+        #[cfg(test)]
+        if self.held_skill_receipt_controller{
+            return ReviewedAgentUi::open_with_skill_receipts(store.home().to_path_buf(),self.skill_receipts.clone());
+        }
+        ReviewedAgentUi::open(store.home().to_path_buf())
+    }
+    fn skill_receipt_blocked(&self)->bool{self.skill_receipts.blocked()}
     fn refresh(&mut self) {
         let Some(store) = self.store.clone() else {
             return;
         };
         let previous = self.selected.as_ref().map(|s| s.id.clone());
         self.leave_view();
-        let loaded_mode=if self.model_reload_required{None}else{local_model_setup::conversation_mode_status(store.home())};
-        self.text_context = if self.model_reload_required{None}else{store.text_context()};
         self.close_reviewed_agent_profile();
-        self.reviewed_agent=if self.model_reload_required{None}else{ReviewedAgentUi::open(store.home().to_path_buf())};
         self.close_utc_profile();
-        self.utc_pilot=if self.model_reload_required{None}else{DesktopUtcPilot::open(store.home().to_path_buf()).ok()};
+        let allow_context=!self.model_reload_required&&!self.skill_receipt_blocked();
+        let loaded_mode=if self.model_reload_required{None}else{local_model_setup::conversation_mode_status(store.home())};
+        self.text_context=if allow_context{store.text_context()}else{None};
+        self.reviewed_agent=if allow_context{self.open_owned_agent(&store)}else{None};
+        self.utc_pilot=if allow_context{DesktopUtcPilot::open(store.home().to_path_buf()).ok()}else{None};
         self.conversation_mode=loaded_mode.filter(|mode|local_model_setup::conversation_mode_status(store.home())==Some(*mode));
         self.clear_previews();
         self.overlay_open = false;
@@ -664,7 +683,7 @@ impl Desktop {
         let Some(review)=self.rename_review.take()else{return;};
         let Some((store,session))=self.store.as_ref().zip(self.selected.as_ref())else{self.clear_rename();return;};
         let id=session.id.clone();
-        let result=review.confirm(store.home(),&id,&self.rename_draft);
+        let Some(result)=self.skill_receipts.admit_idle(||review.confirm(store.home(),&id,&self.rename_draft))else{return;};
         self.clear_rename();
         match result{
             Ok(snapshot)=>{
@@ -802,7 +821,7 @@ impl Desktop {
     }
     fn bind_composers(&mut self,session:&str,snapshot:&nero_agent::session_scope::HttpSessionSnapshot){
         self.composer=None;self.default_composer=None;self.default_context_entry=None;
-        if !self.conversation_mode_current(){return;}
+        if self.skill_receipt_blocked()||!self.conversation_mode_current(){return;}
         if self.default_mode(){
             if !self.memory_write_blocked()&&self.pending.is_none()&&self.utc_turn.is_none()&&self.retired_agents.is_empty(){
                 if let Some(agent)=self.reviewed_agent.as_mut(){
@@ -821,6 +840,9 @@ impl Desktop {
                 .is_some_and(|(_,_,snapshot)|self.reviewed_agent.as_ref().is_some_and(|a|a.conversation_default_composer_current(&selected.id,&ticket.ticket,&snapshot))))
     }
     fn reject_stale_default_ticket(&mut self){
+        if self.skill_receipt_blocked(){
+            self.composer=None;self.default_composer=None;self.default_context_entry=None;return;
+        }
         if self.default_composer.is_some()&&!self.default_ticket_current(){
             self.default_composer=None;self.composer=None;
             self.notice=Some("Conversation or local model changed. Reopen this conversation or review Settings before sending. Draft kept.".into());
@@ -1059,6 +1081,7 @@ impl Desktop {
         }
     }
     fn save_local_model(&mut self){
+        if self.skill_receipt_blocked(){self.model_notice=Some("Acknowledge the pending skill result in its original private profile before saving settings.");return;}
         if self.memory_write_blocked(){self.model_notice=Some("Acknowledge the pending memory result in its original private profile before saving settings.");return;}
         if self.discard_stale_configured_review(){return;}
         let Some((profile,view,review))=self.model_review.take()else{return;};
@@ -1092,7 +1115,9 @@ impl Desktop {
         let agent_change=review.agent_enabled().is_some();
         let conversation_change=review.conversation_choice().is_some();
         let history_change=review.history_enabled().is_some();
-        let result=local_model_setup::save(store.home(),review);
+        let Some(result)=self.skill_receipts.admit_idle(||local_model_setup::save(store.home(),review))else{
+            self.model_notice=Some("A pending skill result blocks saving settings.");return;
+        };
         let setting_status=local_model_setup::agent_mode_status(store.home());
         let history_status=local_model_setup::history_mode_status(store.home());
         let conversation_status=local_model_setup::conversation_mode_status(store.home());
@@ -1109,6 +1134,7 @@ impl Desktop {
         }
     }
     fn reload_local_model(&mut self){
+        if self.skill_receipt_blocked(){self.model_notice=Some("Acknowledge the pending skill result in its original private profile before reloading settings.");return;}
         if self.memory_write_blocked(){self.model_notice=Some("Acknowledge the pending memory result in its original private profile before reloading settings.");return;}
         if self.pending.is_some()||self.utc_turn.is_some()||!self.agent_ordinary_allowed()||!self.model_reload_required{return;}
         let Some(store)=self.store.clone()else{return;};
@@ -1121,7 +1147,8 @@ impl Desktop {
         let mode=local_model_setup::conversation_mode_status(store.home());
         let context=store.text_context();
         let pilot=DesktopUtcPilot::open(store.home().to_path_buf()).ok();
-        let agent=ReviewedAgentUi::open(store.home().to_path_buf());
+        let agent=self.open_owned_agent(&store);
+        if self.skill_receipt_blocked(){self.model_notice=Some("A pending skill result blocks reloading settings.");return;}
         if !saved.still_current(store.home()){
             self.model_saved=None;self.model_notice=Some("Saved config changed. Review it again before reloading.");return;
         }
@@ -1138,7 +1165,7 @@ impl Desktop {
     }
 
     fn agent_ordinary_allowed(&self)->bool{
-        self.retired_agents.is_empty()&&self.reviewed_agent.as_ref().is_none_or(|a|!a.has_mode())
+        !self.skill_receipt_blocked()&&self.retired_agents.is_empty()&&self.reviewed_agent.as_ref().is_none_or(|a|!a.has_mode())
     }
     fn clear_scoped_skill_roster(&mut self){
         self.scoped_roster_open=false;
@@ -1277,6 +1304,40 @@ impl Desktop {
         }
         true
     }
+    fn acknowledge_skill_receipt(&mut self,id:&str)->bool{
+        let Some(home)=self.store.as_ref().map(|s|s.home())else{return false;};
+        if !self.skill_receipts.acknowledge(home,id){return false;}
+        // Only metadata restoration after exact acknowledgment, not a
+        // retry or provider request. Never hold inbox lock around host.
+        if !self.show_settings&&!self.search_open&&self.agent_view.is_none()
+            &&self.agent_ordinary_allowed()&&!self.memory_write_blocked(){
+            if let Some((session,_,snapshot))=self.store.as_ref().zip(self.selected.as_ref()).and_then(|(store,selected)|store.load_snapshot(&selected.id).ok()){
+                self.bind_composers(&session.id,&snapshot);
+            }
+        }
+        true
+    }
+    fn skill_receipt_ui(&mut self,ui:&mut Ui,p:Palette){
+        if !self.skill_receipt_blocked(){return;}
+        let Some(home)=self.store.as_ref().map(|s|s.home().to_path_buf())else{return;};
+        let Some(projection)=self.skill_receipts.projection(&home)else{
+            ui.label(RichText::new("A skill operation is pending or requires acknowledgment in its original private profile. Send and settings changes are blocked.").small().color(p.muted));
+            ui.ctx().request_repaint_after(Duration::from_millis(100));return;
+        };
+        if self.skill_receipts.projection(&home).as_ref()!=Some(&projection){return;}
+        let status=match projection.publication{SkillTerminalPublication::Saved=>"Saved",SkillTerminalPublication::Uncertain=>"Publication uncertain",SkillTerminalPublication::NotPublished=>"Not published"};
+        self.last_layout.skill_receipt_visible=true;
+        Frame::new().fill(p.panel).stroke(egui::Stroke::new(1_f32,p.line)).corner_radius(egui::CornerRadius::same(12)).inner_margin(egui::Margin::same(8)).show(ui,|ui|{
+            ui.label(RichText::new(format!("Skill creation · {} · {status}",projection.name)).strong());
+            ui.label(if projection.chat_saved{"Chat save confirmed."}else{"Chat save was not confirmed."});
+            ui.add(egui::Label::new("Acknowledge the historical result before sending or changing settings. Inspect the original skill outcome before any new attempt; no rollback, install, activation or retry is performed. Forced termination loses in-process evidence.").wrap());
+            let ack=ui.button("Acknowledge skill result");self.last_layout.skill_receipt_ack=Some(ack.rect);
+            if ack.clicked()&&self.acknowledge_skill_receipt(&projection.id){self.notice=Some(if self.text_context.is_none(){"Skill result acknowledged. Refresh the selected profile before sending."}else{"Skill result acknowledged."}.into());}
+        });
+        if self.skill_receipts.projection(&home).as_ref()!=Some(&projection){
+            self.last_layout.skill_receipt_visible=false;self.last_layout.skill_receipt_ack=None;ui.ctx().request_repaint();
+        }
+    }
     fn memory_receipt_ui(&mut self,ui:&mut Ui,p:Palette){
         let Some(home)=self.store.as_ref().map(|s|s.home().to_path_buf())else{return;};
         let projection=self.memory_receipts.iter().find_map(|r|r.for_profile(&home));
@@ -1337,6 +1398,7 @@ impl Desktop {
         }else{self.notice=Some("Reviewed Agent mode unavailable. Reload the selected profile before retrying.".into());}
     }
     fn start_agent(&mut self,id:&str){
+        if self.skill_receipt_blocked(){return;}
         if self.default_mode(){self.notice=Some("Choose the context to review, or reopen the conversation to use main Send.".into());return;}
         if self.pending.is_some()||self.utc_turn.is_some()||!self.retired_agents.is_empty()||self.model_reload_required
             ||self.show_settings||self.search_open||!self.agent_context.none()||self.draft.trim().is_empty()||self.draft.len()>MAX_PROMPT_BYTES{return;}
@@ -1353,6 +1415,7 @@ impl Desktop {
         }
     }
     fn review_agent_skill(&mut self,id:&str){
+        if self.skill_receipt_blocked(){return;}
         if self.pending.is_some()||self.utc_turn.is_some()||!self.retired_agents.is_empty()||self.model_reload_required
             ||self.show_settings||self.search_open||self.draft.trim().is_empty()||self.draft.len()>MAX_PROMPT_BYTES
             {return;}
@@ -1371,6 +1434,7 @@ impl Desktop {
         }
     }
     fn decide_agent_skill(&mut self,id:&str,decision:ReviewDecision){
+        if decision==ReviewDecision::Approve&&self.skill_receipt_blocked(){return;}
         if self.pending.is_some()||self.utc_turn.is_some()||!self.retired_agents.is_empty()||self.model_reload_required||self.show_settings||self.search_open{return;}
         let Some(session)=self.selected.as_ref().map(|s|s.id.clone())else{return;};
         let question=match self.agent_view.as_ref(){
@@ -1389,6 +1453,7 @@ impl Desktop {
         self.agent_view=self.reviewed_agent.as_mut().and_then(|a|a.view(&session));
     }
     fn review_agent_project_context(&mut self,id:&str){
+        if self.skill_receipt_blocked(){return;}
         if self.pending.is_some()||self.utc_turn.is_some()||!self.retired_agents.is_empty()||self.model_reload_required
             ||self.show_settings||self.search_open||self.draft.trim().is_empty()||self.draft.len()>MAX_PROMPT_BYTES
             {return;}
@@ -1407,6 +1472,7 @@ impl Desktop {
         }
     }
     fn decide_agent_project_context(&mut self,id:&str,decision:ReviewDecision){
+        if decision==ReviewDecision::Approve&&self.skill_receipt_blocked(){return;}
         if self.pending.is_some()||self.utc_turn.is_some()||!self.retired_agents.is_empty()||self.model_reload_required||self.show_settings||self.search_open{return;}
         let Some(session)=self.selected.as_ref().map(|s|s.id.clone())else{return;};
         let question=match self.agent_view.as_ref(){
@@ -1424,6 +1490,7 @@ impl Desktop {
         self.agent_view=self.reviewed_agent.as_mut().and_then(|a|a.view(&session));
     }
     fn review_agent_memory_context(&mut self,id:&str){
+        if self.skill_receipt_blocked(){return;}
         if self.pending.is_some()||self.utc_turn.is_some()||!self.retired_agents.is_empty()||self.model_reload_required
             ||self.show_settings||self.search_open||self.draft.trim().is_empty()||self.draft.len()>MAX_PROMPT_BYTES
             {return;}
@@ -1441,6 +1508,7 @@ impl Desktop {
         }
     }
     fn decide_agent_memory_context(&mut self,id:&str,decision:ReviewDecision){
+        if decision==ReviewDecision::Approve&&self.skill_receipt_blocked(){return;}
         if self.pending.is_some()||self.utc_turn.is_some()||!self.retired_agents.is_empty()||self.model_reload_required||self.show_settings||self.search_open{return;}
         let Some(session)=self.selected.as_ref().map(|s|s.id.clone())else{return;};
         let question=match self.agent_view.as_ref(){
@@ -1458,6 +1526,7 @@ impl Desktop {
         self.agent_view=self.reviewed_agent.as_mut().and_then(|a|a.view(&session));
     }
     fn review_agent_history(&mut self,id:&str){
+        if self.skill_receipt_blocked(){return;}
         if self.pending.is_some()||self.utc_turn.is_some()||!self.retired_agents.is_empty()||self.model_reload_required
             ||self.show_settings||self.search_open||self.draft.trim().is_empty()||self.draft.len()>MAX_PROMPT_BYTES
             ||!matches!(self.agent_context,AgentContextChoice::History){return;}
@@ -1469,6 +1538,7 @@ impl Desktop {
         if self.agent_view.is_none(){self.agent_context=AgentContextChoice::None;self.composer=None;}
     }
     fn decide_agent_history(&mut self,id:&str,decision:ReviewDecision){
+        if decision==ReviewDecision::Approve&&self.skill_receipt_blocked(){return;}
         if self.default_mode()&&decision==ReviewDecision::Approve&&self.memory_write_blocked(){return;}
         if self.pending.is_some()||self.utc_turn.is_some()||!self.retired_agents.is_empty()||self.model_reload_required||self.show_settings||self.search_open{return;}
         let Some(session)=self.selected.as_ref().map(|s|s.id.clone())else{return;};
@@ -1483,6 +1553,7 @@ impl Desktop {
         self.agent_view=self.reviewed_agent.as_mut().and_then(|a|a.view(&session));
     }
     fn review_agent_scoped(&mut self,id:&str){
+        if self.skill_receipt_blocked(){return;}
         if self.pending.is_some()||self.utc_turn.is_some()||!self.retired_agents.is_empty()||self.model_reload_required
             ||self.show_settings||self.search_open||self.draft.trim().is_empty()||self.draft.len()>MAX_PROMPT_BYTES{return;}
         let AgentContextChoice::ScopedProject{project,skill,history,memory,write}=&self.agent_context else{return;};
@@ -1506,6 +1577,7 @@ impl Desktop {
         if self.agent_view.is_none(){self.agent_context=AgentContextChoice::None;self.composer=None;}
     }
     fn decide_agent_scoped(&mut self,id:&str,decision:ReviewDecision){
+        if decision==ReviewDecision::Approve&&self.skill_receipt_blocked(){return;}
         if self.pending.is_some()||self.utc_turn.is_some()||!self.retired_agents.is_empty()||self.model_reload_required||self.show_settings||self.search_open{return;}
         let Some(session)=self.selected.as_ref().map(|s|s.id.clone())else{return;};
         let (question,write)=match self.agent_view.as_ref(){
@@ -1538,6 +1610,8 @@ impl Desktop {
         }
     }
     fn decide_agent_scoped_tool(&mut self,id:&str,review_id:&str,decision:ReviewDecision){
+        if decision==ReviewDecision::Approve&&self.skill_receipt_blocked()
+            &&!self.selected.as_ref().is_some_and(|s|self.reviewed_agent.as_ref().is_some_and(|a|a.owns_active_skill_create(&s.id,id))){return;}
         if self.pending.is_some()||self.utc_turn.is_some()||!self.retired_agents.is_empty()||self.model_reload_required||self.show_settings||self.search_open{return;}
         let Some(session)=self.selected.as_ref().map(|s|s.id.clone())else{return;};
         if !matches!(self.agent_view.as_ref(),Some(AgentView::ScopedToolReview{id:chosen,review,..}) if chosen==id&&review.id==review_id){return;}
@@ -1560,6 +1634,7 @@ impl Desktop {
         self.notice=Some("Memory addition review changed or was not accepted. Inspect the terminal result before retrying.".into());
     }
     fn decide_agent_memory_write(&mut self,id:&str,review_id:&str,decision:ReviewDecision){
+        if decision==ReviewDecision::Approve&&self.skill_receipt_blocked(){return;}
         if self.pending.is_some()||self.utc_turn.is_some()||!self.retired_agents.is_empty()||self.model_reload_required||self.show_settings||self.search_open{return;}
         let Some(session)=self.selected.as_ref().map(|s|s.id.clone())else{return;};
         if !matches!(self.agent_view.as_ref(),Some(AgentView::ScopedMemoryWriteReview{id:chosen,review,..}) if chosen==id&&review.id==review_id){return;}
@@ -1576,6 +1651,7 @@ impl Desktop {
         }
     }
     fn decide_agent(&mut self,id:&str,review_id:&str,decision:ReviewDecision){
+        if decision==ReviewDecision::Approve&&self.skill_receipt_blocked(){return;}
         if let Some(session)=self.selected.as_ref().map(|s|s.id.clone()){
             if !self.reviewed_agent.as_mut().is_some_and(|a|a.decide(&session,id,review_id,decision)){
                 self.notice=Some("Agent review expired or changed. No new approval was accepted.".into());
@@ -2172,7 +2248,8 @@ impl Desktop {
             self.utc_notice=Some("Selected conversation unavailable. Refresh before trying again.");return;
         };
         let identity=snapshot.identity;let revision=snapshot.revision;
-        match utc_worker::Worker::start(pilot,session.clone(),ctx.clone(),mode){
+        let Some(start)=self.skill_receipts.admit_idle(||utc_worker::Worker::start(pilot,session.clone(),ctx.clone(),mode))else{return;};
+        match start{
             Ok(worker)=>{
                 self.utc_turn=Some(UtcTurn{session,identity,revision,profile_generation:self.profile_generation,
                     view_generation:self.view_generation,worker,review:None,mode,forward:None,forward_approved:false,decision_sent:false,cancelling:false,terminal:None});
@@ -2195,6 +2272,7 @@ impl Desktop {
                 .is_some_and(|snapshot|snapshot.identity==turn.identity&&snapshot.revision==turn.revision)
     }
     fn decide_utc(&mut self,decision:DesktopUtcDecision) {
+        if matches!(decision,DesktopUtcDecision::ApproveUtcRead)&&self.skill_receipt_blocked(){self.cancel_utc();return;}
         let valid=self.utc_turn.as_ref().is_some_and(|turn|self.utc_scope_current(turn)
             &&turn.mode==utc_worker::Mode::Capture&&turn.review.is_some()&&!turn.decision_sent&&!turn.cancelling);
         if !valid{self.cancel_utc();return;}
@@ -2203,6 +2281,7 @@ impl Desktop {
         }
     }
     fn decide_utc_reply_read(&mut self,decision:DesktopUtcReplyReadDecision) {
+        if matches!(decision,DesktopUtcReplyReadDecision::CaptureForOptionalReply)&&self.skill_receipt_blocked(){self.cancel_utc();return;}
         let valid=self.utc_turn.as_ref().is_some_and(|turn|self.utc_scope_current(turn)
             &&turn.mode==utc_worker::Mode::Reply&&turn.review.is_some()&&turn.forward.is_none()
             &&!turn.decision_sent&&!turn.cancelling);
@@ -2212,6 +2291,7 @@ impl Desktop {
         }
     }
     fn decide_utc_forward(&mut self,decision:DesktopUtcForwardDecision) {
+        if matches!(decision,DesktopUtcForwardDecision::ApproveForward)&&self.skill_receipt_blocked(){self.cancel_utc();return;}
         let valid=self.utc_turn.as_ref().is_some_and(|turn|self.utc_scope_current(turn)
             &&turn.mode==utc_worker::Mode::Reply&&turn.review.is_none()&&!turn.decision_sent&&!turn.cancelling
             &&turn.forward.as_ref().is_some_and(|shown|self.utc_pilot.as_ref().and_then(|p|p.review_forward(&turn.session))
@@ -2400,6 +2480,7 @@ impl Desktop {
     /// Called only by explicit Send button. Capture exact owner context, view,
     /// snapshot ticket and user text before leaving the GUI event thread.
     fn start_send(&mut self, ctx: &Context) {
+        if self.skill_receipt_blocked(){self.notice=Some("Acknowledge the pending skill result in its original private profile before sending. Draft kept.".into());return;}
         if self.default_mode()&&self.memory_write_blocked(){
             self.default_composer=None;self.composer=None;
             self.notice=Some("Acknowledge the pending memory result in its original private profile before another Agent Send. Draft kept.".into());
@@ -2445,7 +2526,7 @@ impl Desktop {
         let worker_session = session.clone();
         let (tx, rx) = mpsc::sync_channel(1);
         let repaint = ctx.clone();
-        let spawn = std::thread::Builder::new()
+        let spawn = self.skill_receipts.admit_idle(||std::thread::Builder::new()
             .name("nero-native-text-turn".into())
             .spawn(move || {
                 let result = match tokio::runtime::Builder::new_current_thread()
@@ -2464,8 +2545,8 @@ impl Desktop {
                 };
                 let _ = tx.send(result);
                 repaint.request_repaint();
-            });
-        if spawn.is_err() {
+            }));
+        if !spawn.is_some_and(|result|result.is_ok()) {
             self.draft = text;
             self.notice =
                 Some("Native model worker could not start. Refresh before retrying.".into());
@@ -2555,7 +2636,9 @@ impl Desktop {
         }
     }
     fn create(&mut self) {
-        match self.store.as_ref().map(Store::create_empty) {
+        if self.skill_receipt_blocked(){return;}
+        let Some(created)=self.skill_receipts.admit_idle(||self.store.as_ref().map(Store::create_empty))else{return;};
+        match created {
             Some(Ok(id)) => {
                 self.refresh();
                 self.select(&id);
@@ -2610,7 +2693,7 @@ impl Desktop {
     }
 
     fn sidebar(&mut self, ui: &mut Ui, p: Palette) {
-        if sidebar_row(ui,Some("new"),(!self.sidebar_collapsed).then_some("New chat"),"New chat",self.store.is_some(),false,p).clicked()
+        if sidebar_row(ui,Some("new"),(!self.sidebar_collapsed).then_some("New chat"),"New chat",self.store.is_some()&&!self.skill_receipt_blocked(),false,p).clicked()
         {
             self.create();
         }
@@ -2832,6 +2915,7 @@ impl Desktop {
     }
 
     fn central(&mut self, ui: &mut Ui, p: Palette) {
+        self.skill_receipt_ui(ui,p);
         self.memory_receipt_ui(ui,p);
         if self.search_open {self.search_ui(ui,p);return;}
         let was_settings = self.show_settings;
@@ -3064,7 +3148,7 @@ impl Desktop {
             else{self.composer.as_ref().map(|c|c.destination.clone())};
         let response_mode = self.composer.as_ref().map(|c|c.response_mode);
         let pending = self.pending.is_some();
-        let editor_enabled = (destination.is_some()||(agent_default&&self.agent_eligible())) && !pending;
+        let editor_enabled = !self.skill_receipt_blocked()&&(destination.is_some()||(agent_default&&self.agent_eligible())) && !pending;
         self.last_layout.composer_enabled = editor_enabled;
         self.last_layout.default_agent_composer=agent_default&&self.default_composer.is_some();
         self.last_layout.sending = pending;
@@ -3290,7 +3374,7 @@ impl Desktop {
             if reload.clicked(){self.reload_local_model();}
             if self.model_saved.is_none(){ui.label("Review and save the local model again before reload.");}
         }
-        if memory_blocked{ui.label("Acknowledge the pending memory result in its original private profile before changing or reloading settings.");}else if !self.may_edit_model(){ui.label("Finish or close the current request before changing models.");}
+        if self.skill_receipt_blocked(){ui.label("Acknowledge the pending skill result in its original private profile before changing or reloading settings.");}else if memory_blocked{ui.label("Acknowledge the pending memory result in its original private profile before changing or reloading settings.");}else if !self.may_edit_model(){ui.label("Finish or close the current request before changing models.");}
         if let Some(notice)=self.model_notice{ui.label(RichText::new(notice).small().color(p.muted));}
     }
 
@@ -3786,6 +3870,13 @@ impl Desktop {
         self.poll_file_artifact(ctx);
         self.tabs_valid();
         self.last_layout = LayoutProof::default();
+        if ctx.input(|i|i.viewport().close_requested())&&self.skill_receipt_blocked(){
+            self.leave_reviewed_agent_view();
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.last_layout.skill_close_blocked=true;
+            self.notice=Some("Acknowledge the pending skill result in its original private profile before closing. Forced termination loses in-process evidence.".into());
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
         if ctx.input(|i|i.viewport().close_requested())&&self.memory_write_blocked(){
             if self.reviewed_agent.as_mut().is_some_and(|a|a.has_pending_memory_receipt()){
                 self.leave_reviewed_agent_view();
@@ -5816,6 +5907,88 @@ mod native_desktop_text_tests {
             assert!(app.model_reload_required&&app.model_saved.is_some());app.reload_local_model();
             assert!(!app.model_reload_required&&app.text_context.is_some());assert_eq!(ep.count(),2);assert_eq!(rows(&home,"native-one"),after);
         }
+    }
+
+    // Test-only held constructor. No production skill-create controls or
+    // admission exist until a separate explicit reviewed capability.
+    fn start_held_native_skill_scope(app:&mut Desktop,ctx:&Context)->String{
+        app.held_skill_receipt_controller=true;app.refresh();app.select("native-one");
+        app.prepare_agent();
+        let ready=app.agent_view.as_ref().and_then(|view|view.active_id()).unwrap().to_owned();
+        let reviewed=app.reviewed_agent.as_mut().unwrap().review_scoped_with_skill_create(
+            "native-one",&ready,"agent-project",vec!["review/advisory".into()],
+            "Held skill receipt owner fixture".into(),false,None,"new-review-guide".into()).unwrap();
+        assert!(!app.skill_receipts.blocked());
+        assert!(app.reviewed_agent.as_mut().unwrap().decide_skill_create_scope("native-one",&reviewed.id,ReviewDecision::Approve));
+        app.agent_view=app.reviewed_agent.as_mut().and_then(|a|a.view("native-one"));
+        assert!(app.skill_receipts.blocked());
+        paint(app,ctx,vec![]);
+        reviewed.id.clone()
+    }
+    #[test]
+    fn held_native_skill_receipt_inbox_owner_blocks_other_admissions_and_acknowledges_original(){
+        let ep=Endpoint::new(Mode::Scoped);let(home,_project,_other)=scoped_agent_fixture(&ep,false);
+        let outside=Endpoint::new(Mode::Success);let foreign=home_for_foreign_skill_fixture(&outside);
+        let foreign_config=std::fs::read(foreign.path().join("config.yaml")).unwrap();
+        let mut app=Desktop::from_store(Store::new(home.path().to_path_buf()));app.select("native-one");
+        let ctx=Context::default();
+        let id=start_held_native_skill_scope(&mut app,&ctx);
+        wait_scoped_agent_tool(&mut app,&ctx);
+        assert!(app.reviewed_agent.as_ref().unwrap().owns_active_skill_create("native-one",&id));
+        assert!(!app.reviewed_agent.as_ref().unwrap().owns_active_skill_create("native-two",&id));
+        assert!(!app.can_send()&&!app.can_rename()&&!app.can_start_utc()&&!app.model_menu_idle());
+        // The own exact held read is a continuation, not an unrelated new
+        // operation. Generic mismatched ID must still not relay.
+        let review_id=match app.agent_view.as_ref().unwrap(){AgentView::ScopedToolReview{review,..}=>review.id.clone(),_=>panic!("held scoped read")};
+        app.decide_agent_scoped_tool("wrong-operation",&review_id,ReviewDecision::Approve);
+        assert_eq!(ep.count(),1);
+        app.decide_agent_scoped_tool(&id,&review_id,ReviewDecision::Approve);
+        wait_scoped_agent_tool(&mut app,&ctx);
+        let until=Instant::now()+Duration::from_secs(7);
+        while ep.count()<2&&Instant::now()<until{paint(&mut app,&ctx,vec![]);thread::sleep(Duration::from_millis(10));}
+        assert_eq!(ep.count(),2);
+        app.set_store(Store::new(foreign.path().to_path_buf()));app.select("native-one");
+        let until=Instant::now()+Duration::from_secs(7);
+        while app.skill_receipts.projection(home.path()).is_none()&&Instant::now()<until{paint(&mut app,&ctx,vec![]);thread::sleep(Duration::from_millis(10));}
+        let receipt=app.skill_receipts.projection(home.path()).expect("joined original-profile terminal proof");
+        assert!(receipt.publication==SkillTerminalPublication::NotPublished&&!receipt.chat_saved);
+        assert!(app.skill_receipts.projection(foreign.path()).is_none()&&!app.last_layout.skill_receipt_visible);
+        assert!(app.reviewed_agent.is_none()&&app.text_context.is_none()&&app.utc_pilot.is_none());
+        assert!(!app.acknowledge_skill_receipt(&receipt.id)&&app.skill_receipts.blocked());
+        app.draft="Unauthorised other send".into();app.start_send(&ctx);app.start_utc(&ctx,utc_worker::Mode::Capture);
+        app.prepare_agent();app.open_rename();assert!(app.rename_review.is_none());
+        let count=app.sessions.len();app.create();assert_eq!(app.sessions.len(),count);
+        app.open_settings();paint(&mut app,&ctx,vec![]);assert!(!app.may_edit_model());
+        app.model_name="other-model".into();app.model_port=outside.addr.port().to_string();
+        app.review_local_model();assert!(app.model_review.is_none());
+        app.save_local_model();app.reload_local_model();
+        assert_eq!(std::fs::read(foreign.path().join("config.yaml")).unwrap(),foreign_config);
+        assert_eq!(outside.count(),0);assert_eq!(ep.count(),2);
+        let mut input=egui::RawInput{screen_rect:Some(Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(1440.,900.))),..Default::default()};
+        input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().events.push(egui::ViewportEvent::Close);
+        let output=ctx.run(input,|c|app.paint(c));
+        assert!(app.last_layout.skill_close_blocked&&output.viewport_output[&egui::ViewportId::ROOT].commands.iter().any(|c|matches!(c,egui::ViewportCommand::CancelClose)));
+        app.set_store(Store::new(home.path().to_path_buf()));app.select("native-two");paint(&mut app,&ctx,vec![]);
+        assert!(app.last_layout.skill_receipt_visible&&app.reviewed_agent.is_none()); // historical receipt independent of active host
+        assert!(!app.acknowledge_skill_receipt("wrong-operation"));
+        let ack=app.last_layout.skill_receipt_ack.unwrap();click(&mut app,&ctx,ack);paint(&mut app,&ctx,vec![]);
+        assert!(!app.skill_receipts.blocked()&&!app.last_layout.skill_receipt_visible);
+        app.refresh();paint(&mut app,&ctx,vec![]);assert!(app.text_context.is_some()&&app.reviewed_agent.is_some());
+        assert_eq!(ep.count(),2);assert_eq!(outside.count(),0);
+        assert!(!home.path().join("skills/new-review-guide/SKILL.md").exists());
+    }
+    fn home_for_foreign_skill_fixture(ep:&Endpoint)->tempfile::TempDir{home(ep,"foreign held inbox fixture")}
+    #[test]
+    fn held_native_skill_receipt_inbox_survives_app_drop_with_retained_handle(){
+        let ep=Endpoint::new(Mode::Scoped);let(home,_project,_other)=scoped_agent_fixture(&ep,false);
+        let mut app=Desktop::from_store(Store::new(home.path().to_path_buf()));let ctx=Context::default();
+        start_held_native_skill_scope(&mut app,&ctx);wait_scoped_agent_tool(&mut app,&ctx);
+        let handle=app.skill_receipts.clone();
+        assert!(handle.blocked());drop(app);
+        let receipt=handle.projection(home.path()).expect("controller Drop joins and publishes terminal evidence");
+        assert!(receipt.publication==SkillTerminalPublication::NotPublished&&!receipt.chat_saved);
+        assert!(handle.blocked()&&handle.acknowledge(home.path(),&receipt.id));
+        assert!(!handle.blocked());assert_eq!(ep.count(),1);
     }
 
     #[test]

@@ -750,6 +750,19 @@ async fn send_chat(
         Ok(context) => context,
         Err(failure) => return (failure.status, failure.message).into_response(),
     };
+    // Retain the listener reservation from before the actual claim until
+    // the submission future ends, including cancellation. Recheck after
+    // admission: a settings change or Agent selection earlier in this
+    // request cannot silently fall back to ordinary text.
+    let _dispatch=match crate::native_mode_admission::reserve_non_skill_dispatch(&state){
+        Ok(lease)=>lease,Err(response)=>return response,
+    };
+    if crate::native_model_setup_web::restart_required(&state)
+        ||!crate::native_reviewed_agent_web::text_mode_allowed(&state)
+        ||!crate::native_reviewed_agent_web::ordinary_allowed(&state)
+        ||state.native_approvals.review(&state.nero_home,&session_id).is_some(){
+        return (StatusCode::CONFLICT,"Native conversation changed or another operation is active. No message sent.").into_response();
+    }
     match native_chat::submit(context, &session_id, &form).await {
         Ok(()) => {
             let href = snapshot_http_session(&state.nero_home, &session_id)

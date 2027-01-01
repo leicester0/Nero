@@ -83,6 +83,8 @@ pub struct HttpServerState {
     pub(crate) native_model_setup: Arc<std::sync::Mutex<native_model_setup_web::Flow>>,
     pub(crate) native_reviewed_agent: Arc<std::sync::Mutex<Option<reviewed_agent_ui::ReviewedAgentUi>>>,
     pub(crate) native_mode_admission: Arc<std::sync::Mutex<()>>,
+    pub(crate) native_non_skill_dispatch: Arc<std::sync::atomic::AtomicUsize>,
+    pub(crate) native_skill_receipts:reviewed_agent_ui::SkillCreateReceiptInbox,
     pub(crate) native_tasks: Arc<std::sync::Mutex<native_tasks::Flow>>,
     pub(crate) native_rename: Arc<std::sync::Mutex<native_rename::Flow>>,
     pub(crate) native_skill_compat: Arc<std::sync::Mutex<native_skill_compat::Flow>>,
@@ -178,6 +180,10 @@ impl HttpServerState {
             native_model_setup: Arc::new(std::sync::Mutex::new(native_model_setup_web::Flow::default())),
             native_reviewed_agent: Arc::new(std::sync::Mutex::new(None)),
             native_mode_admission: Arc::new(std::sync::Mutex::new(())),
+            native_non_skill_dispatch:Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            // Held app-owned inbox; existing listener controller remains
+            // skill-create-disabled until both actual surfaces are ready.
+            native_skill_receipts:reviewed_agent_ui::SkillCreateReceiptInbox::default(),
             native_tasks: Arc::new(std::sync::Mutex::new(native_tasks::Flow::default())),
             native_rename: Arc::new(std::sync::Mutex::new(native_rename::Flow::default())),
             native_skill_compat: Arc::new(std::sync::Mutex::new(native_skill_compat::Flow::default())),
@@ -240,6 +246,10 @@ impl HttpServerState {
             native_model_setup: Arc::new(std::sync::Mutex::new(native_model_setup_web::Flow::default())),
             native_reviewed_agent: Arc::new(std::sync::Mutex::new(None)),
             native_mode_admission: Arc::new(std::sync::Mutex::new(())),
+            native_non_skill_dispatch:Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            // Held app-owned inbox; existing listener controller remains
+            // skill-create-disabled until both actual surfaces are ready.
+            native_skill_receipts:reviewed_agent_ui::SkillCreateReceiptInbox::default(),
             native_tasks: Arc::new(std::sync::Mutex::new(native_tasks::Flow::default())),
             native_rename: Arc::new(std::sync::Mutex::new(native_rename::Flow::default())),
             native_skill_compat: Arc::new(std::sync::Mutex::new(native_skill_compat::Flow::default())),
@@ -705,6 +715,9 @@ async fn get_session_messages(
 }
 
 fn require_claimed_agent_service(state:&HttpServerState)->Result<(),HttpError>{
+    if state.native_skill_receipts.blocked(){
+        return Err(HttpError{status:StatusCode::CONFLICT,message:"Acknowledge the pending skill operation in its original private profile before sending.".into()});
+    }
     if crate::native_model_setup_web::restart_required(state){
         return Err(HttpError{status:StatusCode::CONFLICT,message:"Model settings changed. Restart the local server before sending another message.".into()});
     }
@@ -715,6 +728,15 @@ fn require_claimed_agent_service(state:&HttpServerState)->Result<(),HttpError>{
         return Err(HttpError{status:StatusCode::CONFLICT,message:"This profile requires its selected native conversation workflow. Legacy generic dispatch was not admitted.".into()});
     }
     Ok(())
+}
+
+fn reserve_legacy_dispatch(state:&HttpServerState)->Result<native_mode_admission::NonSkillDispatchLease,HttpError>{
+    require_claimed_agent_service(state)?;
+    let lease=native_mode_admission::reserve_non_skill_dispatch(state).map_err(|_|HttpError{
+        status:StatusCode::CONFLICT,message:"Native dispatch admission unavailable or pending skill operation.".into(),
+    })?;
+    require_claimed_agent_service(state)?;
+    Ok(lease)
 }
 
 fn scoped_agent_error(error:AgentError)->HttpError{
@@ -729,7 +751,7 @@ async fn send_message(
     Json(req): Json<SendMessageRequest>,
 ) -> Result<Json<SendMessageResponse>, HttpError> {
     require_session_in_state(&state,&session_id)?;
-    require_claimed_agent_service(&state)?;
+    let _dispatch=reserve_legacy_dispatch(&state)?;
     nero_telemetry::record_http_request();
     let trace_id = nero_transport::new_trace_id();
 
@@ -775,7 +797,7 @@ async fn exec_command(
 
     let session_id=req.session_id.clone().filter(|s|!s.is_empty()).ok_or(ScopeError::Invalid)?;
     require_session_in_state(&state,&session_id)?;
-    require_claimed_agent_service(&state)?;
+    let _dispatch=reserve_legacy_dispatch(&state)?;
 
     // For now, we'll just send the command as a regular message
     // In a real implementation, we'd need to handle slash commands specially
@@ -813,10 +835,12 @@ async fn handle_ws(mut socket: WebSocket, state: HttpServerState, session_id: St
     while let Some(Ok(msg)) = socket.next().await {
         match msg {
             WsMessage::Text(text) => {
-                if require_session_in_state(&state,&session_id).is_err() || require_claimed_agent_service(&state).is_err() {
-                    let _=socket.send(WsMessage::Close(None)).await;
-                    break;
+                if require_session_in_state(&state,&session_id).is_err(){
+                    let _=socket.send(WsMessage::Close(None)).await;break;
                 }
+                let dispatch=match reserve_legacy_dispatch(&state){
+                    Ok(lease)=>lease,Err(_)=>{let _=socket.send(WsMessage::Close(None)).await;break;},
+                };
                 let parsed: Option<SendMessageRequest> = serde_json::from_str(&text).ok();
                 let request = parsed.unwrap_or_else(|| SendMessageRequest {
                     text: text.to_string(),
@@ -833,7 +857,8 @@ async fn handle_ws(mut socket: WebSocket, state: HttpServerState, session_id: St
                     personality: request.personality.clone(),
                 };
 
-                // Call agent service
+                // Keep the actual reservation through the awaited call.
+                let _dispatch=dispatch;
                 match state
                     .agent_service
                     .send_message(&session_id, &request.text, overrides)
@@ -897,10 +922,12 @@ async fn handle_ws_stream(mut socket: WebSocket, state: HttpServerState, session
     while let Some(Ok(msg)) = socket.next().await {
         match msg {
             WsMessage::Text(text) => {
-                if require_session_in_state(&state,&session_id).is_err() || require_claimed_agent_service(&state).is_err() {
-                    let _=socket.send(WsMessage::Close(None)).await;
-                    break;
+                if require_session_in_state(&state,&session_id).is_err(){
+                    let _=socket.send(WsMessage::Close(None)).await;break;
                 }
+                let dispatch=match reserve_legacy_dispatch(&state){
+                    Ok(lease)=>lease,Err(_)=>{let _=socket.send(WsMessage::Close(None)).await;break;},
+                };
                 let trace_id = trace_id_base.clone();
                 let parsed: Option<SendMessageRequest> = serde_json::from_str(&text).ok();
                 let request = parsed.unwrap_or_else(|| SendMessageRequest {
@@ -952,6 +979,7 @@ async fn handle_ws_stream(mut socket: WebSocket, state: HttpServerState, session
                 let request_text = request.text.clone();
 
                 let mut producer=WsProducer(tokio::spawn(async move {
+                    let _dispatch=dispatch;
                     if require_claimed_agent_service(&dispatch_state).is_err(){
                         let _=tx.send(WsEnvelope{version:1,request_id:request.request_id.clone(),trace_id:trace_id.clone(),
                             event:StreamEvent::Error{code:"agent_error".into(),message:"Legacy generic dispatch was not admitted.".into()}}).await;

@@ -85,6 +85,9 @@ impl SkillCreateReceiptInbox{
         if s.pending.is_some()||!s.joined.is_empty(){return None;}
         let result=action();drop(s);Some(result)
     }
+    fn owns_pending(&self,id:&str)->bool{
+        self.0.try_lock().is_ok_and(|s|s.pending.as_deref()==Some(id)&&s.joined.is_empty())
+    }
     fn reserve(&self,id:&str)->bool{
         let Ok(mut s)=self.0.try_lock()else{return false;};
         if s.pending.is_some()||!s.joined.is_empty(){return false;}
@@ -619,6 +622,13 @@ impl ReviewedAgentUi{
     }
     /// Exact literal proposal available only for the selected visible active
     /// skill-create worker; no generic/read/memory approval can use this ID.
+    /// Exact currently visible reservation ownership for a held surface's
+    /// own continuation admission. This is not a read/write grant; the
+    /// actual typed scoped read review still checks host and broker scope.
+    pub fn owns_active_skill_create(&self,session:&str,id:&str)->bool{
+        self.active.as_ref().is_some_and(|a|a.visible&&a.skill_create&&a.chosen.session==session&&a.chosen.id==id)
+            &&self.skill_inbox.as_ref().is_some_and(|inbox|inbox.owns_pending(id))
+    }
     pub fn scoped_skill_create_review(&mut self,session:&str,id:&str,snapshot:Option<&nero_agent::session_scope::HttpSessionSnapshot>)->Option<ScopedSkillCreateReview>{
         if !self.active.as_ref().is_some_and(|a|a.visible&&a.skill_create&&a.chosen.session==session&&a.chosen.id==id){return None;}
         let review=self.host.scoped_skill_create_review(session,id)?;

@@ -84,7 +84,7 @@ pub(crate) fn leave_view(state:&HttpServerState){
     if let Ok(mut slot)=state.native_reviewed_agent.lock(){if let Some(agent)=slot.as_mut(){agent.leave_view();}}
 }
 pub(crate) fn ordinary_allowed(state:&HttpServerState)->bool{
-    state.native_reviewed_agent.lock().is_ok_and(|mut slot|
+    !state.native_skill_receipts.blocked()&&state.native_reviewed_agent.lock().is_ok_and(|mut slot|
         slot.as_mut().is_none_or(|agent|!agent.busy()&&!agent.has_mode()))
 }
 pub(crate) fn chat_view(state:&HttpServerState,session:&str)->Option<AgentView>{
@@ -130,7 +130,7 @@ pub(crate) fn memory_receipt(state:&HttpServerState)->Option<crate::native_chat:
     state.native_reviewed_agent.lock().ok()?.as_mut()?.memory_receipt()
 }
 pub(crate) fn no_pending_memory_receipt(state:&HttpServerState)->bool{
-    state.native_reviewed_agent.lock().is_ok_and(|mut slot|slot.as_mut().is_none_or(|agent|!agent.has_pending_memory_receipt()))
+    !state.native_skill_receipts.blocked()&&state.native_reviewed_agent.lock().is_ok_and(|mut slot|slot.as_mut().is_none_or(|agent|!agent.has_pending_memory_receipt()))
 }
 pub(crate) fn saved_matches(state:&HttpServerState,session:&str,id:&str,snapshot:&nero_agent::session_scope::HttpSessionSnapshot)->bool{
     !crate::native_model_setup_web::restart_required(state)&&state.native_reviewed_agent.lock().is_ok_and(|mut slot|
