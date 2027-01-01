@@ -14,7 +14,7 @@ use std::time::{Duration, Instant, SystemTime};
 use axum::http::StatusCode;
 use futures::StreamExt;
 use nero_agent::session_scope::{
-    append_claimed_http_turn, open_existing_http_db, require_http_session, snapshot_http_session,
+    append_claimed_http_turn, append_claimed_http_turn_with_receipt, CommittedHttpAgentResult, open_existing_http_db, require_http_session, snapshot_http_session,
     HttpSessionSnapshot, ScopeError, SessionDbIdentity,
 };
 use nero_config::GatewayConfig;
@@ -980,6 +980,30 @@ pub async fn submit_with_cancel(
     form: &SendForm,
     cancel: Option<&AtomicBool>,
 ) -> Result<(), ChatFailure> {
+    submit_inner(context,id,form,cancel,false).await.map(|_|())
+}
+
+/// Trusted desktop-only success receipt, bound to the original private
+/// profile and exact resulting transcript. Never a model-supplied value.
+pub struct CommittedNativeTextTurn{
+    home:PathBuf,
+    profile:ProfileStamp,
+    transcript:CommittedHttpAgentResult,
+}
+impl CommittedNativeTextTurn{
+    pub fn matches_current(&self,context:&NativeTextContext,id:&str,snapshot:&HttpSessionSnapshot)->bool{
+        self.home==context.home&&context.stamp().is_ok_and(|stamp|stamp==self.profile)
+            &&self.transcript.matches_snapshot(id,snapshot)
+    }
+}
+pub async fn submit_with_receipt(
+    context:&NativeTextContext,id:&str,form:&SendForm,cancel:Option<&AtomicBool>,
+)->Result<CommittedNativeTextTurn,ChatFailure>{
+    submit_inner(context,id,form,cancel,true).await?.ok_or_else(ChatFailure::conflict)
+}
+async fn submit_inner(
+    context:&NativeTextContext,id:&str,form:&SendForm,cancel:Option<&AtomicBool>,capture_receipt:bool,
+)->Result<Option<CommittedNativeTextTurn>,ChatFailure>{
     let check_cancel = || {
         if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
             Err(ChatFailure{status:StatusCode::CONFLICT,message:"Native text send was cancelled before saving. The provider may have received the request."})
@@ -1020,19 +1044,21 @@ pub async fn submit_with_cancel(
     // The provider may have answered, but never append it to a wrong session.
     drop(verify_snapshot(&ticket)?);
     check_cancel()?;
-    append_claimed_http_turn(
-        &ticket.home,
-        id,
-        &ticket.identity,
-        &ticket.revision,
-        &form.text,
-        &answer,
-        Some(&configured.route),
-        &claim.claim_id,
-    )
-    .map_err(scope_error)?;
+    let receipt=if capture_receipt{
+        Some(CommittedNativeTextTurn{
+            transcript:append_claimed_http_turn_with_receipt(
+                &ticket.home,id,&ticket.identity,&ticket.revision,&form.text,&answer,Some(&configured.route),&claim.claim_id,
+            ).map_err(scope_error)?,
+            home:ticket.home.clone(),profile:ticket.profile.clone(),
+        })
+    }else{
+        append_claimed_http_turn(
+            &ticket.home,id,&ticket.identity,&ticket.revision,&form.text,&answer,Some(&configured.route),&claim.claim_id,
+        ).map_err(scope_error)?;
+        None
+    };
     drop(claim);
-    Ok(())
+    Ok(receipt)
 }
 
 #[cfg(test)]

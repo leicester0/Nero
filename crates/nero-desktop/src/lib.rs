@@ -129,6 +129,13 @@ pub struct LayoutProof {
     pub utc_reply_answer: bool,
     pub send_button: Option<Rect>,
     pub sending: bool,
+    pub pending_message_rect:Option<Rect>,
+    pub pending_status_rect:Option<Rect>,
+    pub latest_assistant_rect:Option<Rect>,
+    pub transcript_viewport:Option<Rect>,
+    pub transcript_at_bottom:bool,
+    pub transcript_offset:f32,
+    pub jump_latest_button:Option<Rect>,
     pub review_visible: bool,
     pub review_pending: bool,
     pub files_review_pending: bool,
@@ -207,8 +214,9 @@ struct PendingTurn {
     profile_generation: u64,
     view_generation: u64,
     text: String,
+    started:std::time::Instant,
     cancel: Arc<AtomicBool>,
-    result: Receiver<Result<(), &'static str>>,
+    result: Receiver<Result<native_chat::CommittedNativeTextTurn, &'static str>>,
 }
 
 struct UtcTurn {
@@ -301,6 +309,10 @@ pub struct Desktop {
     profile_generation: u64,
     view_generation: u64,
     pending: Option<PendingTurn>,
+    chat_at_bottom:bool,
+    chat_offset:f32,
+    chat_bottom_offset:f32,
+    jump_latest:bool,
     utc_pilot: Option<Arc<DesktopUtcPilot>>,
     utc_turn: Option<UtcTurn>,
     utc_outcome: Option<DesktopUtcOutcome>,
@@ -382,6 +394,10 @@ impl Desktop {
             profile_generation: 0,
             view_generation: 0,
             pending: None,
+            chat_at_bottom:true,
+            chat_offset:0.,
+            chat_bottom_offset:0.,
+            jump_latest:false,
             utc_pilot: None,
             utc_turn: None,
             utc_outcome: None,
@@ -426,6 +442,7 @@ impl Desktop {
         }
         self.profile_generation = self.profile_generation.wrapping_add(1);
         self.view_generation = self.view_generation.wrapping_add(1);
+        self.chat_at_bottom=true;self.chat_offset=0.;self.chat_bottom_offset=0.;self.jump_latest=false;
         self.drafts.clear();
         self.draft.clear();
         self.composer = None;
@@ -462,6 +479,7 @@ impl Desktop {
         self.clear_files();
         self.review_open = false;
         self.view_generation = self.view_generation.wrapping_add(1);
+        self.chat_at_bottom=true;self.chat_offset=0.;self.chat_bottom_offset=0.;self.jump_latest=false;
         self.composer = None;
         if let Some(id) = self.selected.as_ref().map(|s| s.id.clone()) {
             let draft = std::mem::take(&mut self.draft);
@@ -1521,7 +1539,7 @@ impl Desktop {
                     .build()
                 {
                     Ok(runtime) => runtime
-                        .block_on(native_chat::submit_with_cancel(
+                        .block_on(native_chat::submit_with_receipt(
                             &context,
                             &worker_session,
                             &form,
@@ -1544,11 +1562,13 @@ impl Desktop {
             profile_generation: self.profile_generation,
             view_generation: self.view_generation,
             text,
+            started:std::time::Instant::now(),
             cancel,
             result: rx,
         });
         self.notice = None;
         self.background_notice = None;
+        ctx.request_repaint();
         ctx.request_repaint_after(Duration::from_millis(100));
     }
     fn poll_send(&mut self, ctx: &Context) {
@@ -1559,14 +1579,37 @@ impl Desktop {
             Some(Ok(outcome))=>(outcome,false),
         };
         let turn = self.pending.take().unwrap();
+        // Repaint once more after laying out newly persisted content: egui
+        // applies a changed scroll offset after painting the current frame.
+        ctx.request_repaint();
         let same_profile = turn.profile_generation == self.profile_generation;
-        let same_view = same_profile
-            && turn.view_generation == self.view_generation
-            && !self.show_settings
-            && self
-                .selected
-                .as_ref()
-                .is_some_and(|session| session.id == turn.session);
+        let same_selected=same_profile&&!self.show_settings&&!self.search_open
+            &&self.selected.as_ref().is_some_and(|session|session.id==turn.session);
+        let same_view=same_selected&&turn.view_generation==self.view_generation;
+        // A Refresh or A→B→A can advance view_generation while the
+        // original worker is waiting. Render only an exact committed receipt
+        // matched against the currently loaded private profile and snapshot.
+        if let Ok(receipt)=&outcome{
+            if same_selected{
+                let loaded=self.store.as_ref().and_then(|store|store.load_snapshot(&turn.session).ok());
+                match loaded{
+                    Some((selected,messages,snapshot)) if self.text_context.as_ref().is_some_and(|context|
+                        receipt.matches_current(context,&turn.session,&snapshot))=>{
+                        self.composer=self.text_context.as_ref().and_then(|context|native_chat::composer(context,&turn.session,&snapshot));
+                        self.selected=Some(selected);self.messages=messages;self.tabs_valid();
+                        if let Some(store)=&self.store{if let Ok(sessions)=store.recent(){self.sessions=sessions;}}
+                        self.notice=Some("Text response saved.".into());
+                    }
+                    _=>{
+                        if same_view{self.composer=None;}
+                        self.notice=Some("A response was saved in the original conversation, but the selected view changed. Refresh to inspect it.".into());
+                    }
+                }
+            }else{
+                self.background_notice=Some("A prior text turn was saved in its original conversation. Refresh that conversation to view it.".into());
+            }
+            return;
+        }
         if same_view {
             // Reload exact selected snapshot only, never insert speculative
             // assistant messages or alter tab IDs. Failed sends keep draft.
@@ -1587,21 +1630,14 @@ impl Desktop {
                     self.sessions = sessions;
                 }
             }
-            match outcome{
-                Ok(()) if self.selected.is_some()=>self.notice=Some("Text response saved.".into()),
-                Ok(())=>self.notice=Some("Response saved in the requested conversation, but its view is unavailable. Refresh.".into()),
-                Err(message)=>self.notice=Some(message.into()),
-            }
+            if let Err(message)=outcome{self.notice=Some(message.into());}
         } else {
             if same_profile && outcome.is_err() {
                 self.save_draft(turn.session, turn.text);
             }
             // Status only: never apply old content, focus, draft, or previews
             // to a different visible conversation/profile.
-            self.background_notice=Some(match outcome{
-                Ok(())=>"A prior text turn was saved in its original conversation. Refresh that conversation to view it.",
-                Err(_)=>"A prior text turn did not finish normally. Refresh its original conversation before retrying.",
-            }.into());
+            self.background_notice=Some("A prior text turn did not finish normally. Refresh its original conversation before retrying.".into());
         }
     }
     fn create(&mut self) {
@@ -1951,8 +1987,15 @@ impl Desktop {
             });
         });
         ui.add_space(8.);
-        if let Some(err) = &self.notice {
-            ui.label(RichText::new(err).color(p.muted));
+        if self.notice.is_some()||(self.selected.is_some()&&!self.chat_at_bottom){
+            ui.horizontal_wrapped(|ui|{
+                if let Some(err)=&self.notice{ui.label(RichText::new(err).color(p.muted));}
+                if self.selected.is_some()&&!self.chat_at_bottom{
+                    let jump=ui.button("↓ Latest message");
+                    self.last_layout.jump_latest_button=Some(jump.rect);
+                    if jump.clicked(){self.jump_latest=true;ui.ctx().request_repaint();}
+                }
+            });
         }
         if self.selected.is_none() {
             ui.add_space(ui.available_height().min(220.) * 0.3);
@@ -2008,7 +2051,12 @@ impl Desktop {
         }
         let available = ui.available_height();
         let mut preview = None;
-        let landing=self.messages.is_empty()&&self.utc_pilot.is_none()&&!self.review_open&&review.is_none()&&self.agent_view.is_none();
+        // A pending user message is only an ephemeral display in its exact
+        // original view: never a stored row, never a previewable artifact.
+        let local_pending=self.pending.as_ref().is_some_and(|turn|
+            turn.profile_generation==self.profile_generation&&turn.view_generation==self.view_generation
+            &&self.selected.as_ref().is_some_and(|session|session.id==turn.session));
+        let landing=self.messages.is_empty()&&!local_pending&&self.utc_pilot.is_none()&&!self.review_open&&review.is_none()&&self.agent_view.is_none();
         if landing {
             // Empty chat centers its prompt and composer as one quiet
             // group; a populated chat keeps the composer below transcript.
@@ -2019,16 +2067,23 @@ impl Desktop {
             });
             ui.add_space(18.);
         } else {
-        ScrollArea::vertical()
-            .id_salt("chat-messages")
+        let jump=std::mem::take(&mut self.jump_latest);
+        let mut scroll=ScrollArea::vertical()
+            .id_salt(("chat-messages",self.profile_generation,self.view_generation))
+            .stick_to_bottom(true)
             .max_height((available - if matches!(self.agent_view,Some(AgentView::SkillReview{..}|AgentView::ProjectContextReview{..}|AgentView::MemoryContextReview{..})){360.}else if matches!(self.agent_view,Some(AgentView::Ready{..})){
                 let base=if matches!(self.agent_context,AgentContextChoice::Skill(_)){232.}else if self.agent_context.none(){182.}else{208.};
                 base+if ui.available_width()<420.{42.}else{0.}
             }else if self.agent_view.is_some(){220.}else if self.agent_eligible(){138.}else{108.}).max(if matches!(self.agent_view,Some(AgentView::Ready{..})){8.}else{50.}))
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
+            .auto_shrink([false, false]);
+        // scroll_to_cursor aligns the next widget with the clip edge, which
+        // can leave a small trailing layout margin and never re-enter sticky
+        // mode. Use the measured content endpoint from the previous frame,
+        // clamped by egui to the real scroll extent of the current one.
+        if jump{scroll=scroll.vertical_scroll_offset(self.chat_bottom_offset);}
+        let transcript=scroll.show(ui, |ui| {
                 if self.agent_view.is_none(){self.utc_pilot_ui(ui,p);}
-                if self.messages.is_empty() {
+                if self.messages.is_empty()&&!local_pending {
                     if self.utc_pilot.is_none(){ui.add_space((available*0.32).clamp(24.,240.));}
                     ui.vertical_centered(|ui| {
                         let heading=ui.label(RichText::new("What can I help with?").size(27.).strong());
@@ -2054,7 +2109,8 @@ impl Desktop {
                                 ui.vertical(|ui| {
                                     if msg.assistant{ui.label(RichText::new("Nero").size(12.).color(p.muted).strong());}
                                     let text=ui.add(egui::Label::new(RichText::new(&msg.text).size(15.).color(fg)).wrap().selectable(true));
-                                    if !msg.assistant{text.widget_info(||egui::WidgetInfo::labeled(egui::WidgetType::Label,true,format!("You: {}",msg.text)));}
+                                    if msg.assistant{self.last_layout.latest_assistant_rect=Some(text.rect);}
+                                    else{text.widget_info(||egui::WidgetInfo::labeled(egui::WidgetType::Label,true,format!("You: {}",msg.text)));}
                                     if msg.assistant && !msg.text.trim().is_empty() {
                                         if outline_button(ui, "document", Some("Preview"), true, p)
                                             .clicked()
@@ -2067,7 +2123,38 @@ impl Desktop {
                     });
                     ui.add_space(8.);
                 }
+                if local_pending{
+                    if let Some(turn)=self.pending.as_ref(){
+                        ui.with_layout(Layout::right_to_left(Align::Min),|ui|{
+                            Frame::new().fill(p.user).corner_radius(egui::CornerRadius::same(23))
+                                .inner_margin(egui::Margin::same(12)).show(ui,|ui|{
+                                    ui.set_max_width((ui.available_width()*0.83).max(24.));
+                                    ui.vertical(|ui|{
+                                        let text=ui.add(egui::Label::new(RichText::new(&turn.text).size(15.).color(p.text)).wrap().selectable(true));
+                                        self.last_layout.pending_message_rect=Some(text.rect);
+                                        ui.label(RichText::new("Sending · not saved yet").small().color(p.muted));
+                                    });
+                                });
+                        });
+                        ui.add_space(8.);
+                        ui.horizontal(|ui|{
+                            ui.spinner();
+                            let status=ui.add(egui::Label::new(RichText::new(format!("Waiting for model · {}s",turn.started.elapsed().as_secs())).color(p.muted)).wrap());
+                            self.last_layout.pending_status_rect=Some(status.rect);
+                        });
+                    }
+                }
             });
+        self.last_layout.transcript_viewport=Some(transcript.inner_rect);
+        self.last_layout.transcript_offset=transcript.state.offset.y;
+        self.chat_bottom_offset=(transcript.content_size.y-transcript.inner_rect.height()).max(0.);
+        self.chat_at_bottom=transcript.state.offset.y+1.>=self.chat_bottom_offset;
+        self.last_layout.transcript_at_bottom=self.chat_at_bottom;
+        // A delayed reply or resize may change the endpoint on the jump
+        // frame. Finish the explicit jump using the newly measured bound.
+        if jump&&!self.chat_at_bottom{self.jump_latest=true;}
+        if (transcript.state.offset.y-self.chat_offset).abs()>0.5||jump{ui.ctx().request_repaint();}
+        self.chat_offset=transcript.state.offset.y;
         }
         if let Some(id) = preview {
             self.open_preview(id);
@@ -2122,7 +2209,7 @@ impl Desktop {
             self.start_send(ui.ctx());
         }
         if pending {
-            ui.label(RichText::new("Sending to the configured model…").size(11.).color(p.muted));
+            ui.label(RichText::new(if local_pending{"Waiting for the configured model…"}else{"Waiting for the previous conversation’s request to finish…"}).size(11.).color(p.muted));
         } else if self.utc_turn.is_some() {
             ui.label(RichText::new("Finish or close the UTC pilot to send. Draft kept.").size(11.).color(p.muted));
         } else if review.is_some() {
@@ -4851,6 +4938,73 @@ mod native_desktop_text_tests {
     }
 
     #[test]
+    fn actual_native_delayed_first_reply_paints_pending_then_committed_and_reopens(){
+        let ep=Endpoint::new(Mode::Blocked);let home=home(&ep,"initial fixture");
+        // Installed preview uses keyless local, complete-response mode.
+        let config=format!("model: 'fixture:local-desktop'\nllm_providers:\n  fixture:\n    base_url: 'http://{}/v1'\nstreaming:\n  enabled: false\n",ep.addr);
+        nero_config::private_file::write_private_file(&home.path().join("config.yaml"),config.as_bytes()).unwrap();
+        let mut app=Desktop::from_store(Store::new(home.path().to_path_buf()));app.create();
+        let id=app.selected.as_ref().unwrap().id.clone();
+        let ctx=Context::default();app.draft="First message while model is thinking".into();
+        paint(&mut app,&ctx,vec![]);paint(&mut app,&ctx,vec![]);
+        assert!(app.last_layout.empty_prompt.is_some());
+        let send=app.last_layout.send_button.unwrap();click(&mut app,&ctx,send);
+        ep.wait_for_request();
+        paint(&mut app,&ctx,vec![]);paint(&mut app,&ctx,vec![]);
+        let clip=app.last_layout.transcript_viewport.unwrap();
+        assert!(app.last_layout.empty_prompt.is_none()&&app.last_layout.sending);
+        assert!(clip.contains_rect(app.last_layout.pending_message_rect.unwrap()));
+        assert!(clip.contains_rect(app.last_layout.pending_status_rect.unwrap()));
+        assert!(app.last_layout.latest_assistant_rect.is_none()&&app.messages.is_empty()&&rows(&home,&id).is_empty());
+        // Real outstanding provider request, not a speculative durable row.
+        thread::sleep(Duration::from_secs(2));paint(&mut app,&ctx,vec![]);
+        assert!(app.pending.as_ref().unwrap().started.elapsed()>=Duration::from_secs(2));
+        assert!(app.last_layout.pending_status_rect.is_some()&&rows(&home,&id).is_empty());
+        ep.finish();await_turn(&mut app,&ctx);paint(&mut app,&ctx,vec![]);paint(&mut app,&ctx,vec![]);
+        let clip=app.last_layout.transcript_viewport.unwrap();
+        assert!(clip.contains_rect(app.last_layout.latest_assistant_rect.unwrap()));
+        assert!(app.last_layout.transcript_at_bottom&&!app.last_layout.sending&&app.last_layout.pending_message_rect.is_none()&&app.last_layout.pending_status_rect.is_none());
+        assert_eq!(app.messages.last().unwrap().text,"Synthetic desktop reply");
+        assert_eq!(rows(&home,&id).len(),2);assert_eq!(ep.count(),1);
+        let mut reopened=Desktop::from_store(Store::new(home.path().to_path_buf()));reopened.select(&id);
+        let reopened_ctx=Context::default();paint(&mut reopened,&reopened_ctx,vec![]);paint(&mut reopened,&reopened_ctx,vec![]);
+        assert!(reopened.last_layout.transcript_viewport.unwrap().contains_rect(reopened.last_layout.latest_assistant_rect.unwrap()));
+        assert_eq!(reopened.messages.last().unwrap().text,"Synthetic desktop reply");assert_eq!(ep.count(),1);
+    }
+
+    #[test]
+    fn actual_native_long_transcript_follows_reply_but_respects_scrolled_owner_and_latest_button(){
+        let ep=Endpoint::new(Mode::Blocked);let home=home(&ep,"long fixture");
+        for i in 0..12{
+            let snapshot=snapshot_http_session(home.path(),"native-one").unwrap();
+            let q=format!("Earlier question {i}");
+            let a=format!("Earlier answer {i} {}", "Line of earlier history.\n".repeat(5));
+            nero_agent::session_scope::append_http_turn(home.path(),"native-one",&snapshot.identity,&snapshot.revision,&q,&a,None).unwrap();
+        }
+        let mut app=Desktop::from_store(Store::new(home.path().to_path_buf()));app.select("native-one");
+        let ctx=Context::default();for _ in 0..3{paint(&mut app,&ctx,vec![]);}
+        assert!(app.last_layout.transcript_at_bottom&&app.last_layout.transcript_offset>100.);
+        app.draft="Latest long conversation question".into();paint(&mut app,&ctx,vec![]);
+        let send=app.last_layout.send_button.unwrap();click(&mut app,&ctx,send);ep.wait_for_request();
+        for _ in 0..3{paint(&mut app,&ctx,vec![]);}
+        assert!(app.last_layout.transcript_at_bottom&&app.last_layout.transcript_viewport.unwrap().contains_rect(app.last_layout.pending_status_rect.unwrap()));
+        let pos=app.last_layout.transcript_viewport.unwrap().center();
+        paint(&mut app,&ctx,vec![egui::Event::PointerMoved(pos),egui::Event::MouseWheel{unit:egui::MouseWheelUnit::Point,delta:egui::vec2(0.,800.),modifiers:egui::Modifiers::NONE}]);
+        for _ in 0..3{paint(&mut app,&ctx,vec![]);}
+        assert!(!app.last_layout.transcript_at_bottom);
+        ep.finish();await_turn(&mut app,&ctx);for _ in 0..3{paint(&mut app,&ctx,vec![]);}
+        assert!(!app.last_layout.transcript_at_bottom,"must respect owner scrolling away");
+        let jump=app.last_layout.jump_latest_button.unwrap();click(&mut app,&ctx,jump);
+        for _ in 0..3{paint(&mut app,&ctx,vec![]);}
+        assert!(app.last_layout.transcript_at_bottom&&app.last_layout.transcript_viewport.unwrap().contains_rect(app.last_layout.latest_assistant_rect.unwrap()),
+            "bottom={} offset={} viewport={:?} latest={:?} jump={:?}",app.last_layout.transcript_at_bottom,app.last_layout.transcript_offset,
+            app.last_layout.transcript_viewport,app.last_layout.latest_assistant_rect,app.last_layout.jump_latest_button);
+        assert_eq!(app.messages.last().unwrap().text,"Synthetic desktop reply");assert_eq!(ep.count(),1);
+        app.select("native-two");paint(&mut app,&ctx,vec![]);paint(&mut app,&ctx,vec![]);
+        assert_eq!(app.last_layout.transcript_offset,0.);assert!(app.last_layout.pending_message_rect.is_none());
+    }
+
+    #[test]
     fn late_result_after_sidebar_switch_stays_in_original_session() {
         let ep = Endpoint::new(Mode::Blocked);
         let home = home(&ep, "first");
@@ -4864,7 +5018,8 @@ mod native_desktop_text_tests {
         ep.wait_for_request();
         paint(&mut app, &ctx, vec![]);
         assert!(app.last_layout.sending);
-        app.select("native-two");
+        app.select("native-two");paint(&mut app,&ctx,vec![]);
+        assert!(app.last_layout.pending_message_rect.is_none()&&app.last_layout.pending_status_rect.is_none());
         app.draft = "New conversation draft".into();
         let before_preview = app.messages.iter().find(|m| m.assistant).unwrap().id;
         app.open_preview(before_preview);
@@ -4881,6 +5036,53 @@ mod native_desktop_text_tests {
         assert_eq!(rows(&home, "native-one").len(), a.len() + 2);
         assert!(app.background_notice.is_some());
         assert_eq!(ep.count(), 1);
+    }
+
+    #[test]
+    fn actual_native_late_reply_reloads_exact_current_session_after_refresh_or_return(){
+        for refresh in [true,false]{
+            let ep=Endpoint::new(Mode::Blocked);let home=home(&ep,"return fixture");
+            let before=rows(&home,"native-one");let other=rows(&home,"native-two");
+            let mut app=Desktop::from_store(Store::new(home.path().to_path_buf()));app.select("native-one");
+            let ctx=Context::default();app.draft="Question before returning".into();app.start_send(&ctx);ep.wait_for_request();
+            if refresh{app.refresh();}else{app.select("native-two");paint(&mut app,&ctx,vec![]);assert!(app.last_layout.pending_message_rect.is_none());app.select("native-one");}
+            let preview=app.messages.iter().find(|m|m.assistant).unwrap().id;app.open_preview(preview);
+            app.draft="New draft after returning".into();
+            ep.finish();await_turn(&mut app,&ctx);paint(&mut app,&ctx,vec![]);paint(&mut app,&ctx,vec![]);
+            assert_eq!(app.selected.as_ref().unwrap().id,"native-one");
+            assert_eq!(app.messages.last().unwrap().text,"Synthetic desktop reply");
+            assert!(app.last_layout.transcript_viewport.unwrap().contains_rect(app.last_layout.latest_assistant_rect.unwrap()));
+            assert_eq!(app.draft,"New draft after returning");assert_eq!(app.tabs.open,vec![preview]);assert!(app.can_send());
+            assert_eq!(rows(&home,"native-one").len(),before.len()+2);assert_eq!(rows(&home,"native-two"),other);assert_eq!(ep.count(),1);
+        }
+    }
+
+    #[test]
+    fn actual_native_committed_receipt_refuses_replaced_same_id_before_display(){
+        let ep=Endpoint::new(Mode::Blocked);let home=home(&ep,"receipt fixture");
+        let before=rows(&home,"native-one");
+        let mut app=Desktop::from_store(Store::new(home.path().to_path_buf()));app.select("native-one");
+        let ctx=Context::default();app.draft="Original question".into();app.start_send(&ctx);ep.wait_for_request();ep.finish();
+        // Leave the worker's success unread until the exact committed row is
+        // replaced by a different selected conversation at the same ID.
+        let deadline=Instant::now()+Duration::from_secs(6);
+        while rows(&home,"native-one").len()==before.len()&&Instant::now()<deadline{thread::sleep(Duration::from_millis(10));}
+        assert_eq!(rows(&home,"native-one").len(),before.len()+2);
+        loop{
+            match nero_agent::session_scope::delete_http_session(home.path(),"native-one"){
+                Ok(_)=>break,
+                Err(nero_agent::session_scope::ScopeError::Conflict) if Instant::now()<deadline=>thread::sleep(Duration::from_millis(10)),
+                _=>panic!("expected released native claim before replacing synthetic session"),
+            }
+        }
+        nero_agent::session_scope::create_http_session(home.path(),"native-one","Replacement",None).unwrap();
+        let snapshot=snapshot_http_session(home.path(),"native-one").unwrap();
+        nero_agent::session_scope::append_http_turn(home.path(),"native-one",&snapshot.identity,&snapshot.revision,"Replacement question","Replacement answer",None).unwrap();
+        app.select("native-one");app.draft="Replacement draft".into();
+        let replacement=rows(&home,"native-one");await_turn(&mut app,&ctx);paint(&mut app,&ctx,vec![]);
+        assert_eq!(app.selected.as_ref().unwrap().title,"Replacement");assert_eq!(app.draft,"Replacement draft");
+        assert_eq!(app.messages.last().unwrap().text,"Replacement answer");assert!(app.messages.iter().all(|m|m.text!="Synthetic desktop reply"));
+        assert_eq!(rows(&home,"native-one"),replacement);assert_ne!(app.notice.as_deref(),Some("Text response saved."));assert_eq!(ep.count(),1);
     }
 
     #[test]

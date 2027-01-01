@@ -727,7 +727,7 @@ pub fn append_http_turn(
     assistant: &str,
     model: Option<&str>,
 ) -> Result<usize, ScopeError> {
-    append_http_turn_inner(home,id,expected_identity,expected_revision,user,assistant,model,None)
+    append_http_turn_inner(home,id,expected_identity,expected_revision,user,assistant,model,None,false).map(|(count,_)|count)
 }
 
 /// The native ordinary text writer verifies its exact live claim in the
@@ -736,13 +736,23 @@ pub fn append_claimed_http_turn(
     home:&Path,id:&str,expected_identity:&SessionDbIdentity,expected_revision:&[u8;32],
     user:&str,assistant:&str,model:Option<&str>,claim_id:&str,
 )->Result<usize,ScopeError>{
-    append_http_turn_inner(home,id,expected_identity,expected_revision,user,assistant,model,Some(claim_id))
+    append_http_turn_inner(home,id,expected_identity,expected_revision,user,assistant,model,Some(claim_id),false).map(|(count,_)|count)
+}
+
+/// Exact committed ordinary text pair, captured under the same claim and
+/// transaction. The opaque receipt contains no message bodies.
+pub fn append_claimed_http_turn_with_receipt(
+    home:&Path,id:&str,expected_identity:&SessionDbIdentity,expected_revision:&[u8;32],
+    user:&str,assistant:&str,model:Option<&str>,claim_id:&str,
+)->Result<CommittedHttpAgentResult,ScopeError>{
+    append_http_turn_inner(home,id,expected_identity,expected_revision,user,assistant,model,Some(claim_id),true)?
+        .1.ok_or(ScopeError::Conflict)
 }
 
 fn append_http_turn_inner(
     home:&Path,id:&str,expected_identity:&SessionDbIdentity,expected_revision:&[u8;32],
-    user:&str,assistant:&str,model:Option<&str>,claim_id:Option<&str>,
-)->Result<usize,ScopeError>{
+    user:&str,assistant:&str,model:Option<&str>,claim_id:Option<&str>,capture_receipt:bool,
+)->Result<(usize,Option<CommittedHttpAgentResult>),ScopeError>{
     if user.trim().is_empty()
         || assistant.trim().is_empty()
         || user.len() > 1_000_000
@@ -778,9 +788,14 @@ fn append_http_turn_inner(
     if changed != 1 || identify(home)? != identity {
         return Err(ScopeError::Conflict);
     }
+    let receipt=if capture_receipt{
+        let committed=read_snapshot(&tx,identity.clone(),id)?;
+        if committed.messages.len()!=count||identify(home)?!=identity{return Err(ScopeError::Conflict);}
+        Some(CommittedHttpAgentResult{session:id.to_owned(),identity:identity.clone(),revision:committed.revision,message_count:count})
+    }else{None};
     if let Some(claim_id)=claim_id{require_live_turn_claim(&tx,id,claim_id)?;}
     tx.commit()?;
-    Ok(count)
+    Ok((count,receipt))
 }
 
 /// Convert the owned snapshot into messages for an existing tool-enabled
@@ -844,7 +859,7 @@ pub fn append_claimed_http_agent_result(
     append_http_agent_result_inner(home,id,expected,requested_text,result,model,Some(claim_id),false).map(|(count,_)|count)
 }
 
-/// Opaque proof of the exact committed reviewed-agent transcript. No raw
+/// Opaque proof of an exact committed native HTTP transcript. No raw
 /// content, Debug, Serialize, or externally supplied revision. Only present
 /// Saved while this exact selected conversation revision still exists.
 pub struct CommittedHttpAgentResult {
