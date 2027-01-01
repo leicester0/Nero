@@ -8,7 +8,7 @@ use futures::{stream::BoxStream,FutureExt};
 use nero_skills::{ReviewedPortableSkillCreate,PortableSkillCreateOutcome,ReviewedPortableSkillPatch,PortableSkillPatchOutcome};
 use nero_agent::{
     approval_broker::{ApprovalBroker, ApprovalReview, ReviewDecision, ScopedReadReview,ScopedMemoryWriteReview,ScopedSkillCreateReview,ScopedSkillPatchReview},
-    host_reviewed_agent::{ReviewedProjectAgent, SelectedSkillReview, ApprovedSkillContext,
+    host_reviewed_agent::{ReviewedProjectAgent, ReviewedRequestBudget, SelectedSkillReview, ApprovedSkillContext,
         ProjectContextReview, ApprovedProjectContext, ReviewedSkillCompletion, ReviewedProjectContextCompletion,
         MemoryContextReview, ApprovedMemoryContext, ReviewedMemoryContextCompletion,
         HistoryReview, ApprovedHistory, ReviewedHistoryCompletion,
@@ -64,6 +64,7 @@ struct LoopbackProvider {
     guard: Arc<Guard>,
     allowed_create_skill:Option<String>,
     allowed_patch_skill:Option<String>,
+    request_budget:ReviewedRequestBudget,
 }
 #[async_trait::async_trait]
 impl LlmProvider for LoopbackProvider {
@@ -104,11 +105,18 @@ impl LlmProvider for LoopbackProvider {
         }).collect();
         let body = json!({"model":config.model,"stream":false,"max_tokens":config.max_tokens.min(1024),"messages":wire,
             "tools":tools.iter().map(|t|json!({"type":"function","function":{"name":t.name,"description":t.description,"parameters":t.parameters}})).collect::<Vec<_>>()});
+        // Only read-only schema families may use the held timing allowance.
+        // The transport also independently bounds the same original turn;
+        // outer AgentLoop wrapper owns cancellation and complete-response wait.
+        let deadline=self.request_budget.for_read_only(!memory_enabled&&!skill_enabled)
+            .deadline().ok_or_else(rejected)?;
+        let remaining=deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero(){return Err(rejected());}
         let client = reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(2))
-            .timeout(Duration::from_secs(5))
+            .timeout(remaining)
             .build()
             .map_err(|_| rejected())?;
         self.guard.verify().map_err(|_| rejected())?;
@@ -460,6 +468,7 @@ impl ScopedSkillTerminalReceipt{
 /// the current create receipt controller.
 pub struct ScopedSkillPatchTerminalReceipt(ScopedSkillTerminalReceipt);
 impl ScopedSkillPatchTerminalReceipt{
+    pub(crate) fn operation_id(&self)->&str{self.0.operation_id()}
     pub fn for_profile(&self,home:&Path)->Option<ScopedSkillReceiptProjection>{self.0.for_profile(home)}
 }
 #[derive(Clone,Copy,PartialEq,Eq)]
@@ -594,6 +603,7 @@ pub enum ReviewedAgentStatus {
 pub struct NativeReviewedAgentHost {
     context: NativeTextContext,
     state: Mutex<HostState>,
+    #[cfg(test)] held_slow_read_only:bool,
 }
 impl NativeReviewedAgentHost {
     #[cfg(unix)]
@@ -603,6 +613,7 @@ impl NativeReviewedAgentHost {
         Ok(Self {
             context,
             state: Mutex::new(HostState::default()),
+            #[cfg(test)] held_slow_read_only:false,
         })
     }
     #[cfg(not(unix))]
@@ -620,6 +631,15 @@ impl NativeReviewedAgentHost {
         }
         host.context.stamp()?;
         Ok(host)
+    }
+    /// Held fixture-only admission, pinned to the exact selected and
+    /// validated physical private config. No runtime setting/API/GUI route
+    /// exposes slow transport in this candidate.
+    #[cfg(test)]
+    fn open_held_slow_read_only(home:PathBuf,expected:&GatewayConfig)->Result<Self,ChatFailure>{
+        let mut host=Self::for_listener(home,expected)?;
+        if host.context.config.as_ref()!=expected{return Err(ChatFailure::reload_required());}
+        host.context.stamp()?;host.held_slow_read_only=true;Ok(host)
     }
     /// Current safe display only. No intent, session read or provider call.
     pub fn destination(&self) -> Option<String> {
@@ -1131,20 +1151,22 @@ impl NativeReviewedAgentHost {
         scoped.decide_skill_create(review_id,decision)
     }
     pub fn scoped_skill_patch_review(&self,session:&str,id:&str)->Option<ScopedSkillPatchReview>{
-        self.context.stamp().ok()?;
         let state=self.state.lock().ok()?;
         let active=state.active.as_ref().filter(|a|a.session==session&&a.id==id&&a.worker.is_some()&&a.patch_skill.is_some())?;
         let scoped=active.scoped.as_ref()?;
-        if !scoped.still_current(){active.cancel();return None;}
-        let review=scoped.skill_patch_review()?;
-        self.context.stamp().ok()?;Some(review)
+        if self.context.stamp().is_err()||!scoped.still_current(){active.cancel();return None;}
+        let review=scoped.skill_patch_review();
+        if self.context.stamp().is_err()||!scoped.still_current(){active.cancel();return None;}
+        review
     }
     pub fn scoped_skill_patch_review_current(&self,session:&str,id:&str,review_id:&str,snapshot:Option<&HttpSessionSnapshot>)->bool{
         let Ok(state)=self.state.lock()else{return false;};
         let Some(active)=state.active.as_ref().filter(|a|a.session==session&&a.id==id&&a.worker.is_some()&&a.patch_skill.is_some())else{return false;};
         let Some(scoped)=active.scoped.as_ref()else{return false;};
         if self.context.stamp().is_err()||!scoped.still_current(){active.cancel();return false;}
-        scoped.skill_patch_review_matches(review_id,snapshot)&&self.context.stamp().is_ok()
+        let current=scoped.skill_patch_review_matches(review_id,snapshot)&&self.context.stamp().is_ok();
+        if !current&&(self.context.stamp().is_err()||!scoped.still_current()){active.cancel();}
+        current
     }
     pub fn decide_scoped_skill_patch(&self,session:&str,id:&str,review_id:&str,decision:ReviewDecision)->bool{
         let Ok(state)=self.state.lock()else{return false;};
@@ -1153,7 +1175,10 @@ impl NativeReviewedAgentHost {
         if active.commit.lock().map_or(true,|c|c.cancelled||c.committed||c.skill.is_some()||c.skill_attempt!=WriteAttempt::NotAttempted){return false;}
         let Some(scoped)=active.scoped.as_ref()else{return false;};
         if !scoped.still_current(){active.cancel();return false;}
-        if !scoped.skill_patch_review_matches(review_id,None){return false;}
+        if !scoped.skill_patch_review_matches(review_id,None){
+            if self.context.stamp().is_err()||!scoped.still_current(){active.cancel();}
+            return false;
+        }
         scoped.decide_skill_patch(review_id,decision)
     }
     pub fn take_scoped_skill_patch_receipt(&self,session:&str,id:&str)->Option<ScopedSkillPatchTerminalReceipt>{
@@ -1292,6 +1317,15 @@ impl NativeReviewedAgentHost {
             expires: Instant::now() + WORKER_TTL,
         };
         verify_snapshot(&ticket)?;
+        // Fixed test-only slow allowance; ordinary and every mutation retain
+        // their legacy cap. Same 80s worker / 90s durable claim.
+        #[cfg(test)]
+        let slow=self.held_slow_read_only&&write_target.is_none()&&create_skill.is_none()&&patch_skill.is_none();
+        #[cfg(not(test))]
+        let slow=false;
+        let turn_deadline=ticket.expires;
+        let request_budget=if slow{ReviewedRequestBudget::held_read_only(turn_deadline).ok_or_else(ChatFailure::conflict)?}
+            else{ReviewedRequestBudget::default()};
         let claim = Claim::acquire(&ticket)?;
         let snapshot = verify_snapshot(&ticket)?;
         let interrupt = InterruptController::new();
@@ -1301,7 +1335,7 @@ impl NativeReviewedAgentHost {
             claim,
             interrupt: interrupt.clone(),
         });
-        let broker = Arc::new(ApprovalBroker::default());
+        let broker = Arc::new(if slow{ApprovalBroker::bounded_by_turn(turn_deadline)}else{ApprovalBroker::default()});
         let commit=Arc::new(Mutex::new(CommitState{cancelled:false,committed:false,memory:None,memory_attempt:WriteAttempt::NotAttempted,skill:None,skill_attempt:WriteAttempt::NotAttempted}));
         let (attachment,scoped)=match attachment{
             Some(ApprovedAttachment::Scoped(grant))=>{
@@ -1383,7 +1417,7 @@ impl NativeReviewedAgentHost {
             Some(grant)
         });
         let provider = Arc::new(LoopbackProvider {
-            guard: guard.clone(),allowed_create_skill:create_skill.clone(),allowed_patch_skill:patch_skill.clone(),
+            guard: guard.clone(),allowed_create_skill:create_skill.clone(),allowed_patch_skill:patch_skill.clone(),request_budget,
         });
         let agent = ReviewedProjectAgent::new(
             self.context.home.clone(),
@@ -1394,7 +1428,7 @@ impl NativeReviewedAgentHost {
             callback,
             interrupt.clone(),
         )
-        .map_err(|_| ChatFailure::conflict())?;
+        .map_err(|_| ChatFailure::conflict())?.with_reviewed_request_budget(request_budget);
         let route = selected.route;
         let commit_worker = commit.clone();
         let worker = std::thread::Builder::new()
@@ -2082,6 +2116,209 @@ Review the supplied diff. Distinguish observed findings from unrun tests.";
             }
             assert!(Instant::now() < until, "worker timed out");
             tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+    #[derive(Clone,Copy)]
+    enum HeldDelayMode{Aggregate,Scoped,Mutation,StallHeaders,StallBody}
+    #[derive(Clone)]
+    struct HeldDelayedModel{
+        mode:HeldDelayMode,
+        requests:Arc<Mutex<Vec<Value>>>,
+        arrival:Arc<tokio::sync::Notify>,
+        partial:Arc<tokio::sync::Notify>,
+    }
+    async fn held_delayed_model(AxumState(state):AxumState<HeldDelayedModel>,headers:HeaderMap,Json(body):Json<Value>)->axum::response::Response{
+        use axum::response::IntoResponse;
+        assert!(!headers.contains_key(axum::http::header::AUTHORIZATION));
+        assert_eq!(body["model"],"fixture-model");assert_eq!(body["stream"],false);
+        let tools=body["tools"].as_array().unwrap().iter().map(|s|s["function"]["name"].as_str().unwrap()).collect::<Vec<_>>();
+        let scoped=matches!(state.mode,HeldDelayMode::Scoped);
+        if matches!(state.mode,HeldDelayMode::Mutation){
+            assert_eq!(tools.len(),3);assert!(tools.contains(&"skill_view")&&tools.contains(&"read_file")&&tools.contains(&"skill_manage"));
+        }else if scoped{assert_eq!(tools.len(),2);assert!(tools.contains(&"skill_view")&&tools.contains(&"read_file"));}
+        else{assert_eq!(tools,vec!["project_summary"]);}
+        let index={let mut calls=state.requests.lock().unwrap();let n=calls.len();calls.push(body.clone());n};
+        state.arrival.notify_one();
+        if matches!(state.mode,HeldDelayMode::StallHeaders){
+            tokio::time::sleep(Duration::from_secs(25)).await;
+            return axum::http::StatusCode::BAD_GATEWAY.into_response();
+        }
+        if matches!(state.mode,HeldDelayMode::StallBody){
+            use futures::StreamExt;
+            let partial=state.partial.clone();
+            let bytes=futures::stream::once(async move{
+                Ok::<_,std::io::Error>(axum::body::Bytes::from_static(b"{\"model\":\"fixture-model\",\"choices\":["))
+            }).chain(futures::stream::once(async move{
+                // The server has already yielded its first incomplete chunk.
+                partial.notify_one();
+                futures::future::pending::<Result<axum::body::Bytes,std::io::Error>>().await
+            }));
+            return axum::http::Response::builder().header("content-type","application/json")
+                .body(axum::body::Body::from_stream(bytes)).unwrap();
+        }
+        let messages=body["messages"].as_array().unwrap();
+        let results=messages.iter().filter(|m|m["role"]=="tool").collect::<Vec<_>>();
+        assert_eq!(results.len(),index);
+        assert_eq!(messages[0]["role"],"system");
+        assert_eq!(messages[1]["role"],"user");
+        let q=if matches!(state.mode,HeldDelayMode::Mutation){"Slow mutation must remain standard"}else if scoped{"Slow scoped review fixture"}else{"How many ready projects?"};
+        assert_eq!(messages[1]["content"],q);
+        assert!(!body.to_string().contains("Earlier question.")&&!body.to_string().contains("UNSELECTED_PROJECT_FIXTURE"));
+        let emit=|id:&str,name:&str,args:Value|Json(json!({"model":"fixture-model","choices":[{"index":0,"finish_reason":"tool_calls","message":{"role":"assistant","content":null,"tool_calls":[{"id":id,"type":"function","function":{"name":name,"arguments":args.to_string()}}]}}]})).into_response();
+        // A deliberate delayed *complete* response on every actual request.
+        tokio::time::sleep(Duration::from_millis(6200)).await;
+        if matches!(state.mode,HeldDelayMode::Mutation){
+            assert_eq!(index,0);
+            return emit("slow-unapproved-create","skill_manage",json!({"action":"create","name":CREATE_NAME,"content":CREATE_DOCUMENT}));
+        }
+        match (scoped,index){
+            (false,0)=>emit("slow-count","project_summary",json!({})),
+            (false,1)=>{
+                let counts:Value=serde_json::from_str(results[0]["content"].as_str().unwrap()).unwrap();
+                assert_eq!(counts["registered"],1);
+                Json(json!({"model":"fixture-model","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"Slow aggregate completed."}}]})).into_response()
+            },
+            (true,0)=>emit("slow-skill","skill_view",json!({"name":"review/advisory"})),
+            (true,1)=>{
+                assert!(results[0]["content"].as_str().unwrap().contains("SCOPED_SKILL_BODY"));
+                emit("slow-file","read_file",json!({"path":"fixture.rs"}))
+            },
+            (true,2)=>{
+                assert!(results[1]["content"].as_str().unwrap().contains("SCOPED_SOURCE_BODY"));
+                Json(json!({"model":"fixture-model","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"Slow scoped review completed."}}]})).into_response()
+            },
+            _=>panic!("unexpected delayed continuation"),
+        }
+    }
+    struct HeldDelayFixture{
+        fixture:Fixture,
+        state:HeldDelayedModel,
+        server:tokio::task::JoinHandle<()>,
+    }
+    impl HeldDelayFixture{
+        async fn new(mode:HeldDelayMode)->Self{
+            let mut f=Fixture::new().await;
+            let state=HeldDelayedModel{mode,requests:Arc::new(Mutex::new(vec![])),arrival:Arc::new(tokio::sync::Notify::new()),partial:Arc::new(tokio::sync::Notify::new())};
+            let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port=listener.local_addr().unwrap().port();
+            let app=Router::new().route("/v1/chat/completions",post(held_delayed_model)).with_state(state.clone());
+            let server=tokio::spawn(async move{axum::serve(listener,app).await.unwrap();});
+            f.config.llm_providers.get_mut("fixture").unwrap().base_url=Some(format!("http://127.0.0.1:{port}/v1"));f.write_config();
+            Self{fixture:f,state,server}
+        }
+        fn calls(&self)->usize{self.state.requests.lock().unwrap().len()}
+        fn open_slow(&self)->NativeReviewedAgentHost{
+            NativeReviewedAgentHost::open_held_slow_read_only(self.fixture.home.clone(),&self.fixture.config).unwrap_or_else(|_|panic!("held exact config"))
+        }
+        fn claim_count(&self)->i64{
+            let(conn,_)=open_existing_http_db(&self.fixture.home,false).unwrap();
+            conn.query_row("SELECT COUNT(*) FROM nero_native_turn_claims",[],|r|r.get(0)).unwrap()
+        }
+        fn rows(&self)->Vec<(i64,String,Option<String>,String)>{
+            snapshot_http_session(&self.fixture.home,"owned").unwrap().messages.into_iter().map(|r|(r.id,r.role,r.content,r.created_at)).collect()
+        }
+    }
+    impl Drop for HeldDelayFixture{fn drop(&mut self){self.server.abort();}}
+    async fn held_delayed_finish(host:&NativeReviewedAgentHost,id:&str,limit:Duration)->ReviewedAgentStatus{
+        let deadline=Instant::now()+limit;
+        loop{
+            match host.poll("owned",id).unwrap_or_else(|_|panic!("held delayed poll")){
+                s@ReviewedAgentStatus::Saved{..}|s@ReviewedAgentStatus::Failed(_)=>return s,
+                _=>{},
+            }
+            assert!(Instant::now()<deadline,"delayed worker did not join within test bound");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+    #[tokio::test(flavor="multi_thread",worker_threads=2)]
+    async fn held_slow_aggregate_two_delayed_requests_real_approval_and_no_legacy_retry(){
+        let f=HeldDelayFixture::new(HeldDelayMode::Aggregate).await;
+        let home=&f.fixture.home;
+        let snap=snapshot_http_session(home,"owned").unwrap();
+        nero_agent::session_scope::append_http_agent_result(home,"owned",&snap,"Earlier question.",&[Message::user("Earlier question."),Message::assistant("Earlier answer.")],"fixture").unwrap();
+        let before=f.rows();
+        let standard=f.fixture.open();let id=f.fixture.begin(&standard);
+        assert!(matches!(held_delayed_finish(&standard,&id,Duration::from_secs(10)).await,ReviewedAgentStatus::Failed(_)));
+        assert_eq!(f.calls(),1);assert_eq!(f.rows(),before);assert_eq!(f.claim_count(),0);drop(standard);
+        // Fresh private fixture: no retry, no reused prior endpoint counter.
+        let f=HeldDelayFixture::new(HeldDelayMode::Aggregate).await;let home=&f.fixture.home;
+        let snap=snapshot_http_session(home,"owned").unwrap();
+        nero_agent::session_scope::append_http_agent_result(home,"owned",&snap,"Earlier question.",&[Message::user("Earlier question."),Message::assistant("Earlier answer.")],"fixture").unwrap();
+        let before=f.rows();
+        let mut foreign=f.fixture.config.clone();foreign.model=Some("fixture:wrong-model".into());
+        assert!(NativeReviewedAgentHost::open_held_slow_read_only(home.clone(),&foreign).is_err());
+        let host=f.open_slow();let issued=host.issue("owned").unwrap_or_else(|_|panic!("issue"));
+        assert_eq!(f.calls(),0);
+        let start=Instant::now();
+        host.start("owned",&issued.id,"How many ready projects?".into()).unwrap_or_else(|_|panic!("start"));
+        let deadline=Instant::now()+Duration::from_secs(12);
+        let approval=loop{
+            match host.poll("owned",&issued.id).unwrap_or_else(|_|panic!("poll")){
+                ReviewedAgentStatus::Review(r)=>break r,
+                ReviewedAgentStatus::Running=>{},
+                _=>panic!("slow legitimate tool did not reach separate review"),
+            }
+            assert!(Instant::now()<deadline);tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        assert!(start.elapsed()>Duration::from_secs(5));assert_eq!(f.calls(),1);assert_eq!(f.rows(),before);assert_eq!(f.claim_count(),1);
+        assert!(!host.decide("other",&issued.id,&approval.id,ReviewDecision::Approve));
+        let continued=Instant::now();
+        assert!(host.decide("owned",&issued.id,&approval.id,ReviewDecision::Approve));
+        assert!(matches!(held_delayed_finish(&host,&issued.id,Duration::from_secs(12)).await,ReviewedAgentStatus::Saved{..}));
+        assert!(continued.elapsed()>Duration::from_secs(5));assert_eq!(f.calls(),2);assert_eq!(f.claim_count(),0);
+        let after=f.rows();assert_eq!(&after[..before.len()],before.as_slice());
+        let visible=after[before.len()..].iter().filter(|r|r.1=="user"||r.1=="assistant"&&r.2.as_deref().is_some_and(|s|!s.is_empty())).collect::<Vec<_>>();
+        assert_eq!(visible.len(),2);assert_eq!(visible[0].2.as_deref(),Some("How many ready projects?"));assert_eq!(visible[1].2.as_deref(),Some("Slow aggregate completed."));
+        assert!(host.start("owned",&issued.id,"duplicate".into()).is_err());assert_eq!(f.calls(),2);
+    }
+    #[tokio::test(flavor="multi_thread",worker_threads=2)]
+    async fn held_slow_scoped_read_only_each_delayed_tool_and_final_require_exact_reviews(){
+        let f=HeldDelayFixture::new(HeldDelayMode::Scoped).await;prepare_scoped_fixture(&f.fixture);
+        let host=f.open_slow();let intent=scoped_begin(&host,"Slow scoped review fixture",false);
+        assert_eq!(f.calls(),0);assert!(host.decide_scoped("owned",&intent.id,ReviewDecision::Approve).is_ok());
+        for (index,tool) in ["skill_view","read_file"].into_iter().enumerate(){
+            let deadline=Instant::now()+Duration::from_secs(12);
+            let review=loop{
+                if let Some(r)=host.scoped_tool_review("owned",&intent.id){break r;}
+                assert!(!matches!(host.poll("owned",&intent.id).unwrap_or_else(|_|panic!("poll")),ReviewedAgentStatus::Failed(_)));
+                assert!(Instant::now()<deadline);tokio::time::sleep(Duration::from_millis(10)).await;
+            };
+            assert_eq!(review.tool,tool);assert_eq!(f.calls(),index+1);assert!(f.rows().is_empty());
+            assert!(host.decide_scoped_tool("owned",&intent.id,&review.id,ReviewDecision::Approve));
+        }
+        assert!(matches!(held_delayed_finish(&host,&intent.id,Duration::from_secs(12)).await,ReviewedAgentStatus::Saved{..}));
+        assert_eq!(f.calls(),3);assert_eq!(f.claim_count(),0);
+        let rows=f.rows();assert_eq!(rows.last().unwrap().2.as_deref(),Some("Slow scoped review completed."));
+        assert!(rows.iter().all(|r|r.2.as_deref().is_none_or(|s|!s.contains("SCOPED_SKILL_BODY")&&!s.contains("SCOPED_SOURCE_BODY"))));
+    }
+    #[tokio::test(flavor="multi_thread",worker_threads=2)]
+    async fn held_slow_selection_never_extends_mutation_schema(){
+        let f=HeldDelayFixture::new(HeldDelayMode::Mutation).await;prepare_scoped_fixture(&f.fixture);
+        let host=f.open_slow();let intent=host.issue_scoped_with_skill_create("owned","project-k",vec!["review/advisory".into()],
+            "Slow mutation must remain standard".into(),false,None,CREATE_NAME.into()).ok().expect("exact mutation scope");
+        assert_eq!(f.calls(),0);
+        assert!(host.decide_scoped_skill_create_scope("owned",&intent.id,ReviewDecision::Approve).is_ok());
+        assert!(matches!(held_delayed_finish(&host,&intent.id,Duration::from_secs(10)).await,ReviewedAgentStatus::Failed(_)));
+        assert_eq!(f.calls(),1);assert!(f.rows().is_empty());assert_eq!(f.claim_count(),0);
+        assert!(!f.fixture.home.join("skills").join(CREATE_NAME).join("SKILL.md").exists());
+        let receipt=host.take_scoped_skill_receipt("owned",&intent.id).unwrap().for_profile(&f.fixture.home).unwrap();
+        assert!(receipt.publication==SkillTerminalPublication::NotPublished&&!receipt.chat_saved);
+    }
+    #[tokio::test(flavor="multi_thread",worker_threads=2)]
+    async fn held_slow_cancel_before_headers_and_incomplete_body_joins_promptly_without_save(){
+        for mode in [HeldDelayMode::StallHeaders,HeldDelayMode::StallBody]{
+            let f=HeldDelayFixture::new(mode).await;
+            let host=f.open_slow();let id=f.fixture.begin(&host);
+            tokio::time::timeout(Duration::from_secs(5),f.state.arrival.notified()).await.unwrap();
+            if matches!(mode,HeldDelayMode::StallBody){
+                tokio::time::timeout(Duration::from_secs(5),f.state.partial.notified()).await.unwrap();
+            }
+            let before=f.rows();assert_eq!(f.calls(),1);assert_eq!(f.claim_count(),1);
+            let start=Instant::now();assert!(host.cancel("owned",&id));
+            assert!(matches!(held_delayed_finish(&host,&id,Duration::from_secs(5)).await,ReviewedAgentStatus::Failed(_)));
+            assert!(start.elapsed()<Duration::from_secs(5));
+            assert_eq!(f.rows(),before);assert_eq!(f.claim_count(),0);assert_eq!(f.calls(),1);
+            assert!(host.issue("owned").is_ok(),"joined claim releases for a new explicit intent");
         }
     }
     fn enable_default(home:&Path){
@@ -3319,6 +3556,115 @@ Review the supplied diff. Distinguish observed findings from unrun tests.";
             assert!(!path.parent().unwrap().join(".catalog").exists());
             assert!(host.take_scoped_skill_patch_receipt("owned",&intent.id).is_none());
             assert_eq!(snapshot_http_session(&f.home,"owned").unwrap().revision,snapshot.revision,"no raw patch or claimed chat completion persisted");
+        }
+    }
+
+    fn held_patch_controller_scope(ui:&mut crate::reviewed_agent_ui::ReviewedAgentUi,f:&Fixture)->Arc<ReviewedScopedIntent>{
+        use crate::reviewed_agent_ui::{AgentView,HeldSkillPatchView};
+        let snapshot=snapshot_http_session(&f.home,"owned").unwrap();
+        let details=ui.default_context_entry("owned",&snapshot).expect("explicit Details");
+        assert!(ui.open_default_context_entry("owned",&details,&snapshot));
+        let Some(AgentView::Ready{id,..})=ui.view("owned")else{panic!("Ready");};
+        let scope=ui.review_scoped_with_skill_patch("owned",&id,"project-k",vec![PATCH_NAME.into()],"Skill patch fixture success".into(),false,None,PATCH_NAME.into()).expect("held scope");
+        assert!(ui.view("owned").is_none(),"no active generic patch card");
+        assert!(matches!(ui.skill_patch_view("owned"),Some(HeldSkillPatchView::Scope{review,..}) if review.id==scope.id));
+        assert!(ui.skill_patch_scope_review("owned",&scope.id,Some(&snapshot)).is_some());
+        assert!(!ui.scoped_review_current("owned",&scope.id,Some(&snapshot)));
+        assert!(ui.skill_create_scope_review("owned",&scope.id,Some(&snapshot)).is_none());
+        scope
+    }
+    async fn held_ui_patch_proposal(ui:&mut crate::reviewed_agent_ui::ReviewedAgentUi,id:&str)->ScopedSkillPatchReview{
+        use crate::reviewed_agent_ui::HeldSkillPatchView;
+        let deadline=Instant::now()+Duration::from_secs(7);
+        loop{
+            if let Some(HeldSkillPatchView::Proposal{id:actual,review,..})=ui.skill_patch_view("owned"){
+                assert_eq!(actual,id);return review;
+            }
+            assert!(Instant::now()<deadline,"held patch proposal timeout");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+    #[tokio::test(flavor="multi_thread",worker_threads=2)]
+    async fn held_skill_patch_controller_shared_inbox_typed_partial_drop_and_profile_ack(){
+        use crate::reviewed_agent_ui::{ReviewedAgentUi,SkillCreateReceiptInbox,AgentView};
+        for mode in 0..4{
+            let f=Fixture::new().await;let path=prepare_patch_fixture(&f);let other=f.prepare_memory();enable_default(&f.home);
+            let inbox=SkillCreateReceiptInbox::default();
+            let mut legacy=ReviewedAgentUi::open(f.home.clone()).unwrap();
+            let snap=snapshot_http_session(&f.home,"owned").unwrap();
+            let details=legacy.default_context_entry("owned",&snap).unwrap();assert!(legacy.open_default_context_entry("owned",&details,&snap));
+            let Some(AgentView::Ready{id,..})=legacy.view("owned")else{panic!("legacy Ready");};
+            assert!(legacy.review_scoped_with_skill_patch("owned",&id,"project-k",vec![PATCH_NAME.into()],"Legacy must refuse".into(),false,None,PATCH_NAME.into()).is_none());
+            drop(legacy);
+            let mut ui=ReviewedAgentUi::open_with_skill_receipts(f.home.clone(),inbox.clone()).unwrap();
+            let scope=held_patch_controller_scope(&mut ui,&f);
+            let mut create=ReviewedAgentUi::open_with_skill_receipts(f.home.clone(),inbox.clone()).unwrap();
+            let create_scope=held_ui_skill_scope(&mut create,&f,"Skill create fixture",true);
+            assert!(!inbox.blocked());assert_eq!(f.calls(),0);
+            assert!(!ui.decide_skill_create_scope("owned",&scope.id,ReviewDecision::Approve));
+            assert!(!ui.decide_scoped("owned",&scope.id,ReviewDecision::Approve));
+            if mode==2{
+                assert!(create.decide_skill_create_scope("owned",&create_scope.id,ReviewDecision::Approve));
+                let _=held_ui_skill_proposal(&mut create,&create_scope.id).await;
+                assert!(inbox.blocked());assert!(!ui.decide_skill_patch_scope("owned",&scope.id,ReviewDecision::Approve));
+                drop(ui);drop(create);
+                let receipt=inbox.projection(&f.home).unwrap();
+                assert!(receipt.publication==SkillTerminalPublication::NotPublished&&!receipt.chat_saved);
+                assert!(inbox.patch_projection(&f.home).is_none());assert!(!inbox.acknowledge_patch(&f.home,&receipt.id));
+                assert!(inbox.acknowledge(&f.home,&receipt.id));assert!(!inbox.blocked());assert_eq!(f.calls(),1);
+                assert_eq!(std::fs::read_to_string(&path).unwrap(),PATCH_DOC);continue;
+            }
+            assert!(ui.decide_skill_patch_scope("owned",&scope.id,ReviewDecision::Approve));
+            assert!(ui.owns_active_skill_patch("owned",&scope.id));assert!(!ui.owns_active_skill_create("owned",&scope.id));assert!(inbox.blocked());
+            assert!(!create.decide_skill_create_scope("owned",&create_scope.id,ReviewDecision::Approve));drop(create);
+            let (id,read)=held_ui_skill_read(&mut ui,"skill_view").await;assert_eq!(id,scope.id);assert_eq!(read.name,PATCH_NAME);
+            assert!(!ui.decide_scoped_skill_patch("owned",&id,&read.id,ReviewDecision::Approve));
+            assert!(ui.decide_scoped_tool("owned",&id,&read.id,ReviewDecision::Approve));
+            let proposal=held_ui_patch_proposal(&mut ui,&scope.id).await;
+            assert_eq!(proposal.before,PATCH_DOC);assert_eq!(proposal.after,PATCH_DOC.replace(PATCH_BEFORE,PATCH_AFTER));
+            assert_eq!(f.calls(),2);assert_eq!(std::fs::read_to_string(&path).unwrap(),PATCH_DOC);
+            assert!(!ui.decide_scoped_skill_create("owned",&id,&proposal.id,ReviewDecision::Approve));
+            assert!(!ui.decide_scoped_tool("owned",&id,&proposal.id,ReviewDecision::Approve));
+            assert!(!ui.decide_scoped_skill_patch("owned",&id,"wrong-review",ReviewDecision::Approve));
+            assert!(ui.scoped_skill_patch_review_current("owned",&id,&proposal.id,Some(&snap)));
+            if mode==3{
+                // Direct retirement while the broker is awaiting the
+                // exact patch decision must cancel, join and transfer.
+                drop(ui);let receipt=inbox.patch_projection(&f.home).expect("joined patch receipt on Drop");
+                assert!(receipt.publication==SkillTerminalPublication::NotPublished&&!receipt.chat_saved);
+                assert!(inbox.projection(&f.home).is_none());assert!(!inbox.acknowledge(&f.home,&receipt.id));
+                assert!(inbox.acknowledge_patch(&f.home,&receipt.id));assert!(!inbox.blocked());
+                assert_eq!(std::fs::read_to_string(&path).unwrap(),PATCH_DOC);assert_eq!(f.calls(),2);continue;
+            }
+            if mode==0{
+                assert!(ui.decide_scoped_skill_patch("owned",&id,&proposal.id,ReviewDecision::Approve));
+                let deadline=Instant::now()+Duration::from_secs(7);
+                loop{if ui.skill_patch_receipt().is_some(){break;}assert!(Instant::now()<deadline);tokio::time::sleep(Duration::from_millis(10)).await;}
+            }else{
+                // Same-byte physical replacement invalidates the review and
+                // wakes the pending worker; do not wait for approval TTL.
+                nero_config::private_file::write_private_file(&path,PATCH_DOC.as_bytes()).unwrap();
+                assert!(!ui.decide_scoped_skill_patch("owned",&id,&proposal.id,ReviewDecision::Approve));
+                let deadline=Instant::now()+Duration::from_secs(7);
+                loop{if ui.skill_patch_receipt().is_some(){break;}assert!(Instant::now()<deadline);tokio::time::sleep(Duration::from_millis(10)).await;}
+            }
+            assert!(ui.skill_receipt().is_none());assert!(ui.has_pending_write_receipt());
+            let receipt=ui.skill_patch_receipt().unwrap();
+            assert!(!receipt.chat_saved&&receipt.publication==if mode==0{SkillTerminalPublication::Saved}else{SkillTerminalPublication::NotPublished});
+            assert!(!ui.acknowledge_skill_receipt(&receipt.id));
+            assert!(!ui.decide_scoped_skill_patch("owned",&id,&proposal.id,ReviewDecision::Approve));
+            ui.leave_view();drop(ui);
+            let foreign=ReviewedAgentUi::open_with_skill_receipts(other.clone(),inbox.clone()).unwrap();
+            assert!(foreign.has_mode());drop(foreign);
+            assert!(inbox.patch_projection(&other).is_none());assert!(!inbox.acknowledge_patch(&other,&receipt.id));
+            let archived=f.home.with_file_name("archived-profile");
+            std::fs::rename(&f.home,&archived).unwrap();std::fs::create_dir(&f.home).unwrap();std::fs::set_permissions(&f.home,std::fs::Permissions::from_mode(0o700)).unwrap();
+            assert!(inbox.patch_projection(&f.home).is_none()&&!inbox.acknowledge_patch(&f.home,&receipt.id));assert!(inbox.blocked());
+            std::fs::remove_dir(&f.home).unwrap();std::fs::rename(&archived,&f.home).unwrap();
+            let mut reopened=ReviewedAgentUi::open_with_skill_receipts(f.home.clone(),inbox.clone()).unwrap();
+            assert_eq!(reopened.skill_patch_receipt().unwrap().id,receipt.id);assert!(reopened.acknowledge_skill_patch_receipt(&receipt.id));
+            assert!(!reopened.acknowledge_skill_patch_receipt(&receipt.id)&&!inbox.blocked());
+            assert_eq!(f.calls(),2);assert_eq!(std::fs::read_to_string(&path).unwrap(),if mode==0{PATCH_DOC.replace(PATCH_BEFORE,PATCH_AFTER)}else{PATCH_DOC.into()});
         }
     }
 

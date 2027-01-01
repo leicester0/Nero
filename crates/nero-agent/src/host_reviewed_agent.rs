@@ -28,6 +28,9 @@ use std::{
     time::Duration,
 };
 
+mod request_budget;
+pub use request_budget::ReviewedRequestBudget;
+
 pub(crate) const APPROVED_SYSTEM_PROMPT: &str =
     "You are Nero. Answer the owner's question. You may request project_summary once with empty arguments. The host must separately approve the aggregate local read. Do not claim any file access or work execution.";
 const MAX_QUESTION: usize = 8 * 1024;
@@ -99,6 +102,7 @@ struct ScopedProvider {
     schema: ToolSchema,
     question: String,
     selected_skill: Option<Arc<ApprovedContext>>,
+    request_budget: ReviewedRequestBudget,
 }
 #[async_trait::async_trait]
 impl LlmProvider for ScopedProvider {
@@ -166,12 +170,13 @@ impl LlmProvider for ScopedProvider {
         // Own the provider future. No detached task and no transport retry
         // in this adapter. Cancellation can stop waiting for a response;
         // it cannot establish an already-issued request was not received.
+        let deadline=self.request_budget.deadline().ok_or_else(refused)?;
         let response = tokio::select! {
             biased;
             _=async{
                 while !self.interrupt.is_interrupted(){tokio::time::sleep(Duration::from_millis(10)).await;}
             }=>return Err(refused()),
-            response=tokio::time::timeout(Duration::from_secs(5),
+            response=tokio::time::timeout_at(tokio::time::Instant::from_std(deadline),
                 self.inner.chat_completion(messages,tools,max_tokens,None,Some(&self.model),None))=>
                 response.map_err(|_|refused())?.map_err(|_|refused())?,
         };
@@ -260,6 +265,7 @@ pub struct ReviewedProjectAgent {
     approval: ApprovalConfig,
     callback: ApprovalCallback,
     interrupt: InterruptController,
+    request_budget: ReviewedRequestBudget,
 }
 impl ReviewedProjectAgent {
     pub fn new(
@@ -286,7 +292,12 @@ impl ReviewedProjectAgent {
             approval,
             callback,
             interrupt,
+            request_budget: ReviewedRequestBudget::default(),
         })
+    }
+    /// Trusted native host only. No model or tool can select this budget.
+    pub fn with_reviewed_request_budget(mut self,budget:ReviewedRequestBudget)->Self{
+        self.request_budget=budget;self
     }
     /// Draft result only; outer host must retain a single-turn claim,
     /// revalidate selected provider and atomically persist the exact turn.
@@ -375,6 +386,7 @@ impl ReviewedProjectAgent {
             schema: schema.clone(),
             question: question.clone(),
             selected_skill: selected_skill.clone(),
+            request_budget:self.request_budget,
         });
         let scope = self.scope.clone();
         let tool_skill = selected_skill.clone();

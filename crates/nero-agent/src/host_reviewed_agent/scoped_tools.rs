@@ -6,7 +6,7 @@ use super::{
     memory_context::{ApprovedMemoryContext, MemoryContextReview},
     refused, reviewed_agent_config,
     selected_skill::selected_profile,
-    ReviewedProjectAgent, Scope, MAX_QUESTION, MAX_REPLY,
+    ReviewedProjectAgent, ReviewedRequestBudget, Scope, MAX_QUESTION, MAX_REPLY,
 };
 use crate::{
     agent_loop::ToolRegistry,
@@ -973,6 +973,7 @@ struct ScopedProvider {
     schemas: Vec<ToolSchema>,
     prompt: String,
     prior: Vec<Message>,
+    request_budget:ReviewedRequestBudget,
 }
 #[async_trait::async_trait]
 impl LlmProvider for ScopedProvider {
@@ -1021,9 +1022,10 @@ impl LlmProvider for ScopedProvider {
             }
             state.completed.len()
         };
+        let deadline=self.request_budget.deadline().ok_or_else(refused)?;
         let response = tokio::select! {biased;
             _=async{while !self.runtime.interrupt.is_interrupted(){tokio::time::sleep(Duration::from_millis(10)).await;}}=>return Err(refused()),
-            result=tokio::time::timeout(Duration::from_secs(5),self.inner.chat_completion(messages,tools,max_tokens,None,Some(&b.model),None))=>result.map_err(|_|refused())?.map_err(|_|refused())?,
+            result=tokio::time::timeout_at(tokio::time::Instant::from_std(deadline),self.inner.chat_completion(messages,tools,max_tokens,None,Some(&b.model),None))=>result.map_err(|_|refused())?.map_err(|_|refused())?,
         };
         if !self.runtime.current()
             || response.message.role != MessageRole::Assistant
@@ -1173,6 +1175,7 @@ impl ReviewedProjectAgent {
             schemas,
             prompt: prompt.clone(),
             prior: prior.clone(),
+            request_budget:self.request_budget.for_read_only(b.write_target.is_none()&&b.create_skill.is_none()&&b.patch_skill.is_none()),
         });
         let mut config = reviewed_agent_config(
             &self.scope,

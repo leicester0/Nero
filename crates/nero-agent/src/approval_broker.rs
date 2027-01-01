@@ -177,6 +177,7 @@ pub struct ApprovalBroker {
     state: Mutex<State>,
     changed: Condvar,
     ttl: Duration,
+    turn_deadline:Option<Instant>,
 }
 impl Default for ApprovalBroker {
     fn default() -> Self {
@@ -184,10 +185,16 @@ impl Default for ApprovalBroker {
             state: Mutex::new(State::default()),
             changed: Condvar::new(),
             ttl: REVIEW_TTL,
+            turn_deadline:None,
         }
     }
 }
 impl ApprovalBroker {
+    /// Trusted held native worker only. This can shorten, never lengthen,
+    /// one separate approval's existing sixty-second deadline.
+    pub fn bounded_by_turn(turn_deadline:Instant)->Self{
+        Self{turn_deadline:Some(turn_deadline),..Self::default()}
+    }
     /// Cancels queued or decided-but-not-yet-consumed work, including any
     /// previously issued callback. Call on view/profile switch or owner close.
     pub fn cancel_all(&self) {
@@ -250,7 +257,10 @@ impl ApprovalBroker {
             ApprovalReview{id:scoped.id().to_string(),tool:"Scoped content",scope:"Separate exact content review required.",may_approve:true}
         }else{projection(request)};
         let id = review.id.clone();
-        let deadline = Instant::now().checked_add(self.ttl)?;
+        let now=Instant::now();
+        let deadline = now.checked_add(self.ttl)?;
+        let deadline=self.turn_deadline.map_or(deadline,|d|d.min(deadline));
+        if deadline<=now{return None;}
         let mut state = self.state.lock().ok()?;
         if state.generation != generation
             || state.pending.is_some()
@@ -538,6 +548,17 @@ mod tests {
         assert!(worker.join().unwrap().is_none());
         assert!(pre(&req).is_none());
         assert!(!b.decide(temp.path(), "owned", &review.id, ReviewDecision::Approve));
+    }
+    #[test]
+    fn held_turn_deadline_shortens_only_exact_tool_approval(){
+        let temp=fixture();
+        let deadline=Instant::now()+Duration::from_millis(300);
+        let b=Arc::new(ApprovalBroker::bounded_by_turn(deadline));
+        let worker=begin(&b,temp.path(),request("skills_list",serde_json::json!({})));
+        let review=wait(&b,temp.path());
+        assert!(worker.join().unwrap().is_none());
+        assert!(Instant::now()>=deadline);
+        assert!(!b.decide(temp.path(),"owned",&review.id,ReviewDecision::Approve));
     }
     #[test]
     fn expiry_and_profile_revision_fail_closed() {
