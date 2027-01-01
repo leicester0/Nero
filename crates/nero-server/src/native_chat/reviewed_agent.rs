@@ -2744,7 +2744,7 @@ Review the supplied diff. Distinguish observed findings from unrun tests.";
         assert_eq!(review.create_skill.as_deref(),Some(CREATE_NAME));assert!(review.create_revision.is_some());assert!(review.write_target.is_none());
         assert!(ui.skill_create_scope_review("owned",&review.id,Some(&snapshot)).is_some());
         assert!(!ui.scoped_review_current("owned",&review.id,Some(&snapshot)));
-        assert!(ui.view("owned").is_none(),"old generic view cannot render undisclosed creation");
+        assert!(matches!(ui.view("owned"),Some(AgentView::ScopedSkillCreateScopeReview{review:current,..}) if current.id==review.id),"only distinct literal create scope projection");
         assert!(!ui.decide_scoped("owned",&review.id,ReviewDecision::Approve));
         assert_eq!(f.calls(),0);
         review
@@ -3038,6 +3038,113 @@ Review the supplied diff. Distinguish observed findings from unrun tests.";
         assert_eq!(snapshot_http_session(&f.home,"other").unwrap().title.as_deref(),Some("After acknowledgement"));
         assert_eq!(call(&app,"POST","/native/chat/new","title=After+acknowledgement",true).await.0,StatusCode::SEE_OTHER);
         assert_eq!(count_sessions(),count_before+1);assert_eq!(f.calls(),1);
+    }
+
+    #[tokio::test(flavor="multi_thread",worker_threads=2)]
+    async fn active_skill_create_browser_exact_two_approvals_receipt_partial_and_replay(){
+        use axum::{body::Body,extract::ConnectInfo,http::{Request,StatusCode}};
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+        async fn call_origin(app:&Router,method:&str,path:&str,form:&str,origin:&str)->(StatusCode,String){
+            let req=Request::builder().method(method).uri(path).header("Host","127.0.0.1:8080")
+                .header("Origin",origin).header("content-type","application/x-www-form-urlencoded")
+                .extension(ConnectInfo("127.0.0.1:54321".parse::<std::net::SocketAddr>().unwrap()))
+                .body(Body::from(form.to_owned())).unwrap();
+            let res=app.clone().oneshot(req).await.unwrap();
+            let status=res.status();let body=res.into_body().collect().await.unwrap().to_bytes();
+            (status,String::from_utf8(body.to_vec()).unwrap())
+        }
+        async fn call(app:&Router,method:&str,path:&str,form:&str)->(StatusCode,String){
+            call_origin(app,method,path,form,"http://127.0.0.1:8080").await
+        }
+        async fn wrong_origin(app:&Router,path:&str,form:&str){
+            let (status,html)=call_origin(app,"POST",path,form,"http://127.0.0.1:9876").await;
+            assert!(status==StatusCode::FORBIDDEN||status==StatusCode::UNAUTHORIZED,"wrong origin must refuse, got {status}");
+            assert!(!html.contains(CREATE_NAME)&&!html.contains(CREATE_BODY));
+        }
+        fn token(html:&str,field:&str)->String{
+            html.split_once(&format!("name=\"{field}\" value=\"")).expect("typed owner form").1.split('"').next().unwrap().into()
+        }
+        async fn wait(app:&Router,session:&str,marker:&str)->String{
+            let path=format!("/native/chat/{session}");let deadline=Instant::now()+Duration::from_secs(10);
+            loop{
+                let (status,html)=call(app,"GET",&path,"").await;
+                if status==StatusCode::OK&&html.contains(marker){return html;}
+                assert!(Instant::now()<deadline,"waiting for {marker}; HTTP {status}");tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        }
+        // Existing actual loopback fixture drives distinct read and create
+        // proposals. No API calls outside the synthetic fixture.
+        for (question,approve_create,expected_calls,stale_scope) in [("Skill create fixture full",true,4,false),("Skill create fixture",false,1,false),("Skill create fixture partial",true,2,false),("Skill create fixture",false,0,true)]{
+            let f=Fixture::new().await;prepare_scoped_fixture(&f);enable_default(&f.home);
+            let config_path=f.home.join("config.yaml");
+            let mut loaded:GatewayConfig=serde_yaml::from_slice(&std::fs::read(&config_path).unwrap()).unwrap();
+            loaded.home_dir=Some(f.home.to_string_lossy().into());
+            nero_config::private_file::write_private_file(&config_path,serde_yaml::to_string(&loaded).unwrap().as_bytes()).unwrap();
+            let state=crate::HttpServerState::build_for_listener(loaded).await.unwrap();
+            let app=crate::router(state.clone());let path=f.home.join("skills").join(CREATE_NAME).join("SKILL.md");
+            let page=wait(&app,"owned","name=\"context_ticket\"").await;
+            assert!(!page.contains("name=\"create_skill\""));assert_eq!(f.calls(),0);
+            let context=token(&page,"context_ticket");
+            assert_eq!(call(&app,"POST","/native/chat/owned/agent/default-context",&format!("context_ticket={context}")).await.0,StatusCode::SEE_OTHER);
+            let ready=wait(&app,"owned","name=\"create_skill\"").await;let id=token(&ready,"agent_id");
+            let compose=format!("agent_id={id}&action=review&context=scope%3Aproject-k&skill_id=review%2Fadvisory&question={}&create_skill={CREATE_NAME}",question.replace(' ',"+"));
+            assert_eq!(call(&app,"POST","/native/chat/owned/agent/compose",&format!("{compose}&memory_write=memory")).await.0,StatusCode::CONFLICT);
+            assert_eq!(call(&app,"POST","/native/chat/owned/agent/compose",&compose).await.0,StatusCode::SEE_OTHER);
+            let scope=wait(&app,"owned","approve_skill_create_scope").await;
+            assert!(scope.contains(CREATE_NAME));assert!(!scope.contains("Full proposed SKILL.md"));assert_eq!(f.calls(),0);assert!(!path.exists());
+            let id=token(&scope,"agent_id");
+            assert_eq!(call(&app,"POST","/native/chat/owned/agent/scoped-decision",&format!("agent_id={id}&decision=approve_scoped")).await.0,StatusCode::CONFLICT);
+            let start=format!("agent_id={id}&decision=approve_skill_create_scope");
+            assert_eq!(call(&app,"POST","/native/chat/other/agent/skill-create-scope-decision",&start).await.0,StatusCode::CONFLICT);
+            wrong_origin(&app,"/native/chat/owned/agent/skill-create-scope-decision",&start).await;
+            assert_eq!(f.calls(),0);assert!(!path.exists()&&!state.native_skill_receipts.blocked());
+            if stale_scope{
+                // Navigation cancels/revokes the exact pre-dispatch scope.
+                let _=call(&app,"GET","/native/chat/other","").await;
+                assert_eq!(call(&app,"POST","/native/chat/owned/agent/skill-create-scope-decision",&start).await.0,StatusCode::CONFLICT);
+                assert_eq!(f.calls(),0);assert!(!path.exists()&&!state.native_skill_receipts.blocked());
+                continue;
+            }
+
+            assert_eq!(call(&app,"POST","/native/chat/owned/agent/skill-create-scope-decision",&start).await.0,StatusCode::SEE_OTHER);
+            assert!(state.native_skill_receipts.blocked());
+            assert_eq!(call(&app,"POST","/native/chat/new","title=Blocked+active+skill").await.0,StatusCode::CONFLICT);
+            assert_eq!(call(&app,"POST","/native/chat/other/rename",&format!("rename_ticket={}&title=Blocked",uuid::Uuid::new_v4())).await.0,StatusCode::CONFLICT);
+            assert_eq!(snapshot_http_session(&f.home,"other").unwrap().title.as_deref(),Some("Other"));
+            assert_eq!(call(&app,"POST","/native/chat/owned/agent/skill-create-scope-decision",&start).await.0,StatusCode::CONFLICT);
+            if question.ends_with("full"){
+                for expected in ["skill_view","read_file"]{
+                    let html=wait(&app,"owned","approve_scoped_content").await;assert!(html.contains(expected));
+                    let ri=token(&html,"review_id");
+                    assert_eq!(call(&app,"POST","/native/chat/owned/agent/scoped-tool-decision",&format!("agent_id={id}&review_id={ri}&decision=approve_scoped_content")).await.0,StatusCode::SEE_OTHER);
+                }
+            }
+            let proposal=wait(&app,"owned","Full proposed SKILL.md").await;
+            assert!(proposal.contains(CREATE_NAME)&&proposal.contains("approve_skill_create"));assert!(!path.exists());
+            let ri=token(&proposal,"review_id");
+            assert_eq!(call(&app,"POST","/native/chat/owned/agent/scoped-tool-decision",&format!("agent_id={id}&review_id={ri}&decision=approve_scoped_content")).await.0,StatusCode::CONFLICT);
+            let decision=if approve_create{"approve_skill_create"}else{"deny_skill_create"};
+            let form=format!("agent_id={id}&review_id={ri}&decision={decision}");
+            assert_eq!(call(&app,"POST","/native/chat/other/agent/scoped-skill-create-decision",&form).await.0,StatusCode::CONFLICT);
+            wrong_origin(&app,"/native/chat/owned/agent/scoped-skill-create-decision",&form).await;
+            assert!(!path.exists());assert_eq!(f.calls(),if question.ends_with("full"){3}else{1});
+            assert_eq!(call(&app,"POST","/native/chat/owned/agent/scoped-skill-create-decision",&form).await.0,StatusCode::SEE_OTHER);
+            assert_eq!(call(&app,"POST","/native/chat/owned/agent/scoped-skill-create-decision",&form).await.0,StatusCode::CONFLICT);
+            let receipt=wait(&app,"owned","Acknowledge skill outcome").await;
+            assert!(receipt.contains(CREATE_NAME));assert!(receipt.contains(if question.ends_with("full"){"Chat completion confirmed."}else{"Chat completion not confirmed."}));assert!(state.native_skill_receipts.blocked());assert_eq!(path.exists(),approve_create);
+            assert_eq!(f.calls(),expected_calls);
+            let historical=wait(&app,"other","Acknowledge skill outcome").await;
+            let ri=token(&historical,"receipt_id");assert!(historical.contains(CREATE_NAME));assert!(!historical.contains("name=\"default_ticket\""));
+            assert_eq!(call(&app,"POST","/native/chat/new","title=Blocked+joined+skill").await.0,StatusCode::CONFLICT);
+            assert_eq!(call(&app,"POST","/native/chat/other/rename",&format!("rename_ticket={}&title=Blocked",uuid::Uuid::new_v4())).await.0,StatusCode::CONFLICT);
+            assert_eq!(snapshot_http_session(&f.home,"other").unwrap().title.as_deref(),Some("Other"));
+            wrong_origin(&app,"/native/chat/other/agent/skill-receipt-ack",&format!("receipt_id={ri}")).await;
+            assert!(state.native_skill_receipts.blocked());
+            assert_eq!(call(&app,"POST","/native/chat/other/agent/skill-receipt-ack",&format!("receipt_id={ri}")).await.0,StatusCode::SEE_OTHER);
+            assert_eq!(call(&app,"POST","/native/chat/other/agent/skill-receipt-ack",&format!("receipt_id={ri}")).await.0,StatusCode::CONFLICT);
+            assert!(!state.native_skill_receipts.blocked());
+        }
     }
 
     const WRITE_ENTRY:&str="Use verified owner access evidence in future.";

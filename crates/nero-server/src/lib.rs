@@ -115,7 +115,7 @@ impl HttpServerState {
         // Mutating model settings are bound to the actual selected private
         // listener profile, never a programmatic or ambient host context.
         state.native_model_setup=Arc::new(std::sync::Mutex::new(native_model_setup_web::Flow::for_listener(&state.nero_home)));
-        state.native_reviewed_agent=Arc::new(std::sync::Mutex::new(reviewed_agent_ui::ReviewedAgentUi::for_listener(state.nero_home.clone(),&state.config)));
+        state.native_reviewed_agent=Arc::new(std::sync::Mutex::new(reviewed_agent_ui::ReviewedAgentUi::for_listener_with_skill_receipts(state.nero_home.clone(),&state.config,state.native_skill_receipts.clone())));
         Ok(state)
     }
 
