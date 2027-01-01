@@ -10,6 +10,7 @@ pub(crate) fn router()->Router<HttpServerState>{
     Router::new()
         .route("/native/chat/{session}/agent/prepare",post(prepare))
         .route("/native/chat/{session}/agent/start",post(start))
+        .route("/native/chat/{session}/agent/compose",post(compose))
         .route("/native/chat/{session}/agent/skill-review",post(skill_review))
         .route("/native/chat/{session}/agent/skill-decision",post(skill_decision))
         .route("/native/chat/{session}/agent/project-context-review",post(project_context_review))
@@ -69,6 +70,37 @@ struct DecisionForm{agent_id:String,review_id:String,decision:String,tabs:Option
 #[serde(deny_unknown_fields)]
 struct ExitForm{agent_id:String,tabs:Option<String>,active:Option<i64>}
 
+/// One compact scriptless composer. Explicit button action and exact
+/// mutually exclusive context are validated before any existing typed
+/// handler consumes its Ready token. CSS is never an authorization boundary.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ComposeForm{
+    agent_id:String,question:String,context:String,action:String,skill_id:Option<String>,tabs:Option<String>,active:Option<i64>,
+}
+async fn compose(State(state):State<HttpServerState>,Path(session):Path<String>,Form(form):Form<ComposeForm>)->Response{
+    let ComposeForm{agent_id,question,context,action,skill_id,tabs,active}=form;
+    let skill_id=skill_id.unwrap_or_default();
+    if question.trim().is_empty()||question.len()>crate::native_chat::MAX_PROMPT_BYTES||context.len()>72{return conflict();}
+    match (action.as_str(),context.as_str()){
+        ("send","none") if skill_id.is_empty()=>{
+            start(State(state),Path(session),Form(StartForm{agent_id,question,tabs,active})).await
+        }
+        ("review","skill") if !skill_id.is_empty()&&skill_id.len()<=256=>{
+            skill_review(State(state),Path(session),Form(SkillReviewForm{agent_id,skill_id,question,tabs,active})).await
+        }
+        ("review",target @ ("memory"|"user")) if skill_id.is_empty()=>{
+            memory_context_review(State(state),Path(session),Form(MemoryContextReviewForm{agent_id,target:target.into(),question,tabs,active})).await
+        }
+        ("review",context) if skill_id.is_empty()&&context.starts_with("project:")=>{
+            let project_id=&context["project:".len()..];
+            if project_id.is_empty()||project_id.len()>64||!project_id.as_bytes()[0].is_ascii_lowercase()
+                ||!project_id.bytes().all(|b|b.is_ascii_lowercase()||b.is_ascii_digit()||b==b'-'){return conflict();}
+            project_context_review(State(state),Path(session),Form(ProjectContextReviewForm{agent_id,project_id:project_id.into(),question,tabs,active})).await
+        }
+        _=>conflict(),
+    }
+}
 async fn prepare(State(state):State<HttpServerState>,Path(session):Path<String>,Form(form):Form<PreviewForm>)->Response{
     if !available(&state){return absent();}
     let Ok(href)=native_web::reviewed_agent_href(&state,&session,form.tabs,form.active)else{return conflict();};

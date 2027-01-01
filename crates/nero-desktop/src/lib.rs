@@ -36,6 +36,28 @@ enum OverlayTab {
     Customize,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+enum AgentContextChoice {
+    #[default]
+    None,
+    Skill(String),
+    Project(String),
+    Memory(nero_config::curated_memory::Target),
+}
+impl AgentContextChoice {
+    fn none(&self)->bool{matches!(self,Self::None)}
+    fn label(&self)->String{
+        use nero_config::curated_memory::Target;
+        match self{
+            Self::None=>"+ Add context".into(),
+            Self::Skill(_)=>"Reusable skill".into(),
+            Self::Project(id)=>format!("Project: {id}"),
+            Self::Memory(Target::Memory)=>"Memory notes".into(),
+            Self::Memory(Target::User)=>"User notes".into(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct LayoutProof {
     pub sidebar: Option<Rect>,
@@ -62,6 +84,12 @@ pub struct LayoutProof {
     pub composer_details: Option<Rect>,
     pub agent_mode_button:Option<Rect>,
     pub agent_start_button:Option<Rect>,
+    pub agent_context_picker:Option<Rect>,
+    pub agent_context_options:Vec<(String,Rect)>,
+    pub agent_context_skill_input:Option<Rect>,
+    pub agent_question_rect:Option<Rect>,
+    pub agent_ready_footer:Option<Rect>,
+
     pub agent_skill_review_button:Option<Rect>,
     pub agent_skill_approve_button:Option<Rect>,
     pub agent_skill_deny_button:Option<Rect>,
@@ -259,9 +287,7 @@ pub struct Desktop {
     retired_agents:Vec<ReviewedAgentUi>,
     agent_view:Option<AgentView>,
     agent_sent_draft:Option<String>,
-    agent_skill_id:String,
-    agent_project_id:String,
-    agent_memory_target:Option<nero_config::curated_memory::Target>,
+    agent_context:AgentContextChoice,
     model_name:String,
     model_port:String,
     model_review:Option<(u64,u64,LocalModelReview)>,
@@ -342,9 +368,7 @@ impl Desktop {
             retired_agents:vec![],
             agent_view:None,
             agent_sent_draft:None,
-            agent_skill_id:String::new(),
-            agent_project_id:String::new(),
-            agent_memory_target:None,
+            agent_context:AgentContextChoice::None,
             model_name:String::new(),
             model_port:local_model_setup::DEFAULT_OLLAMA_PORT.to_string(),
             model_review:None,
@@ -772,7 +796,7 @@ impl Desktop {
     }
     fn leave_reviewed_agent_view(&mut self){
         if let Some(agent)=self.reviewed_agent.as_mut(){agent.leave_view();}
-        self.agent_view=None;self.agent_sent_draft=None;self.agent_skill_id.clear();self.agent_project_id.clear();self.agent_memory_target=None;
+        self.agent_view=None;self.agent_sent_draft=None;self.agent_context=AgentContextChoice::None;
     }
     fn close_reviewed_agent_profile(&mut self){
         self.leave_reviewed_agent_view();
@@ -793,31 +817,42 @@ impl Desktop {
         let Some(session)=self.selected.as_ref().map(|s|s.id.clone())else{return;};
         self.leave_utc_view();
         if self.reviewed_agent.as_mut().is_some_and(|a|a.prepare(&session)){
-            self.agent_skill_id.clear();self.agent_project_id.clear();self.agent_memory_target=None;
+            self.agent_context=AgentContextChoice::None;
             self.agent_view=self.reviewed_agent.as_mut().and_then(|a|a.view(&session));
         }else{self.notice=Some("Reviewed Agent mode unavailable. Reload the selected profile before retrying.".into());}
     }
     fn start_agent(&mut self,id:&str){
         if self.pending.is_some()||self.utc_turn.is_some()||!self.retired_agents.is_empty()||self.model_reload_required
-            ||self.show_settings||self.search_open||!self.agent_skill_id.is_empty()||!self.agent_project_id.is_empty()||self.agent_memory_target.is_some()||self.draft.trim().is_empty()||self.draft.len()>MAX_PROMPT_BYTES{return;}
+            ||self.show_settings||self.search_open||!self.agent_context.none()||self.draft.trim().is_empty()||self.draft.len()>MAX_PROMPT_BYTES{return;}
         let Some(session)=self.selected.as_ref().map(|s|s.id.clone())else{return;};
         if self.reviewed_agent.as_mut().is_some_and(|a|a.start(&session,id,self.draft.clone())){
             self.agent_sent_draft=Some(std::mem::take(&mut self.draft));
             self.agent_view=self.reviewed_agent.as_mut().and_then(|a|a.view(&session));
         }else{
-            self.notice=Some("Agent question was not accepted. Select Agent mode again.".into());
             self.agent_view=self.reviewed_agent.as_mut().and_then(|a|a.view(&session));
+            if self.agent_view.is_none(){
+                self.agent_context=AgentContextChoice::None;self.composer=None;
+            }
+            self.notice=Some("Agent question was not accepted. Select Agent mode again or reopen this conversation; your unsent draft is unchanged.".into());
         }
     }
     fn review_agent_skill(&mut self,id:&str){
         if self.pending.is_some()||self.utc_turn.is_some()||!self.retired_agents.is_empty()||self.model_reload_required
             ||self.show_settings||self.search_open||self.draft.trim().is_empty()||self.draft.len()>MAX_PROMPT_BYTES
-            ||!self.agent_project_id.is_empty()||self.agent_memory_target.is_some()||self.agent_skill_id.is_empty()||self.agent_skill_id.len()>256{return;}
+            {return;}
+        let AgentContextChoice::Skill(skill_id)=&self.agent_context else{return;};
+        if skill_id.is_empty()||skill_id.len()>256{return;}
         let Some(session)=self.selected.as_ref().map(|s|s.id.clone())else{return;};
-        if !self.reviewed_agent.as_mut().is_some_and(|a|a.review_skill(&session,id,&self.agent_skill_id,self.draft.clone())){
+        if !self.reviewed_agent.as_mut().is_some_and(|a|a.review_skill(&session,id,skill_id,self.draft.clone())){
             self.notice=Some("Selected portable skill unavailable or review changed. No model request was made.".into());
         }
         self.agent_view=self.reviewed_agent.as_mut().and_then(|a|a.view(&session));
+        if self.agent_view.is_none(){
+            // A refused/expired attachment must not silently become an
+            // ordinary send with a different context/history. Keep the
+            // user's draft, but require explicit Agent reselection/reopen.
+            self.agent_context=AgentContextChoice::None;self.composer=None;
+        }
     }
     fn decide_agent_skill(&mut self,id:&str,decision:ReviewDecision){
         if self.pending.is_some()||self.utc_turn.is_some()||!self.retired_agents.is_empty()||self.model_reload_required||self.show_settings||self.search_open{return;}
@@ -829,20 +864,31 @@ impl Desktop {
         if self.reviewed_agent.as_mut().is_some_and(|a|a.decide_skill(&session,id,decision)){
             if decision==ReviewDecision::Approve{
                 self.agent_sent_draft=Some(question);self.draft.clear();
+            }else{
+                self.composer=None;
+                self.notice=Some("Context review denied. No model request was made. Select Agent mode again or reopen this conversation; your unsent draft is unchanged.".into());
             }
         }else{self.draft.clear();self.composer=None;self.notice=Some("Skill review expired or changed. No skill approval was accepted. Reopen the conversation.".into());}
-        self.agent_skill_id.clear();self.agent_project_id.clear();self.agent_memory_target=None;
+        self.agent_context=AgentContextChoice::None;
         self.agent_view=self.reviewed_agent.as_mut().and_then(|a|a.view(&session));
     }
     fn review_agent_project_context(&mut self,id:&str){
         if self.pending.is_some()||self.utc_turn.is_some()||!self.retired_agents.is_empty()||self.model_reload_required
             ||self.show_settings||self.search_open||self.draft.trim().is_empty()||self.draft.len()>MAX_PROMPT_BYTES
-            ||!self.agent_skill_id.is_empty()||self.agent_memory_target.is_some()||self.agent_project_id.is_empty(){return;}
+            {return;}
+        let AgentContextChoice::Project(project_id)=&self.agent_context else{return;};
+        if project_id.is_empty(){return;}
         let Some(session)=self.selected.as_ref().map(|s|s.id.clone())else{return;};
-        if !self.reviewed_agent.as_mut().is_some_and(|a|a.review_project_context(&session,id,&self.agent_project_id,self.draft.clone())){
+        if !self.reviewed_agent.as_mut().is_some_and(|a|a.review_project_context(&session,id,project_id,self.draft.clone())){
             self.notice=Some("Selected project context unavailable or review changed. No model request was made.".into());
         }
         self.agent_view=self.reviewed_agent.as_mut().and_then(|a|a.view(&session));
+        if self.agent_view.is_none(){
+            // A refused/expired attachment must not silently become an
+            // ordinary send with a different context/history. Keep the
+            // user's draft, but require explicit Agent reselection/reopen.
+            self.agent_context=AgentContextChoice::None;self.composer=None;
+        }
     }
     fn decide_agent_project_context(&mut self,id:&str,decision:ReviewDecision){
         if self.pending.is_some()||self.utc_turn.is_some()||!self.retired_agents.is_empty()||self.model_reload_required||self.show_settings||self.search_open{return;}
@@ -853,20 +899,30 @@ impl Desktop {
         };
         if self.reviewed_agent.as_mut().is_some_and(|a|a.decide_project_context(&session,id,decision)){
             if decision==ReviewDecision::Approve{self.agent_sent_draft=Some(question);self.draft.clear();}
+            else{
+                self.composer=None;
+                self.notice=Some("Context review denied. No model request was made. Select Agent mode again or reopen this conversation; your unsent draft is unchanged.".into());
+            }
         }else{self.draft.clear();self.composer=None;self.notice=Some("Project context review expired or changed. No approval was accepted.".into());}
-        self.agent_project_id.clear();self.agent_memory_target=None;self.agent_skill_id.clear();
+        self.agent_context=AgentContextChoice::None;
         self.agent_view=self.reviewed_agent.as_mut().and_then(|a|a.view(&session));
     }
     fn review_agent_memory_context(&mut self,id:&str){
         if self.pending.is_some()||self.utc_turn.is_some()||!self.retired_agents.is_empty()||self.model_reload_required
             ||self.show_settings||self.search_open||self.draft.trim().is_empty()||self.draft.len()>MAX_PROMPT_BYTES
-            ||!self.agent_skill_id.is_empty()||!self.agent_project_id.is_empty(){return;}
-        let Some(target)=self.agent_memory_target else{return;};
+            {return;}
+        let AgentContextChoice::Memory(target)=&self.agent_context else{return;};
         let Some(session)=self.selected.as_ref().map(|s|s.id.clone())else{return;};
-        if !self.reviewed_agent.as_mut().is_some_and(|a|a.review_memory_context(&session,id,target,self.draft.clone())){
+        if !self.reviewed_agent.as_mut().is_some_and(|a|a.review_memory_context(&session,id,*target,self.draft.clone())){
             self.notice=Some("Selected memory unavailable or review changed. No model request was made.".into());
         }
         self.agent_view=self.reviewed_agent.as_mut().and_then(|a|a.view(&session));
+        if self.agent_view.is_none(){
+            // A refused/expired attachment must not silently become an
+            // ordinary send with a different context/history. Keep the
+            // user's draft, but require explicit Agent reselection/reopen.
+            self.agent_context=AgentContextChoice::None;self.composer=None;
+        }
     }
     fn decide_agent_memory_context(&mut self,id:&str,decision:ReviewDecision){
         if self.pending.is_some()||self.utc_turn.is_some()||!self.retired_agents.is_empty()||self.model_reload_required||self.show_settings||self.search_open{return;}
@@ -877,8 +933,12 @@ impl Desktop {
         };
         if self.reviewed_agent.as_mut().is_some_and(|a|a.decide_memory_context(&session,id,decision)){
             if decision==ReviewDecision::Approve{self.agent_sent_draft=Some(question);self.draft.clear();}
+            else{
+                self.composer=None;
+                self.notice=Some("Context review denied. No model request was made. Select Agent mode again or reopen this conversation; your unsent draft is unchanged.".into());
+            }
         }else{self.draft.clear();self.composer=None;self.notice=Some("Memory review expired or changed. No approval was accepted.".into());}
-        self.agent_memory_target=None;self.agent_project_id.clear();self.agent_skill_id.clear();
+        self.agent_context=AgentContextChoice::None;
         self.agent_view=self.reviewed_agent.as_mut().and_then(|a|a.view(&session));
     }
     fn decide_agent(&mut self,id:&str,review_id:&str,decision:ReviewDecision){
@@ -894,7 +954,7 @@ impl Desktop {
             if self.agent_sent_draft.take().is_some(){
                 self.notice=Some("Agent closed. The local model may have received your question or approved counts; inspect the conversation before retrying.".into());
             }
-            self.agent_skill_id.clear();self.agent_project_id.clear();self.agent_memory_target=None;
+            self.agent_context=AgentContextChoice::None;
             self.agent_view=self.reviewed_agent.as_mut().and_then(|a|a.view(&session));
         }
     }
@@ -917,10 +977,14 @@ impl Desktop {
                     self.reviewed_agent.as_mut().is_some_and(|a|a.memory_context_review_current(&session,&review.id,Some(&snapshot))));
                 if !valid{if let Some(a)=self.reviewed_agent.as_mut(){a.cancel(&session,&review.id);}self.agent_view=None;}
             }
+            if matches!(previous,Some(AgentView::Ready{..}))&&self.agent_view.is_none(){
+                self.agent_context=AgentContextChoice::None;self.composer=None;
+                self.notice=Some("Agent mode expired or changed. Select Agent mode again or reopen this conversation; your unsent draft is unchanged.".into());
+            }
             if matches!(previous,Some(AgentView::SkillReview{..}|AgentView::ProjectContextReview{..}|AgentView::MemoryContextReview{..}))&&self.agent_view.is_none(){
                 // Never move an old reviewed question into a replacement or
                 // changed session's ordinary composer. No private projection.
-                self.draft.clear();self.agent_skill_id.clear();self.agent_project_id.clear();self.agent_memory_target=None;self.composer=None;
+                self.draft.clear();self.agent_context=AgentContextChoice::None;self.composer=None;
                 self.notice=Some("Context review expired or changed. Reopen the selected conversation to review again.".into());
             }
             if let Some(AgentView::Saved{id,..})=self.agent_view.clone(){
@@ -955,59 +1019,93 @@ impl Desktop {
         ui.horizontal_wrapped(|ui|{ui.label(RichText::new("Agent mode").strong());ui.label(RichText::new("Reviewed local agent").small().color(p.muted));});
         match &view{
             AgentView::Ready{id,destination,project_ids}=>{
-                ui.label(RichText::new(format!("Model: {destination}")).small().color(p.muted));
-                ui.label(RichText::new(DISCLOSURE).small().color(p.muted));
-                let mut clicked=false;
-                let frame=Frame::new().fill(p.composer).corner_radius(egui::CornerRadius::same(25)).inner_margin(egui::Margin::same(8)).show(ui,|ui|{
-                    ui.horizontal(|ui|{
-                        let margin=egui::Margin::symmetric(4,2);
-                        let width=(ui.available_width()-SEND_DIAMETER-ui.spacing().item_spacing.x-margin.sum().x).max(24.);
-                        ui.add(egui::TextEdit::multiline(&mut self.draft).frame(false).margin(margin).desired_rows(2)
-                            .char_limit(MAX_PROMPT_BYTES).hint_text("Message Nero").desired_width(width));
-                        let enabled=self.agent_skill_id.is_empty()&&self.agent_project_id.is_empty()&&self.agent_memory_target.is_none()&&!self.draft.trim().is_empty()&&self.draft.len()<=MAX_PROMPT_BYTES;
-                        let button=send_button(ui,enabled,p).on_hover_text("Start reviewed agent question");
-                        button.widget_info(||egui::WidgetInfo::labeled(egui::WidgetType::Button,enabled,"Start reviewed agent question"));
-                        self.last_layout.agent_start_button=Some(button.rect);clicked=button.clicked();
-                    });
-                });
-                self.last_layout.composer_rect=Some(frame.response.rect);
-                if clicked{self.start_agent(id);}
-                ui.label(RichText::new("Reusable skill (optional)").small().color(p.muted));
-                ui.horizontal_wrapped(|ui|{
-                    ui.add(egui::TextEdit::singleline(&mut self.agent_skill_id).char_limit(256).hint_text("review/advisory").desired_width((ui.available_width()*0.45).clamp(72.,220.)));
-                    let enabled=self.agent_project_id.is_empty()&&self.agent_memory_target.is_none()&&!self.agent_skill_id.is_empty()&&self.agent_skill_id.len()<=256&&!self.draft.trim().is_empty()&&self.draft.len()<=MAX_PROMPT_BYTES;
-                    let review=ui.add_enabled(enabled,egui::Button::new("Review skill and question"));
-                    self.last_layout.agent_skill_review_button=Some(review.rect);
-                    if review.clicked(){self.review_agent_skill(id);}
-                });
-                ui.label(RichText::new("Enter the exact existing portable skill ID. Review before sending; clear the ID to use ordinary Agent mode.").small().color(p.muted));
-                if !project_ids.is_empty(){
-                    ui.label(RichText::new("Project context (optional, separate from reusable skill)").small().color(p.muted));
-                    ui.horizontal_wrapped(|ui|{
-                        egui::ComboBox::from_id_salt(("agent-project-context",id)).selected_text(if self.agent_project_id.is_empty(){"Select registered project"}else{self.agent_project_id.as_str()}).show_ui(ui,|ui|{
-                            ui.selectable_value(&mut self.agent_project_id,String::new(),"None");
-                            for project in project_ids {if ui.selectable_value(&mut self.agent_project_id,project.clone(),project).clicked(){self.agent_skill_id.clear();self.agent_memory_target=None;}}
-                        });
-                        let enabled=self.agent_skill_id.is_empty()&&self.agent_memory_target.is_none()&&project_ids.contains(&self.agent_project_id)&&!self.draft.trim().is_empty()&&self.draft.len()<=MAX_PROMPT_BYTES;
-                        let review=ui.add_enabled(enabled,egui::Button::new("Review project context and question"));
-                        self.last_layout.agent_project_review_button=Some(review.rect);
-                        if review.clicked(){self.review_agent_project_context(id);}
-                    });
-                }
-                ui.horizontal_wrapped(|ui|{
-                    use nero_config::curated_memory::Target;
-                    let label=match self.agent_memory_target{Some(Target::Memory)=>"Memory notes (MEMORY.md)",Some(Target::User)=>"User notes (USER.md)",None=>"Select persistent memory"};
-                    egui::ComboBox::from_id_salt(("agent-memory-context",id)).selected_text(label).show_ui(ui,|ui|{
-                        ui.selectable_value(&mut self.agent_memory_target,None,"None");
-                        for (target,label) in [(Target::Memory,"Memory notes (MEMORY.md)"),(Target::User,"User notes (USER.md)")]{
-                            if ui.selectable_value(&mut self.agent_memory_target,Some(target),label).clicked(){self.agent_skill_id.clear();self.agent_project_id.clear();self.agent_memory_target=Some(target);}
+                use nero_config::curated_memory::Target;
+                // One editor, one mutually exclusive choice, and one explicit
+                // action. Choosing/replacing context only changes local UI
+                // state; it does not call any host read or provider.
+                let footer=ScrollArea::vertical().id_salt(("compact-agent-ready",id))
+                    .max_height((ui.available_height()-30.).max(28.)).auto_shrink([false,true]).show(ui,|ui|{
+                    ui.add(egui::Label::new(RichText::new(format!("Local model: {destination}")).small().color(p.muted)).wrap());
+                    ui.add(egui::Label::new(RichText::new("No saved chat history. Local service may relay requests. Replies are saved; project counts need separate approval.").small().color(p.muted)).wrap());
+                    let mut clicked=false;
+                    let frame=Frame::new().fill(p.composer).corner_radius(egui::CornerRadius::same(25)).inner_margin(egui::Margin::same(8)).show(ui,|ui|{
+                        let label=self.agent_context.label();
+                        let mut chosen=None;
+                        let picker=egui::ComboBox::from_id_salt(("agent-add-context",id))
+                            .selected_text(clip_title(&label,28)).width(ui.available_width().min(220.))
+                            .show_ui(ui,|ui|{
+                                let none=ui.selectable_label(self.agent_context.none(),"No context");
+                                self.last_layout.agent_context_options.push(("none".into(),none.rect));
+                                if none.clicked(){chosen=Some(AgentContextChoice::None);}
+                                let skill=ui.selectable_label(matches!(self.agent_context,AgentContextChoice::Skill(_)),"Reusable skill");
+                                self.last_layout.agent_context_options.push(("skill".into(),skill.rect));
+                                if skill.clicked()&&!matches!(self.agent_context,AgentContextChoice::Skill(_)){chosen=Some(AgentContextChoice::Skill(String::new()));}
+                                if !project_ids.is_empty(){ui.separator();ui.label(RichText::new("Projects").small().color(p.muted));}
+                                for project in project_ids{
+                                    let option=ui.selectable_label(matches!(&self.agent_context,AgentContextChoice::Project(id) if id==project),project);
+                                    self.last_layout.agent_context_options.push((format!("project:{project}"),option.rect));
+                                    if option.clicked(){chosen=Some(AgentContextChoice::Project(project.clone()));}
+                                }
+                                ui.separator();
+                                for (target,label,key) in [(Target::Memory,"Memory notes (MEMORY.md)","memory"),(Target::User,"User notes (USER.md)","user")]{
+                                    let option=ui.selectable_label(matches!(self.agent_context,AgentContextChoice::Memory(t) if t==target),label);
+                                    self.last_layout.agent_context_options.push((key.into(),option.rect));
+                                    if option.clicked(){chosen=Some(AgentContextChoice::Memory(target));}
+                                }
+                            });
+                        self.last_layout.agent_context_picker=Some(picker.response.rect);
+                        picker.response.on_hover_text(format!("Add context: {label}. One context only."));
+                        if let Some(choice)=chosen{self.agent_context=choice;}
+                        if let AgentContextChoice::Skill(skill_id)=&mut self.agent_context{
+                            ui.label(RichText::new("Exact reusable skill ID").small().color(p.muted));
+                            let input=ui.add(egui::TextEdit::singleline(skill_id).char_limit(256).hint_text("review/advisory").desired_width((ui.available_width()-8.).max(24.)));
+                            self.last_layout.agent_context_skill_input=Some(input.rect);
                         }
+                        ui.horizontal(|ui|{
+                            let margin=egui::Margin::symmetric(4,2);
+                            let action_width=if self.agent_context.none(){SEND_DIAMETER}else{64.};
+                            let width=(ui.available_width()-action_width-ui.spacing().item_spacing.x-margin.sum().x).max(24.);
+                            let edit=ui.add(egui::TextEdit::multiline(&mut self.draft).frame(false).margin(margin).desired_rows(2)
+                                .char_limit(MAX_PROMPT_BYTES).hint_text("Message Nero").desired_width(width));
+                            self.last_layout.agent_question_rect=Some(edit.rect);
+                            let valid=!self.draft.trim().is_empty()&&self.draft.len()<=MAX_PROMPT_BYTES;
+                            let enabled=valid&&match &self.agent_context{
+                                AgentContextChoice::None|AgentContextChoice::Memory(_)=>true,
+                                AgentContextChoice::Skill(id)=>!id.is_empty()&&id.len()<=256,
+                                AgentContextChoice::Project(id)=>project_ids.contains(id),
+                            };
+                            let button=if self.agent_context.none(){
+                                let button=send_button(ui,enabled,p).on_hover_text("Send reviewed agent question without added context");
+                                button.widget_info(||egui::WidgetInfo::labeled(egui::WidgetType::Button,enabled,"Send reviewed agent question"));
+                                self.last_layout.agent_start_button=Some(button.rect);button
+                            }else{
+                                let button=ui.add_enabled(enabled,egui::Button::new("Review").min_size(egui::vec2(64.,34.)))
+                                    .on_hover_text("Review exact selected context and question before sending");
+                                button.widget_info(||egui::WidgetInfo::labeled(egui::WidgetType::Button,enabled,"Review selected context and question"));
+                                match self.agent_context{
+                                    AgentContextChoice::Skill(_)=>self.last_layout.agent_skill_review_button=Some(button.rect),
+                                    AgentContextChoice::Project(_)=>self.last_layout.agent_project_review_button=Some(button.rect),
+                                    AgentContextChoice::Memory(_)=>self.last_layout.agent_memory_review_button=Some(button.rect),
+                                    AgentContextChoice::None=>{}
+                                }
+                                button
+                            };
+                            clicked=button.clicked();
+                        });
+                        if !self.agent_context.none(){ui.add(egui::Label::new(RichText::new("Review before sending; selected context may appear in the saved reply.").small().color(p.muted)).wrap());}
                     });
-                    let enabled=self.agent_skill_id.is_empty()&&self.agent_project_id.is_empty()&&self.agent_memory_target.is_some()&&!self.draft.trim().is_empty()&&self.draft.len()<=MAX_PROMPT_BYTES;
-                    let review=ui.add_enabled(enabled,egui::Button::new("Review memory and question"));
-                    self.last_layout.agent_memory_review_button=Some(review.rect);
-                    if review.clicked(){self.review_agent_memory_context(id);}
+                    self.last_layout.composer_rect=Some(frame.response.rect);
+                    egui::CollapsingHeader::new("About Agent mode").id_salt(("agent-disclosure",id)).show(ui,|ui|{ui.label(DISCLOSURE);});
+                    if clicked{
+                        match self.agent_context{
+                            AgentContextChoice::None=>self.start_agent(id),
+                            AgentContextChoice::Skill(_)=>self.review_agent_skill(id),
+                            AgentContextChoice::Project(_)=>self.review_agent_project_context(id),
+                            AgentContextChoice::Memory(_)=>self.review_agent_memory_context(id),
+                        }
+                    }
                 });
+                self.last_layout.agent_ready_footer=Some(footer.inner_rect);
             }
             AgentView::SkillReview{review,session,expires}=>{
                 self.last_layout.agent_skill_review_visible=true;
@@ -1040,7 +1138,7 @@ impl Desktop {
                 // conversation snapshot and exact project/context revision.
                 let current=self.store.as_ref().and_then(|s|s.load_snapshot(session).ok()).is_some_and(|(_,_,snapshot)|
                     self.reviewed_agent.as_mut().is_some_and(|a|a.project_context_review_current(session,&review.id,Some(&snapshot))));
-                if !current{if let Some(a)=self.reviewed_agent.as_mut(){a.cancel(session,&review.id);}self.agent_view=None;self.draft.clear();self.composer=None;self.agent_project_id.clear();self.agent_memory_target=None;return;}
+                if !current{if let Some(a)=self.reviewed_agent.as_mut(){a.cancel(session,&review.id);}self.agent_view=None;self.draft.clear();self.composer=None;self.agent_context=AgentContextChoice::None;return;}
                 self.last_layout.agent_project_review_visible=true;
                 ui.ctx().request_repaint_after(expires.saturating_duration_since(std::time::Instant::now()));
                 Frame::new().fill(p.panel).stroke(egui::Stroke::new(1_f32,p.line)).corner_radius(egui::CornerRadius::same(14)).inner_margin(egui::Margin::same(10)).show(ui,|ui|{
@@ -1069,7 +1167,7 @@ impl Desktop {
                 // conversation snapshot and exact project/context revision.
                 let current=self.store.as_ref().and_then(|s|s.load_snapshot(session).ok()).is_some_and(|(_,_,snapshot)|
                     self.reviewed_agent.as_mut().is_some_and(|a|a.memory_context_review_current(session,&review.id,Some(&snapshot))));
-                if !current{if let Some(a)=self.reviewed_agent.as_mut(){a.cancel(session,&review.id);}self.agent_view=None;self.draft.clear();self.composer=None;self.agent_project_id.clear();self.agent_memory_target=None;return;}
+                if !current{if let Some(a)=self.reviewed_agent.as_mut(){a.cancel(session,&review.id);}self.agent_view=None;self.draft.clear();self.composer=None;self.agent_context=AgentContextChoice::None;return;}
                 self.last_layout.agent_memory_review_visible=true;
                 ui.ctx().request_repaint_after(expires.saturating_duration_since(std::time::Instant::now()));
                 Frame::new().fill(p.panel).stroke(egui::Stroke::new(1_f32,p.line)).corner_radius(egui::CornerRadius::same(14)).inner_margin(egui::Margin::same(10)).show(ui,|ui|{
@@ -1095,7 +1193,7 @@ impl Desktop {
                 if matches!(self.agent_view.as_ref(),Some(AgentView::MemoryContextReview{review:pending,..}) if pending.id==review.id){
                     let current=self.store.as_ref().and_then(|s|s.load_snapshot(session).ok()).is_some_and(|(_,_,snapshot)|
                         self.reviewed_agent.as_mut().is_some_and(|a|a.memory_context_review_current(session,&review.id,Some(&snapshot))));
-                    if !current{if let Some(a)=self.reviewed_agent.as_mut(){a.cancel(session,&review.id);}self.agent_view=None;self.draft.clear();self.composer=None;self.agent_memory_target=None;ui.ctx().request_repaint();}
+                    if !current{if let Some(a)=self.reviewed_agent.as_mut(){a.cancel(session,&review.id);}self.agent_view=None;self.draft.clear();self.composer=None;self.agent_context=AgentContextChoice::None;ui.ctx().request_repaint();}
                 }
             }
             AgentView::Running{destination,..}=>{
@@ -1923,7 +2021,10 @@ impl Desktop {
         } else {
         ScrollArea::vertical()
             .id_salt("chat-messages")
-            .max_height((available - if matches!(self.agent_view,Some(AgentView::SkillReview{..}|AgentView::ProjectContextReview{..}|AgentView::MemoryContextReview{..})){360.}else if matches!(self.agent_view,Some(AgentView::Ready{..})){345.}else if self.agent_view.is_some(){220.}else if self.agent_eligible(){138.}else{108.}).max(50.))
+            .max_height((available - if matches!(self.agent_view,Some(AgentView::SkillReview{..}|AgentView::ProjectContextReview{..}|AgentView::MemoryContextReview{..})){360.}else if matches!(self.agent_view,Some(AgentView::Ready{..})){
+                let base=if matches!(self.agent_context,AgentContextChoice::Skill(_)){232.}else if self.agent_context.none(){182.}else{208.};
+                base+if ui.available_width()<420.{42.}else{0.}
+            }else if self.agent_view.is_some(){220.}else if self.agent_eligible(){138.}else{108.}).max(if matches!(self.agent_view,Some(AgentView::Ready{..})){8.}else{50.}))
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 if self.agent_view.is_none(){self.utc_pilot_ui(ui,p);}
@@ -3810,11 +3911,137 @@ mod native_desktop_text_tests {
     }
     fn open_advisory_review(app:&mut Desktop,ctx:&Context){
         paint(app,ctx,vec![]);let mode=app.last_layout.agent_mode_button.unwrap();click(app,ctx,mode);
-        app.draft=ADVISORY_QUESTION.into();app.agent_skill_id="review/advisory".into();
+        app.draft=ADVISORY_QUESTION.into();app.agent_context=AgentContextChoice::Skill("review/advisory".into());
         paint(app,ctx,vec![]);paint(app,ctx,vec![]);
         let button=app.last_layout.agent_skill_review_button.unwrap();click(app,ctx,button);paint(app,ctx,vec![]);
         assert!(app.last_layout.agent_skill_review_visible&&!app.can_send()&&!app.can_rename());
     }
+    #[test]
+    fn compact_agent_composer_actual_menu_switch_retains_draft_and_measures_dock(){
+        use nero_config::curated_memory::Target;
+        let ep=Endpoint::new(Mode::SkillAdvisory);let(home,project)=reviewed_agent_home(&ep);
+        let _other=project_context_fixture(&home,&project);
+        let _memory=memory_context_fixture(&home);
+        write_advisory_skill(&home,ADVISORY_SKILL);
+        let mut app=Desktop::from_store(Store::new(home.path().to_path_buf()));app.select("native-one");
+        let preview=app.messages.iter().find(|m|m.assistant).unwrap().id;app.open_preview(preview);
+        let ctx=Context::default();paint(&mut app,&ctx,vec![]);paint(&mut app,&ctx,vec![]);
+        let mode=app.last_layout.agent_mode_button.unwrap();click(&mut app,&ctx,mode);
+        app.draft="Keep this draft across context changes".into();
+        paint(&mut app,&ctx,vec![]);paint(&mut app,&ctx,vec![]);
+        let dock=app.last_layout.dock.unwrap();
+        let choose=|app:&mut Desktop,key:&str|{
+            let picker=app.last_layout.agent_context_picker.unwrap();click(app,&ctx,picker);paint(app,&ctx,vec![]);
+            let option=app.last_layout.agent_context_options.iter().find(|(value,_)|value==key).expect("visible exact context choice").1;
+            click(app,&ctx,option);paint(app,&ctx,vec![]);paint(app,&ctx,vec![]);
+            assert_eq!(app.draft,"Keep this draft across context changes");
+            assert_eq!(ep.count(),0);
+        };
+        assert!(app.last_layout.agent_start_button.is_some()&&app.last_layout.agent_question_rect.is_some()&&app.last_layout.agent_context_skill_input.is_none());
+        let footer=app.last_layout.agent_ready_footer.unwrap();
+        assert!(footer.height()<285.,"compact Ready footer retained old tall form stack: {footer:?}");
+        assert!(app.last_layout.composer_rect.unwrap().width()<=721.);
+        choose(&mut app,"skill");
+        assert!(matches!(&app.agent_context,AgentContextChoice::Skill(id) if id.is_empty()));
+        assert!(app.last_layout.agent_context_skill_input.is_some()&&app.last_layout.agent_start_button.is_none());
+        if let AgentContextChoice::Skill(id)=&mut app.agent_context{*id="review/advisory".into();}
+        paint(&mut app,&ctx,vec![]);
+        choose(&mut app,"project:agent-project");
+        assert_eq!(app.agent_context,AgentContextChoice::Project("agent-project".into()));
+        assert!(app.last_layout.agent_context_skill_input.is_none()&&app.last_layout.agent_project_review_button.is_some()&&app.last_layout.agent_skill_review_button.is_none());
+        choose(&mut app,"memory");assert_eq!(app.agent_context,AgentContextChoice::Memory(Target::Memory));
+        choose(&mut app,"user");assert_eq!(app.agent_context,AgentContextChoice::Memory(Target::User));
+        choose(&mut app,"none");assert_eq!(app.agent_context,AgentContextChoice::None);
+        assert!(app.last_layout.agent_memory_review_button.is_none()&&app.last_layout.agent_start_button.is_some());
+        let current=app.last_layout.dock.unwrap();assert!((current.min-dock.min).length()<=1.&&(current.max-dock.max).length()<=1.);
+        app.overlay_open=true;app.overlay_tab=OverlayTab::Customize;
+        paint(&mut app,&ctx,vec![]);
+        assert!(app.last_layout.overlay.is_some()&&app.last_layout.dock.is_some());
+        assert!(app.last_layout.chat.unwrap().right()<=app.last_layout.dock.unwrap().left()+1.);
+        app.close_workspace();
+        // The minimum window still exposes a bounded, scrollable composer;
+        // document dock remains separate and no question or control can
+        // force a horizontal expansion into its neighboring panel.
+        for (w,h) in [(640.,700.),(420.,500.)]{
+            let narrow=Context::default();
+            for _ in 0..2{
+                let output=narrow.run(egui::RawInput{screen_rect:Some(Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(w,h))),..Default::default()},|c|app.paint(c));
+                assert!(!output.shapes.is_empty());
+            }
+            let chat=app.last_layout.chat.unwrap();
+            let footer=app.last_layout.agent_ready_footer.unwrap();
+            let composer=app.last_layout.composer_rect.unwrap();
+            assert!(footer.left()>=chat.left()-1.&&footer.right()<=chat.right()+1.&&footer.height()>0.);
+            assert!(composer.left()>=chat.left()-1.&&composer.right()<=chat.right()+1.);
+            assert!(app.last_layout.agent_context_picker.is_some()&&app.last_layout.agent_question_rect.is_some()&&app.last_layout.agent_start_button.is_some());
+            assert!(app.last_layout.dock.is_some());assert_eq!(ep.count(),0);
+        }
+    }
+
+    #[test]
+    fn compact_agent_composer_stale_ready_or_missing_context_never_falls_back_to_ordinary_send(){
+        for missing in [false,true]{
+            let ep=Endpoint::new(Mode::SkillAdvisory);let(home,_project)=reviewed_agent_home(&ep);
+            let mut app=Desktop::from_store(Store::new(home.path().to_path_buf()));app.select("native-one");
+            let ctx=Context::default();paint(&mut app,&ctx,vec![]);app.prepare_agent();
+            app.draft="Unsent contextual question".into();
+            app.agent_context=AgentContextChoice::Skill("missing/skill".into());
+            let id=app.agent_view.as_ref().unwrap().active_id().unwrap().to_owned();
+            if missing {app.review_agent_skill(&id);}
+            else{app.reviewed_agent.as_mut().unwrap().leave_view();}
+            paint(&mut app,&ctx,vec![]);
+            assert!(app.agent_view.is_none()&&app.agent_context.none()&&app.composer.is_none()&&!app.can_send());
+            assert_eq!(app.draft,"Unsent contextual question");assert_eq!(ep.count(),0);
+        }
+    }
+
+    #[test]
+    fn compact_agent_composer_failed_start_after_ready_snapshot_changes_never_sends_ordinary(){
+        let ep=Endpoint::new(Mode::SkillAdvisory);let(home,_project)=reviewed_agent_home(&ep);
+        let mut app=Desktop::from_store(Store::new(home.path().to_path_buf()));app.select("native-one");
+        let ctx=Context::default();paint(&mut app,&ctx,vec![]);
+        app.draft="Unsent Agent question".into();assert!(app.can_send());app.prepare_agent();
+        let id=app.agent_view.as_ref().unwrap().active_id().unwrap().to_owned();
+        let snapshot=nero_agent::session_scope::snapshot_http_session(home.path(),"native-one").unwrap();
+        nero_agent::session_scope::append_http_turn(home.path(),"native-one",&snapshot.identity,&snapshot.revision,"Changed question","Changed answer",None).unwrap();
+        let before=rows(&home,"native-one");
+        // Race the actual handler before the next paint can observe staleness.
+        app.start_agent(&id);
+        assert!(app.agent_view.is_none()&&app.composer.is_none()&&!app.can_send());
+        paint(&mut app,&ctx,vec![]);app.start_send(&ctx);
+        assert!(app.agent_context.none()&&!app.can_send()&&app.pending.is_none());
+        assert_eq!(app.draft,"Unsent Agent question");assert_eq!(ep.count(),0);assert_eq!(rows(&home,"native-one"),before);
+    }
+
+    #[test]
+    fn compact_agent_composer_all_attachment_denials_preserve_draft_without_ordinary_send(){
+        use nero_config::curated_memory::Target;
+        for kind in 0..4{
+            let ep=Endpoint::new(Mode::SkillAdvisory);let(home,project)=reviewed_agent_home(&ep);
+            let _other_project=project_context_fixture(&home,&project);let _other_memory=memory_context_fixture(&home);
+            write_advisory_skill(&home,ADVISORY_SKILL);
+            let before=rows(&home,"native-one");
+            let mut app=Desktop::from_store(Store::new(home.path().to_path_buf()));app.select("native-one");
+            let ctx=Context::default();paint(&mut app,&ctx,vec![]);
+            // An explicit Return to text, unlike Deny, still enables ordinary
+            // sending. It does not itself dispatch the retained question.
+            app.draft="Explicit return fixture".into();app.prepare_agent();paint(&mut app,&ctx,vec![]);
+            let exit=app.last_layout.agent_exit_button.unwrap();click(&mut app,&ctx,exit);paint(&mut app,&ctx,vec![]);
+            assert!(app.agent_view.is_none()&&app.can_send());assert_eq!(app.draft,"Explicit return fixture");
+            let (deny,question)=match kind{
+                0=>{open_advisory_review(&mut app,&ctx);(app.last_layout.agent_skill_deny_button.unwrap(),ADVISORY_QUESTION)}
+                1=>{open_project_context_review(&mut app,&ctx);(app.last_layout.agent_project_deny_button.unwrap(),PROJECT_QUESTION)}
+                _=>{open_memory_context_review(&mut app,&ctx,if kind==2{Target::Memory}else{Target::User});(app.last_layout.agent_memory_deny_button.unwrap(),MEMORY_QUESTION)}
+            };
+            click(&mut app,&ctx,deny);paint(&mut app,&ctx,vec![]);app.start_send(&ctx);
+            assert!(app.agent_view.is_none()&&app.agent_context.none()&&app.composer.is_none()&&!app.can_send()&&app.pending.is_none());
+            assert_eq!(app.draft,question);assert_eq!(ep.count(),0);assert_eq!(rows(&home,"native-one"),before);
+            // Reopening is an explicit owner navigation; retained draft can
+            // then be reviewed anew, but it is never automatically sent.
+            app.select("native-one");assert_eq!(app.draft,question);assert!(app.can_send());assert_eq!(ep.count(),0);
+        }
+    }
+
     #[test]
     fn selected_portable_skill_actual_desktop_review_sends_exact_advisory_and_preserves_panels(){
         let ep=Endpoint::new(Mode::SkillAdvisory);let(home,_project)=reviewed_agent_home(&ep);
@@ -3890,7 +4117,7 @@ mod native_desktop_text_tests {
         match app.agent_view.as_ref().unwrap(){AgentView::Ready{project_ids,..}=>{
             assert!(project_ids.contains(&"agent-project".into())&&project_ids.contains(&"other-project".into()));
         },_=>panic!("ready project list")}
-        app.draft=PROJECT_QUESTION.into();app.agent_project_id="agent-project".into();
+        app.draft=PROJECT_QUESTION.into();app.agent_context=AgentContextChoice::Project("agent-project".into());
         paint(app,ctx,vec![]);paint(app,ctx,vec![]);
         let button=app.last_layout.agent_project_review_button.unwrap();click(app,ctx,button);paint(app,ctx,vec![]);
         assert!(app.last_layout.agent_project_review_visible&&!app.can_send()&&!app.can_rename());
@@ -3966,7 +4193,7 @@ mod native_desktop_text_tests {
     fn open_memory_context_review(app:&mut Desktop,ctx:&Context,target:nero_config::curated_memory::Target){
         paint(app,ctx,vec![]);let mode=app.last_layout.agent_mode_button.unwrap();click(app,ctx,mode);
         assert!(matches!(app.agent_view,Some(AgentView::Ready{..})));
-        app.draft=MEMORY_QUESTION.into();app.agent_memory_target=Some(target);
+        app.draft=MEMORY_QUESTION.into();app.agent_context=AgentContextChoice::Memory(target);
         paint(app,ctx,vec![]);paint(app,ctx,vec![]);
         let button=app.last_layout.agent_memory_review_button.unwrap();click(app,ctx,button);paint(app,ctx,vec![]);
         assert!(app.last_layout.agent_memory_review_visible&&!app.can_send()&&!app.can_rename());

@@ -766,7 +766,11 @@ mod native_send {
         let(status,html)=body(&f.app,get(query)).await;assert_eq!(status,StatusCode::OK);
         assert!(html.contains("Sends only this question and fixed instructions"));
         assert!(html.contains("custom:fixture-model")&&!html.contains("/native/chat/native-one/send"));
-        agent_token(&html,"/native/chat/native-one/agent/start","agent_id")
+        assert_eq!(html.matches("name=\"question\"").count(),1,"one Agent question editor");
+        assert_eq!(html.matches("name=\"context\"").count(),1,"one context selector");
+        assert!(html.contains("+ Add context")&&html.contains("value=\"none\" selected")
+            &&html.contains("name=\"action\" value=\"send\"")&&html.contains("name=\"action\" value=\"review\""));
+        agent_token(&html,"/native/chat/native-one/agent/compose","agent_id")
     }
 
     const ADVISORY_SKILL:&str="# Advisory reviewer\nReview the supplied diff. Distinguish observed findings from unrun tests.";
@@ -777,15 +781,15 @@ mod native_send {
     }
     async fn open_skill_review(f:&Fixture)->String{
         let ready=prepare_native_agent(f,"/native/chat/native-one",&[]).await;
-        let fields=[("agent_id",ready.as_str()),("skill_id","review/advisory"),("question",ADVISORY_QUESTION)];
-        let path="/native/chat/native-one/agent/skill-review";
+        let fields=[("agent_id",ready.as_str()),("context","skill"),("action","review"),("skill_id","review/advisory"),("question",ADVISORY_QUESTION)];
+        let path="/native/chat/native-one/agent/compose";
         assert_eq!(body(&f.app,post_model(path,Some("http://wrong.local"),&fields)).await.0,StatusCode::FORBIDDEN);
         assert_eq!(body(&f.app,post_model(path,ORIGIN,&fields)).await.0,StatusCode::SEE_OTHER);
         let(status,html)=body(&f.app,get("/native/chat/native-one")).await;assert_eq!(status,StatusCode::OK);
         assert!(html.contains("Review exact skill and question")&&html.contains(ADVISORY_SKILL)&&html.contains(ADVISORY_QUESTION)
             &&html.contains("custom:fixture-model")&&html.contains("review/advisory")&&html.contains("sha256:")&&html.contains(">v1<")
             &&html.contains(&format!("{}",f.state.config.llm_providers["custom"].base_url.as_deref().unwrap()))
-            &&html.contains("model may echo skill text")&&!html.contains("/native/chat/native-one/send")&&!html.contains("/native/chat/native-one/agent/start"));
+            &&html.contains("model may echo skill text")&&!html.contains("/native/chat/native-one/send")&&!html.contains("/native/chat/native-one/agent/compose")&&!html.contains("/native/chat/native-one/agent/start"));
         let token=agent_token(&html,"/native/chat/native-one/agent/skill-decision","agent_id");
         assert_ne!(ready,token);assert_eq!(f.model.count(),0);
         assert_eq!(body(&f.app,post_model("/native/chat/native-one/agent/start",ORIGIN,&[("agent_id",&token),("question","unreviewed change")])).await.0,StatusCode::CONFLICT);
@@ -888,16 +892,16 @@ mod native_send {
     async fn open_project_context_review(f:&Fixture)->String{
         let ready=prepare_native_agent(f,"/native/chat/native-one",&[]).await;
         let (_,page)=body(&f.app,get("/native/chat/native-one")).await;
-        assert!(page.contains("Use project context")&&page.contains("agent-project")&&page.contains("other-project"));
+        assert!(page.contains("optgroup label=\"Projects\"")&&page.contains("agent-project")&&page.contains("other-project"));
         assert!(!page.contains(PROJECT_CONTEXT)&&!page.contains("PRIVATE_SIBLING_CONTEXT"));
-        let fields=[("agent_id",ready.as_str()),("project_id","agent-project"),("question",PROJECT_QUESTION)];
-        let path="/native/chat/native-one/agent/project-context-review";
+        let fields=[("agent_id",ready.as_str()),("context","project:agent-project"),("action","review"),("skill_id",""),("question",PROJECT_QUESTION)];
+        let path="/native/chat/native-one/agent/compose";
         assert_eq!(body(&f.app,post_model(path,Some("http://wrong.local"),&fields)).await.0,StatusCode::FORBIDDEN);
         assert_eq!(body(&f.app,post_model(path,ORIGIN,&fields)).await.0,StatusCode::SEE_OTHER);
         let(status,html)=body(&f.app,get("/native/chat/native-one")).await;
         assert_eq!(status,StatusCode::OK);
         assert!(html.contains("Review exact project context and question")&&html.contains(PROJECT_CONTEXT)&&html.contains(PROJECT_QUESTION)&&html.contains("AGENTS.md")&&html.contains("sha256:")&&html.contains("model may echo context")&&html.contains("custom:fixture-model"));
-        assert!(!html.contains("PRIVATE_SIBLING_CONTEXT")&&!html.contains("Full skill body")&&!html.contains("/native/chat/native-one/agent/start"));
+        assert!(!html.contains("PRIVATE_SIBLING_CONTEXT")&&!html.contains("Full skill body")&&!html.contains("/native/chat/native-one/agent/compose")&&!html.contains("/native/chat/native-one/agent/start"));
         assert_eq!(f.model.count(),0);
         let token=agent_token(&html,"/native/chat/native-one/agent/project-context-decision","agent_id");
         assert_ne!(token,ready);
@@ -982,10 +986,10 @@ mod native_send {
     async fn open_memory_context_review(f:&Fixture,target:&str)->String{
         let ready=prepare_native_agent(f,"/native/chat/native-one",&[]).await;
         let(_,page)=body(&f.app,get("/native/chat/native-one")).await;
-        assert!(page.contains("Use persistent memory")&&page.contains("Memory notes (MEMORY.md)")&&page.contains("User notes (USER.md)"));
+        assert!(page.contains("optgroup label=\"Persistent notes\"")&&page.contains("Memory notes (MEMORY.md)")&&page.contains("User notes (USER.md)"));
         assert!(!page.contains(MEMORY_NOTES)&&!page.contains(USER_NOTES));
-        let fields=[("agent_id",ready.as_str()),("target",target),("question",MEMORY_QUESTION)];
-        let path="/native/chat/native-one/agent/memory-context-review";
+        let fields=[("agent_id",ready.as_str()),("context",target),("action","review"),("skill_id",""),("question",MEMORY_QUESTION)];
+        let path="/native/chat/native-one/agent/compose";
         assert_eq!(body(&f.app,post_model(path,Some("http://wrong.local"),&fields)).await.0,StatusCode::FORBIDDEN);
         assert_eq!(body(&f.app,post_model(path,ORIGIN,&fields)).await.0,StatusCode::SEE_OTHER);
         let(status,html)=body(&f.app,get("/native/chat/native-one")).await;assert_eq!(status,StatusCode::OK);
@@ -1051,6 +1055,57 @@ mod native_send {
         let calls=f.model.requests.lock().unwrap();let first=calls[0].1["messages"].as_array().unwrap();let second=calls[1].1["messages"].as_array().unwrap();
         assert_eq!(first.len(),3);assert_eq!(second.len(),5);assert_eq!(&second[..3],first.as_slice());
         let counts:Value=serde_json::from_str(second[4]["content"].as_str().unwrap()).unwrap();assert_eq!(counts,json!({"registered":1,"ready":1,"missing_or_changed":0}));
+    }
+    #[tokio::test]
+    async fn compact_agent_composer_rejects_mixed_actions_before_consuming_exact_ready(){
+        let(f,_project)=reviewed_agent_listener().await;
+        let _other=memory_context_fixture(&f);
+        write_advisory_skill(&f,ADVISORY_SKILL);
+        let before=rows(&f,"native-one");
+        let token=prepare_native_agent(&f,"/native/chat/native-one",&[]).await;
+        let path="/native/chat/native-one/agent/compose";
+        // Neither a hidden leftover field nor the wrong named button can
+        // change ordinary sending into a context grant (or vice versa).
+        for (action,context,skill) in [
+            ("send","skill","review/advisory"),("send","memory",""),("review","none",""),
+            ("review","user","review/advisory"),("send","none","review/advisory"),
+            ("review","skill",""),("review","project:../other",""),("review","unknown",""),
+        ]{
+            let fields=[("agent_id",token.as_str()),("question","Question"),("context",context),("action",action),("skill_id",skill)];
+            assert_eq!(body(&f.app,post_model(path,ORIGIN,&fields)).await.0,StatusCode::CONFLICT);
+        }
+        let mixed=[("agent_id",token.as_str()),("question","Question"),("context","memory"),("action","review"),("project_id","agent-project")];
+        assert!(body(&f.app,post_model(path,ORIGIN,&mixed)).await.0.is_client_error());
+        let valid=[("agent_id",token.as_str()),("question",MEMORY_QUESTION),("context","user"),("action","review"),("skill_id","")];
+        assert_eq!(body(&f.app,post_model(path,Some("http://wrong.local"),&valid)).await.0,StatusCode::FORBIDDEN);
+        assert_eq!(body(&f.app,post_model("/native/chat/native-two/agent/compose",ORIGIN,&valid)).await.0,StatusCode::CONFLICT);
+        assert_eq!(f.model.count(),0);assert_eq!(rows(&f,"native-one"),before);
+        assert_eq!(body(&f.app,post_model(path,ORIGIN,&valid)).await.0,StatusCode::SEE_OTHER);
+        let(_,html)=body(&f.app,get("/native/chat/native-one")).await;
+        assert!(html.contains(USER_NOTES)&&!html.contains(MEMORY_NOTES)&&!html.contains(ADVISORY_SKILL));
+        let review=agent_token(&html,"/native/chat/native-one/agent/memory-context-decision","agent_id");
+        assert_ne!(review,token);assert_eq!(f.model.count(),0);
+        assert_eq!(body(&f.app,post_model(path,ORIGIN,&valid)).await.0,StatusCode::CONFLICT);
+        assert_eq!(body(&f.app,post_model("/native/chat/native-one/agent/memory-context-decision",ORIGIN,&[("agent_id",&review),("decision","deny_memory_context")])).await.0,StatusCode::SEE_OTHER);
+        assert_eq!(f.model.count(),0);assert_eq!(rows(&f,"native-one"),before);
+    }
+    #[tokio::test]
+    async fn compact_agent_composer_refuses_old_ready_during_other_session_utc_claim(){
+        let(f,_project)=both_native_modes(true).await;
+        let token=prepare_native_agent(&f,"/native/chat/native-one",&[]).await;
+        let(status,page)=body(&f.app,get("/native/chat/native-two/utc")).await;
+        assert_eq!(status,StatusCode::OK);
+        let utc_token=agent_token(&page,"/native/chat/native-two/utc/start","start_id");let cancel_id=utc_token.clone();
+        let app=f.app.clone();let pending=tokio::spawn(async move{body(&app,post_model("/native/chat/native-two/utc/start",ORIGIN,&[("start_id",&utc_token)])).await});
+        tokio::time::timeout(Duration::from_secs(5),f.model.started.notified()).await.unwrap();
+        let fields=[("agent_id",token.as_str()),("question","Stale question"),("context","none"),("action","send")];
+        assert_eq!(body(&f.app,post_model("/native/chat/native-one/agent/compose",ORIGIN,&fields)).await.0,StatusCode::CONFLICT);
+        assert_eq!(f.model.count(),1);
+        f.model.release.notify_one();
+        let(status,_)=tokio::time::timeout(Duration::from_secs(5),pending).await.unwrap().unwrap();
+        assert_eq!(status,StatusCode::OK);
+        assert_eq!(body(&f.app,post_model("/native/chat/native-two/utc/cancel",ORIGIN,&[("start_id",&cancel_id)])).await.0,StatusCode::SEE_OTHER);
+        assert_eq!(f.model.count(),1);
     }
     async fn both_native_modes(block_utc:bool)->(Fixture,tempfile::TempDir){
         let(mut f,project)=reviewed_agent_listener().await;
@@ -1173,9 +1228,9 @@ mod native_send {
         assert_eq!(body(&f.app,post_model("/native/chat/native-one/agent/prepare",Some("http://wrong.local"),&fields)).await.0,StatusCode::FORBIDDEN);
         let token=prepare_native_agent(&f,&path,&fields).await;
         assert_eq!(f.model.count(),0);
-        let start_fields=[("agent_id",token.as_str()),("question","How many ready projects?"),("tabs",id.as_str()),("active",id.as_str())];
-        assert_eq!(body(&f.app,post_model("/native/chat/native-one/agent/start",None,&start_fields)).await.0,StatusCode::FORBIDDEN);
-        assert_eq!(body(&f.app,post_model("/native/chat/native-one/agent/start",ORIGIN,&start_fields)).await.0,StatusCode::SEE_OTHER);
+        let start_fields=[("agent_id",token.as_str()),("question","How many ready projects?"),("context","none"),("action","send"),("skill_id",""),("tabs",id.as_str()),("active",id.as_str())];
+        assert_eq!(body(&f.app,post_model("/native/chat/native-one/agent/compose",None,&start_fields)).await.0,StatusCode::FORBIDDEN);
+        assert_eq!(body(&f.app,post_model("/native/chat/native-one/agent/compose",ORIGIN,&start_fields)).await.0,StatusCode::SEE_OTHER);
         let review=wait_native_agent(&f,&path,"Approve reading and sending project counts").await;
         assert_eq!(f.model.count(),1);assert_eq!(rows(&f,"native-one"),before);
         assert!(review.contains("artifact-dock")&&review.contains("workspace-drawer agent-popover")&&!review.contains("PRIVATE_AGENT_PROJECT"));

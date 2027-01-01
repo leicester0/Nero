@@ -430,3 +430,28 @@ nav .disabled-nav{display:flex;align-items:center;gap:8px;padding:5px 8px;min-he
 .artifact-markdown p,.artifact-markdown ul,.artifact-markdown ol{margin:8px 0}
 .markdown-code,.artifact-raw pre{overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;background:var(--field);border:1px solid var(--line);border-radius:8px;padding:10px;font-family:monospace}
 .artifact-raw{margin-top:12px}.artifact-raw summary{cursor:pointer;color:var(--muted)}
+
+/* One compact Agent composer; the selector is always visible. CSS improves
+   presentation only: server validates context + explicit named submitter.
+   Without :has, both actions and the skill field stay accessible. */
+.compact-agent-composer .agent-context-bar,.compact-agent-composer .agent-skill-field,.compact-agent-composer .agent-context-note{grid-column:1/-1;min-width:0}
+.compact-agent-composer .agent-context-bar{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.compact-agent-composer .agent-context-bar label,.compact-agent-composer .agent-skill-field label{position:static;clip-path:none;width:auto;height:auto;overflow:visible}
+.compact-agent-composer .agent-context-bar select{max-width:100%;min-width:0;border-radius:18px;padding:6px 10px;font-size:13px}
+.compact-agent-composer .agent-skill-field{display:grid;gap:4px}
+.compact-agent-composer .agent-skill-field input{width:100%;min-width:0;box-sizing:border-box}
+.compact-agent-composer .agent-skill-field small,.compact-agent-composer .agent-context-note{color:var(--muted);font-size:11px}
+.compact-agent-composer .agent-composer-actions{display:flex;align-items:end;gap:5px;flex-wrap:wrap;justify-content:flex-end}
+.compact-agent-composer .agent-review-action{width:auto;min-width:62px;border-radius:999px;padding:7px 11px;font-size:13px}
+.agent-mode-details{margin:4px;font-size:12px;color:var(--muted)}
+.agent-mode-details summary{cursor:pointer}
+@supports selector(:has(*)){
+    .compact-agent-composer:not(:has(#agent-context option[value="skill"]:checked)) .agent-skill-field:has(input:placeholder-shown){display:none}
+    .compact-agent-composer:has(#agent-context option[value="none"]:checked) .agent-review-action,
+    .compact-agent-composer:has(#agent-context option[value="none"]:checked) .agent-context-note{display:none}
+    .compact-agent-composer:not(:has(#agent-context option[value="none"]:checked)) .agent-send-action{display:none}
+}
+@media(max-width:420px){
+    .compact-agent-composer .agent-context-bar select{width:100%}
+    .compact-agent-composer .agent-review-action{min-width:54px;padding:6px 8px}
+}
