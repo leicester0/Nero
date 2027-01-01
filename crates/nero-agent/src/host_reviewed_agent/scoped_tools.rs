@@ -10,13 +10,18 @@ use super::{
 };
 use crate::{
     agent_loop::ToolRegistry,
-    approval_broker::{ApprovalBroker, ReviewDecision, ScopedReadReview},
+    approval_broker::{
+        ApprovalBroker, ReviewDecision, ScopedMemoryWriteReview, ScopedReadReview, ScopedReview,
+    },
     approval_policy::{ApprovalCallback, ApprovalRequest},
     AgentLoop, InterruptController,
 };
 use futures::stream::BoxStream;
 use nero_config::{
-    curated_memory::Target,
+    curated_memory::{
+        CommittedMemoryAddition, CuratedMemory, MemoryAddBaseline, MemoryAdditionOutcome,
+        ReviewedMemoryAddition, Target,
+    },
     project_registry::{
         safe_reviewed_conversation_text, ProjectInventory, ProjectInventoryReview, ProjectStore,
         ReviewedProjectText,
@@ -67,21 +72,31 @@ struct SkillArgs {
 struct FileArgs {
     path: String,
 }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MemoryArgs {
+    action: String,
+    target: String,
+    content: String,
+}
 #[derive(Clone, PartialEq, Eq)]
 enum Selection {
     Skill(String),
     File(String),
+    Memory(Target, String),
 }
 impl Selection {
     fn tool(&self) -> &'static str {
         match self {
             Self::Skill(_) => "skill_view",
             Self::File(_) => "read_file",
+            Self::Memory(..) => "memory",
         }
     }
     fn name(&self) -> &str {
         match self {
             Self::Skill(s) | Self::File(s) => s,
+            Self::Memory(target, _) => target.as_str(),
         }
     }
     fn from_call(call: &ToolCall) -> Option<Self> {
@@ -91,7 +106,12 @@ impl Selection {
                 .id
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-            || call.function.arguments.len() > 1024
+            || call.function.arguments.len()
+                > if call.function.name == "memory" {
+                    8192
+                } else {
+                    1024
+                }
         {
             return None;
         }
@@ -104,6 +124,19 @@ impl Selection {
                 .ok()
                 .filter(|a| safe_part(&a.path))
                 .map(|a| Self::File(a.path)),
+            "memory" => serde_json::from_str::<MemoryArgs>(&call.function.arguments)
+                .ok()
+                .filter(|a| {
+                    a.action == "add"
+                        && !a.content.trim().is_empty()
+                        && a.content.len() <= 1024
+                        && safe_reviewed_conversation_text(&a.content)
+                })
+                .and_then(|a| {
+                    Target::parse(&a.target)
+                        .filter(|t| t.as_str() == a.target)
+                        .map(|target| Self::Memory(target, a.content))
+                }),
             _ => None,
         }
     }
@@ -111,6 +144,9 @@ impl Selection {
         match self {
             Self::Skill(s) => json!({"name":s}),
             Self::File(s) => json!({"path":s}),
+            Self::Memory(target, entry) => {
+                json!({"action":"add","target":target.as_str(),"content":entry})
+            }
         }
     }
 }
@@ -123,6 +159,7 @@ struct Binding {
     skills: Vec<String>,
     policy: SkillsSettings,
     question: String,
+    write_target: Option<Target>,
     expires: Instant,
 }
 impl Binding {
@@ -155,6 +192,7 @@ pub struct ScopedTurnReview {
     project: ProjectInventoryReview,
     history: Option<HistoryReview>,
     memory: Option<MemoryContextReview>,
+    write_baseline: Option<MemoryAddBaseline>,
 }
 impl ScopedTurnReview {
     pub fn prepare(
@@ -165,10 +203,12 @@ impl ScopedTurnReview {
         question: String,
         include_history: bool,
         memory_target: Option<Target>,
+        write_target: Option<Target>,
     ) -> Result<Self, AgentError> {
         if question.trim().is_empty()
             || question.len() > MAX_QUESTION
             || question.contains('\0')
+            || write_target.is_some_and(|t| Some(t) == memory_target)
             || skills.is_empty()
             || skills.len() > MAX_SKILLS
             || skills.iter().any(|s| !skill_name(s))
@@ -206,6 +246,22 @@ impl ScopedTurnReview {
         if memory.as_ref().is_some_and(|m| !m.matches_scope(&scope)) {
             return Err(refused());
         }
+        let write_baseline = write_target
+            .map(|target| CuratedMemory::new(scope.home.clone()).memory_add_baseline(target))
+            .transpose()
+            .map_err(|_| refused())?;
+        if let Some(target) = write_target {
+            let mut approval = profile.config.approval.clone();
+            approval.require_approval = true;
+            if crate::approval_policy::decide(
+                Some(&approval),
+                "memory",
+                &json!({"action":"add","target":target.as_str(),"content":"proposal"}),
+            ) != Ok(crate::approval_policy::PolicyVerb::Ask)
+            {
+                return Err(refused());
+            }
+        }
         let binding = Binding {
             scope,
             hash: profile.hash,
@@ -215,6 +271,7 @@ impl ScopedTurnReview {
             skills,
             policy: profile.config.skills,
             question,
+            write_target,
             expires: Instant::now() + TTL,
         };
         let result = Self {
@@ -222,6 +279,7 @@ impl ScopedTurnReview {
             project,
             history,
             memory,
+            write_baseline,
         };
         if !result.still_current() {
             return Err(refused());
@@ -246,6 +304,14 @@ impl ScopedTurnReview {
     pub fn memory(&self) -> Option<&MemoryContextReview> {
         self.memory.as_ref()
     }
+    pub fn write_target(&self) -> Option<Target> {
+        self.binding.write_target
+    }
+    pub fn write_revision(&self) -> Option<&str> {
+        self.write_baseline
+            .as_ref()
+            .map(MemoryAddBaseline::revision)
+    }
     pub fn route(&self) -> &str {
         &self.binding.route
     }
@@ -265,6 +331,10 @@ impl ScopedTurnReview {
                 .memory
                 .as_ref()
                 .is_none_or(|m| m.matches_scope(&self.binding.scope) && m.still_current())
+            && self
+                .write_baseline
+                .as_ref()
+                .is_none_or(MemoryAddBaseline::still_current)
             && ProjectStore::open(&self.binding.scope.home)
                 .is_ok_and(|s| s.inventory_review_current(&self.project))
             && self.binding.current()
@@ -288,6 +358,7 @@ impl ScopedTurnReview {
             inventory,
             history,
             memory,
+            write_baseline: self.write_baseline,
         })
     }
 }
@@ -296,22 +367,29 @@ pub struct ApprovedScopedTurn {
     inventory: ProjectInventory,
     history: Option<ApprovedHistory>,
     memory: Option<ApprovedMemoryContext>,
+    write_baseline: Option<MemoryAddBaseline>,
 }
 enum Artifact {
     Skill(ReviewedPromptSkill),
     File(ReviewedProjectText),
+    MemoryProposal(ReviewedMemoryAddition),
+    MemorySaved(CommittedMemoryAddition),
 }
 impl Artifact {
     fn body(&self) -> &str {
         match self {
             Self::Skill(s) => s.body(),
             Self::File(f) => f.text(),
+            Self::MemoryProposal(m) => m.entry(),
+            Self::MemorySaved(_) => "",
         }
     }
     fn revision(&self) -> String {
         match self {
             Self::Skill(s) => s.revision().to_owned(),
             Self::File(f) => format!("{:x}", Sha256::digest(f.text().as_bytes())),
+            Self::MemoryProposal(m) => m.revision().to_owned(),
+            Self::MemorySaved(_) => String::new(),
         }
     }
     fn current(&self, b: &Binding) -> bool {
@@ -322,6 +400,8 @@ impl Artifact {
             Self::File(f) => {
                 ProjectStore::open(&b.scope.home).is_ok_and(|store| store.artifact_exact_current(f))
             }
+            Self::MemoryProposal(m) => m.still_current(),
+            Self::MemorySaved(m) => m.still_current(),
         }
     }
 }
@@ -334,11 +414,16 @@ struct Captured {
 }
 struct TurnState {
     inventory: Option<ProjectInventory>,
+    write_baseline: Option<MemoryAddBaseline>,
     pending: Option<ToolCall>,
     prepared: Option<Captured>,
     completed: Vec<Captured>,
     failed: bool,
 }
+/// Trusted host serializes the publication with its cancellation/terminal
+/// commit state, records durable/uncertain outcome, and returns the receipt.
+pub type ScopedMemoryCommit =
+    Arc<dyn Fn(ReviewedMemoryAddition, &dyn Fn() -> bool) -> MemoryAdditionOutcome + Send + Sync>;
 struct Runtime {
     binding: Binding,
     history: Option<ApprovedHistory>,
@@ -346,6 +431,7 @@ struct Runtime {
     state: Mutex<TurnState>,
     broker: Arc<ApprovalBroker>,
     external_current: Arc<dyn Fn() -> bool + Send + Sync>,
+    memory_commit: ScopedMemoryCommit,
     interrupt: InterruptController,
     started: AtomicBool,
 }
@@ -362,6 +448,9 @@ impl Runtime {
     }
     fn state_current(&self, s: &TurnState) -> bool {
         !s.failed
+            && s.write_baseline
+                .as_ref()
+                .is_none_or(MemoryAddBaseline::still_current)
             && s.inventory.as_ref().is_none_or(|i| {
                 ProjectStore::open(&self.binding.scope.home)
                     .is_ok_and(|store| store.inventory_entries(i).is_ok())
@@ -384,7 +473,7 @@ impl Runtime {
             s.prepared = None;
         }
     }
-    fn prepare(&self, request: &ApprovalRequest) -> Option<ScopedReadReview> {
+    fn prepare(&self, request: &ApprovalRequest) -> Option<ScopedReview> {
         if !self.scope_current() {
             return None;
         }
@@ -421,6 +510,16 @@ impl Runtime {
                 let review = store.review_text(s.inventory.take()?, name).ok()?;
                 Artifact::File(store.read_reviewed_artifact(review).ok()?)
             }
+            Selection::Memory(target, entry) => {
+                if self.binding.write_target != Some(*target) {
+                    return None;
+                }
+                let baseline = s.write_baseline.take()?;
+                if baseline.target() != *target {
+                    return None;
+                }
+                Artifact::MemoryProposal(baseline.review(entry.clone()).ok()?)
+            }
         };
         if artifact.body().len() > MAX_BODY
             || !safe_reviewed_conversation_text(artifact.body())
@@ -431,19 +530,35 @@ impl Runtime {
         }
         let revision = artifact.revision();
         let body = artifact.body().to_owned();
-        let result =
-            json!({"name":selection.name(),"revision":revision,"content":body}).to_string();
-        // Escaping may grow bytes. Never relay an unbounded formatted result.
-        if result.len() > 64 * 1024 {
-            return None;
-        }
-        let projection = ScopedReadReview {
-            id: String::new(),
-            tool: selection.tool(),
-            name: selection.name().into(),
-            revision,
-            body,
-            destination: self.binding.destination.clone(),
+        let (projection, result) = if let Selection::Memory(target, _) = &selection {
+            (
+                ScopedReview::Memory(ScopedMemoryWriteReview {
+                    id: String::new(),
+                    target: *target,
+                    revision,
+                    entry: body,
+                    question: self.binding.question.clone(),
+                    destination: self.binding.destination.clone(),
+                }),
+                String::new(),
+            )
+        } else {
+            let result =
+                json!({"name":selection.name(),"revision":revision,"content":body}).to_string();
+            if result.len() > 64 * 1024 {
+                return None;
+            }
+            (
+                ScopedReview::Read(ScopedReadReview {
+                    id: String::new(),
+                    tool: selection.tool(),
+                    name: selection.name().into(),
+                    revision,
+                    body,
+                    destination: self.binding.destination.clone(),
+                }),
+                result,
+            )
         };
         s.prepared = Some(Captured {
             call,
@@ -463,7 +578,7 @@ impl Runtime {
         if !self.state_current(&s) {
             return Err(err());
         }
-        let p = s.prepared.take().ok_or_else(err)?;
+        let mut p = s.prepared.take().ok_or_else(err)?;
         if !p.approved
             || p.selection.tool() != tool
             || p.selection.arguments() != args
@@ -472,6 +587,29 @@ impl Runtime {
             s.failed = true;
             return Err(err());
         }
+        p.artifact = match p.artifact {
+            Artifact::MemoryProposal(addition) => {
+                let target = addition.target();
+                // Same worker and exact external host claim, publication guard
+                // rechecks remaining retained artifacts without locking twice.
+                let guard = || self.scope_current() && self.state_current(&s);
+                match (self.memory_commit)(addition, &guard) {
+                    MemoryAdditionOutcome::Saved(receipt) => {
+                        if !receipt.still_current() {
+                            s.failed = true;
+                            return Err(err());
+                        }
+                        p.result = json!({"status":"saved","target":target.as_str()}).to_string();
+                        Artifact::MemorySaved(receipt)
+                    }
+                    _ => {
+                        s.failed = true;
+                        return Err(err());
+                    }
+                }
+            }
+            other => other,
+        };
         let result = p.result.clone();
         s.completed.push(p);
         Ok(result)
@@ -487,6 +625,7 @@ impl ScopedToolController {
         broker: Arc<ApprovalBroker>,
         interrupt: InterruptController,
         external_current: Arc<dyn Fn() -> bool + Send + Sync>,
+        memory_commit: ScopedMemoryCommit,
     ) -> Result<Self, AgentError> {
         let runtime = Arc::new(Runtime {
             binding: approved.binding,
@@ -494,6 +633,7 @@ impl ScopedToolController {
             memory: approved.memory,
             state: Mutex::new(TurnState {
                 inventory: Some(approved.inventory),
+                write_baseline: approved.write_baseline,
                 pending: None,
                 prepared: None,
                 completed: Vec::new(),
@@ -501,6 +641,7 @@ impl ScopedToolController {
             }),
             broker,
             external_current,
+            memory_commit,
             interrupt,
             started: AtomicBool::new(false),
         });
@@ -548,12 +689,36 @@ impl ScopedToolController {
             decision,
         )
     }
+    pub fn memory_write_review(&self) -> Option<ScopedMemoryWriteReview> {
+        if !self.0.current() {
+            return None;
+        }
+        let review = self
+            .0
+            .broker
+            .memory_write_review(&self.0.binding.scope.home, &self.0.binding.scope.session)?;
+        self.0.current().then_some(review)
+    }
+    pub fn decide_memory_write(&self, id: &str, decision: ReviewDecision) -> bool {
+        if !self.0.current() {
+            self.0.interrupt.interrupt(None);
+            self.0.broker.cancel_all();
+            return false;
+        }
+        self.0.broker.decide_memory_write(
+            &self.0.binding.scope.home,
+            &self.0.binding.scope.session,
+            id,
+            decision,
+        )
+    }
     /// Trusted worker lifecycle cleanup after terminal commit/failure. The
     /// owner projection cannot retain content or keep the claim alive.
     pub fn close_receipts(&self) {
         if let Ok(mut state) = self.0.state.lock() {
             state.failed = true;
             state.inventory = None;
+            state.write_baseline = None;
             state.pending = None;
             state.prepared = None;
             state.completed.clear();
@@ -673,7 +838,7 @@ impl LlmProvider for ScopedProvider {
                 Ok(response)
             }
             [call]
-                if count < MAX_TOOL_READS
+                if count < MAX_TOOL_READS + usize::from(b.write_target.is_some())
                     && response.finish_reason.as_deref() == Some("tool_calls")
                     && response
                         .message
@@ -688,6 +853,7 @@ impl LlmProvider for ScopedProvider {
                     .iter()
                     .any(|c| c.call.id == call.id || c.selection.tool() == selection.tool())
                     || matches!(&selection,Selection::Skill(name) if !b.skills.contains(name))
+                    || matches!(&selection,Selection::Memory(target,_) if b.write_target!=Some(*target))
                 {
                     return Err(refused());
                 }
@@ -741,8 +907,25 @@ impl ReviewedProjectAgent {
             let state=runtime.clone();
             registry.register(tool,schema,Arc::new(move|args|state.dispatch(tool,args)));
         }
+        if let Some(target) = b.write_target {
+            let schema=ToolSchema::new("memory","Propose one exact memory addition for separate owner approval; no write before approval.",
+                JsonSchema::object([
+                    ("action".into(),json!({"type":"string","enum":["add"]})),
+                    ("target".into(),json!({"type":"string","enum":[target.as_str()]})),
+                    ("content".into(),json!({"type":"string","maxLength":1024}))
+                ].into_iter().collect(),vec!["action".into(),"target".into(),"content".into()]));
+            let state = runtime.clone();
+            registry.register(
+                "memory",
+                schema,
+                Arc::new(move |args| state.dispatch("memory", args)),
+            );
+        }
         let schemas = registry.schemas();
-        let prompt=format!("You are Nero. Answer the owner's request from observed evidence. Selected portable skill IDs: {}. Use skill_view for an applicable selected skill, and read_file for one immediate file in the selected registered project. Each content read requires separate owner approval. No commands, writes, tests or other tools; never claim executed work.",b.skills.join(", "));
+        let mut prompt=format!("You are Nero. Answer the owner's request from observed evidence. Selected portable skill IDs: {}. Use skill_view for an applicable selected skill, and read_file for one immediate file in the selected registered project. Each content read requires separate owner approval. No commands, project file modifications, tests or other tools; never claim executed work.",b.skills.join(", "));
+        if let Some(target) = b.write_target {
+            prompt.push_str(&format!(" You may additionally propose one literal memory addition to target {} with memory(action=add,target,content). Owner approval of the exact addition is required; claim saved only when tool result confirms it.",target.as_str()));
+        }
         let mut prior = runtime
             .history
             .as_ref()
@@ -758,7 +941,12 @@ impl ReviewedProjectAgent {
             prompt: prompt.clone(),
             prior: prior.clone(),
         });
-        let mut config = reviewed_agent_config(&self.scope, self.model, self.approval, 3);
+        let mut config = reviewed_agent_config(
+            &self.scope,
+            self.model,
+            self.approval,
+            if b.write_target.is_some() { 4 } else { 3 },
+        );
         config.skill_settings = b.policy.clone();
         let agent = AgentLoop::with_interrupt(config, Arc::new(registry), provider, self.interrupt)
             .with_host_reviewed_prompt(prompt)

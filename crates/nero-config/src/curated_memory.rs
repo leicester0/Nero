@@ -638,6 +638,138 @@ impl ReviewedMemorySnapshot {
     pub fn revision(&self)->&str{&self.revision}
     pub fn body(&self)->&str{&self.body}
 }
+#[cfg(unix)]
+pub struct MemoryAddBaseline {
+    home:PathBuf,
+    profile:ProfileIdentity,
+    target:Target,
+    raw:Option<Vec<u8>>,
+    physical:crate::private_file::ProfileConfigRevision,
+    revision:String,
+}
+#[cfg(unix)]
+pub struct ReviewedMemoryAddition {
+    base:MemoryAddBaseline,
+    entry:String,
+    candidate:Vec<u8>,
+}
+#[cfg(unix)]
+impl ReviewedMemoryAddition {
+    pub fn target(&self)->Target{self.base.target}
+    pub fn revision(&self)->&str{&self.base.revision}
+    pub fn entry(&self)->&str{&self.entry}
+}
+#[cfg(unix)]
+impl MemoryAddBaseline {
+    pub fn target(&self)->Target{self.target}
+    pub fn revision(&self)->&str{&self.revision}
+    pub fn still_current(&self)->bool{
+        check_profile(&self.home).is_ok_and(|p|p==self.profile)
+            && crate::private_file::read_reviewed_memory_target(&self.home,self.target,MAX_RAW_BYTES).is_ok_and(|(raw,physical)|raw==self.raw&&physical==self.physical)
+            &&check_profile(&self.home).is_ok_and(|p|p==self.profile)
+    }
+    /// Validate a single exact literal addition against the old revision,
+    /// no normalization, duplicate insertion, old entry rewrite or disclosure.
+    pub fn review(self,entry:String)->Result<ReviewedMemoryAddition,MemoryError>{
+        if !self.still_current(){return Err(MemoryError::Stale);}
+        let normalized=checked_text(&entry)?;
+        if normalized!=entry{return Err(MemoryError::Invalid);}
+        reviewed_add_screen(entry.as_bytes())?;
+        let entries=decode(self.raw.clone(),self.target)?;
+        if self.raw.as_deref().unwrap_or_default()!=entries.join(ENTRY_DELIMITER).as_bytes(){return Err(MemoryError::Drift);}
+        let result=mutate(entries,self.target,Edit::Add(&entry))?;
+        if result.unchanged{return Err(MemoryError::Stale);}
+        let candidate=result.entries.join(ENTRY_DELIMITER).into_bytes();
+        reviewed_add_screen(&candidate)?;
+        Ok(ReviewedMemoryAddition{base:self,entry,candidate})
+    }
+}
+#[cfg(unix)]
+fn reviewed_add_screen(bytes:&[u8])->Result<(),MemoryError>{
+    if bytes.len()>MAX_RAW_BYTES{return Err(MemoryError::Budget);}
+    crate::project_registry::screen_reviewed_text(bytes).map_err(|_|MemoryError::UnsafeContent)?;
+    let body=std::str::from_utf8(bytes).map_err(|_|MemoryError::UnsafeContent)?;
+    if !safe_prompt_entry(body)||body.chars().any(|c|matches!(c,'\u{00ad}'|'\u{061c}'|'\u{200b}'..='\u{200f}'|'\u{2028}'..='\u{202e}'|'\u{2060}'..='\u{206f}'|'\u{feff}')){return Err(MemoryError::UnsafeContent);}
+    Ok(())
+}
+/// No raw note bytes or entry are exposed in the publication status.
+#[cfg(unix)]
+pub enum MemoryAdditionOutcome {
+    Refused,
+    PublishedUncertain,
+    Saved(CommittedMemoryAddition),
+}
+#[cfg(unix)]
+pub struct CommittedMemoryAddition{
+    home:PathBuf,target:Target,profile:ProfileIdentity,
+    expected:Vec<u8>,physical:Option<crate::private_file::ProfileConfigRevision>,
+}
+#[cfg(unix)]
+impl CommittedMemoryAddition{
+    pub fn target(&self)->Target{self.target}
+    /// Directory fsync succeeded, but the exact new receipt may be stale
+    /// (or unavailable after publication). Never retry a successful write.
+    pub fn still_current(&self)->bool{
+        let Some(physical)=self.physical.as_ref()else{return false;};
+        check_profile(&self.home).is_ok_and(|p|p==self.profile)
+            &&crate::private_file::read_reviewed_memory_target(&self.home,self.target,MAX_RAW_BYTES)
+                .is_ok_and(|(raw,current)|raw.as_deref()==Some(self.expected.as_slice())&&&current==physical)
+            &&check_profile(&self.home).is_ok_and(|p|p==self.profile)
+    }
+}
+#[cfg(unix)]
+impl ReviewedMemoryAddition{
+    pub fn still_current(&self)->bool{self.base.still_current()}
+    /// Publication is distinguished from prepublication refusal. If rename/
+    /// link succeeded but cleanup or directory fsync failed, do not claim
+    /// rollback or retry; report uncertainty. Saved only after fsync success.
+    pub fn commit(self,guard:impl Fn()->bool)->MemoryAdditionOutcome{
+        if !guard()||!self.base.still_current(){return MemoryAdditionOutcome::Refused;}
+        let base=self.base;
+        let expected=self.candidate;
+        let published=std::cell::Cell::new(None);
+        let result=crate::private_file::update_reviewed_memory_target(&base.home,base.target,&base.physical,MAX_RAW_BYTES,|raw|{
+            if !guard()||check_profile(&base.home).ok()!=Some(base.profile)||raw!=base.raw{return Ok((None,false));}
+            Ok((Some(expected.clone()),true))
+        },&||guard()&&check_profile(&base.home).ok()==Some(base.profile),&|dev,ino|published.set(Some((dev,ino))));
+        let Some((dev,ino))=published.get()else{return MemoryAdditionOutcome::Refused;};
+        if !matches!(result,Ok(true)){return MemoryAdditionOutcome::PublishedUncertain;}
+        // Publication was durable even if subsequent owner mutation prevents
+        // exact receipt validation; continuation must refuse, not retry.
+        let physical=crate::private_file::read_reviewed_memory_target(&base.home,base.target,MAX_RAW_BYTES).ok()
+            .filter(|(raw,stamp)|raw.as_deref()==Some(expected.as_slice())&&stamp.matches_file_identity(dev,ino))
+            .map(|(_,stamp)|stamp);
+        MemoryAdditionOutcome::Saved(CommittedMemoryAddition{home:base.home,target:base.target,profile:base.profile,expected,physical})
+    }
+}
+#[cfg(not(unix))]
+pub struct MemoryAddBaseline{target:Target}
+#[cfg(not(unix))]
+pub struct ReviewedMemoryAddition{target:Target}
+#[cfg(not(unix))]
+pub struct CommittedMemoryAddition{target:Target}
+#[cfg(not(unix))]
+pub enum MemoryAdditionOutcome{Refused,PublishedUncertain,Saved(CommittedMemoryAddition)}
+#[cfg(not(unix))]
+impl MemoryAddBaseline{
+    pub fn target(&self)->Target{self.target}
+    pub fn revision(&self)->&str{""}
+    pub fn still_current(&self)->bool{false}
+    pub fn review(self,_:String)->Result<ReviewedMemoryAddition,MemoryError>{Err(MemoryError::Unavailable)}
+}
+#[cfg(not(unix))]
+impl ReviewedMemoryAddition{
+    pub fn target(&self)->Target{self.target}
+    pub fn revision(&self)->&str{""}
+    pub fn entry(&self)->&str{""}
+    pub fn still_current(&self)->bool{false}
+    pub fn commit(self,_:impl Fn()->bool)->MemoryAdditionOutcome{MemoryAdditionOutcome::Refused}
+}
+#[cfg(not(unix))]
+impl CommittedMemoryAddition{
+    pub fn target(&self)->Target{self.target}
+    pub fn still_current(&self)->bool{false}
+}
 pub struct CuratedMemory {
     home: PathBuf,
     identity: std::sync::OnceLock<ProfileIdentity>,
@@ -691,6 +823,28 @@ impl CuratedMemory {
             .filter(|s| safe_prompt_entry(s))
             .collect())
     }
+    #[cfg(unix)]
+    pub fn memory_add_baseline(&self,target:Target)->Result<MemoryAddBaseline,MemoryError>{
+        use sha2::{Digest,Sha256};
+        self.check_home(false)?;
+        let (raw,physical)=crate::private_file::read_reviewed_memory_target(&self.home,target,MAX_RAW_BYTES).map_err(|_|MemoryError::Unavailable)?;
+        self.check_home(false)?;
+        let profile=*self.identity.get().ok_or(MemoryError::Unavailable)?;
+        let entries=decode(raw.clone(),target)?;
+        if raw.as_deref().unwrap_or_default()!=entries.join(ENTRY_DELIMITER).as_bytes(){return Err(MemoryError::Drift);}
+        reviewed_add_screen(raw.as_deref().unwrap_or_default())?;
+        let mut hash=Sha256::new();
+        for part in [self.home.as_os_str().as_encoded_bytes(),target.as_str().as_bytes(),raw.as_deref().unwrap_or_default()]{
+            hash.update((part.len() as u64).to_be_bytes());hash.update(part);
+        }
+        hash.update([u8::from(raw.is_some())]);
+        for n in [profile.device,profile.inode,profile.owner as u64]{hash.update(n.to_be_bytes());}
+        let baseline=MemoryAddBaseline{home:self.home.clone(),profile,target,raw,physical,revision:format!("sha256:{:x}",hash.finalize())};
+        if !baseline.still_current(){return Err(MemoryError::Stale);}
+        Ok(baseline)
+    }
+    #[cfg(not(unix))]
+    pub fn memory_add_baseline(&self,_:Target)->Result<MemoryAddBaseline,MemoryError>{Err(MemoryError::Unavailable)}
     /// Strict one-target read for owner-reviewed native prompt attachment.
     /// Reuse existing private, bounded memory storage and grammar. Unlike the
     /// legacy prompt projection, reject the entire unsafe/drifted target rather
@@ -859,6 +1013,35 @@ mod tests {
         let after=store.reviewed_snapshot(Target::Memory).unwrap();
         assert_eq!(before.body(),after.body());
         assert!(before!=after);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reviewed_memory_addition_final_guard_refuses_without_publication_and_saved_receipt_reopens(){
+        use std::os::unix::fs::PermissionsExt;
+        let tmp=tempfile::tempdir().unwrap();let home=tmp.path().canonicalize().unwrap();
+        std::fs::set_permissions(&home,std::fs::Permissions::from_mode(0o700)).unwrap();
+        let store=CuratedMemory::new(home.clone());
+        store.edit(Target::Memory,Edit::Add("Existing fixture note")).unwrap();
+        let before=store.reviewed_snapshot(Target::Memory).unwrap();
+        let pending=store.memory_add_baseline(Target::Memory).unwrap().review("Exact reviewed addition".into()).unwrap();
+        let checks=std::cell::Cell::new(0);
+        let outcome=pending.commit(||{let next=checks.get()+1;checks.set(next);next<3});
+        assert!(matches!(outcome,MemoryAdditionOutcome::Refused));
+        assert!(checks.get()>=3);
+        assert!(before==store.reviewed_snapshot(Target::Memory).unwrap());
+        assert!(!std::fs::read_dir(home.join("memories")).unwrap().any(|e|e.unwrap().file_name().to_string_lossy().starts_with(".credential-write-")));
+        // Absent target file is allowed only under an existing private store.
+        let pending=store.memory_add_baseline(Target::User).unwrap().review("Exact reviewed user note".into()).unwrap();
+        assert!(!home.join("memories/USER.md").exists());
+        let MemoryAdditionOutcome::Saved(receipt)=pending.commit(||true)else{panic!("durable fixture publication refused");};
+        assert!(receipt.still_current());
+        assert_eq!(CuratedMemory::new(home.clone()).reviewed_snapshot(Target::User).unwrap().body(),"Exact reviewed user note");
+        assert_eq!(store.reviewed_snapshot(Target::Memory).unwrap().body(),before.body());
+        assert!(store.memory_add_baseline(Target::User).unwrap().review("Exact reviewed user note".into()).is_err());
+        assert!(store.memory_add_baseline(Target::User).unwrap().review("postgres://fixture:syntheticSecret@localhost/path".into()).is_err());
+        store.edit(Target::User,Edit::Add("Changed after publication")).unwrap();
+        assert!(!receipt.still_current());
     }
 
     #[test]

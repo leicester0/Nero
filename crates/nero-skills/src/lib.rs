@@ -13,12 +13,14 @@ mod skill_lint;
 mod description_patch;
 pub mod learning_graph;
 mod text_import;
+mod roster;
 mod hub;
 mod skill;
 mod store;
 mod version;
 
 pub use guard::SkillGuard;
+pub use roster::PortableSkillRoster;
 pub use hub::{SkillUpdate, SkillsHubClient};
 pub use skill::{SkillError, SkillManager};
 pub use store::{FileSkillStore, SkillStore, ReviewedPromptSkill, MAX_REVIEWED_PROMPT_SKILL_BYTES};

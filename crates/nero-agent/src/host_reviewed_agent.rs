@@ -38,7 +38,7 @@ mod project_context;
 mod memory_context;
 mod history;
 mod scoped_tools;
-pub use scoped_tools::{ScopedTurnReview,ApprovedScopedTurn,ScopedToolController};
+pub use scoped_tools::{ScopedTurnReview,ApprovedScopedTurn,ScopedToolController,ScopedMemoryCommit};
 pub use history::{HistoryReview, ApprovedHistory};
 pub use memory_context::{ApprovedMemoryContext, MemoryContextReview};
 pub use project_context::{ApprovedProjectContext, ProjectContextReview};

@@ -111,6 +111,11 @@ mod unix {
         root: (u64,u64),
         file: Option<ExactFile>,
     }
+    impl ProfileConfigRevision{
+        pub(crate) fn matches_file_identity(&self,dev:u64,ino:u64)->bool{
+            self.file.as_ref().is_some_and(|f|f.dev==dev&&f.ino==ino)
+        }
+    }
     fn config_root(dir:&File)->io::Result<(u64,u64)> {
         let meta=dir.metadata()?;
         if meta.mode()&0o777!=0o700{return Err(unsafe_path());}
@@ -172,7 +177,22 @@ mod unix {
         home:&Path,revision:&ProfileConfigRevision,
         edit:impl FnOnce(Option<Vec<u8>>)->io::Result<(Option<Vec<u8>>,T)>
     )->io::Result<T>{
-        update_private_file_inner(&home.join("config.yaml"),Some(revision),edit)
+        update_private_file_inner(&home.join("config.yaml"),Some(revision),edit,None)
+    }
+    struct MemoryWriteHooks<'a>{limit:usize,before_publish:&'a dyn Fn()->bool,published:&'a dyn Fn(u64,u64)}
+    /// Only the selected memory target, exact existing private parent, and
+    /// immutable physical revision are eligible. Hook is notified only after
+    /// successful atomic publication, before cleanup/directory durability.
+    pub(crate) fn update_reviewed_memory_target<T>(
+        home:&Path,target:crate::curated_memory::Target,revision:&ProfileConfigRevision,limit:usize,
+        edit:impl FnOnce(Option<Vec<u8>>)->io::Result<(Option<Vec<u8>>,T)>,
+        before_publish:&dyn Fn()->bool,published:&dyn Fn(u64,u64),
+    )->io::Result<T>{
+        if limit>CONFIG_MAX{return Err(unsafe_path());}
+        let dir=home.join("memories");
+        if config_root(&strict_state_dir(&dir)?)?!=revision.root{return Err(unsafe_path());}
+        let name=match target{crate::curated_memory::Target::Memory=>"MEMORY.md",crate::curated_memory::Target::User=>"USER.md"};
+        update_private_file_inner(&dir.join(name),Some(revision),edit,Some(MemoryWriteHooks{limit,before_publish,published}))
     }
     // Strict scheduler data root. The selected profile itself must be
     // private, as well as its cron child. Never chmod an existing path.
@@ -291,13 +311,15 @@ mod unix {
         path: &Path,
         edit: impl FnOnce(Option<Vec<u8>>) -> io::Result<(Option<Vec<u8>>, T)>,
     ) -> io::Result<T> {
-        update_private_file_inner(path,None,edit)
+        update_private_file_inner(path,None,edit,None)
     }
     fn update_private_file_inner<T>(
         path: &Path,
         expected: Option<&ProfileConfigRevision>,
         edit: impl FnOnce(Option<Vec<u8>>) -> io::Result<(Option<Vec<u8>>, T)>,
+        memory:Option<MemoryWriteHooks<'_>>,
     ) -> io::Result<T> {
+        let limit=memory.as_ref().map_or(CONFIG_MAX,|h|h.limit);
         let (dir, name) = parent(path, expected.is_none())?;
         if let Some(revision)=expected{
             if config_root(&dir)?!=revision.root{return Err(unsafe_path());}
@@ -315,7 +337,7 @@ mod unix {
         let old = open_owned(&dir, name)?;
         let old_stamp = old.as_ref().map(checked).transpose()?;
         let input = if let Some(revision)=expected {
-            let (bytes,current)=config_snapshot(&dir,name)?;
+            let (bytes,current)=config_snapshot_limit(&dir,name,limit)?;
             if current.root!=revision.root||current.file!=revision.file{return Err(unsafe_path());}
             if old_stamp.as_ref().map(|m|(m.dev(),m.ino()))!=revision.file.as_ref().map(|f|(f.dev,f.ino)){
                 return Err(unsafe_path());
@@ -326,7 +348,7 @@ mod unix {
         let Some(output) = output else {
             return Ok(result);
         };
-        if output.len() > if expected.is_some(){CONFIG_MAX}else{MAX} {
+        if output.len() > if expected.is_some(){limit}else{MAX} {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "Credential file exceeds size limit",
@@ -345,11 +367,11 @@ mod unix {
             Mode::RUSR | Mode::WUSR,
         )?);
         let written = (|| -> io::Result<()> {
-            checked(&file)?;
+            let staged=checked(&file)?;
             file.write_all(&output)?;
             file.sync_all()?;
             if let Some(revision)=expected{
-                let (_,current)=config_snapshot(&dir,name)?;
+                let (_,current)=config_snapshot_limit(&dir,name,limit)?;
                 if current.root!=revision.root||current.file!=revision.file
                     ||config_root(&directory(path.parent().ok_or_else(unsafe_path)?,false)?)?!=revision.root{
                     return Err(unsafe_path());
@@ -357,8 +379,11 @@ mod unix {
             }
             match old {
                 None => {
+                    // Final trusted memory guard after fsync and exact CAS.
+                    if memory.as_ref().is_some_and(|h|!std::panic::catch_unwind(std::panic::AssertUnwindSafe(h.before_publish)).unwrap_or(false)){return Err(unsafe_path());}
                     // Atomic no-clobber publication; EEXIST refuses races.
                     fs::linkat(&dir, tmp.as_str(), &dir, name, AtFlags::empty())?;
+                    if let Some(h)=&memory{(h.published)(staged.dev(),staged.ino());}
                     fs::unlinkat(&dir, tmp.as_str(), AtFlags::empty())?;
                 }
                 Some(_old) => {
@@ -373,7 +398,9 @@ mod unix {
                     {
                         return Err(unsafe_path());
                     }
+                    if memory.as_ref().is_some_and(|h|!std::panic::catch_unwind(std::panic::AssertUnwindSafe(h.before_publish)).unwrap_or(false)){return Err(unsafe_path());}
                     fs::renameat(&dir, tmp.as_str(), &dir, name)?;
+                    if let Some(h)=&memory{(h.published)(staged.dev(),staged.ino());}
                 }
             }
             dir.sync_all()?;
@@ -387,7 +414,7 @@ mod unix {
     }
 }
 #[cfg(unix)]
-pub(crate) use unix::{ProfileConfigRevision,read_reviewed_profile_config,update_reviewed_profile_config,read_reviewed_memory_target};
+pub(crate) use unix::{ProfileConfigRevision,read_reviewed_profile_config,update_reviewed_profile_config,read_reviewed_memory_target,update_reviewed_memory_target};
 #[cfg(unix)]
 pub use unix::{ensure_private_directory, read_private_file, update_private_file, ensure_private_state_directory, list_private_state_names, read_private_state_file, write_private_state_file, delete_private_state_file};
 #[cfg(not(unix))]

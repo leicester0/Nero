@@ -6,7 +6,7 @@
 use super::*;
 use futures::stream::BoxStream;
 use nero_agent::{
-    approval_broker::{ApprovalBroker, ApprovalReview, ReviewDecision, ScopedReadReview},
+    approval_broker::{ApprovalBroker, ApprovalReview, ReviewDecision, ScopedReadReview,ScopedMemoryWriteReview},
     host_reviewed_agent::{ReviewedProjectAgent, SelectedSkillReview, ApprovedSkillContext,
         ProjectContextReview, ApprovedProjectContext, ReviewedSkillCompletion, ReviewedProjectContextCompletion,
         MemoryContextReview, ApprovedMemoryContext, ReviewedMemoryContextCompletion,
@@ -81,7 +81,9 @@ impl LlmProvider for LoopbackProvider {
     ) -> Result<LlmResponse, AgentError> {
         self.guard.verify().map_err(|_| rejected())?;
         let config = local_provider_config(&self.guard.context.config).map_err(|_| rejected())?;
-        let scoped=tools.len()==2&&tools.iter().any(|t|t.name=="skill_view")&&tools.iter().any(|t|t.name=="read_file");
+        let scoped=matches!(tools.len(),2|3)&&tools.iter().any(|t|t.name=="skill_view")&&tools.iter().any(|t|t.name=="read_file")
+            &&(tools.len()==2||tools.iter().any(|t|t.name=="memory"));
+        let memory_enabled=scoped&&tools.len()==3;
         let aggregate=tools.len()==1&&tools[0].name=="project_summary";
         if model != Some(config.model.as_str())
             || extra.is_some()
@@ -136,7 +138,7 @@ impl LlmProvider for LoopbackProvider {
             bytes.extend_from_slice(&chunk);
         }
         self.guard.verify().map_err(|_| rejected())?;
-        parse_response_mode(&bytes, &config.model,scoped)
+        parse_response_mode(&bytes, &config.model,scoped,memory_enabled)
     }
     fn chat_completion_stream(
         &self,
@@ -151,8 +153,8 @@ impl LlmProvider for LoopbackProvider {
     }
 }
 #[cfg(test)]
-fn parse_response(bytes: &[u8], model: &str) -> Result<LlmResponse, AgentError> {parse_response_mode(bytes,model,false)}
-fn parse_response_mode(bytes: &[u8], model: &str,scoped:bool) -> Result<LlmResponse, AgentError> {
+fn parse_response(bytes: &[u8], model: &str) -> Result<LlmResponse, AgentError> {parse_response_mode(bytes,model,false,false)}
+fn parse_response_mode(bytes: &[u8], model: &str,scoped:bool,memory_enabled:bool) -> Result<LlmResponse, AgentError> {
     let UniqueJson(root) = serde_json::from_slice(bytes).map_err(|_| rejected())?;
     if root.get("model").and_then(Value::as_str) != Some(model) {
         return Err(rejected());
@@ -224,9 +226,15 @@ fn parse_response_mode(bytes: &[u8], model: &str,scoped:bool) -> Result<LlmRespo
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
                 || if scoped {
-                    let key=match name{"skill_view"=>"name","read_file"=>"path",_=>return Err(rejected())};
-                    args.len()>1024||serde_json::from_str::<UniqueJson>(args).ok().is_none_or(|UniqueJson(value)|
-                        !value.as_object().is_some_and(|p|p.len()==1&&p.get(key).and_then(Value::as_str).is_some()))
+                    if name=="memory"&&memory_enabled{
+                        args.len()>8192||serde_json::from_str::<UniqueJson>(args).ok().is_none_or(|UniqueJson(value)|
+                            !value.as_object().is_some_and(|p|p.len()==3&&p.get("action").and_then(Value::as_str)==Some("add")
+                                &&p.get("target").and_then(Value::as_str).is_some()&&p.get("content").and_then(Value::as_str).is_some()))
+                    }else{
+                        let key=match name{"skill_view"=>"name","read_file"=>"path",_=>return Err(rejected())};
+                        args.len()>1024||serde_json::from_str::<UniqueJson>(args).ok().is_none_or(|UniqueJson(value)|
+                            !value.as_object().is_some_and(|p|p.len()==1&&p.get(key).and_then(Value::as_str).is_some()))
+                    }
                 }else{name!="project_summary"||args.trim()!="{}"}
             {
                 return Err(rejected());
@@ -320,6 +328,7 @@ pub struct ReviewedScopedIntent{
     pub id:String,pub project_id:String,pub folder:PathBuf,pub skills:Vec<String>,
     pub history:Option<Vec<Message>>,pub memory:Option<ReviewedScopedMemory>,pub revision:[u8;32],pub question:String,
     pub route:String,pub destination:String,
+    pub write_target:Option<nero_config::curated_memory::Target>,pub write_revision:Option<String>,
 }
 enum IntentAttachment {
     Skill(SkillIntent),
@@ -359,9 +368,18 @@ struct ScopedCleanup(Option<ScopedToolController>);
 impl Drop for ScopedCleanup{
     fn drop(&mut self){if let Some(controller)=self.0.take(){controller.close_receipts();}}
 }
+#[derive(Clone,Copy,PartialEq,Eq)]
+pub enum MemoryWritePublication{Saved,PublishedUncertain}
+#[derive(Clone,Copy,PartialEq,Eq)]
+pub struct ScopedMemoryOutcome{
+    pub target:nero_config::curated_memory::Target,
+    pub publication:MemoryWritePublication,
+    pub chat_saved:bool,
+}
 struct CommitState {
     cancelled: bool,
     committed: bool,
+    memory:Option<(nero_config::curated_memory::Target,MemoryWritePublication)>,
 }
 struct Active {
     id: String,
@@ -637,11 +655,19 @@ impl NativeReviewedAgentHost {
     /// Owner must see exact registered root, selected skill IDs, optional
     /// prior visible pairs and model destination before separate decision.
     pub fn issue_scoped(&self,session:&str,project:&str,skills:Vec<String>,question:String,include_history:bool,memory_target:Option<nero_config::curated_memory::Target>)->Result<ReviewedScopedIntent,ChatFailure>{
+        self.issue_scoped_inner(session,project,skills,question,include_history,memory_target,None)
+    }
+    /// Held trusted host-only explicit proposal scope. Existing web/desktop
+    /// scoped turns never enable a write target.
+    pub fn issue_scoped_with_memory_add(&self,session:&str,project:&str,skills:Vec<String>,question:String,include_history:bool,memory_target:Option<nero_config::curated_memory::Target>,write_target:nero_config::curated_memory::Target)->Result<ReviewedScopedIntent,ChatFailure>{
+        self.issue_scoped_inner(session,project,skills,question,include_history,memory_target,Some(write_target))
+    }
+    fn issue_scoped_inner(&self,session:&str,project:&str,skills:Vec<String>,question:String,include_history:bool,memory_target:Option<nero_config::curated_memory::Target>,write_target:Option<nero_config::curated_memory::Target>)->Result<ReviewedScopedIntent,ChatFailure>{
         if !valid_text(&question,MAX_PROMPT_BYTES){return Err(ChatFailure::bad("Enter a bounded non-empty question."));}
         self.context.stamp()?;
-        let review=ScopedTurnReview::prepare(self.context.home.clone(),session.into(),project,skills,question,include_history,memory_target).map_err(|_|ChatFailure::unavailable())?;
+        let review=ScopedTurnReview::prepare(self.context.home.clone(),session.into(),project,skills,question,include_history,memory_target,write_target).map_err(|_|ChatFailure::unavailable())?;
         let mut projection=ReviewedScopedIntent{id:String::new(),project_id:review.project_id().into(),folder:review.folder().to_owned(),
-            skills:review.skills().to_vec(),history:review.history().map(|h|h.to_vec()),memory:review.memory().map(|m|ReviewedScopedMemory{target:m.target(),revision:m.revision().into(),body:m.body().into()}),revision:review.revision(),question:review.question().into(),route:review.route().into(),destination:review.destination().into()};
+            skills:review.skills().to_vec(),history:review.history().map(|h|h.to_vec()),memory:review.memory().map(|m|ReviewedScopedMemory{target:m.target(),revision:m.revision().into(),body:m.body().into()}),revision:review.revision(),question:review.question().into(),route:review.route().into(),destination:review.destination().into(),write_target:review.write_target(),write_revision:review.write_revision().map(str::to_owned)};
         projection.id=self.issue_inner(session,Some(IntentAttachment::Scoped(review)))?.id;
         if !self.scoped_intent_current(session,&projection.id,None){self.cancel(session,&projection.id);return Err(ChatFailure::conflict());}
         Ok(projection)
@@ -695,6 +721,35 @@ impl NativeReviewedAgentHost {
         if self.context.stamp().is_err(){active.cancel();return false;}
         if active.commit.lock().map_or(true,|c|c.cancelled||c.committed){return false;}
         active.scoped.as_ref().is_some_and(|s|s.decide(review_id,decision))
+    }
+    /// Held separate write review/decision. A read approval can never
+    /// approve this mutation. No raw candidate is persisted by the host.
+    pub fn scoped_memory_write_review(&self,session:&str,id:&str)->Option<ScopedMemoryWriteReview>{
+        self.context.stamp().ok()?;
+        let state=self.state.lock().ok()?;
+        let active=state.active.as_ref().filter(|a|a.session==session&&a.id==id&&a.worker.is_some())?;
+        let scoped=active.scoped.as_ref()?;
+        if !scoped.still_current(){active.cancel();return None;}
+        let review=scoped.memory_write_review()?;
+        self.context.stamp().ok()?;
+        Some(review)
+    }
+    pub fn decide_scoped_memory_write(&self,session:&str,id:&str,review_id:&str,decision:ReviewDecision)->bool{
+        let Ok(state)=self.state.lock()else{return false;};
+        let Some(active)=state.active.as_ref().filter(|a|a.session==session&&a.id==id&&a.worker.is_some())else{return false;};
+        if self.context.stamp().is_err(){active.cancel();return false;}
+        if active.commit.lock().map_or(true,|c|c.cancelled||c.committed||c.memory.is_some()){return false;}
+        active.scoped.as_ref().is_some_and(|s|s.decide_memory_write(review_id,decision))
+    }
+    /// Owner-only historical result of this exact active turn, including a
+    /// durable write followed by cancellation/failure of chat persistence.
+    /// No memory entry or current private target is read or exposed here.
+    pub fn scoped_memory_outcome(&self,session:&str,id:&str)->Option<ScopedMemoryOutcome>{
+        let state=self.state.lock().ok()?;
+        let active=state.active.as_ref().filter(|a|a.session==session&&a.id==id)?;
+        let commit=active.commit.lock().ok()?;
+        let (target,publication)=commit.memory?;
+        Some(ScopedMemoryOutcome{target,publication,chat_saved:commit.committed})
     }
     fn issue_inner(&self, session: &str, attachment: Option<IntentAttachment>) -> Result<ReviewedIntent, ChatFailure> {
         self.context.stamp()?;
@@ -804,10 +859,26 @@ impl NativeReviewedAgentHost {
             interrupt: interrupt.clone(),
         });
         let broker = Arc::new(ApprovalBroker::default());
+        let commit=Arc::new(Mutex::new(CommitState{cancelled:false,committed:false,memory:None}));
         let (attachment,scoped)=match attachment{
             Some(ApprovedAttachment::Scoped(grant))=>{
                 let selected_guard=Arc::downgrade(&guard);
-                let controller=ScopedToolController::new(grant,broker.clone(),interrupt.clone(),Arc::new(move||selected_guard.upgrade().is_some_and(|g|g.verify().is_ok())))
+                let publication_state=commit.clone();
+                let publication_guard=Arc::downgrade(&guard);
+                let publication=Arc::new(move|addition:nero_config::curated_memory::ReviewedMemoryAddition,current:&dyn Fn()->bool|{
+                    use nero_config::curated_memory::MemoryAdditionOutcome;
+                    let target=addition.target();
+                    let Ok(mut state)=publication_state.lock()else{return MemoryAdditionOutcome::Refused;};
+                    if state.cancelled||state.committed||state.memory.is_some(){return MemoryAdditionOutcome::Refused;}
+                    let result=addition.commit(||current()&&publication_guard.upgrade().is_some_and(|g|g.verify().is_ok()));
+                    state.memory=match &result{
+                        MemoryAdditionOutcome::Saved(_)=>Some((target,MemoryWritePublication::Saved)),
+                        MemoryAdditionOutcome::PublishedUncertain=>Some((target,MemoryWritePublication::PublishedUncertain)),
+                        _=>None,
+                    };
+                    result
+                });
+                let controller=ScopedToolController::new(grant,broker.clone(),interrupt.clone(),Arc::new(move||selected_guard.upgrade().is_some_and(|g|g.verify().is_ok())),publication)
                     .map_err(|_|ChatFailure::conflict())?;
                 (None,Some(controller))
             },
@@ -838,10 +909,6 @@ impl NativeReviewedAgentHost {
         )
         .map_err(|_| ChatFailure::conflict())?;
         let route = selected.route;
-        let commit = Arc::new(Mutex::new(CommitState {
-            cancelled: false,
-            committed: false,
-        }));
         let commit_worker = commit.clone();
         let worker = std::thread::Builder::new()
             .name("nero-reviewed-agent".into())
@@ -1110,10 +1177,41 @@ Review the supplied diff. Distinguish observed findings from unrun tests.";
         assert!(!headers.contains_key(axum::http::header::AUTHORIZATION));
         assert_eq!(body["model"], "fixture-model");
         assert_eq!(body["stream"], false);
-        let mut rows = mock.requests.lock().unwrap();
-        rows.push(body.clone());
+        mock.requests.lock().unwrap().push(body.clone());
         let messages = body["messages"].as_array().unwrap();
         if let Some(answer)=diff_reply(messages) { return Json(answer); }
+        if body["tools"].as_array().unwrap().len()==3{
+            let question=messages.iter().find_map(|m|m["content"].as_str().filter(|s|m["role"]=="user"&&s.starts_with("Memory write fixture"))).unwrap();
+            let calls=messages.iter().filter(|m|m["role"]=="tool").collect::<Vec<_>>();
+            assert!(!body.to_string().contains(MEMORY_CONTEXT)&&!body.to_string().contains("OTHER_PROFILE_MEMORY"));
+            let emit=|id:&str,name:&str,args:Value|Json(json!({"model":"fixture-model","choices":[{"index":0,"finish_reason":"tool_calls","message":{"role":"assistant","content":null,"tool_calls":[{"id":id,"type":"function","function":{"name":name,"arguments":args.to_string()}}]}}]}));
+            let final_reply=|text:&str|Json(json!({"model":"fixture-model","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":text}}]}));
+            if question.ends_with("full"){
+                assert!(body.to_string().contains(USER_CONTEXT));
+                match calls.len(){
+                    0=>return emit("memory-skill","skill_view",json!({"name":"review/advisory"})),
+                    1=>return emit("memory-file","read_file",json!({"path":"fixture.rs"})),
+                    2=>return emit("memory-write","memory",json!({"action":"add","target":"memory","content":WRITE_ENTRY})),
+                    3=>{
+                        let receipt:Value=serde_json::from_str(calls[2]["content"].as_str().unwrap()).unwrap();
+                        assert_eq!(receipt,json!({"status":"saved","target":"memory"}));
+                        return final_reply("Memory addition saved. Reviewed access; tests not run.");
+                    },
+                    _=>panic!("too many memory calls")
+                }
+            }
+            if calls.is_empty(){
+                let target=if question.ends_with("wrong-target"){"user"}else{"memory"};
+                let entry=if question.ends_with("unsafe"){"postgres://fixture:syntheticSecret@localhost/example"}else{WRITE_ENTRY};
+                let action=if question.ends_with("replace"){"replace"}else{"add"};
+                return emit("memory-write","memory",json!({"action":action,"target":target,"content":entry}));
+            }
+            let receipt:Value=serde_json::from_str(calls[0]["content"].as_str().unwrap()).unwrap();
+            assert_eq!(receipt,json!({"status":"saved","target":"memory"}));
+            if question.ends_with("partial"){return Json(json!({"model":"wrong-model","choices":[]}));}
+            if question.ends_with("cancel-after-write"){tokio::time::sleep(Duration::from_secs(2)).await;}
+            return final_reply("Memory addition saved.");
+        }
         if body["tools"].as_array().unwrap().len()==2{
             let question=messages.iter().find(|m|m["role"]=="user"&&m["content"].as_str().is_some_and(|s|s.starts_with("Scoped reviewer fixture"))).expect("scoped question");
             let question=question["content"].as_str().unwrap();
@@ -1681,6 +1779,110 @@ Review the supplied diff. Distinguish observed findings from unrun tests.";
         assert_eq!(omitted,vec![true,false,false],"historyless opt-out must not silently replay");
     }
 
+    const WRITE_ENTRY:&str="Use verified owner access evidence in future.";
+    async fn memory_write_review(host:&NativeReviewedAgentHost,id:&str)->ScopedMemoryWriteReview{
+        let until=Instant::now()+Duration::from_secs(7);
+        loop{
+            if let Some(review)=host.scoped_memory_write_review("owned",id){return review;}
+            assert!(Instant::now()<until,"memory write review timed out");
+            assert!(!matches!(host.poll("owned",id).unwrap_or_else(|_|panic!("poll")),ReviewedAgentStatus::Failed(_)));
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+    fn begin_memory_write(host:&NativeReviewedAgentHost,question:&str,read:Option<nero_config::curated_memory::Target>)->ReviewedScopedIntent{
+        use nero_config::curated_memory::Target;
+        let i=host.issue_scoped_with_memory_add("owned","project-k",vec!["review/advisory".into()],question.into(),false,read,Target::Memory)
+            .unwrap_or_else(|_|panic!("memory proposal intent"));
+        assert_eq!(i.write_target,Some(Target::Memory));
+        assert!(i.write_revision.is_some());
+        assert!(host.decide_scoped("owned",&i.id,ReviewDecision::Approve).is_ok());
+        i
+    }
+    #[tokio::test(flavor="multi_thread",worker_threads=2)]
+    async fn actual_scoped_agent_adds_memory_only_after_distinct_owner_decision_with_real_read_tools(){
+        use nero_config::curated_memory::{CuratedMemory,Target};
+        let f=Fixture::new().await;prepare_scoped_fixture(&f);let other=f.prepare_memory();
+        let host=f.open();
+        assert!(host.issue_scoped_with_memory_add("owned","project-k",vec!["review/advisory".into()],"Refuse same read and write".into(),false,Some(Target::Memory),Target::Memory).is_err());
+        let baseline=CuratedMemory::new(f.home.clone()).reviewed_snapshot(Target::Memory).unwrap();
+        let i=begin_memory_write(&host,"Memory write fixture full",Some(Target::User));
+        assert_eq!(i.memory.as_ref().unwrap().body,USER_CONTEXT);
+        for expected in ["skill_view","read_file"]{
+            let read=scoped_review(&host,&i.id).await;assert_eq!(read.tool,expected);
+            assert!(!host.decide_scoped_memory_write("owned",&i.id,&read.id,ReviewDecision::Approve));
+            assert!(host.decide_scoped_tool("owned",&i.id,&read.id,ReviewDecision::Approve));
+        }
+        let write=memory_write_review(&host,&i.id).await;
+        assert_eq!(f.calls(),3);
+        assert!(baseline==CuratedMemory::new(f.home.clone()).reviewed_snapshot(Target::Memory).unwrap());
+        assert_eq!(write.target,Target::Memory);assert_eq!(write.entry,WRITE_ENTRY);
+        assert!(host.scoped_memory_outcome("owned",&i.id).is_none());
+        assert!(!host.decide("owned",&i.id,&write.id,ReviewDecision::Approve));
+        assert!(!host.decide_scoped_tool("owned",&i.id,&write.id,ReviewDecision::Approve));
+        assert!(!host.decide_scoped_memory_write("other",&i.id,&write.id,ReviewDecision::Approve));
+        assert!(host.decide_scoped_memory_write("owned",&i.id,&write.id,ReviewDecision::Approve));
+        assert!(matches!(finish(&host,&i.id).await,ReviewedAgentStatus::Saved{message_count:8}));
+        assert_eq!(f.calls(),4);
+        let outcome=host.scoped_memory_outcome("owned",&i.id).unwrap();
+        assert!(outcome.target==Target::Memory&&outcome.publication==MemoryWritePublication::Saved&&outcome.chat_saved);
+        assert!(!host.decide_scoped_memory_write("owned",&i.id,&write.id,ReviewDecision::Approve));
+        let reopened=CuratedMemory::new(f.home.clone());
+        assert!(reopened.reviewed_snapshot(Target::Memory).unwrap().body().contains(WRITE_ENTRY));
+        assert_eq!(reopened.reviewed_snapshot(Target::User).unwrap().body(),USER_CONTEXT);
+        assert_eq!(CuratedMemory::new(other).reviewed_snapshot(Target::Memory).unwrap().body(),"OTHER_PROFILE_MEMORY");
+        let rows=snapshot_http_session(&f.home,"owned").unwrap().messages;
+        assert_eq!(rows.len(),8);
+        assert!(rows.iter().all(|m|!m.content.as_deref().unwrap_or("").contains(WRITE_ENTRY)&&!m.tool_calls.as_deref().unwrap_or("").contains(WRITE_ENTRY)&&!m.content.as_deref().unwrap_or("").contains(USER_CONTEXT)));
+    }
+    #[tokio::test(flavor="multi_thread",worker_threads=2)]
+    async fn scoped_memory_write_denial_stale_cancel_invalid_and_replay_do_not_publish(){
+        use nero_config::curated_memory::{CuratedMemory,Target,Edit};
+        for mode in 0..6{
+            let f=Fixture::new().await;prepare_scoped_fixture(&f);let _other=f.prepare_memory();
+            let host=f.open();let store=CuratedMemory::new(f.home.clone());
+            let q=match mode{3=>"Memory write fixture wrong-target",4=>"Memory write fixture unsafe",5=>"Memory write fixture replace",_=>"Memory write fixture"};
+            let i=begin_memory_write(&host,q,None);
+            if mode<3{
+                let write=memory_write_review(&host,&i.id).await;
+                assert!(!store.reviewed_snapshot(Target::Memory).unwrap().body().contains(WRITE_ENTRY));
+                match mode{
+                    0=>{assert!(host.decide_scoped_memory_write("owned",&i.id,&write.id,ReviewDecision::Deny));},
+                    1=>{assert!(host.cancel("owned",&i.id));},
+                    _=>{store.edit(Target::Memory,Edit::Add("Changed before owner decision")).unwrap();
+                        assert!(!host.decide_scoped_memory_write("owned",&i.id,&write.id,ReviewDecision::Approve));}
+                }
+                assert!(!host.decide_scoped_memory_write("owned",&i.id,&write.id,ReviewDecision::Approve));
+            }
+            assert!(matches!(finish(&host,&i.id).await,ReviewedAgentStatus::Failed(_)));
+            assert_eq!(f.calls(),1);
+            assert!(!store.reviewed_snapshot(Target::Memory).unwrap().body().contains(WRITE_ENTRY));
+            assert!(host.scoped_memory_outcome("owned",&i.id).is_none());
+            assert!(snapshot_http_session(&f.home,"owned").unwrap().messages.is_empty());
+        }
+    }
+    #[tokio::test(flavor="multi_thread",worker_threads=2)]
+    async fn scoped_memory_write_durable_partial_outcome_when_chat_fails_or_cancelled_after_publication(){
+        use nero_config::curated_memory::{CuratedMemory,Target};
+        for cancel in [false,true]{
+            let f=Fixture::new().await;prepare_scoped_fixture(&f);let _other=f.prepare_memory();
+            let host=f.open();let q=if cancel{"Memory write fixture cancel-after-write"}else{"Memory write fixture partial"};
+            let i=begin_memory_write(&host,q,None);
+            let write=memory_write_review(&host,&i.id).await;
+            assert!(host.decide_scoped_memory_write("owned",&i.id,&write.id,ReviewDecision::Approve));
+            if cancel{
+                let until=Instant::now()+Duration::from_secs(7);
+                while f.calls()<2{assert!(Instant::now()<until);tokio::time::sleep(Duration::from_millis(10)).await;}
+                assert!(host.cancel("owned",&i.id));
+            }
+            assert!(matches!(finish(&host,&i.id).await,ReviewedAgentStatus::Failed(_)));
+            assert_eq!(f.calls(),2);
+            let outcome=host.scoped_memory_outcome("owned",&i.id).unwrap();
+            assert!(outcome.publication==MemoryWritePublication::Saved&&!outcome.chat_saved);
+            assert!(CuratedMemory::new(f.home.clone()).reviewed_snapshot(Target::Memory).unwrap().body().contains(WRITE_ENTRY));
+            assert!(snapshot_http_session(&f.home,"owned").unwrap().messages.is_empty());
+            assert!(!host.decide_scoped_memory_write("owned",&i.id,&write.id,ReviewDecision::Approve));
+        }
+    }
     fn prepare_scoped_fixture(f:&Fixture){
         f.write_skill("# SCOPED_SKILL_BODY: review observed access.");
         let fixture_skill=nero_skills::FileSkillStore::new(f.home.join("skills"))
