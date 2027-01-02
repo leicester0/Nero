@@ -1,0 +1,60 @@
+# PRIVATE DRAFT — do not publish/trigger until owner approves the exact
+# source-only candidate and this workflow, prerequisites, and budget.
+name: Held native server acceptance (one branch creation)
+on:
+  push:
+    branches: [ci/native-server-diagnostic]
+permissions:
+  contents: read
+concurrency:
+  group: nero-native-server-diagnostic-initial
+  cancel-in-progress: false
+jobs:
+  exact-held-library:
+    if: ${{ github.repository == 'leicester0/Nero' && github.ref == 'refs/heads/ci/native-server-diagnostic' && github.event_name == 'push' && github.event.created && github.event.before == '0000000000000000000000000000000000000000' && !github.event.forced && github.run_attempt == 1 }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - name: Fetch exact public candidate without credentials and validate
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$(df -B1 --output=avail "$RUNNER_TEMP" | tail -1)" -ge 9663676416 ]]
+          [[ "$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)" -ge 10485760 ]]
+          [[ -x /usr/bin/docker && -S /var/run/docker.sock ]]
+          work=$(mktemp -d "$RUNNER_TEMP/nero-held-ci.XXXXXXXX")
+          chmod 700 "$work"
+          mkdir -m 700 "$work/git-home"
+          id=$(stat -c '%d:%i:%u' "$work")
+          # No checkout Action, no GITHUB_TOKEN or persisted credential.
+          # Only public exact Git object fetch, with a fresh empty HOME.
+          git_env=(env -i PATH=/usr/bin:/bin HOME="$work/git-home" GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0)
+          "${git_env[@]}" /usr/bin/git init -q "$work/repo"
+          /usr/bin/timeout 120s "${git_env[@]}" /usr/bin/git -C "$work/repo" -c protocol.file.allow=never -c credential.helper= fetch --no-tags --depth=2 https://github.com/leicester0/Nero.git "$GITHUB_SHA"
+          "${git_env[@]}" /usr/bin/git -C "$work/repo" show "$GITHUB_SHA:.github/ci/native-server-acceptance.py" > "$work/acceptance.py"
+          printf '%s  %s\n' 'a2d0c17548b0da5f6b6adbb6f5bf736c7e5c997734023f51828e71b260d753ed' "$work/acceptance.py" | sha256sum --check --status
+          # Script validates sole exact parent, platform tree, eight server
+          # paths and two CI files, then pinned official image + locked
+          # dependency fetch. Compile/test only after actual verified Docker confinement.
+          env -i PATH=/usr/bin:/bin HOME="$work/git-home" /usr/bin/python3 "$work/acceptance.py" "$work" "$GITHUB_SHA"
+          # Verified exact container exit/removal. Exact own new root
+          # only; on a failure, no trap deleting possibly active state, leave
+          # disposable GitHub VM teardown and report failure in raw job log.
+          [[ "$(realpath -e "$work")" == "$work" && "$(stat -c '%d:%i:%u' "$work")" == "$id" ]]
+          /usr/bin/python3 - "$work" "$id" <<'PY'
+          import os,pathlib,stat,shutil,sys
+          p=pathlib.Path(sys.argv[1]); s=p.lstat()
+          assert p.resolve()==p and stat.S_ISDIR(s.st_mode) and not p.is_symlink()
+          assert f"{s.st_dev}:{s.st_ino}:{s.st_uid}"==sys.argv[2] and s.st_uid==os.getuid()
+          assert shutil.rmtree.avoids_symlink_attacks
+          fd=os.open(p.parent,os.O_DIRECTORY|os.O_RDONLY|os.O_NOFOLLOW)
+          try:
+              q=os.stat(p.name,dir_fd=fd,follow_symlinks=False)
+              assert (q.st_dev,q.st_ino)==(s.st_dev,s.st_ino)
+              shutil.rmtree(p.name,dir_fd=fd)
+          finally:os.close(fd)
+          assert not p.exists()
+          print("Owned disposable acceptance root removed after verified process exit")
+          PY

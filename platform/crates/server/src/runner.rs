@@ -21,7 +21,9 @@ const OWN_ENGINES: &[&str] = &["claude", "codezal", "codex", "script"];
 
 /// Whether this server has a driver for `engine`.
 pub fn runnable(engine: &str) -> bool {
-    OWN_ENGINES.contains(&engine) || engine::agents::spec(engine).is_some()
+    use protocol::{HeldBotEngineMutation as M, HeldBotEngineSelection as S};
+    matches!(S::classify(Some(engine)).for_dispatch(), M::ExistingCandidate(id) if id == engine)
+        && (OWN_ENGINES.contains(&engine) || engine::agents::spec(engine).is_some())
 }
 
 /// What a turn started by "Continue" tells the agent.
@@ -1163,5 +1165,23 @@ mod tests {
         assert_eq!(runners.count_sent("c", SENDS_PER_TURN).unwrap_err(), Refused::Total);
         // A new person's message starts with a full allowance.
         runners.count_sent("d", SENDS_PER_TURN).unwrap();
+    }
+}
+
+
+#[cfg(test)]
+mod held_engine_dispatch_boundary_tests {
+    use super::*;
+
+    #[test]
+    fn real_runner_recognition_retains_every_legacy_engine_and_refuses_native() {
+        for id in OWN_ENGINES.iter().copied().chain(engine::agents::AGENTS.iter().map(|s| s.id)) {
+            assert!(runnable(id), "legacy engine {id}");
+        }
+        for raw in ["", "pi", protocol::HELD_NERO_NATIVE_ENGINE, "Nero", "nero-native ", "not-an-engine"] {
+            assert!(!runnable(raw));
+        }
+        assert_eq!(unrunnable(protocol::HELD_NERO_NATIVE_ENGINE), crate::runner_agent::NATIVE_ENGINE_HELD_REASON);
+        assert_eq!(unrunnable("not-an-engine"), "This bot uses the not-an-engine engine, which this server cannot run yet.");
     }
 }
