@@ -120,9 +120,24 @@ struct Written {
     body: String,
 }
 
+/// Keep the ordinary asks-first inheritance, but a reserved native caller
+/// or saved native default cannot be silently replaced by an older engine.
+fn new_bot_engine_choice(me: &protocol::Bot, default: Option<&(String, Option<String>)>) -> anyhow::Result<Option<(Option<String>, Option<String>)>> {
+    use crate::runner_agent::{native_engine_held, NATIVE_ENGINE_HELD_REASON};
+    if me.engine.as_deref().is_some_and(native_engine_held) || default.is_some_and(|(e,_)| native_engine_held(e)) {
+        bail!(NATIVE_ENGINE_HELD_REASON);
+    }
+    Ok(match default {
+        Some((e,_)) if me.approval.is_some() && !crate::approvals::can_ask(e) => Some((me.engine.clone(),me.model.clone())),
+        _ => None,
+    })
+}
+
 pub async fn call(app: &App, caller: &Caller, _name: &str, args: &Value) -> anyhow::Result<String> {
     let (_, me) = app.hub.bot(&caller.bot).await?.context("this bot is gone")?;
     crate::bot_managing::may_reach_others(app, caller).await?;
+    // No card or batch is created for a held native caller/default.
+    let _ = new_bot_engine_choice(&me, crate::usage::new_bot_default(app).await?.as_ref())?;
     let plan: Plan = serde_json::from_value(args.clone()).map_err(|e| anyhow::anyhow!("The bots are not given as the tool asks: {e}"))?;
     if plan.bots.is_empty() || plan.bots.len() > MOST {
         bail!("Give between 1 and {MOST} bots.");
@@ -202,6 +217,8 @@ pub async fn call(app: &App, caller: &Caller, _name: &str, args: &Value) -> anyh
     }
     let question = Text::with(Key::BotsCreateConfirm, [("bot", me.name.clone())]).render(locale);
     // Whatever the bot's mode: new bots are the person's, not the bot's.
+    let (_, live_me) = app.hub.bot(&caller.bot).await?.context("this bot is gone")?;
+    let _ = new_bot_engine_choice(&live_me, crate::usage::new_bot_default(app).await?.as_ref())?;
     let answer = cards::confirm_always(app, caller, &question, &detail, Key::BotsCreateAllow.into(), Key::BotsCreateDeny.into()).await?;
     let why = match answer {
         Confirmed::Yes => None,
@@ -215,16 +232,26 @@ pub async fn call(app: &App, caller: &Caller, _name: &str, args: &Value) -> anyh
 
     let person = app.hub.person(&caller.person).await?.context("the person is gone")?;
     // A bot that asks first makes bots that do, so the engine new bots start on must be one that can ask.
-    let engine = match crate::usage::new_bot_default(app).await? {
-        Some((e, _)) if asks && !crate::approvals::can_ask(&e) => Some((me.engine.clone(), me.model.clone())),
-        _ => None,
-    };
+    // Re-read after the owner decision; never inherit a legacy engine
+    // from a held default or a caller that became native during the card.
+    let (_, live_me) = app.hub.bot(&caller.bot).await?.context("this bot is gone")?;
+    let current_default = crate::usage::new_bot_default(app).await?;
+    let _ = new_bot_engine_choice(&live_me, current_default.as_ref())?;
+    let engine = new_bot_engine_choice(&me, current_default.as_ref())?;
     let mut made: Vec<String> = vec![];
     let total = plan.bots.len();
     for (b, given) in plan.bots.into_iter().zip(skills) {
         let name = b.name.trim().to_owned();
         let at = made.len();
-        let one = set_up(app, caller, &person, &me, b, given, &timezone, engine.clone(), &mut made);
+        // Before each member of this existing non-atomic batch, check that
+        // the caller/default has not become held native. Keep the original
+        // valid legacy choice/inheritance, or stop with the existing partial
+        // outcome notice rather than silently creating further bots.
+        let one = async {
+            let (_, live_me) = app.hub.bot(&caller.bot).await?.context("this bot is gone")?;
+            let _ = new_bot_engine_choice(&live_me, crate::usage::new_bot_default(app).await?.as_ref())?;
+            set_up(app, caller, &person, &me, b, given, &timezone, engine.clone(), &mut made).await
+        };
         if let Err(e) = Box::pin(crate::bot_versions::by(crate::bot_versions::By::bot(&caller.person), one)).await {
             // What was made stays, and the bot is told so, or it would make those again.
             let half = if made.len() > at { format!(" {name} was made, but without all its skills and routines.") } else { String::new() };
@@ -293,4 +320,29 @@ async fn set_up(
         crate::access_log::routine(app, crate::access_log::person(app, &caller.person).await.as_ref(), &routine, None, false).await;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod held_native_bot_making_tests {
+    use super::*;
+
+    #[test]
+    fn actual_bot_making_choice_refuses_native_before_asks_first_inheritance() {
+        let mut me=protocol::Bot { engine:Some("claude".into()), model:Some("fixture-model".into()), approval:Some("ask".into()), ..Default::default() };
+        let legacy=("gemini".to_owned(),None);
+        assert_eq!(new_bot_engine_choice(&me,Some(&legacy)).unwrap(),Some((me.engine.clone(),me.model.clone())));
+        assert_eq!(new_bot_engine_choice(&me,None).unwrap(),None);
+        for raw in [protocol::HELD_NERO_NATIVE_ENGINE,"NERO-NATIVE"," nero-native "] {
+            let refused=(raw.to_owned(),None);
+            assert!(new_bot_engine_choice(&me,Some(&refused)).is_err());
+            me.engine=Some(raw.into());
+            assert!(new_bot_engine_choice(&me,Some(&legacy)).is_err());
+            assert!(new_bot_engine_choice(&me,None).is_err());
+            me.engine=Some("claude".into());
+        }
+        me.approval=None;
+        assert_eq!(new_bot_engine_choice(&me,Some(&legacy)).unwrap(),None);
+        let refused=(protocol::HELD_NERO_NATIVE_ENGINE.to_owned(),None);
+        assert!(new_bot_engine_choice(&me,Some(&refused)).is_err());
+    }
 }
