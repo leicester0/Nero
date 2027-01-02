@@ -49,6 +49,12 @@ pub(crate) async fn make_driver_with<'a>(app: &'a App, chat: &ChatRow, plan: &Pl
     if crate::platform_hold::require_runtime_admission().is_err() {
         return (Driver::Unavailable(crate::platform_hold::HELD_REASON.into()), None);
     }
+    // Defense in depth if the platform's global hold is ever replaced. An
+    // explicit native row cannot reach generic install/account/skill/MCP/CLI
+    // resolution; only a separately attested native driver may replace this.
+    if native_engine_held(&chat.engine) || chat.bot.engine.as_deref().is_some_and(native_engine_held) {
+        return (Driver::Unavailable(NATIVE_ENGINE_HELD_REASON.into()), None);
+    }
     app.wait_for_install(&chat.engine).await;
     // The agent reads its skills as it starts.
     crate::skill_layers::settle_or_log(app, &chat.bot.id).await;
@@ -341,8 +347,22 @@ pub(crate) fn write_in(app: &App, person: &str) -> String {
     }
 }
 
+pub(crate) const NATIVE_ENGINE_HELD_REASON: &str = "Nero Native is unavailable until its isolated runtime and transport are verified.";
+
+/// The reserved native engine and malformed case/outer-space variants are
+/// held, not normalized into a runnable name. Unrelated historical unknown
+/// engine strings retain their existing semantics.
+pub(crate) fn native_engine_held(engine: &str) -> bool {
+    use protocol::{HeldBotEngineMutation as M, HeldBotEngineSelection as S};
+    matches!(S::classify(Some(engine)).for_dispatch(), M::RefuseNativeUntilVerified)
+        || engine.trim().eq_ignore_ascii_case(protocol::HELD_NERO_NATIVE_ENGINE)
+}
+
 /// Why a bot on an engine this server does not run cannot answer.
 pub(crate) fn unrunnable(engine: &str) -> String {
+    if native_engine_held(engine) {
+        return NATIVE_ENGINE_HELD_REASON.into();
+    }
     format!("This bot uses the {engine} engine, which this server cannot run yet.")
 }
 

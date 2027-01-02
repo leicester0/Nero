@@ -1,0 +1,42 @@
+# PRIVATE SOURCE-ONLY CANDIDATE. Owner approved preparation of trusted fresh
+# VM build boundary, NOT public source or first workflow run.
+name: Held native platform macOS disposable VM build (one branch creation)
+on:
+  push:
+    branches: [ci/native-platform-macos-vm-build]
+permissions: {}
+concurrency:
+  group: nero-macos-native-platform-vm-build-initial
+  cancel-in-progress: false
+jobs:
+  held-server-arm64-vm:
+    if: ${{ github.repository == 'leicester0/Nero' && github.ref == 'refs/heads/ci/native-platform-macos-vm-build' && github.event_name == 'push' && github.event.created && github.event.before == '0000000000000000000000000000000000000000' && !github.event.forced && github.run_attempt == 1 && github.event.repository.private == false }}
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - name: Exact public source and held Apple Silicon VM server validation
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$(/usr/bin/uname -m)" == arm64 ]]
+          [[ "$(/usr/bin/id -u)" != 0 ]]
+          py=$(PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin command -v python3)
+          [[ -n "$py" && -x "$py" ]]
+          env -i PATH=/usr/bin:/bin "$py" -c 'import sys; assert sys.version_info >= (3,12)'
+          work=$(/usr/bin/mktemp -d /private/tmp/nero-macos-vm-ci.XXXXXXXX)
+          /bin/chmod 700 "$work"
+          /bin/mkdir -m 700 "$work/git-home"
+          git_env=(env -i PATH=/usr/bin:/bin HOME="$work/git-home" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0)
+          "${git_env[@]}" /usr/bin/git init -q "$work/repo"
+          # Public exact SHA only; no checkout Action/token, secret contexts,
+          # credentials, remote writes, paid runner, cache or artifact upload.
+          "${git_env[@]}" "$py" -c 'import subprocess,sys; subprocess.run(["/usr/bin/git","-C",sys.argv[1],"-c","credential.helper=","-c","protocol.file.allow=never","fetch","--no-tags","--depth=2","https://github.com/leicester0/Nero.git",sys.argv[2]],check=True,stdin=subprocess.DEVNULL,timeout=120)' "$work/repo" "$GITHUB_SHA"
+          "${git_env[@]}" /usr/bin/git -C "$work/repo" show "$GITHUB_SHA:.github/ci/macos-native-platform-vm.py" > "$work/harness.py"
+          printf '%s  %s\n' '5a6ab01cb15d350712253f187b7be81f64117afdc85558d0847092f1524c4965' "$work/harness.py" | /usr/bin/shasum -a 256 -c --status
+          # Owner-selected trusted public disposable guest; no per-process or
+          # egress isolation claim. Cargo offline is not an OS network fence.
+          env -i PATH=/usr/bin:/bin HOME="$work/git-home" "$py" "$work/harness.py" "$work" "$GITHUB_SHA"
+          # No server/desktop launch, artifact/cache/release/deploy. Fresh VM
+          # teardown handles cleanup; no claim detached descendants proved gone.

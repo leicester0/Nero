@@ -955,6 +955,11 @@ pub async fn import(app: &crate::App, path: &Path, password: &str) -> anyhow::Re
         Ok((unpacked, backup))
     })
     .await??;
+    // Preflight every person's records before any person's durable writes.
+    // Hub::import repeats this at its own transaction boundary.
+    for (_, data) in &people {
+        data.refuse_held_native_engines()?;
+    }
     let mut bots = vec![];
     for (person, data) in &people {
         if !person.owner && app.hub.add_imported_person(&person.id, &person.name, person.created_at, person.removed_at).await? {
