@@ -4,7 +4,7 @@
 //! as its steps would happen twice. Nothing here changes how any other failure ends.
 
 use crate::App;
-use crate::fallback_chain::Next;
+use crate::fallback_chain::{FallbackRefusal, Next};
 use crate::hub::ChatRow;
 use engine::trouble::{Kind, Trouble, classify};
 use engine::Event;
@@ -127,6 +127,9 @@ pub fn all_rest_until(resting: &Resting, engine: &str, bot: &protocol::Bot, mode
 /// whose own model is at its limit is not held while the chat's answers, as what the person writes would wait behind
 /// it; its turn fails and is taken up again after the reset (`routine_retry`).
 pub(crate) async fn hold_for(app: &App, chat: &ChatRow, run: Option<&str>) -> Option<std::time::Duration> {
+    if crate::fallback_chain::native_recovery_refusal(app, chat, None).await.is_some() {
+        return None;
+    }
     own_account(&chat.engine)?;
     let now = crate::now_ms();
     let until = |model: Option<String>| all_rest_until(&app.runners.resting, &chat.engine, &chat.bot, model.as_deref(), now);
@@ -405,20 +408,54 @@ pub(crate) fn reason(kind: Kind, locale: i18n::Locale) -> String {
     Text::from(key).render(locale)
 }
 
+/// For ordinary errors/cuts/certificates no fallback is being selected:
+/// unreadable optional fallback state must not replace existing guidance.
+/// A known native reservation, unlike it, is always a terminal refusal.
+fn recovery_admission_refusal(refusal: Option<FallbackRefusal>, selecting_recovery: bool) -> Option<Recovery> {
+    match refusal {
+        Some(r @ FallbackRefusal::NativeReservation) => Some(Recovery::Failed(r.message().into())),
+        Some(r @ FallbackRefusal::ScopeUnavailable) if selecting_recovery => Some(Recovery::Failed(r.message().into())),
+        _ => None,
+    }
+}
+
+fn late_native_reservation(next: &Next) -> Option<Recovery> {
+    match next {
+        Next::NativeReservationRefused => recovery_admission_refusal(Some(FallbackRefusal::NativeReservation), false),
+        _ => None,
+    }
+}
+
 /// Decides what follows a failed turn of `chat`, makes what has to be settled before another run (the failing account
 /// rests, what the turn wrote so far is dropped, a line in the chat tells of the move) and says what to run. `model`
 /// is the model the failed run used; `cut` says the bot's spending limit stopped the turn.
 pub async fn recover(app: &App, chat: &ChatRow, a: &mut Attempt, why: &str, cut: bool, model: &str) -> Recovery {
+    // Held native is an admission failure, never an account outage, retry,
+    // replay, history relay, account rest or fallback condition.
+    let initial_refusal = crate::fallback_chain::native_recovery_refusal(app, chat, a.walk.on.as_ref()).await;
+    if let Some(stop) = recovery_admission_refusal(initial_refusal, false) {
+        return stop;
+    }
     if a.fell_back {
         let seen = a.trouble.take().unwrap_or_else(|| classify(why));
-        if let Some(t) = a.walk.on.as_ref().filter(|_| !cut && seen.kind.is_about_account())
-            && let Some(account) = &t.account
-        {
-            rest(app, chat, &t.engine, account, t.model.as_deref(), &seen);
-        }
-        if !cut && crate::fallback_chain::goes_on(a, seen.kind) && let Next::Run(run) = crate::fallback_chain::next(app, chat, a, seen.kind, "").await {
-            drop_partial(app, chat).await;
-            return run;
+        // Generic state-unavailable retains the old combined fallback error
+        // below, not a new retry or a replacement of the first failure.
+        if initial_refusal != Some(FallbackRefusal::ScopeUnavailable) {
+            if let Some(t) = a.walk.on.as_ref().filter(|_| !cut && seen.kind.is_about_account())
+                && let Some(account) = &t.account
+            {
+                rest(app, chat, &t.engine, account, t.model.as_deref(), &seen);
+            }
+            if !cut && crate::fallback_chain::goes_on(a, seen.kind) {
+                let next = crate::fallback_chain::next(app, chat, a, seen.kind, "").await;
+                if let Some(stop) = late_native_reservation(&next) {
+                    return stop;
+                }
+                if let Next::Run(run) = next {
+                    drop_partial(app, chat).await;
+                    return run;
+                }
+            }
         }
         let first = a.first_failure.take().unwrap_or_default();
         return Recovery::Failed(Text::with(Key::FallbackAlsoFailed, [("why", first), ("model", a.walk.name.clone()), ("fallback", why.to_owned())]).render(i18n::Locale::En));
@@ -434,6 +471,9 @@ pub async fn recover(app: &App, chat: &ChatRow, a: &mut Attempt, why: &str, cut:
     if cut || seen.kind == Kind::Other {
         return Recovery::Pass;
     }
+    if let Some(stop) = recovery_admission_refusal(crate::fallback_chain::native_recovery_refusal(app, chat, a.walk.on.as_ref()).await, true) {
+        return stop;
+    }
     let now = crate::now_ms();
     let has_accounts = own_account(&chat.engine).is_some();
     if has_accounts && seen.kind.is_about_account() && let Some(current) = &a.current {
@@ -448,6 +488,9 @@ pub async fn recover(app: &App, chat: &ChatRow, a: &mut Attempt, why: &str, cut:
     }
     let accounts = has_accounts.then(|| chain(&chat.engine, &chat.bot));
     let fallback = crate::fallback_chain::first(app, chat, model).await;
+    if let Some(stop) = recovery_admission_refusal(crate::fallback_chain::native_recovery_refusal(app, chat, a.walk.on.as_ref()).await, true) {
+        return stop;
+    }
     let mut step = decide(a, seen.kind, &Options { engine: &chat.engine, chain: accounts.as_deref(), resting: &app.runners.resting, now_ms: now, fallback: fallback.as_deref(), failed_model: model, cut });
     let locale = app.locale_of(&chat.owner);
     if step == Step::Fallback {
@@ -457,9 +500,13 @@ pub async fn recover(app: &App, chat: &ChatRow, a: &mut Attempt, why: &str, cut:
                 drop_partial(app, chat).await;
                 return run;
             }
+            Next::NativeReservationRefused => return Recovery::Failed(crate::runner_agent::NATIVE_ENGINE_HELD_REASON.into()),
             Next::Unavailable(text) => return Recovery::Failed(format!("{why}\n\n{text}")),
             Next::Nothing => step = Step::Fail,
         }
+    }
+    if let Some(stop) = recovery_admission_refusal(crate::fallback_chain::native_recovery_refusal(app, chat, a.walk.on.as_ref()).await, true) {
+        return stop;
     }
     if step == Step::Fail && let Some(minutes) = crate::outage_retry::schedule(app, chat, a, seen.kind).await {
         let when = crate::plan_gate::span_words(minutes, locale);
@@ -527,6 +574,21 @@ pub(crate) fn full_until(app: &App, engine: &str, account: &str, model: Option<&
     crate::plan_gate::full_until(app, engine, account, model.unwrap_or_default(), now)
 }
 
+/// Only a fresh verified scope can invoke the actual session-renewal
+/// transition. Generic unavailable state keeps the original thrashing error
+/// but must not claim a new session or call the mutation closure.
+async fn thrashing_renewal<F, Fut>(why: &str, refusal: Option<FallbackRefusal>, renew: F) -> Option<String>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Option<String>>,
+{
+    match refusal {
+        Some(FallbackRefusal::NativeReservation) => Some(crate::runner_agent::NATIVE_ENGINE_HELD_REASON.into()),
+        Some(FallbackRefusal::ScopeUnavailable) => Some(format!("{why}\n\nThe current bot or fallback selection could not be verified. The session was not renewed.")),
+        None => renew().await,
+    }
+}
+
 /// A turn that took steps in a session that fills again right after each summing up is not run again, and the next one
 /// would take steps and stop the same way: the chat's next message goes to a new session, told the recent conversation.
 /// Gives what the failure then says. A routine's run has a session of its own, which the chat's is not left for.
@@ -535,16 +597,21 @@ async fn leave_thrashing(app: &App, chat: &ChatRow, a: &mut Attempt, why: &str) 
     if !why.to_lowercase().contains(THRASHING) || a.stopped || of_run {
         return None;
     }
-    if let Err(e) = app.hub.renew_session(&chat.id).await {
-        tracing::error!(chat = chat.id, "cannot give the chat a new session: {e:#}");
-        return None;
-    }
-    match app.hub.chat(&chat.id).await {
-        Ok(Some(row)) => a.next_row = Some(Box::new(row)),
-        Ok(None) => {}
-        Err(e) => tracing::error!(chat = chat.id, "cannot read the chat's new session: {e:#}"),
-    }
-    Some(format!("{why}\n\n{}", Text::from(Key::SessionLeftFull).render(app.locale_of(&chat.owner))))
+    // This branch is not merely error guidance: renew_session is a durable
+    // mutation. Re-sample immediately before it, independently of entry.
+    let refusal = crate::fallback_chain::native_recovery_refusal(app, chat, a.walk.on.as_ref()).await;
+    thrashing_renewal(why, refusal, move || async move {
+        if let Err(e) = app.hub.renew_session(&chat.id).await {
+            tracing::error!(chat = chat.id, "cannot give the chat a new session: {e:#}");
+            return None;
+        }
+        match app.hub.chat(&chat.id).await {
+            Ok(Some(row)) => a.next_row = Some(Box::new(row)),
+            Ok(None) => {}
+            Err(e) => tracing::error!(chat = chat.id, "cannot read the chat's new session: {e:#}"),
+        }
+        Some(format!("{why}\n\n{}", Text::from(Key::SessionLeftFull).render(app.locale_of(&chat.owner))))
+    }).await
 }
 
 /// Whether `why` says the agent cannot go on in the chat's session: the session is gone, or holds more than the
@@ -651,6 +718,58 @@ pub async fn say(app: &App, chat: &ChatRow, line: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recovery_admission_keeps_ordinary_error_cut_and_certificate_guidance_but_native_is_terminal() {
+        // The entry helper returns no override for ordinary non-recovery
+        // guidance; actual recover reaches its existing cut/Other/cert path.
+        for r in [None, Some(FallbackRefusal::ScopeUnavailable)] {
+            assert!(recovery_admission_refusal(r, false).is_none());
+        }
+        for selecting in [false, true] {
+            assert!(matches!(recovery_admission_refusal(Some(FallbackRefusal::NativeReservation), selecting),
+                Some(Recovery::Failed(why)) if why == crate::runner_agent::NATIVE_ENGINE_HELD_REASON));
+        }
+        assert!(matches!(recovery_admission_refusal(Some(FallbackRefusal::ScopeUnavailable), true),
+            Some(Recovery::Failed(_))));
+        assert!(recovery_admission_refusal(None, true).is_none());
+    }
+
+    #[tokio::test]
+    async fn actual_thrashing_renewal_transition_runs_only_for_verified_scope() {
+        use std::cell::Cell;
+        let calls = Cell::new(0);
+        let next_row_published = Cell::new(false);
+        let why = "Autocompact is thrashing: fixture";
+        let renew = || async {
+            calls.set(calls.get()+1);
+            next_row_published.set(true);
+            Some("legacy renewal guidance".to_owned())
+        };
+        let unavailable = thrashing_renewal(why, Some(FallbackRefusal::ScopeUnavailable), renew).await.unwrap();
+        assert!(unavailable.starts_with(why) && unavailable.contains("The session was not renewed."));
+        assert_eq!(calls.get(),0);
+        assert!(!next_row_published.get());
+        let native = thrashing_renewal(why, Some(FallbackRefusal::NativeReservation), renew).await.unwrap();
+        assert_eq!(native, crate::runner_agent::NATIVE_ENGINE_HELD_REASON);
+        assert_eq!(calls.get(),0);
+        assert!(!next_row_published.get());
+        assert_eq!(thrashing_renewal(why,None,renew).await.as_deref(),Some("legacy renewal guidance"));
+        assert_eq!(calls.get(),1);
+        assert!(next_row_published.get());
+        // Existing valid-scope DB renewal failure still returns no result.
+        assert!(thrashing_renewal(why,None,|| async { None }).await.is_none());
+    }
+
+    #[test]
+    fn late_native_reservation_in_fallback_is_terminal_but_generic_keeps_combined_error() {
+        assert!(matches!(late_native_reservation(&Next::NativeReservationRefused),
+            Some(Recovery::Failed(why)) if why == crate::runner_agent::NATIVE_ENGINE_HELD_REASON));
+        assert!(late_native_reservation(&Next::Unavailable("ordinary unavailable".into())).is_none());
+        // A provider message with identical words is not typed authority.
+        assert!(late_native_reservation(&Next::Unavailable(crate::runner_agent::NATIVE_ENGINE_HELD_REASON.into())).is_none());
+        assert!(late_native_reservation(&Next::Nothing).is_none());
+    }
 
     #[test]
     fn a_lost_or_full_session_is_told_apart() {
