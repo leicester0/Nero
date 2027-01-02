@@ -113,6 +113,18 @@ pub struct Written {
     pub shares: usize,
 }
 
+impl Imported {
+    /// Refuse a reserved native record as a whole unit, not silently remap
+    /// or omit it from a backup. Other historical unknown engines still import.
+    pub(crate) fn refuse_held_native_engines(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !self.bots.iter().any(|b| crate::runner_agent::native_engine_held(&b.engine)),
+            crate::runner_agent::NATIVE_ENGINE_HELD_REASON
+        );
+        Ok(())
+    }
+}
+
 impl Hub {
     /// Adds someone brought over from another app, with no way to sign in yet: an invite naming their id binds an
     /// account to them. Someone already here is left as they are. Returns whether they were added.
@@ -130,6 +142,7 @@ impl Hub {
 
     /// Writes imported records in one transaction; records whose id exists already are left as they are.
     pub async fn import(&self, owner: &str, data: &Imported) -> anyhow::Result<Written> {
+        data.refuse_held_native_engines()?;
         let mut inner = self.inner.lock().await;
         let mut tx = sqlx::Connection::begin(&mut inner.conn).await?;
         let mut written = Written::default();
@@ -438,4 +451,47 @@ async fn make_group(tx: &mut SqliteConnection, chat: &str, room: &ImportRoom) ->
         sqlx::query("INSERT OR IGNORE INTO group_chat_members (chat, person, added_at) VALUES (?, ?, ?)").bind(chat).bind(person).bind(now).execute(&mut *tx).await?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod held_native_import_tests {
+    use super::*;
+
+    fn bot(id: &str, engine: &str) -> ImportBot {
+        ImportBot { id: id.into(), name: id.into(), group: None, avatar: None, color: None,
+            description: None, instructions: None, model: None, effort: None,
+            engine: engine.into(), archived_at: None, created_at: 1 }
+    }
+
+    #[tokio::test]
+    async fn actual_hub_import_rejects_native_batch_before_rows_or_events_and_keeps_legacy() {
+        let dir = tempfile::tempdir().unwrap();
+        let (writer, read) = crate::db::open(dir.path(), &[7;32]).await.unwrap();
+        let hub = Hub::new(writer, read);
+        let owner = hub.ensure_owner(true).await.unwrap();
+        let valid = Imported { bots: vec![bot("legacy", "claude"), bot("historical", "unknown-old-engine")], ..Default::default() };
+        assert_eq!(hub.import(&owner.id, &valid).await.unwrap().bots, 2);
+        async fn engines(hub: &Hub) -> Vec<(String,String)> {
+            sqlx::query_as::<_, (String,String)>("SELECT id,engine FROM bots ORDER BY id")
+                .fetch_all(&hub.read).await.unwrap()
+        }
+        let before = engines(&hub).await;
+        assert!(before.iter().any(|(id,e)| id=="legacy" && e=="claude"));
+        assert!(before.iter().any(|(id,e)| id=="historical" && e=="unknown-old-engine"));
+        let mut events = hub.tx.subscribe();
+        for held in [protocol::HELD_NERO_NATIVE_ENGINE, "NERO-NATIVE", " nero-native "] {
+            let invalid = Imported { owner_name: Some("must not change".into()),
+                groups: vec![("new-group".into(),"new group".into(),1)],
+                bots: vec![bot("mixed-legacy","codezal"),bot("held-native",held)], ..Default::default() };
+            assert!(invalid.refuse_held_native_engines().is_err());
+            let error = hub.import(&owner.id, &invalid).await.err().expect("held native import refused");
+            assert_eq!(error.to_string(),crate::runner_agent::NATIVE_ENGINE_HELD_REASON);
+            assert_eq!(engines(&hub).await,before);
+            let groups: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM groups WHERE id = 'new-group'").fetch_one(&hub.read).await.unwrap();
+            let name: String = sqlx::query_scalar("SELECT name FROM people WHERE id = ?").bind(&owner.id).fetch_one(&hub.read).await.unwrap();
+            assert_eq!(groups,0);
+            assert_eq!(name,owner.name);
+            assert!(matches!(events.try_recv(),Err(tokio::sync::broadcast::error::TryRecvError::Empty)));
+        }
+    }
 }
